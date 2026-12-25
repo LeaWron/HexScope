@@ -28,7 +28,7 @@ $noticeHash = (Get-FileHash "$PSScriptRoot/../../../NOTICE.txt").Hash
 $app = Join-Path $root 'app.exe'
 $uninstaller = Join-Path $root 'Uninstall.exe'
 $sentinel = Join-Path $root 'unrelated.txt'
-$shell = New-Object -ComObject WScript.Shell
+$shell = New-Object -ComObject Shell.Application
 function Assert-Condition($Condition, $Reason) {
     if (!$Condition) { throw $Reason }
 }
@@ -51,7 +51,12 @@ function Test-Installation($Source, $Expected, $ExpectedSeq) {
         $entry.DisplayVersion -eq $Expected -and $entry.UninstallString -eq ('"' + $uninstaller + '"') -and
         $entry.Publisher -eq 'LolHelper Project' -and (Test-Path $uninstaller)) 'Invalid uninstall registration'
     foreach ($link in $links) {
-        Assert-Condition ((Test-Path $link) -and $shell.CreateShortcut($link).TargetPath -eq $launcher) "Invalid link $link"
+        Assert-Condition (Test-Path -LiteralPath $link -PathType Leaf) "Missing link $link"
+        # Read the Unicode shortcut through the Shell namespace without launching it.
+        $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($link))
+        $item = $folder.ParseName([IO.Path]::GetFileName($link))
+        $destination = $item.GetLink.Path
+        Assert-Condition ($item.IsLink -and $destination -eq $launcher) "Invalid link $link -> $destination (expected $launcher)"
     }
     Assert-Condition ($entry.NoticeOwned -eq '1' -and (Get-FileHash $notice).Hash -eq $noticeHash) 'NOTICE mismatch'
     foreach ($exe in $launcher,$app) {
