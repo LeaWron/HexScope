@@ -97,7 +97,23 @@ class Tests(unittest.TestCase):
         self.assertRaises(ValueError, c.write, TAG, OLD, FILES, None)
         git.assert_not_called()
 
-    def test_lifecycle(self):
+    @patch.object(c.http.client, "HTTPSConnection")
+    def test_status(self, connect):
+        connect.return_value.getresponse.return_value.status = 403
+        with self.assertRaisesRegex(c.Validation, "^HTTP GET status=403$"):
+            c.request("GET", c.BASE)
+
+    @patch.object(c, "publish_git")
+    @patch.object(c, "request", side_effect=[b"[]", None])
+    def test_known_draft_hidden(self, request, publish):
+        publish.side_effect = lambda *args: args[-1]({"refs/tags/v0.2.7": OLD, MAIN: OLD})
+        self.assertRaisesRegex(c.Validation, "known release missing",
+                               c.write, "v0.2.7", OLD, FILES, "dummy")
+        self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "GET"])
+
+    @patch.object(c, "refs_at", return_value={REF: OLD, MAIN: OLD})
+    def test_lifecycle(self, refs):
+        hide_list = hide_tag = False
         row = {}
         writes = []
         endpoint = c.BASE + "/123"
@@ -111,8 +127,10 @@ class Tests(unittest.TestCase):
             self.assertEqual(token, "dummy")
             if method == "GET":
                 if "?page=" in url:
-                    return json.dumps([row] if row and "?page=1&" in url else [])
+                    return json.dumps([row] if row and not hide_list and "?page=1&" in url else [])
                 self.assertIn(url, (endpoint, c.BASE + "/tags/" + TAG))
+                if hide_tag and url != endpoint and row["draft"]:
+                    return None
                 return json.dumps(row) if row else None
             writes.append(method)
             if url == c.BASE:
@@ -131,6 +149,8 @@ class Tests(unittest.TestCase):
                 row.update(data)
                 return
             self.assertEqual(url, endpoint + "/asset-upload-confirmation/test/" + self.name)
+            if row["assets"] is None:
+                row["assets"] = []
             row["assets"].append(dict(name=self.name, size=len(FILES[self.name]),
                 hash_algo="sha256", hash_value=c.digest(FILES[self.name])))
 
@@ -147,10 +167,39 @@ class Tests(unittest.TestCase):
             row["assets"].pop()
             self.assertRaises(ValueError, c.write, *args)
             self.assertFalse(writes)
+            hide_tag = True
             row["draft"] = True
             c.write(*args)
             self.assertEqual(writes.count("PUT"), 1)
             writes.clear()
+            hide_list, hide_tag = True, False
+            row.update(draft=True, assets=None, tag_commitish="", target_commitish="main")
+            for key, value in (("id", 1), ("body", "private"), ("name", "wrong"),
+                               ("tag_commitish", NEW), ("target_commitish", NEW),
+                               ("prerelease", True), ("draft", 1), ("assets", {})):
+                with self.subTest(key=key), patch.dict(row, {key: value}):
+                    with self.assertRaisesRegex(c.Validation, "release[.]" + key) as err:
+                        c.write(*args)
+                    self.assertNotIn("private", str(err.exception))
+                    self.assertFalse(writes)
+            with patch.dict(row):
+                del row["name"]
+                self.assertRaisesRegex(c.Validation, "name missing", c.write, *args)
+            refs.return_value = {REF: NEW, MAIN: OLD}
+            self.assertRaisesRegex(c.Validation, "git.tag conflict", c.write, *args)
+            self.assertFalse(writes)
+            refs.return_value = {REF: OLD, MAIN: OLD}
+            c.write(*args)
+            self.assertEqual(writes, ["POST", "PUT", "POST"] * 4 + ["PATCH"])
+            writes.clear()
+            hide_list = False
+            del row["tag_commitish"]
+            c.write(*args)
+            self.assertFalse(writes)
+            for key, value in (("size", True), ("size", 0), ("hash_algo", "md5")):
+                with patch.dict(row["assets"][0], {key: value}):
+                    self.assertRaisesRegex(c.Validation, "asset[.]" + key, c.write, *args)
+                    self.assertFalse(writes)
             row["assets"][0]["hash_value"] = "bad"
             self.assertRaises(ValueError, c.write, *args)
             self.assertFalse(writes)

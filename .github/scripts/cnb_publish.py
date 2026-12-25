@@ -24,9 +24,34 @@ SHA = r"[0-9a-f]{40}"
 SECRET = "CNB_MIRROR_TOKEN"
 
 
-def require(ok):
+class Validation(ValueError):
+    """Only static labels, JSON types and HTTP status codes are safe to report."""
+
+
+def field(row, key, kind, label):
+    if type(row) is not dict:
+        raise Validation(f"{label} parent type={type(row).__name__}")
+    if key not in row:
+        raise Validation(f"{label} missing")
+    value = row[key]
+    if type(value) is not kind:
+        raise Validation(f"{label} type={type(value).__name__}")
+    return value
+
+
+def match(row, key, expected, label):
+    require(field(row, key, type(expected), label) == expected, label + " conflict")
+
+
+def release_id(row):
+    value = field(row, "id", str, "release.id")
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", value), "release.id format")
+    return value
+
+
+def require(ok, reason="mirror validation failed"):
     if not ok:
-        raise ValueError("mirror validation failed")
+        raise Validation(reason)
 
 
 def digest(data):
@@ -81,7 +106,7 @@ def request(method, url, status=200, data=None, token=None, limit=2**20, hops=0,
             return request("GET", dest, limit=limit, hops=hops - 1)
         if missing_ok and response.status == 404:
             return None
-        require(response.status == status)
+        require(response.status == status, f"HTTP {method} status={response.status:d}")
         length = response.getheader("Content-Length")
         body = response.read(limit + 1)
         require(len(body) <= limit and (length is None or int(length) == len(body)))
@@ -186,87 +211,137 @@ def write(tag, commit, files, token):
     def get(url):
         return json.loads(request("GET", url, token=token))
 
+    require(set(files) == set(FILES), "local files conflict")
+    remote = {}
+    ref = "refs/tags/" + tag
+
+    def identity(row):
+        release_id(row)
+        match(row, "tag_name", tag, "release.tag_name")
+        require(remote.get(ref) == commit, "git.tag conflict")
+        # The release schema does not require a commit hint. Never use it
+        # in place of the verified lightweight tag, or accept a contrary hint.
+        for key in ("tag_commitish", "target_commitish"):
+            if key in row:
+                hint = field(row, key, str, "release." + key)
+                require(hint in ("", commit) or
+                        hint == "main" and remote.get("refs/heads/main") == commit,
+                        "release." + key + " conflict")
+
     def inspect(row):
-        require(row["tag_name"] == tag and row["tag_commitish"] == commit
-                and row["name"] == title and row["body"] == body
-                and row["prerelease"] is False and type(row["draft"]) is bool
-                and re.fullmatch(r"[A-Za-z0-9_-]+", row["id"]))
+        identity(row)
+        match(row, "name", title, "release.name")
+        match(row, "body", body, "release.body")
+        match(row, "prerelease", False, "release.prerelease")
+        draft = field(row, "draft", bool, "release.draft")
         seen = set()
-        for asset in row["assets"] if row["assets"] is not None else []:
-            name = asset["name"]
-            require(name in files and name not in seen and asset["size"] == len(files[name])
-                    and asset["hash_algo"].lower() in ("sha256", "sha-256")
-                    and asset["hash_value"].lower() == digest(files[name]))
+        assets = [] if row.get("assets", False) is None else field(row, "assets", list, "release.assets")
+        for asset in assets:
+            name = field(asset, "name", str, "asset.name")
+            require(name in files and name not in seen, "asset.name conflict")
+            match(asset, "size", len(files[name]), "asset.size")
+            require(field(asset, "hash_algo", str, "asset.hash_algo").lower()
+                    in ("sha256", "sha-256"), "asset.hash_algo conflict")
+            require(field(asset, "hash_value", str, "asset.hash_value").lower()
+                    == digest(files[name]), "asset.hash_value conflict")
             seen.add(name)
-        require(row["draft"] or seen == set(files))
+        require(draft or seen == set(files), "published assets incomplete")
         return seen
 
     selected = None
 
     def preflight(refs):
         nonlocal selected
+        remote.update(refs)
         ids = set()
+        candidate = None
         for page in range(1, 1001):
             rows = get(f"{BASE}?page={page}&page_size=10")
-            require(isinstance(rows, list))
+            require(isinstance(rows, list), "release list type=" + type(rows).__name__)
             if not rows:
                 break
             for row in rows:
-                require(row["id"] not in ids and "refs/tags/" + row["tag_name"] in refs)
-                ids.add(row["id"])
-                if row["tag_name"] == tag:
-                    require(selected is None)
-                    require(re.fullmatch(r"[A-Za-z0-9_-]+", row["id"]))
-                    selected = get(BASE + "/" + row["id"])
-                    require(selected["id"] == row["id"])
-                    inspect(selected)
+                rid = release_id(row)
+                name = field(row, "tag_name", str, "release.tag_name")
+                require(rid not in ids, "release.id duplicate")
+                require("refs/tags/" + name in refs, "release.tag_name unknown")
+                ids.add(rid)
+                if name == tag:
+                    require(candidate is None, "release.tag_name duplicate")
+                    identity(row)
+                    candidate = row
         else:
-            raise ValueError()
+            raise Validation("release pagination limit")
         result = request("GET", BASE + "/tags/" + tag, missing_ok=True, token=token)
         if result is not None:
             row = json.loads(result)
             inspect(row)
-            require("refs/tags/" + tag in refs and selected is not None
-                    and selected["id"] == row["id"] and selected["draft"] is row["draft"])
+            if candidate is None:
+                require(row["draft"] and row["id"] not in ids, "release list conflict")
+                candidate = row
+            match(candidate, "id", row["id"], "release.id")
+            match(candidate, "draft", row["draft"], "release.draft")
+        if candidate is None:
+            require(tag != "v0.2.7", "known release missing")
+            return
+        selected = get(BASE + "/" + candidate["id"])
+        inspect(selected)
+        match(selected, "id", candidate["id"], "release.id")
+        match(candidate, "draft", selected["draft"], "release.draft")
+        if result is None:
+            require(selected["draft"], "published tag missing")
         else:
-            require(selected is None or selected["draft"])
+            require(inspect(row) == inspect(selected), "release.assets conflict")
 
     with tempfile.TemporaryDirectory() as directory:
         publish_git(Path(directory), tag, commit, token, preflight)
-    if selected is None:
-        form = dict(tag_name=tag, target_commitish=commit, name=title, body=body,
-                    draft=True, prerelease=False, make_latest="false")
-        selected = json.loads(request("POST", BASE, 201, form, token))
-        require(selected["draft"] is True)
-    inspect(selected)
-    endpoint = BASE + "/" + selected["id"]
+        # publish_git validated the post-push plan. Read actual refs again
+        # before using any optional branch hint.
+        current = refs_at(Path(directory), token)
+        require(current.get(ref) == commit, "git.tag conflict")
+        remote.clear()
+        remote.update(current)
+        if selected is None:
+            form = dict(tag_name=tag, target_commitish=commit, name=title, body=body,
+                        draft=True, prerelease=False, make_latest="false")
+            selected = json.loads(request("POST", BASE, 201, form, token))
+            match(selected, "draft", True, "release.draft")
+        inspect(selected)
+        endpoint = BASE + "/" + selected["id"]
 
-    def refresh():
-        row = get(endpoint)
-        require(row["id"] == selected["id"] and row["draft"] is selected["draft"])
-        return inspect(row)
+        def refresh():
+            row = get(endpoint)
+            match(row, "id", selected["id"], "release.id")
+            match(row, "draft", selected["draft"], "release.draft")
+            return inspect(row)
 
-    seen = refresh()
-    if selected["draft"]:
-        for name, data in files.items():
-            if name in seen:
-                continue
-            form = dict(asset_name=name, size=len(data), overwrite=False, ttl=0)
-            ticket = json.loads(request("POST", endpoint + "/asset-upload-url", 201, form, token))
-            confirm = ticket["verify_url"]
-            require(ticket["expires_in_sec"] > 0 and re.fullmatch(
-                re.escape(endpoint + "/asset-upload-confirmation/") +
-                r"[\w-][\w.~-]*/[\w-][\w.~-]*(?:\?ttl=0)?", confirm, re.ASCII))
-            require(urlsplit(ticket["upload_url"]).hostname != "api.cnb.cool")
-            request("PUT", ticket["upload_url"], data=data)
-            request("POST", confirm, token=token)
-            seen = refresh()
-            require(name in seen)
-        require(seen == set(files))
-        request("PATCH", endpoint, data=dict(draft=False, make_latest="false"), token=token)
-    final = get(BASE + "/tags/" + tag)
-    require(final["id"] == selected["id"] and final["draft"] is False)
-    inspect(final)
+        seen = refresh()
+        if selected["draft"]:
+            for name, data in files.items():
+                if name in seen:
+                    continue
+                form = dict(asset_name=name, size=len(data), overwrite=False, ttl=0)
+                ticket = json.loads(request("POST", endpoint + "/asset-upload-url", 201, form, token))
+                confirm = field(ticket, "verify_url", str, "confirmation")
+                field(ticket, "upload_url", str, "upload")
+                require(field(ticket, "expires_in_sec", int, "expiry") > 0, "expiry invalid")
+                require(re.fullmatch(
+                    re.escape(endpoint + "/asset-upload-confirmation/") +
+                    r"[\w-][\w.~-]*/[\w-][\w.~-]*(?:\?ttl=0)?", confirm, re.ASCII), "confirmation format")
+                require(urlsplit(ticket["upload_url"]).hostname != "api.cnb.cool")
+                request("PUT", ticket["upload_url"], data=data)
+                request("POST", confirm, token=token)
+                seen = refresh()
+                require(name in seen, "confirmed asset missing")
+            require(seen == set(files), "draft assets incomplete")
+            remote.clear()
+            remote.update(refs_at(Path(directory), token))
+            require(refresh() == seen, "draft assets changed")
+            request("PATCH", endpoint, data=dict(draft=False, make_latest="false"), token=token)
+        final = get(BASE + "/tags/" + tag)
+        match(final, "id", selected["id"], "release.id")
+        match(final, "draft", False, "release.draft")
+        inspect(final)
 
 
 def main():
@@ -297,4 +372,6 @@ if __name__ == "__main__":
             if code.co_filename == __file__:
                 locations.append(f"{code.co_name}:{tb.tb_lineno}")
             tb = tb.tb_next
+        if isinstance(exc, Validation):
+            locations.append(str(exc))
         sys.exit(f"{Path(__file__).name} failed ({type(exc).__name__}) at {' > '.join(locations)}")
