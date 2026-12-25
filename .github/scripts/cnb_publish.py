@@ -107,9 +107,12 @@ def request(method, url, status=200, data=None, token=None, limit=2**20, hops=0,
         if missing_ok and response.status == 404:
             return None
         require(response.status == status or (method == "PUT" and response.status in (201, 204)), f"HTTP {method} status={response.status:d}")
+        if method != "GET":
+            print(f"HTTP {method} status={response.status:d}", flush=True)
         length = response.getheader("Content-Length")
         body = response.read(limit + 1)
-        require(len(body) <= limit and (length is None or int(length) == len(body)))
+        require(len(body) <= limit, "response too large")
+        require(length is None or length.strip() == str(len(body)), "response length mismatch")
         return body
     finally:
         conn.close()
@@ -118,22 +121,33 @@ def request(method, url, status=200, data=None, token=None, limit=2**20, hops=0,
 def validate_confirmation(url, rid):
     # Match the raw path before decoding. Never serialize the signed URL again.
     prefix = f"{BASE}/{rid}/asset-upload-confirmation/"
-    require(url.startswith(prefix) and len(url) <= 16384, "confirmation endpoint")
+    require(len(url) <= 16384, "confirmation length")
+    require(url.startswith(prefix), "confirmation origin or route")
+    require("#" not in url, "confirmation fragment")
+    require(chr(92) not in url, "confirmation backslash")
     path, sep, query = url[len(prefix):].partition("?")
     parts = path.split("/")
-    require(len(parts) == 2 and all(parts) and (not sep or query), "confirmation structure")
-    require(re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@%-]+", parts[0])
-            and re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@%-]+", parts[1])
-            and re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*", query)
-            and not re.search(r"%(?![0-9a-fA-F]{2})", url), "confirmation encoding")
-    for value in (*parts, query):
-        raw = unquote_to_bytes(value)
-        require(not re.search(rb"[\x00-\x1f\x7f\\]", raw), "confirmation control")
-    for part in parts:
-        raw = unquote_to_bytes(part)
-        require(raw not in (b".", b"..") and b"/" not in raw and b"%" not in raw,
-                "confirmation path")
-
+    require(len(parts) == 2, "confirmation segment count")
+    require(all(parts), "confirmation empty segment")
+    require(not sep or query, "confirmation empty query")
+    for label, value in zip(("token", "asset", "query"), (*parts, query)):
+        reason = "confirmation " + label
+        chars = r"[A-Za-z0-9._~!$&'()*+,;=:@%-]*"
+        if label == "query":
+            chars = r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*"
+        require(re.fullmatch(chars, value), reason + " syntax")
+        require(not re.search(r"%(?![0-9a-fA-F]{2})", value), reason + " escape")
+        # Decode only a validation copy. A decoded percent can itself be data.
+        raw = value.encode("ascii")
+        while True:
+            require(not re.search(rb"[\x00-\x1f\x7f\\]", raw), reason + " control or backslash")
+            if label != "query":
+                require(not any(piece in (b".", b"..") for piece in raw.split(b"/")),
+                        reason + " dot segment")
+            decoded = unquote_to_bytes(raw)
+            if decoded == raw:
+                break
+            raw = decoded
 
 def verify(tag, files):
     for name, expected in files.items():
@@ -257,6 +271,14 @@ def check_hint(hint, label, tag, commit, refs, root, token):
                      f"tag_matches=True known_ref={hint in aliases}")
 
 
+def parse_response(body, stage):
+    require(body, stage + " empty response")
+    try:
+        return json.loads(body)
+    except ValueError:
+        raise Validation(stage + " invalid JSON") from None
+
+
 def write(tag, commit, files, token):
     require(token and re.fullmatch(r"[!-~]+", token))
     title = "HexScope " + tag
@@ -264,7 +286,7 @@ def write(tag, commit, files, token):
             f"[CNB 直接下载安装包]({DOWNLOAD}/{tag}/{EXE})")
 
     def get(url):
-        return json.loads(request("GET", url, token=token))
+        return parse_response(request("GET", url, token=token), "release read")
 
     require(set(files) == set(FILES), "local files conflict")
     remote = {}
@@ -299,6 +321,8 @@ def write(tag, commit, files, token):
             match(asset, "size", len(files[name]), "asset.size")
             algo = field(asset, "hash_algo", str, "asset.hash_algo").lower()
             checksum = field(asset, "hash_value", str, "asset.hash_value").lower()
+            require(algo, "asset.hash_algo empty")
+            require(checksum, "asset.hash_value empty")
             require(algo
                     in ("sha256", "sha-256"), f"asset.hash_algo conflict length={len(algo)}")
             require(checksum == digest(files[name]), "asset.hash_value conflict "
@@ -333,7 +357,7 @@ def write(tag, commit, files, token):
             raise Validation("release pagination limit")
         result = request("GET", BASE + "/tags/" + tag, missing_ok=True, token=token)
         if result is not None:
-            row = json.loads(result)
+            row = parse_response(result, "tag lookup")
             inspect(row)
             if candidate is None:
                 require(row["draft"] and row["id"] not in ids, "release list conflict")
@@ -363,7 +387,7 @@ def write(tag, commit, files, token):
         if selected is None:
             form = dict(tag_name=tag, target_commitish=commit, name=title, body=body,
                         draft=True, prerelease=False, make_latest="false")
-            selected = json.loads(request("POST", BASE, 201, form, token))
+            selected = parse_response(request("POST", BASE, 201, form, token), "create")
             match(selected, "draft", True, "release.draft")
         inspect(selected)
         endpoint = BASE + "/" + selected["id"]
@@ -380,7 +404,8 @@ def write(tag, commit, files, token):
                 if name in seen:
                     continue
                 form = dict(asset_name=name, size=len(data), overwrite=False, ttl=0)
-                ticket = json.loads(request("POST", endpoint + "/asset-upload-url", 201, form, token))
+                reply = request("POST", endpoint + "/asset-upload-url", 201, form, token)
+                ticket = parse_response(reply, "upload ticket")
                 confirm = field(ticket, "verify_url", str, "confirmation")
                 field(ticket, "upload_url", str, "upload")
                 require(field(ticket, "expires_in_sec", int, "expiry") > 0, "expiry invalid")
@@ -391,7 +416,10 @@ def write(tag, commit, files, token):
                 except Validation as exc:
                     raise Validation(f"upload {name} {exc}") from None
                 print(f"PUT completed {name}", flush=True)
-                request("POST", confirm, token=token)
+                try:
+                    request("POST", confirm, token=token)
+                except Validation as exc:
+                    raise Validation(f"confirmation {name} {exc}") from None
                 print(f"confirmation accepted {name}", flush=True)
                 updated = refresh()
                 require(updated == seen | {name}, "draft assets changed after confirmation")

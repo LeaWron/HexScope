@@ -24,9 +24,31 @@ class Tests(unittest.TestCase):
                     url.replace("cool/", "cool:444/"), url.replace("HexScope", "other"),
                     url.replace("123", "124"), url + "#", url + "%0a", url + "\r",
                     *(prefix + tail for tail in ("a/", "/b", "a/b?", "a/b/c", "a/..",
-                                                  "%2e./b", "a/%252e", "a/%2f", "a/%xx"))):
+                                                  "%2e./b", "a/%252e", "a/%2f..%2fx", "%252e%252e%252fkey/b",
+                                                  "a/%255c", "a/%2500", "a/b?q=%GG", "a/%xx"))):
             with self.assertRaises(c.Validation):
                 c.validate_confirmation(bad, "123")
+
+    @patch.object(c.http.client, "HTTPSConnection")
+    def test_signed_target(self, connect):
+        url = (c.BASE + "/123/asset-upload-confirmation/%2F%3F%23%25%2B%3D/"
+               "%2fkey%252Fpart?x=+%2B&x=%25%23%3F==")
+        c.validate_confirmation(url, "123")
+        conn = connect.return_value
+        response = conn.getresponse.return_value
+        response.status = 200
+        response.getheader.return_value = None
+        response.read.return_value = b""
+        c.request("PUT", STORE, data=b"bytes")
+        self.assertNotIn("Authorization", conn.request.call_args.args[3])
+        c.request("POST", url, token="dummy")
+        self.assertEqual(conn.request.call_args.args[1], url.removeprefix("https://api.cnb.cool"))
+        response.status = 307
+        with self.assertRaisesRegex(c.Validation, "status=307"):
+            c.request("POST", url, token="dummy")
+        for bad in (url.replace("api.", "other."), url.replace("confirmation", "confirm"),
+                    url.replace("cool/", "cool.invalid/"), url + chr(92)):
+            self.assertRaises(c.Validation, c.validate_confirmation, bad, "123")
 
     @patch.object(c, "git")
     def test_commit_hints(self, git):
@@ -178,12 +200,12 @@ class Tests(unittest.TestCase):
                 self.assertIs(data["overwrite"], False)
                 self.name = data["asset_name"]
                 return json.dumps(dict(expires_in_sec=5, upload_url=STORE,
-                    verify_url=endpoint + "/asset-upload-confirmation/test/" + self.name + "?x=a%2Fb+c==&ttl=0"))
+                    verify_url=endpoint + "/asset-upload-confirmation/test%252F%2B/%2Fdir%2F" + self.name + "?x=a%2Fb+c==&ttl=0"))
             if method == "PATCH":
                 self.assertEqual(len(row["assets"]), 4)
                 row.update(data)
                 return
-            self.assertEqual(url, endpoint + "/asset-upload-confirmation/test/" + self.name + "?x=a%2Fb+c==&ttl=0")
+            self.assertEqual(url, endpoint + "/asset-upload-confirmation/test%252F%2B/%2Fdir%2F" + self.name + "?x=a%2Fb+c==&ttl=0")
             if row["assets"] is None:
                 row["assets"] = []
             row["assets"].append(dict(name=self.name, size=len(FILES[self.name]),
