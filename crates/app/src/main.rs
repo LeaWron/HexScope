@@ -414,6 +414,12 @@ impl Dashboard {
     fn names(&self, kind: &str, ids: &[i64]) -> String {
         ids.iter()
             .map(|id| {
+                if kind == "item" {
+                    return self.item_name(*id);
+                }
+                if kind == "champion" {
+                    return self.champion_name(*id);
+                }
                 self.dict
                     .assets
                     .iter()
@@ -714,23 +720,13 @@ impl App for Dashboard {
                         ui.spacer();
                         if self.page == 4 {
                             self.settings_nav.search(ui);
-                        } else if self.page == 0 || self.page == 2 {
-                            let old = self.queries[1].clone();
-                            if ui
-                                .text_input(&mut self.queries[self.page / 2])
+                        } else if self.page == 0 {
+                            ui.text_input(&mut self.queries[0])
                                 .icon(I::Search)
-                                .placeholder(if self.page == 0 {
-                                    "搜索英雄"
-                                } else {
-                                    "搜索昵称#编号或英雄"
-                                })
+                                .placeholder("搜索英雄")
                                 .clearable()
                                 .w(340)
-                                .changed()
-                                && self.page == 2
-                            {
-                                self.edit_search(old);
-                            }
+                                .response();
                         }
                         ui.spacer();
                         if !(self.page == 1

@@ -1,0 +1,585 @@
+use league_bridge::player_search as lookup;
+
+#[derive(Default)]
+struct Lookup {
+    name: String,
+    tag: String,
+    rows: Vec<Hit>,
+    search: Option<lookup::Search>,
+    pending: bool,
+    note: &'static str,
+    chosen: Option<Hit>,
+    history: Option<lookup::History>,
+    saved: std::collections::HashMap<String, (lookup::History, Vec<MatchRecord>, &'static str)>,
+    records: Vec<MatchRecord>,
+    expanded: Option<usize>,
+    offset: usize,
+    message: &'static str,
+}
+#[derive(Clone)]
+struct Hit {
+    region: String,
+    id: String,
+    label: String,
+    source: &'static str,
+    online: Option<lookup::Player>,
+}
+fn lookup_error(e: lookup::Error) -> &'static str {
+    use lookup::Error::*;
+    match e {
+        Invalid => "请检查玩家名字和编号",
+        Stale => "连接已变化，请重新搜索",
+        Busy => "查询繁忙，请稍后重试",
+        Unauthorized => "未授权，请重新登录客户端",
+        NotFound => "未找到该玩家或战绩",
+        Malformed => "客户端返回的数据格式异常",
+        Forbidden => "访问受限，当前无权查看",
+        RateLimited => "查询频繁，请稍后再试",
+        Timeout => "网络超时",
+        Unavailable => "客户端查询暂不可用",
+    }
+}
+impl Lookup {
+    fn merge(&mut self, result: lookup::Results) {
+        self.note = result.warning.map(lookup_error).unwrap_or("");
+        for p in result.players.into_iter().rev() {
+            use lookup::Source::*;
+            let source = match p.source {
+                Friend => "好友",
+                Current => "本人",
+                Name | Alias => "当前区服",
+            };
+            self.rows.retain(|h| {
+                h.id != p.puuid || platform_code(&h.region) != platform_code(&p.platform)
+            });
+            self.rows.insert(
+                0,
+                Hit {
+                    region: p.platform.clone(),
+                    id: p.puuid.clone(),
+                    label: p.riot_name.clone(),
+                    source,
+                    online: Some(p),
+                },
+            );
+        }
+    }
+
+    fn poll(&mut self) {
+        if self.search.as_ref().is_some_and(|s| !s.valid()) {
+            self.expire();
+            return;
+        }
+        if let Some(reply) = self.search.as_mut().and_then(lookup::Search::poll) {
+            self.pending = false;
+            match reply {
+                Err(lookup::Error::Stale) => {
+                    self.expire();
+                    return;
+                }
+                Err(e) => self.note = lookup_error(e),
+                Ok(result) => {
+                    self.merge(result);
+                }
+            }
+        }
+        if let Some(reply) = self.history.as_mut().and_then(lookup::History::poll) {
+            match reply {
+                Err(e) => self.history_error(e),
+                Ok(games) => {
+                    self.message = if games.is_empty() {
+                        "暂无可见战绩"
+                    } else {
+                        ""
+                    };
+                    self.records = games;
+                }
+            }
+        }
+        // The worker can register a denial just before delivering the exact HTTP error.
+        // Pending requests have no records. Only re-check cached successes here.
+        if !self.records.is_empty() && self.history.as_ref().is_some_and(|h| !h.valid()) {
+            self.history_error(lookup::Error::Forbidden);
+        }
+    }
+    fn expire(&mut self) {
+        self.message = "";
+        self.expanded = None;
+        self.offset = 0;
+        self.saved.clear();
+        self.search = None;
+        self.history = None;
+        self.pending = false;
+        self.rows.clear();
+        self.records.clear();
+        self.chosen = None;
+        self.note = lookup_error(lookup::Error::Stale);
+    }
+    fn history_error(&mut self, e: lookup::Error) {
+        if e == lookup::Error::Stale {
+            self.expire();
+            return;
+        }
+
+        self.records.clear();
+        self.expanded = None;
+        self.history = None;
+        self.message = lookup_error(e);
+    }
+}
+impl Dashboard {
+    fn lookup_bar(&mut self, ui: &mut Ui) {
+        let l = &mut self.players.lookup;
+        let mut submit = false;
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            let previous = l.name.chars().count();
+            let a = ui
+                .text_input(&mut l.name)
+                .placeholder("玩家名字")
+                .clearable()
+                .w_fill()
+                .response();
+            if a.changed()
+                && l.name.chars().count() > previous + 1
+                && let Some((n, t)) = l.name.split_once(['#', '＃'])
+                && !t.trim().is_empty()
+            {
+                l.tag = t.trim().into();
+                l.name = n.trim().into();
+            }
+            ui.text("#").muted();
+            let b = ui
+                .text_input(&mut l.tag)
+                .placeholder("编号")
+                .clearable()
+                .w(110)
+                .response();
+            submit = ui.button("搜索").clicked() || a.submitted() || b.submitted();
+        });
+        if submit {
+            let (n, t) = (l.name.clone(), l.tag.clone());
+            self.submit_lookup(n, t);
+        }
+    }
+    fn submit_lookup(&mut self, name_input: String, tag_input: String) {
+        let (n, t) = name_input.split_once(['#', '＃']).unwrap_or((
+            &name_input,
+            tag_input
+                .trim()
+                .strip_prefix(['#', '＃'])
+                .unwrap_or(tag_input.trim()),
+        ));
+        let (n, t) = (n.trim(), t.trim());
+        if n.is_empty() && t.is_empty() {
+            return;
+        }
+        if self.selected.is_some()
+            || self.players.waiting
+            || self.players.dirty
+            || self.players.lookup.chosen.is_some()
+        {
+            self.park();
+        }
+        self.edit_search(String::new());
+        self.queries[1] = if t.is_empty() {
+            n.into()
+        } else {
+            format!("{n}#{t}")
+        };
+        let l = &mut self.players.lookup;
+        *l = Lookup {
+            name: n.into(),
+            tag: t.into(),
+            ..Default::default()
+        };
+        if !t.bytes().all(|b| b.is_ascii_alphanumeric()) || t.len() > 16 || n.len() > 128 {
+            l.note = "请检查名字或字母数字编号";
+            return;
+        }
+        let region = self.connected.as_ref().map(|c| c.region.as_str());
+        let mut seen = std::collections::HashSet::new();
+        for (m, source) in self
+            .live
+            .iter()
+            .filter(|_| self.sidebar_verified)
+            .map(|m| (m, "当前阵容"))
+            .chain(self.games.iter().map(|m| (m, "本地")))
+        {
+            let r = platform_code(&m.platform_id);
+            if region.is_some_and(|x| platform_code(x) != r) {
+                continue;
+            }
+            for p in &m.participants {
+                if !linkable(m, p)
+                    || (!p.platform_id.is_empty() && platform_code(&p.platform_id) != r)
+                {
+                    continue;
+                }
+                let (base, tag) = core_model::riot_id_parts(&p.riot_name, &p.riot_tag);
+                let matches = if !n.is_empty() && !t.is_empty() {
+                    base.to_lowercase() == n.to_lowercase() && tag.eq_ignore_ascii_case(t)
+                } else {
+                    base.to_lowercase().contains(&n.to_lowercase())
+                        && tag.to_ascii_lowercase().contains(&t.to_ascii_lowercase())
+                };
+                if matches && seen.insert((r.clone(), &p.puuid)) {
+                    l.rows.push(Hit {
+                        region: m.platform_id.clone(),
+                        id: p.puuid.clone(),
+                        label: name(p),
+                        source,
+                        online: None,
+                    });
+                }
+            }
+        }
+        if let (Some(w), Some(r), true) = (&self.worker, region, self.sidebar_verified) {
+            match w.search_players(&self.account, r, n, t) {
+                Ok(s) => {
+                    l.pending = true;
+                    l.search = Some(s);
+                }
+                Err(e) => l.note = lookup_error(e),
+            }
+        } else {
+            l.note = "客户端未连接 · 仅搜索本地玩家"
+        }
+    }
+    fn open_hit(&mut self, h: Hit) {
+        let local = self.games.iter().position(|m| {
+            platform_code(&m.platform_id) == platform_code(&h.region)
+                && m.participants
+                    .iter()
+                    .any(|p| p.puuid == h.id && linkable(m, p))
+        });
+        if let Some(i) = local {
+            if let Some(n) = self.existing(i, &h.id) {
+                let lookup = std::mem::take(&mut self.players.lookup);
+                let query = self.queries[1].clone();
+                self.activate(n);
+                if h.online.is_none() {
+                    return;
+                }
+                self.players.lookup = lookup;
+                self.queries[1] = query;
+            } else {
+                let query = self.queries[1].clone();
+                self.inspect(i, h.id.clone());
+                self.queries[1] = query;
+            }
+        }
+        let l = &mut self.players.lookup;
+        l.records.clear();
+        l.expanded = None;
+        l.offset = 0;
+        l.history = None;
+        l.message = if local.is_none() {
+            "暂无本地战绩"
+        } else {
+            ""
+        };
+        if let Some((job, records, message)) = l.saved.remove(&h.id) {
+            l.history = Some(job);
+            l.records = records;
+            l.message = message;
+        } else if let (Some(s), Some(p)) = (&mut l.search, &h.online) {
+            match s.history(p) {
+                Ok(job) => {
+                    l.history = Some(job);
+                    l.message = "正在加载可见战绩…"
+                }
+                Err(e) => l.message = lookup_error(e),
+            }
+        }
+        self.queries[1] = h.label.clone();
+        l.chosen = Some(h);
+    }
+    fn lookup_body(&mut self, ui: &mut Ui) -> bool {
+        if self.queries[1].is_empty() {
+            return false;
+        }
+        let l = &mut self.players.lookup;
+        l.poll();
+        if let Some(h) = l.chosen.clone() {
+            let mut back = false;
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if !self.players.dirty {
+                    back = ui.button("重选玩家").clicked();
+                }
+                ui.text(format!("{} · {}", h.label, crate::region_label(&h.region)));
+                if !l.message.is_empty() {
+                    ui.text(l.message).muted();
+                }
+            });
+            if back {
+                if let Some(job) = l.history.take() {
+                    l.saved
+                        .insert(h.id, (job, std::mem::take(&mut l.records), l.message));
+                }
+                self.queries[1] = if l.tag.is_empty() {
+                    l.name.clone()
+                } else {
+                    format!("{}#{}", l.name, l.tag)
+                };
+                l.chosen = None;
+                self.selected = None;
+                self.profile = None;
+                self.detach();
+                self.players.pages = Paging::default();
+                return true;
+            }
+            if !l.records.is_empty() {
+                let total = l.records.len();
+                ui.row().gap(8).items_center().children(|ui| {
+                    ui.text(format!("可见战绩 · {} 场", total));
+                    if l.offset > 0 && ui.button("上一组").clicked() {
+                        l.offset -= 5
+                    }
+                    if l.offset + 5 < total && ui.button("下一组").clicked() {
+                        l.offset += 5
+                    }
+                });
+                let offset = l.offset;
+                let mut expanded = l.expanded;
+                for (i, m) in self
+                    .players
+                    .lookup
+                    .records
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(5)
+                {
+                    if let Some(p) = m.participants.iter().find(|p| p.puuid == h.id) {
+                        let date = chrono::DateTime::from_timestamp_millis(m.game_creation)
+                            .map(|d| d.format("%m-%d").to_string())
+                            .unwrap_or_default();
+                        let hero = self.names("champion", &[p.champion_id]);
+                        let hero = if hero == p.champion_id.to_string() {
+                            "未知英雄"
+                        } else {
+                            &hero
+                        };
+                        if ui
+                            .button(format!(
+                                "{}    {}    {}    {}/{}/{}    {}",
+                                date,
+                                if p.win { "胜利" } else { "失败" },
+                                hero,
+                                p.kills,
+                                p.deaths,
+                                p.assists,
+                                duration(m)
+                            ))
+                            .clicked()
+                        {
+                            expanded = (expanded != Some(i)).then_some(i);
+                        }
+                        if expanded == Some(i) {
+                            let value = |n: i64| if n > 0 { n.to_string() } else { "—".into() };
+                            ui.text(format!(
+                                "等级 {}    金币 {}    英雄伤害 {}",
+                                value(p.champion_level),
+                                value(p.gold_earned),
+                                value(p.total_damage_dealt_to_champions)
+                            ))
+                            .muted();
+                        }
+                    }
+                }
+                self.players.lookup.expanded = expanded;
+            }
+            return self.selected.is_none();
+        }
+        if self.selected.is_some() {
+            return false;
+        }
+        if l.pending {
+            ui.text("正在查询当前区服…");
+            return true;
+        }
+        if !l.note.is_empty() {
+            ui.text(l.note).muted();
+        }
+        if l.name.is_empty() && l.search.is_some() {
+            ui.text("仅编号 · 好友、本人、公开阵容及本地玩家").muted();
+        }
+        if l.rows.is_empty() && !l.pending && l.note.is_empty() {
+            ui.heading("可查范围内暂无匹配玩家");
+        }
+        let mut pick = None;
+        ui.scroll().both_axes().fill().gap(6).children(|ui| {
+            for (i, h) in l.rows.iter().enumerate() {
+                if ui
+                    .button(format!(
+                        "{}   {}  ·  {}  ·  {}",
+                        i + 1,
+                        h.label,
+                        crate::region_label(&h.region),
+                        h.source
+                    ))
+                    .clicked()
+                {
+                    pick = Some(h.clone())
+                }
+            }
+        });
+        if let Some(h) = pick {
+            self.open_hit(h)
+        }
+        true
+    }
+}
+
+#[test]
+fn player_lookup_remote_view() -> Result<()> {
+    struct View(Dashboard);
+    impl App for View {
+        fn ui(&mut self, ui: &mut Ui) {
+            self.0.review(ui)
+        }
+    }
+    let mut v = View(Dashboard::load(Storage::open(":memory:")?, String::new())?);
+    v.0.games.clear();
+    v.0.apply_events([
+        BridgeEvent::Account("owner".into()),
+        BridgeEvent::Connected("HN1".into(), "本人".into()),
+    ]);
+    v.0.games.push(MatchRecord {
+        platform_id: "HN2".into(),
+        participants: vec![P {
+            puuid: "wrong-region".into(),
+            riot_name: "远方".into(),
+            riot_tag: "00A".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    v.0.players.lookup.tag = "00a".into();
+    let mut buf = cpui::Offscreen::new(460., 520., 2.)?;
+    let mut ctx = cpui::Context::new(Theme::dark());
+    macro_rules! draw {
+        () => {
+            for _ in 0..3 {
+                ctx.frame(&mut buf, &mut v);
+            }
+        };
+    }
+    macro_rules! click {
+        ($label:expr) => {{
+            draw!();
+            let r = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find_map(|(_, n)| {
+                    n.label()
+                        .or(n.value())
+                        .filter(|x| x.contains($label))
+                        .and_then(|_| n.bounds())
+                })
+                .expect($label);
+            ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+            ctx.frame(&mut buf, &mut v);
+            ctx.input.down = true;
+            ctx.input.pressed = true;
+            ctx.frame(&mut buf, &mut v);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            draw!();
+        }};
+    }
+    click!("搜索");
+    assert_eq!(v.0.queries[1], "#00a");
+    assert!(v.0.players.lookup.rows.is_empty());
+    v.0.games.clear();
+    let p = lookup::Player {
+        puuid: "never-met".into(),
+        platform: "HN1".into(),
+        riot_name: "远方#00A".into(),
+        source: lookup::Source::Friend,
+    };
+    let mut previous = std::mem::take(&mut v.0.players.lookup);
+    v.0.submit_lookup("远方".into(), String::new());
+    previous.merge(lookup::Results {
+        players: vec![p.clone()],
+        warning: None,
+    });
+    assert!(v.0.players.lookup.rows.is_empty());
+    let l = &mut v.0.players.lookup;
+    l.note = "";
+    l.merge(lookup::Results {
+        players: vec![p.clone(), p],
+        warning: None,
+    });
+    assert_eq!(l.rows.len(), 1);
+    click!("好友");
+    assert_eq!(v.0.players.lookup.chosen.as_ref().unwrap().id, "never-met");
+    assert!(v.0.games.is_empty() && v.0.profile.is_none());
+    for (error, label) in [
+        (lookup::Error::Unauthorized, "未授权"),
+        (lookup::Error::Forbidden, "访问受限"),
+        (lookup::Error::NotFound, "未找到该玩家或战绩"),
+    ] {
+        v.0.players.lookup.history_error(error);
+        draw!();
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label().or(n.value()).is_some_and(|v| v.contains(label)))
+        );
+    }
+    v.0.players.lookup.records = vec![
+        MatchRecord {
+            platform_id: "HN1".into(),
+            game_creation: 1700000000000,
+            game_duration: 1450,
+            participants: vec![P {
+                puuid: "never-met".into(),
+                champion_id: 1,
+                kills: 6,
+                champion_level: 13,
+                gold_earned: 10200,
+                total_damage_dealt_to_champions: 16580,
+                deaths: 2,
+                assists: 9,
+                win: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        20
+    ];
+    v.0.players.lookup.message = "";
+    click!("下一组");
+    assert_eq!(v.0.players.lookup.offset, 5);
+    click!("上一组");
+    click!("6/2/9");
+    assert_eq!(v.0.players.lookup.expanded, Some(0));
+    draw!();
+    if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
+        let shot = buf.snapshot();
+        let mut bytes = format!("P6\n{} {}\n255\n", shot.width, shot.height).into_bytes();
+        bytes.extend(
+            shot.pixels
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+        );
+        std::fs::write(std::path::Path::new(&dir).join("dark.ppm"), bytes)?;
+    }
+    v.0.leave_players();
+    v.0.resume_players();
+    assert_eq!(v.0.players.lookup.records.len(), 20);
+    v.0.players.lookup.history_error(lookup::Error::Stale);
+    draw!();
+    assert!(v.0.players.lookup.chosen.is_none() && v.0.players.lookup.records.is_empty());
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
+        n.label()
+            .or(n.value())
+            .is_some_and(|v| v.contains("连接已变化"))
+    }));
+    v.0.apply_events([BridgeEvent::Offline]);
+    assert!(v.0.players.lookup.chosen.is_none() && v.0.players.parked.is_empty());
+    Ok(())
+}

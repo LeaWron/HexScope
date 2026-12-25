@@ -190,9 +190,9 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
         if !out.patch_version.starts_with(&format!("{}.", latest.patch)) {
             return Err("AramHex latest.json 校验：与字典补丁不一致".into());
         }
-        let ah: Map<Augment> = get(&c, &format!("{AH}/{}/augments.json", latest.path))?;
+        let ah: Map<Augment> = latest.get(&c, &format!("{AH}/{}/augments.json", latest.path))?;
         let prices: Map<serde_json::Value> =
-            get(&c, &format!("{AH}/{}/item_metadata.json", latest.path))?;
+            latest.get(&c, &format!("{AH}/{}/item_metadata.json", latest.path))?;
         if ah.is_empty() {
             return Err("AramHex augments.json 校验：数据为空".into());
         }
@@ -530,7 +530,14 @@ fn incomplete_dictionary() {
     );
 }
 #[derive(Deserialize)]
+struct ManifestFile {
+    size: Option<u64>,
+    sha256: Option<String>,
+}
+#[derive(Deserialize)]
 struct Latest {
+    #[serde(default)]
+    files: BTreeMap<String, ManifestFile>,
     patch: String,
     path: String,
 }
@@ -640,6 +647,9 @@ fn equipment(
             .iter()
             .map(|s| s.parse())
             .collect::<std::result::Result<Vec<i64>, _>>()?;
+        if ids.is_empty() || ids.iter().any(|&id| id <= 0) {
+            return Err("核心装备无效".into());
+        }
         core.extend(ids.iter().copied());
         out.push(Recommendation {
             group: "核心三件套".into(),
@@ -725,23 +735,57 @@ fn equipment(
     });
     Ok(out)
 }
+fn heroes(latest: &Latest, c: &Client, path: &str) -> Result<Map<Hero>> {
+    let rows: Map<Hero> = latest.get(c, &format!("{path}/heroes.json"))?;
+    validate_heroes(rows)
+}
+fn validate_heroes(rows: Map<Hero>) -> Result<Map<Hero>> {
+    if rows.is_empty()
+        || rows
+            .iter()
+            .any(|(&id, h)| id <= 0 || h.rank == 0 || !(0.0..=1.0).contains(&h.win_rate))
+    {
+        return Err("AramHex heroes.json 英雄统计无效".into());
+    }
+    Ok(rows)
+}
+
+fn core_builds(latest: &Latest, c: &Client, base: &str) -> Result<Map<Vec<Build>>> {
+    let builds: Map<Vec<Build>> = latest.get(c, &format!("{base}/core_builds.json"))?;
+    validate_builds(builds)
+}
+fn validate_builds(builds: Map<Vec<Build>>) -> Result<Map<Vec<Build>>> {
+    if builds.values().all(Vec::is_empty) {
+        return Err("AramHex core_builds.json 构筑为空".into());
+    }
+    Ok(builds)
+}
+
+fn apply_spells(rows: &mut [ChampionMeta], mut pairs: Map<BTreeMap<String, Stat>>) -> Result<()> {
+    for h in rows.iter_mut() {
+        h.spells = spells(pairs.remove(&h.id).unwrap_or_default(), h.games)
+            .map_err(|_| "AramHex hero_spells.json 双召格式错误")?;
+    }
+    if rows.iter().all(|h| h.spells.is_empty()) {
+        return Err("AramHex hero_spells.json 双召为空".into());
+    }
+    Ok(())
+}
+
 pub fn sync_aramhex_meta() -> Result<MetaSnapshot> {
     sync_aramhex_meta_with_network(&DataNetwork::System)
 }
 pub fn sync_aramhex_meta_with_network(network: &DataNetwork) -> Result<MetaSnapshot> {
-    let c = network.client(Duration::from_secs(90))?;
+    let c = network.client(Duration::from_secs(30))?;
     let latest = latest(&c)?;
     let base = format!("{AH}/{}", latest.path);
-    let augments: Map<Augment> = get(&c, &format!("{base}/augments.json"))?;
+    let augments: Map<Augment> = latest.get(&c, &format!("{base}/augments.json"))?;
     let load = |path: &str| -> Result<MetaSnapshot> {
-        let heroes = get(&c, &format!("{path}/heroes.json"))?;
-        let stats = get(&c, &format!("{path}/hero_augments.json"))?;
-        let mut pairs: Map<BTreeMap<String, Stat>> = get(&c, &format!("{path}/hero_spells.json"))?;
+        let heroes = heroes(&latest, &c, path)?;
+        let stats = latest.get(&c, &format!("{path}/hero_augments.json"))?;
+        let pairs = latest.get(&c, &format!("{path}/hero_spells.json"))?;
         let mut m = assemble(latest.patch.clone(), heroes, augments.clone(), stats)?;
-        for h in &mut m.champions {
-            h.spells = spells(pairs.remove(&h.id).unwrap_or_default(), h.games)
-                .map_err(|_| "AramHex hero_spells.json 校验：双召格式错误")?;
-        }
+        apply_spells(&mut m.champions, pairs)?;
         Ok(m)
     };
     let mut m = load(&base)?;
@@ -752,17 +796,25 @@ pub fn sync_aramhex_meta_with_network(network: &DataNetwork) -> Result<MetaSnaps
         );
     }
     // Optional additions must not prevent loading legacy releases.
-    let source = get::<serde_json::Value>(&c, &format!("{base}/meta.json"))
+    let source = latest
+        .get::<serde_json::Value>(&c, &format!("{base}/meta.json"))
         .ok()
         .and_then(|meta| core_source(&meta, &latest.patch));
-    let totals =
-        |file: &str| get::<Map<Control>>(&c, &format!("{base}/{file}.json")).unwrap_or_default();
+    let totals = |file: &str| {
+        latest
+            .get::<Map<Control>>(&c, &format!("{base}/{file}.json"))
+            .unwrap_or_default()
+    };
     let held = totals("equipment_heroes");
     let recommended = totals("equipment_recommendation_heroes");
-    let mut builds: Map<Vec<Build>> = get(&c, &format!("{base}/core_builds.json"))?;
-    let mut items: Map<Map<Stat>> = get(&c, &format!("{base}/hero_item_recommendations.json"))?;
-    let mut holdings: Map<Map<Stat>> = get(&c, &format!("{base}/hero_item_holdings.json"))?;
-    let mut custom: Map<Map<Special>> = get(&c, &format!("{base}/hero_augment_items.json"))?;
+    let mut builds = core_builds(&latest, &c, &base)?;
+    let mut items: Map<Map<Stat>> =
+        latest.get(&c, &format!("{base}/hero_item_recommendations.json"))?;
+    let mut holdings: Map<Map<Stat>> =
+        latest.get(&c, &format!("{base}/hero_item_holdings.json"))?;
+    let mut custom: Map<Map<Special>> =
+        latest.get(&c, &format!("{base}/hero_augment_items.json"))?;
+    check_equipment(&m.champions, &builds, &items, &holdings, &custom)?;
     for h in &m.champions {
         m.equipment.insert(
             h.id,
@@ -782,6 +834,34 @@ pub fn sync_aramhex_meta_with_network(network: &DataNetwork) -> Result<MetaSnaps
     }
     Ok(m)
 }
+fn check_equipment(
+    heroes: &[ChampionMeta],
+    builds: &Map<Vec<Build>>,
+    items: &Map<Map<Stat>>,
+    holdings: &Map<Map<Stat>>,
+    custom: &Map<Map<Special>>,
+) -> Result<()> {
+    // Check usable rows, since a nonempty file may contain only unrelated IDs.
+    let missing = |id: &i64| !heroes.iter().any(|h| h.id == *id);
+    if builds.iter().all(|(id, v)| missing(id) || v.is_empty()) {
+        return Err("AramHex core_builds.json 构筑为空".into());
+    }
+    if items.iter().all(|(id, v)| missing(id) || v.is_empty()) {
+        return Err("AramHex hero_item_recommendations.json 推荐为空".into());
+    }
+    if holdings.iter().all(|(id, v)| missing(id) || v.is_empty()) {
+        return Err("AramHex hero_item_holdings.json 持有统计为空".into());
+    }
+    if custom.iter().all(|(id, v)| {
+        missing(id)
+            || v.values()
+                .all(|g| g.items.iter().all(|x| x.games == 0 || x.wins > x.games))
+    }) {
+        return Err("AramHex hero_augment_items.json 专属出装为空".into());
+    }
+    Ok(())
+}
+
 fn assemble(
     patch: String,
     heroes: Map<Hero>,
@@ -1091,5 +1171,50 @@ fn independent_samples() -> Result<()> {
     assert!(h.combos.is_empty() && h.balance.is_empty() && h.build.is_empty());
     assert!((h.augment_hold_pct(1002).unwrap() - 0.89653).abs() < 0.0001);
     assert!(h.augment_hold_pct(999).is_none());
+    Ok(())
+}
+
+#[test]
+fn sparse_spells_require_one_matching_hero() -> Result<()> {
+    let mut rows = crate::sample().champions;
+    for payload in [
+        "{}",
+        r#"{"1":{}}"#,
+        r#"{"999999":{"4+32":{"games":1,"win_rate":0.5,"low_sample":false}}}"#,
+    ] {
+        assert!(apply_spells(&mut rows, serde_json::from_str(payload)?).is_err());
+    }
+    let pairs = serde_json::from_str(r#"{"4+32":{"games":1,"win_rate":0.5,"low_sample":false}}"#)?;
+    let id = rows[0].id;
+    apply_spells(&mut rows, Map::from([(id, pairs)]))?;
+    assert!(rows[1].spells.is_empty());
+    Ok(())
+}
+
+#[test]
+fn empty_equipment_feeds() -> Result<()> {
+    let heroes = crate::sample().champions;
+    let id = heroes[0].id;
+    let builds = Map::from([(
+        id,
+        serde_json::from_str(
+            r#"[{"items":["3118","3116","6653"],"games":1729,"ordered":true,"pick":0.03,"win":0.55}]"#,
+        )?,
+    )]);
+    let items = Map::from([(
+        id,
+        serde_json::from_str(r#"{"3118":{"games":1,"win_rate":0.5,"low_sample":false}}"#)?,
+    )]);
+    let custom = Map::from([(
+        id,
+        serde_json::from_str(
+            r#"{"3081":{"items":[{"item":"4646","games":10,"wins":6,"low_sample":false}]}}"#,
+        )?,
+    )]);
+    check_equipment(&heroes, &builds, &items, &items, &custom)?;
+    assert!(check_equipment(&heroes, &Map::new(), &items, &items, &custom).is_err());
+    assert!(check_equipment(&heroes, &builds, &Map::new(), &items, &custom).is_err());
+    assert!(check_equipment(&heroes, &builds, &items, &Map::new(), &custom).is_err());
+    assert!(check_equipment(&heroes, &builds, &items, &items, &Map::new()).is_err());
     Ok(())
 }

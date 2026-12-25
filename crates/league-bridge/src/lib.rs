@@ -517,6 +517,7 @@ pub use timeline::{TimelineError, TimelineQuery};
 mod automation;
 mod history;
 pub mod older;
+pub mod player_search;
 mod privacy;
 mod ranks;
 mod roster;

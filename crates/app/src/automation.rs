@@ -1,3 +1,5 @@
+#[path = "hero_pool.rs"]
+mod hero_pool;
 use super::*;
 fn delay(ui: &mut Ui, n: &mut i32, max: i32, unit: &str) {
     ui.row().gap(10).children(|ui| {
@@ -18,14 +20,29 @@ impl Dashboard {
                 ui.text(format!("最近 30 秒 · {msg}"));
             }
 
-            if ui.switch(&mut c.auto_accept, "自动接受对局").changed() && c.auto_accept {
-                c.decline = false
+            let mode = &mut self.settings_nav.ready_mode;
+            if *mode == 0 {
+                *mode = AutomationConfig::MODES[0].0;
             }
-            if ui.switch(&mut c.decline, "自动拒绝对局").changed() && c.decline {
-                c.auto_accept = false
+            ui.row().gap(10).children(|ui| {
+                ui.text("仅设置此模式");
+                ui.select(mode, AutomationConfig::MODES).w(210);
+            });
+            let mut rule = c.ready.get(mode).copied().unwrap_or_default();
+            if ui.switch(&mut rule.accept, "自动接受对局").changed() && rule.accept {
+                rule.decline = false;
             }
-            ui.switch(&mut c.pause, "暂停自动接受与拒绝");
-            delay(ui, &mut c.accept_delay, 9, "秒");
+            if ui.switch(&mut rule.decline, "自动拒绝对局").changed() && rule.decline {
+                rule.accept = false;
+            }
+            ui.switch(&mut rule.pause, "暂停自动接受与拒绝");
+            delay(ui, &mut rule.delay, 9, "秒");
+            if rule != c.ready.get(mode).copied().unwrap_or_default() {
+                c.ready.insert(*mode, rule);
+            }
+        });
+        ui.card().w_fill().p(16).gap(8).children(|ui| {
+            ui.heading("赛后 · 所有模式");
             ui.switch(&mut c.honor, "赛后自动点赞");
             ui.tabs(
                 &mut c.strategy,
@@ -56,60 +73,7 @@ impl Dashboard {
                     &[(0, "全分段"), (1, "娱乐段"), (2, "中分段"), (3, "高分段")],
                 );
             }
-            ui.heading("心仪英雄池 · 从上到下优先");
-            let mut edit = None;
-            for (i, &id) in c.pool.iter().enumerate() {
-                ui.row().gap(10).children(|ui| {
-                    self.icon(ui, "champion", id, 32);
-                    ui.text(format!("{}  {}", i + 1, self.names("champion", &[id])))
-                        .w(144);
-                    if i > 0 && ui.button("上移").clicked() {
-                        edit = Some((i, i - 1))
-                    }
-                    if i + 1 < c.pool.len() && ui.button("下移").clicked() {
-                        edit = Some((i, i + 1))
-                    }
-                    if ui.button("移除").clicked() {
-                        edit = Some((i, i))
-                    }
-                });
-            }
-            if let Some((a, b)) = edit {
-                if a == b {
-                    c.pool.remove(a);
-                } else {
-                    c.pool.swap(a, b)
-                }
-            }
-            ui.text_input(&mut self.pool_query)
-                .placeholder("搜索英雄名称或编号")
-                .clearable();
-            let heroes: Vec<_> = self
-                .dict
-                .assets
-                .iter()
-                .filter(|a| {
-                    a.icon.starts_with("champion")
-                        && (a.name.contains(self.pool_query.trim())
-                            || a.id.to_string() == self.pool_query.trim())
-                        && !c.pool.contains(&a.id)
-                })
-                .collect();
-            ui.text(format!("可添加 {} 位英雄", heroes.len())).muted();
-            for row in heroes.chunks(2).take(if self.pool_query.is_empty() {
-                2
-            } else {
-                usize::MAX
-            }) {
-                ui.row().gap(8).children(|ui| {
-                    for a in row {
-                        self.icon(ui, "champion", a.id, 30);
-                        if ui.button(format!("+ {}", a.name)).w(135).clicked() {
-                            c.pool.push(a.id)
-                        }
-                    }
-                });
-            }
+            self.hero_pool(ui, &mut c.pool);
         });
         ui.card().w_fill().p(20).gap(10).children(|ui| {
             ui.heading("客户端与数据联动");

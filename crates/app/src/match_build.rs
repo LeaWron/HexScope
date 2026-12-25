@@ -187,7 +187,8 @@ impl Dashboard {
                 ui.text("暂无购买记录").muted();
             }
             for group in groups {
-                for (i, row) in group.chunks(((width - 100) / 96) as usize).enumerate() {
+                let columns = ((width.min(ui.window_size().0 as i32 - 310) - 100) / 164).max(1);
+                for (i, row) in group.chunks(columns as usize).enumerate() {
                     ui.row().gap(6).items_center().children(|ui| {
                         ui.text(if i == 0 {
                             build_time(row[0].at_ms)
@@ -201,7 +202,7 @@ impl Dashboard {
                             self.asset_icon(ui, "item", item, 30, Some(p.champion_id));
                             let label = self.names("item", &[item]);
                             ui.text(&label)
-                                .w(48)
+                                .w(122)
                                 .truncate()
                                 .text_size(12)
                                 .tooltip(label.clone());
@@ -259,7 +260,8 @@ fn match_build_review() -> Result<()> {
     struct Review(Dashboard);
     impl App for Review {
         fn ui(&mut self, ui: &mut Ui) {
-            self.0.review(ui)
+            self.0.review(ui);
+            self.0.asset_dialog(ui);
         }
     }
     let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
@@ -326,11 +328,36 @@ fn match_build_review() -> Result<()> {
         assert_eq!(view.0.timeline.borrow().focus, 2);
         bounds!("暂无时间线");
         let mut data = build_fixture();
+        for (index, item) in [3184, 1042, 3144, 123430, 220010, 991042]
+            .into_iter()
+            .enumerate()
+        {
+            data.events.push(BuildEvent {
+                participant: Some(11),
+                at_ms: 95000 + index as i64,
+                kind: "ITEM_PURCHASED".into(),
+                item: Some(item),
+                ..Default::default()
+            });
+        }
         data.players.insert(11, id.clone());
+        let click_data = data.clone();
         view.0.timeline.borrow_mut().data = Some(data);
         draw!();
         bounds!("进化");
         bounds!("购买顺序");
+        for title in [
+            "鞋子",
+            "守护者战锤",
+            "短剑",
+            "斥候弹弓",
+            "毁坏仪式",
+            "棱彩阶属性锻造器兑换券",
+            "物品 #991042",
+        ] {
+            let r = bounds!(title);
+            assert!(r.x1 <= width as f64 && r.x1 - r.x0 <= 123., "{title} {r:?}");
+        }
         if let Some(dir) = std::env::var_os("BUILD_QA") {
             let mut bytes = format!("P6\n{width} 1100\n255\n").into_bytes();
             bytes.extend(
@@ -355,8 +382,19 @@ fn match_build_review() -> Result<()> {
             click!(bounds!("构筑"), 0.);
             assert_eq!(bounds!("构筑").x0, start);
         }
-        click!(bounds!("蓝方"), 46.);
-        assert_ne!(view.0.timeline.borrow().focus, 2);
+
+        if width == 800. {
+            view.0.timeline.borrow_mut().data = Some(click_data);
+            draw!();
+            let r = bounds!("守护者战锤");
+            click!(r, (r.x0 - r.x1) / 2. - 21.);
+            assert_eq!(view.0.detail.get().unwrap().1, 3184);
+            bounds!("图鉴详情");
+            view.0.detail.set(None);
+        } else {
+            click!(bounds!("蓝方"), 46.);
+            assert_ne!(view.0.timeline.borrow().focus, 2);
+        }
         view.0.account.push('x');
         draw!();
         assert!(view.0.timeline.borrow().data.is_none());

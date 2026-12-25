@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Navigation {
+    pub(super) ready_mode: u32,
     about: bool,
     details: bool,
     pub(super) group: usize,
@@ -14,7 +15,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         0,
         "工具箱",
-        "自动化 对局流程 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动提示 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 战绩 归档 同队 场次",
+        "自动化 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动提示 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 战绩 归档 同队 场次",
     ),
     (
         1,
@@ -203,7 +204,8 @@ fn settings_navigation_offscreen() -> Result<()> {
                     .nodes
                     .iter()
                     .find(|(_, n)| {
-                        n.label().or(n.value()) == Some($name) || n.placeholder() == Some($name)
+                        (n.label().or(n.value()) == Some($name) || n.placeholder() == Some($name))
+                            && ($name != "海克斯大乱斗" || n.bounds().is_some_and(|r| r.y0 > 100.))
                     })
                     .and_then(|(_, n)| n.bounds())
                     .unwrap_or_else(|| panic!("missing {}", $name));
@@ -261,12 +263,31 @@ fn settings_navigation_offscreen() -> Result<()> {
             }
             if group == "工具箱" {
                 click!("自动接受对局");
-                assert_eq!(
-                    AutomationConfig::load(&app.db)?.auto_accept,
-                    app.automation.auto_accept
-                );
+                assert!(AutomationConfig::load(&app.db)?.ready[&2400].accept);
+                click!("自动拒绝对局");
+                let rule = AutomationConfig::load(&app.db)?.ready[&2400];
+                assert!(rule.decline && !rule.accept);
                 click!("暂停自动接受与拒绝");
-                assert_eq!(AutomationConfig::load(&app.db)?.pause, app.automation.pause);
+                assert!(AutomationConfig::load(&app.db)?.ready[&2400].pause);
+                click!("海克斯大乱斗");
+                std::thread::sleep(std::time::Duration::from_millis(220));
+                settle!();
+                if let Some(dir) = std::env::var_os("SETTINGS_QA") {
+                    std::fs::write(
+                        std::path::PathBuf::from(dir).join(format!("{width}-工具箱-模式.rgb")),
+                        buf.snapshot()
+                            .pixels
+                            .iter()
+                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+                click!("极地大乱斗");
+                assert_eq!(app.settings_nav.ready_mode, 450);
+                click!("自动接受对局");
+                let saved = AutomationConfig::load(&app.db)?;
+                assert!(saved.ready[&450].accept && !saved.ready[&450].pause);
+                assert!(saved.ready[&2400].decline && saved.ready[&2400].pause);
                 click!("选人时自动提示");
                 assert_eq!(app.db.setting("selection_tips_auto")?.as_deref(), Some("1"));
             }

@@ -54,7 +54,7 @@ impl Cache {
             Instant::now(),
         ));
     }
-    fn current(&self) -> Option<&Arc<LcuClient>> {
+    pub(super) fn current(&self) -> Option<&Arc<LcuClient>> {
         let (c, t) = self.client.as_ref()?;
         (t.elapsed() < LEASE && c.active.load(Ordering::Acquire)).then_some(c)
     }

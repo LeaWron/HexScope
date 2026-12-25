@@ -9,6 +9,32 @@ use std::{
     time::Duration,
 };
 use storage::AssetCacheDir;
+const ITEM_NAMES: &[(i64, &str)] = include!("item_names.rs");
+
+fn item_title(id: i64, current: Option<&str>) -> String {
+    if let Some(name) = current
+        .map(str::trim)
+        .filter(|s| !s.contains('<') && s.chars().any(|c| ('一'..='龥').contains(&c)))
+    {
+        return name.to_owned();
+    }
+    match ITEM_NAMES.binary_search_by_key(&id, |row| row.0) {
+        Ok(index) => ITEM_NAMES[index].1.to_owned(),
+        Err(_) => format!("物品 #{id}"),
+    }
+}
+
+impl Dashboard {
+    pub(super) fn item_name(&self, id: i64) -> String {
+        let asset = self
+            .dict
+            .assets
+            .iter()
+            .find(|a| a.id == id && a.icon.starts_with("item/"));
+        item_title(id, asset.map(|a| a.name.as_str()))
+    }
+}
+
 const CD: &str =
     "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default";
 fn url(kind: &str, id: i64, v: &str) -> Option<String> {
@@ -214,9 +240,16 @@ impl Dashboard {
             .assets
             .iter()
             .find(|a| a.id == id && a.icon.starts_with(kind));
-        let tip = a
-            .map(|a| format!("{} · {} · 点击查看详情", a.name, a.summary))
-            .unwrap_or_else(|| format!("{kind} {id} · 点击查看详情"));
+        let tip = if kind == "item" {
+            let title = item_title(id, a.map(|a| a.name.as_str()));
+            match a.map(|a| a.summary.trim()).filter(|s| !s.is_empty()) {
+                Some(summary) => format!("{title} · {summary} · 点击查看详情"),
+                None => format!("{title} · 点击查看详情"),
+            }
+        } else {
+            a.map(|a| format!("{} · {} · 点击查看详情", a.name, a.summary))
+                .unwrap_or_else(|| format!("{kind} {id} · 点击查看详情"))
+        };
         let dialog = size == 48;
         let (size, pad, bg, rim) = if kind == "augment" {
             let (bg, rim) = match a.and_then(|a| a.rarity.as_deref()) {
@@ -561,5 +594,28 @@ fn scoped_augment_statistics() -> Result<()> {
     app.meta.bands.remove("high");
     assert!(app.band_rows().is_empty());
     assert!(app.augment_stat(0, Some(1), 1002).contains("15121 场"));
+    Ok(())
+}
+
+#[test]
+fn match_build_dictionary_refresh() -> Result<()> {
+    assert!(ITEM_NAMES.windows(2).all(|w| w[0].0 < w[1].0));
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    app.dict.assets.clear();
+    assert_eq!(app.names("item", &[1042, 991042]), "短剑 · 物品 #991042");
+    let mut updated = app.dict.clone();
+    updated.assets.push(Asset {
+        id: 1042,
+        name: "同步后的短剑".into(),
+        icon: "item/test".into(),
+        description: String::new(),
+        summary: String::new(),
+        price: None,
+        rarity: None,
+    });
+    app.dict = updated;
+    assert_eq!(app.item_name(1042), "同步后的短剑");
+    app.dict.assets[0].name = "Item 1042".into();
+    assert_eq!(app.item_name(1042), "短剑");
     Ok(())
 }

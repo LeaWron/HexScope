@@ -1,7 +1,9 @@
+include!("player_search.rs");
 include!("older_ui.rs");
 type GameKey = (String, i64);
 #[derive(Default)]
 pub(super) struct PlayerTabs {
+    lookup: Lookup,
     parked: Vec<PlayerView>,
     active: usize,
     resume: usize,
@@ -13,6 +15,7 @@ pub(super) struct PlayerTabs {
     pages: Paging,
 }
 struct PlayerView {
+    lookup: Lookup,
     waiting: bool,
     pages: Paging,
     extra: Vec<MatchRecord>,
@@ -104,6 +107,7 @@ impl Dashboard {
         let game = self.game_key(self.index);
         let extra = self.detach();
         let view = PlayerView {
+            lookup: std::mem::take(&mut self.players.lookup),
             waiting: self.waiting_for_self(),
             game,
             extra,
@@ -128,6 +132,7 @@ impl Dashboard {
         self.clear_view();
     }
     fn clear_view(&mut self) {
+        self.players.lookup = Lookup::default();
         self.timeline.take();
         self.players.waiting = false;
         self.detach();
@@ -196,6 +201,7 @@ impl Dashboard {
         }
         self.index = valid.unwrap_or(0);
         self.selected = v.player;
+        self.players.lookup = v.lookup;
         self.queries[1] = v.query;
         self.origin = v.origin.as_ref().and_then(|k| self.locate_game(k));
         self.from_live = v.live;
@@ -351,7 +357,9 @@ impl Dashboard {
     }
     pub(super) fn review(&mut self, ui: &mut Ui) {
         self.players.waiting = self.waiting_for_self();
+        self.lookup_bar(ui);
         self.strip(ui);
+        if self.lookup_body(ui) { self.timeline.take(); return; }
         if self.waiting_for_self() {
             self.timeline.take();
             self.older_button(ui);
@@ -360,7 +368,7 @@ impl Dashboard {
         }
         if self.players.blank && self.selected.is_none() && self.queries[1].trim().is_empty() {
             self.timeline.take();
-            ui.heading("输入昵称#编号或英雄查询战绩");
+            ui.heading("输入玩家名字或编号");
             return;
         }
         self.timeline.get_mut().visible = false;
@@ -476,7 +484,7 @@ fn player_paging_clicks() -> Result<()> {
     view.0.profile.as_mut().unwrap().note = "draft".into();
     view.0.players.dirty = true;
     click!("＋ 查询玩家");
-    view.0.queries[1] = "旅人".into();
+    view.0.submit_lookup("旅人".into(), String::new());
     draw!();
     click!("旅人#001");
     assert_eq!(view.0.selected.as_deref(), Some("fixture-1"));
@@ -504,8 +512,9 @@ fn player_paging_clicks() -> Result<()> {
     assert_eq!(view.0.selected.as_deref(), Some("fixture-1"));
     click!("旅人#000");
     click!("＋ 查询玩家");
-    view.0.queries[1] = "旅人#001".into();
+    view.0.submit_lookup("旅人#001".into(), String::new());
     draw!();
+    click!("·  本地");
     assert_eq!(view.0.players.parked.len(), 1);
     click!("×");
     assert_eq!(view.0.selected.as_deref(), Some("fixture-0"));

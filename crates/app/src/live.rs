@@ -247,11 +247,15 @@ impl Dashboard {
             }
         });
         if !public {
-            ui.text("身份未公开").font_bold();
+            tag_row(ui, |ui| {
+                ui.text("身份未公开").font_bold();
+            });
             return;
         }
-        ui.text(name(p)).font_bold();
-        badges.draw(ui, p);
+        tag_row(ui, |ui| {
+            ui.text(name(p)).w(300).font_bold().truncate().tooltip(name(p));
+            badges.draw(ui, p);
+        });
         ui.text(format!(
             "单/双排 · {}",
             rank_text(snapshot.solo_rank(&p.puuid))
@@ -338,16 +342,19 @@ impl Dashboard {
                 }
             }
             if ally + vs > 0 {
-                badges.draw(ui, other);
-                ui.text(format!(
-                    "与 {} · 同队 {ally} / 对手 {vs} {}",
-                    name(other),
-                    if ally >= self.min && p.team_id > 0 && other.team_id == p.team_id {
-                        "可能开黑"
-                    } else {
-                        ""
-                    }
-                ));
+                tag_row(ui, |ui| {
+                    badges.draw(ui, other);
+                    let relation = format!(
+                        "与 {} · 同队 {ally} / 对手 {vs} {}",
+                        name(other),
+                        if ally >= self.min && p.team_id > 0 && other.team_id == p.team_id {
+                            "可能开黑"
+                        } else {
+                            ""
+                        }
+                    );
+                    ui.text(&relation).w(300).truncate().tooltip(&relation);
+                });
             }
         }
         if let Some((saved, _)) = hist.iter().find(|(row, _)| row.temporary.is_none())
@@ -781,6 +788,45 @@ mod live_tests {
         db.upsert_match(&partial, Some(raw))?;
         let mut app = Dashboard::load(db, String::new())?;
         app.account = "test-0".into();
+        struct Pair(Dashboard, MatchRecord);
+        impl App for Pair {
+            fn ui(&mut self, ui: &mut Ui) {
+                let snapshot = league_bridge::LiveSnapshot::default();
+                let games = merged_games(&self.1, &self.0.games, &snapshot);
+                let records = Dashboard::records(&self.0.db, &self.0.games, &self.0.details);
+                let badges = PrivacyBadges::collect(&self.1, Some("test-0"), BadgeView::Live,
+                    |_, p| (p.puuid == "test-1", false));
+                ui.row().items_start().children(|ui| {
+                    for p in &self.1.participants[..2] {
+                        ui.card().w(398).p(12).gap(6).children(|ui| {
+                            self.0.live_card(ui, &self.1, &badges, p, &snapshot, &records, &games, &mut None);
+                        });
+                    }
+                });
+            }
+        }
+        let mut pair = Pair(app, m.clone());
+        pair.1.participants[1].riot_name = "访客长名字".repeat(10);
+        let mut buf = cpui::Offscreen::new(840., 520., 1.)?;
+        let mut ctx = cpui::Context::new(Theme::dark());
+        for _ in 0..3 {
+            ctx.frame(&mut buf, &mut pair);
+        }
+        if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
+            let mut bytes = b"P6\n840 520\n255\n".to_vec();
+            bytes.extend(buf.snapshot().pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            std::fs::write(std::path::Path::new(&dir).join("live.ppm"), bytes)?;
+        }
+        for prefix in ["访客", "单/双排", "近 2 场", "常用", "复盘 #12"] {
+            let ys: Vec<_> = ctx.accessibility().nodes.iter().filter_map(|(_, n)| {
+                n.label().or(n.value())?.starts_with(prefix).then(|| n.bounds().unwrap().y0)
+            }).collect();
+            eprintln!("live {prefix} {ys:?}");
+            assert_eq!(ys.len(), 2);
+            assert_eq!(ys[0], ys[1]);
+        }
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("生涯隐藏")));
+        let mut app = pair.0;
         app.live = Some(m);
         app.automation.history = true;
         app.min = 2;

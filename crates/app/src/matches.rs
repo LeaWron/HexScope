@@ -184,7 +184,7 @@ fn group(g: &str) -> Color {
     })
 }
 fn tag_row(ui: &mut Ui, tags: impl FnOnce(&mut Ui)) {
-    // Both tag groups fit two chips. Empty rows retain one line plus chip padding.
+    // Three four-character chips fit the 200px inner width. Empty rows retain one line plus chip padding.
     const LINE: i32 = 16;
     ui.row()
         .gap(3)
@@ -300,11 +300,6 @@ fn short_name(p: &P) -> String {
     core_model::riot_id(&format!("{prefix}…"), tag)
 }
 
-type Row = (usize, usize);
-enum Search {
-    Rows(Vec<Row>),
-    Players(Vec<Row>, bool),
-}
 fn percent(m: &MatchRecord, p: &P) -> [i64; 3] {
     shares(m, p).map(|n| n.round() as i64)
 }
@@ -627,125 +622,12 @@ impl Dashboard {
             return m.participants.iter().position(|p| &p.puuid == id);
         }
         m.participants.iter().position(|p| self.mine(m, p))
-            .or_else(|| (!m.participants.is_empty()).then_some(0))
-    }
-    #[cfg(test)]
-    fn local_search(&self) -> Search {
-        self.resolve_search(&mut None)
-    }
-    fn resolve_search(&self, resolved: &mut Option<String>) -> Search {
-        let q = self.queries[1].trim().to_lowercase();
-        if self.selected.is_some() || q.is_empty() {
-            return Search::Rows(
-                self.games
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| self.focus(m).map(|j| (i, j)))
-                    .collect(),
-            );
-        }
-        let full = q.split_once(['#', '＃']).map(|(n, t)| (n.trim(), t.trim()));
-        if full.is_some_and(|(n, t)| n.is_empty() || t.is_empty() || t.contains(['#', '＃'])) {
-            return Search::Rows(vec![]);
-        }
-        let hero_only = full.is_none() && q.starts_with("英雄：");
-        let term = if hero_only {
-            q.trim_start_matches("英雄：").trim()
-        } else {
-            &q
-        };
-        if term.is_empty() {
-            return Search::Rows(vec![]);
-        }
-        let mut players = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut heroes = Vec::new();
-        // Archive order is newest first. Keep the latest matching name for each identity.
-        for (i, m) in self.games.iter().enumerate() {
-            for (j, p) in m.participants.iter().enumerate() {
-                let (base, tag) = core_model::riot_id_parts(&p.riot_name, &p.riot_tag);
-                let matches = match full {
-                    Some((n, t)) => base.to_lowercase() == n && tag.to_lowercase() == t,
-                    None => !hero_only && base.to_lowercase().contains(&q),
-                };
-                if matches && linkable(m,p) && seen.insert((&m.platform_id, &p.puuid)) {
-                    players.push((i, j));
-                }
-                if full.is_none()
-                    && heroes.last().is_none_or(|&(k, _)| k != i)
-                    && self
-                        .names("champion", &[p.champion_id])
-                        .to_lowercase()
-                        .contains(term)
-                {
-                    heroes.push((i, j));
-                }
-            }
-        }
-        match players.as_slice() {
-            [] => Search::Rows(heroes),
-            &[(i, j)] if heroes.is_empty() => {
-                let game = &self.games[i];
-                let id = &game.participants[j].puuid;
-                *resolved = Some(id.clone());
-                Search::Rows(
-                    self.games
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, m)| m.platform_id == game.platform_id)
-                        .filter_map(|(k, m)| {
-                            m.participants
-                                .iter()
-                                .position(|p| &p.puuid == id)
-                                .map(|slot| (k, slot))
-                        })
-                        .collect(),
-                )
-            }
-            _ => Search::Players(players, !heroes.is_empty()),
-        }
+            .or_else(|| (m.platform_id == "DEMO" && !m.participants.is_empty()).then_some(0))
     }
     fn review_body(&mut self, ui: &mut Ui) {
         let t = ui.theme();
-        let mut resolved = None;
-        let rows = match self.resolve_search(&mut resolved) {
-            Search::Rows(rows) => rows,
-            Search::Players(players, has_heroes) => {
-                self.profile = None;
-                ui.heading(if has_heroes {
-                    "请选择玩家或英雄战绩"
-                } else {
-                    "请选择玩家"
-                });
-                if has_heroes && ui.button("按英雄搜索").clicked() {
-                    self.queries[1] = format!("英雄：{}", self.queries[1].trim());
-                    return;
-                }
-                ui.scroll().both_axes().fill().gap(8).children(|ui| {
-                    for (number, (i, j)) in players.into_iter().enumerate() {
-                        let m = &self.games[i];
-                        let p = &m.participants[j];
-                        let label = format!(
-                            "{} · {} · {} · 对局 {} · 席位 {}",
-                            number + 1,
-                            crate::region_label(&m.platform_id),
-                            name(p),
-                            m.game_id,
-                            j + 1
-                        );
-                        if ui.button(label).clicked() {
-                            let id=p.puuid.clone();
-                            if let Some(n)=self.existing(i,&id){self.activate(n); return;}
-                            let query = std::mem::take(&mut self.queries[1]);
-                            self.inspect(i, id);
-                            self.queries[1] = query;
-                            break;
-                        }
-                    }
-                });
-                return;
-            }
-        };
+        let rows: Vec<_> = self.games.iter().enumerate()
+            .filter_map(|(i,m)| self.focus(m).map(|j| (i,j))).collect();
         // Identity ambiguity has already been resolved. Prefer the current game, then the newest.
         let Some(pos) = rows.iter().position(|r|r.0==self.index).or_else(||(!rows.is_empty()).then_some(0)) else {
             self.profile = None;
@@ -757,13 +639,6 @@ impl Dashboard {
         let page=pos/size;
         self.players.number=page;
         let (idx,j)=rows[pos];
-        if let Some(id) = resolved {
-            if let Some(n) = self.existing(idx, &id) {
-                self.activate(n);
-                return;
-            }
-            self.selected = Some(id);
-        }
         if idx != self.index {
             self.profile = None;
             self.index = idx;
@@ -825,13 +700,6 @@ impl Dashboard {
                 );
             });
             ui.row().gap(8).items_center().children(|ui| {
-                if !self.players.dirty && self.selected.is_some()
-                    && !self.queries[1].is_empty()
-                    && ui.button("重选玩家").clicked()
-                {
-                    self.selected = None;
-                    self.profile = None;
-                }
                 if self.previous_player.is_some() {
                     restore = ui.button("返回原玩家").clicked();
                 }
@@ -1688,12 +1556,20 @@ impl Dashboard {
         });
     }
     pub(super) fn versus(&mut self, ui: &mut Ui) {
+        self.versus_cards(ui, |app, m| app.privacy_badges(m, BadgeView::Teams));
+    }
+
+    fn versus_cards(
+        &mut self,
+        ui: &mut Ui,
+        labels: impl for<'a> FnOnce(&Self, &'a MatchRecord) -> PrivacyBadges<'a>,
+    ) {
         let mut player = None;
         let records = Self::records(&self.db, &self.games, &self.details);
         let mut game = None;
         let t = ui.theme();
         let m = &self.games[self.index];
-        let badges = self.privacy_badges(m, BadgeView::Teams);
+        let badges = labels(self, m);
         ui.text(format!(
             "归档对局 · {} #{} · 近期记录含本局",
             crate::region_label(&m.platform_id),
@@ -1784,15 +1660,30 @@ impl Dashboard {
                                     .cross
                                     .iter()
                                     .any(|x| x.blue == p.puuid || x.red == p.puuid);
-                                (p, party, seen, last_ally, cross)
+                                let mut tags = Vec::new();
+                                if let Some(&label) = badges.0.get(p.puuid.as_str()) {
+                                    tags.push((label.to_owned(), t.foreground));
+                                }
+                                if self.mine(m, p) {
+                                    tags.push(("我".into(), t.accent));
+                                } else if seen {
+                                    tags.push(("遇到过".into(), t.warning));
+                                }
+                                if let Some(i) = party {
+                                    tags.push((format!("小队 {}", squad(i)), squad_color(i)));
+                                }
+                                if last_ally {
+                                    tags.push(("上局队友".into(), t.success));
+                                }
+                                if cross {
+                                    tags.push(("跨队相遇".into(), t.warning));
+                                }
+                                (p, party, tags)
                             })
                             .collect();
-                        let identity = cards.iter().any(|&(p, party, seen, _, _)| {
-                            self.mine(m, p) || party.is_some() || seen
-                        });
-                        let relations = cards.iter().any(|&(_, _, _, ally, cross)| ally || cross);
+                        let lines = cards.iter().map(|c| c.2.len()).max().unwrap_or(0).div_ceil(3);
                         ui.row().items_stretch().gap(10).children(|ui| {
-                            for (p, party, seen, last_ally, cross) in cards {
+                            for (p, party, tags) in cards {
                                 let recent = self.history(p);
                                 let h: Vec<_> = recent.iter().map(|r| r.1).collect();
                                 let (w, k) = records.stats(&h);
@@ -1819,13 +1710,12 @@ impl Dashboard {
                                             .hover(|s| s.bg(t.muted))
                                             .children_with_response(|ui| {
                                                 self.icon(ui, "champion", p.champion_id, 36);
-                                                ui.column().w(150).children(|ui| {
+                                                ui.column().w(150).gap(0).children(|ui| {
                                                     ui.text(short_name(p))
                                                         .font_bold()
                                                         .text_size(13)
                                                         .truncate()
                                                         .tooltip(name(p));
-                                                    badges.draw(ui, p);
                                                     ui.text(format!(
                                                         "{w} ({}场) · {k} KDA",
                                                         h.len()
@@ -1839,29 +1729,10 @@ impl Dashboard {
                                         {
                                             player = Some(p.clone());
                                         }
-                                        if identity {
+                                        for line in 0..lines {
                                             tag_row(ui, |ui| {
-                                                if self.mine(m, p) {
-                                                    chip(ui, "我", t.accent)
-                                                } else if seen {
-                                                    chip(ui, "遇到过", t.warning)
-                                                }
-                                                if let Some(i) = party {
-                                                    chip(
-                                                        ui,
-                                                        format!("小队 {}", squad(i)),
-                                                        squad_color(i),
-                                                    )
-                                                }
-                                            });
-                                        }
-                                        if relations {
-                                            tag_row(ui, |ui| {
-                                                if last_ally {
-                                                    chip(ui, "上局队友", t.success)
-                                                }
-                                                if cross {
-                                                    chip(ui, "跨队相遇", t.warning)
+                                                for (label, color) in tags.iter().skip(line * 3).take(3) {
+                                                    chip(ui, label, *color);
                                                 }
                                             });
                                         }
@@ -2721,7 +2592,11 @@ fn versus_alignment() -> Result<()> {
     struct View(Dashboard);
     impl App for View {
         fn ui(&mut self, ui: &mut Ui) {
-            self.0.versus(ui);
+            self.0.versus_cards(ui, |app, m| {
+                PrivacyBadges::collect(m, app.verified_player(m), BadgeView::Teams, |_, p| {
+                    (matches!(p.puuid.as_str(), "1" | "3" | "7"), p.puuid == "4")
+                })
+            });
         }
     }
     let mut app = View(Dashboard::load(Storage::open(":memory:")?, String::new())?);
@@ -2753,77 +2628,127 @@ fn versus_alignment() -> Result<()> {
         .collect();
     app.0.index = 0;
     app.0.cross.clear();
-    let mut buf = cpui::Offscreen::new(1280., 1000., 1.)?;
-    let mut ctx = cpui::Context::new(Theme::light());
-    for _ in 0..3 {
-        ctx.frame(&mut buf, &mut app);
-    }
-    if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
-        let mut bytes = b"P6\n1280 1000\n255\n".to_vec();
-        bytes.extend(buf.snapshot().pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-        std::fs::write(std::path::Path::new(&dir).join("versus.ppm"), bytes)?;
-    }
-    // Archive history includes the selected game, even with no earlier matches.
-    let team_gap = |ctx: &cpui::Context| {
-        let titles: Vec<_> = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .filter_map(|(_, n)| {
-                n.label()
-                    .or(n.value())?
-                    .starts_with("旅人")
-                    .then(|| n.bounds().unwrap().y0)
-            })
-            .collect();
-        titles[5] - titles[0]
-    };
-    let mixed_gap = team_gap(&ctx);
-    for prefix in ["旅人", "场均单杀", "常用", "大乱斗"] {
-        let rows: Vec<_> = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .filter_map(|(_, n)| {
-                n.label()
-                    .or(n.value())?
-                    .starts_with(prefix)
-                    .then(|| n.bounds().unwrap().y0)
-            })
-            .collect();
-        eprintln!("{prefix} {rows:?}");
-        let stride = if prefix == "大乱斗" { 9 } else { 5 };
-        assert_eq!(rows.len(), 2 * stride);
-        for side in rows.chunks(stride) {
-            for i in if stride == 9 {
-                [0, 3, 6, 7, 8]
-            } else {
-                [0, 1, 2, 3, 4]
-            } {
-                assert_eq!(side[i], side[0]);
+    for (width, scale, theme) in [(660., 1.5, Theme::dark()), (1280., 1., Theme::light())] {
+        let mut buf = cpui::Offscreen::new(width, 1000., scale)?;
+        let mut ctx = cpui::Context::new(theme);
+        for _ in 0..3 {
+            ctx.frame(&mut buf, &mut app);
+        }
+        if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
+            let mut bytes = format!("P6\n{} {}\n255\n", width * scale, 1000. * scale).into_bytes();
+            bytes.extend(
+                buf.snapshot()
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+            );
+            std::fs::write(
+                std::path::Path::new(&dir).join(if width < 700. {
+                    "narrow.ppm"
+                } else {
+                    "versus.ppm"
+                }),
+                bytes,
+            )?;
+        }
+        // Archive history includes the selected game, even with no earlier matches.
+        let team_gap = |ctx: &cpui::Context| {
+            let titles: Vec<_> = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| {
+                    n.label()
+                        .or(n.value())?
+                        .starts_with("旅人")
+                        .then(|| n.bounds().unwrap().y0)
+                })
+                .collect();
+            titles[5] - titles[0]
+        };
+        let mixed_gap = team_gap(&ctx);
+        for label in ["生涯隐藏", "战绩受限", "上局队友"] {
+            assert!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label().or(n.value()) == Some(label)),
+                "{label}"
+            );
+        }
+        for prefix in ["旅人", "场) ·", "场均单杀", "常用", "大乱斗"] {
+            let rows: Vec<_> = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| {
+                    n.label()
+                        .or(n.value())?
+                        .contains(prefix)
+                        .then(|| n.bounds().unwrap().y0)
+                })
+                .collect();
+            eprintln!("{prefix} {rows:?}");
+            let stride = if prefix == "大乱斗" { 9 } else { 5 };
+            assert_eq!(rows.len(), 2 * stride);
+            for side in rows.chunks(stride) {
+                for i in if stride == 9 {
+                    [0, 3, 6, 7, 8]
+                } else {
+                    [0, 1, 2, 3, 4]
+                } {
+                    assert_eq!(side[i], side[0]);
+                }
             }
         }
-    }
-    app.0.games.truncate(1);
-    app.0.account.clear();
-    for p in &mut app.0.games[0].participants {
-        p.premade_group_id = None;
-    }
-    for _ in 0..3 {
+        if width < 700. {
+            let left = |ctx: &cpui::Context| {
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label().or(n.value()) == Some("常用"))
+                    .unwrap()
+                    .1
+                    .bounds()
+                    .unwrap()
+                    .x0
+            };
+            let before = left(&ctx);
+            ctx.input.pointer = Some((400., 180.));
+            ctx.input.scroll_x = 350.;
+            for _ in 0..3 {
+                ctx.frame(&mut buf, &mut app);
+            }
+            assert!(left(&ctx) < before);
+            continue;
+        }
+        app.0.games.truncate(1);
+        app.0.account.clear();
+        for p in &mut app.0.games[0].participants {
+            p.premade_group_id = None;
+        }
+        for _ in 0..3 {
+            ctx.frame(&mut buf, &mut app);
+        }
+        assert!(team_gap(&ctx) < mixed_gap);
+        let target = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                (node.label().or(node.value()) == Some("伤转 125%")).then(|| node.bounds().unwrap())
+            })
+            .nth(1)
+            .unwrap();
+        ctx.input.pointer = Some((target.x0 as f32 + 4., target.y0 as f32 + 4.));
+        ctx.input.down = true;
+        ctx.input.pressed = true;
         ctx.frame(&mut buf, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut buf, &mut app);
+        assert_eq!(app.0.selected.as_deref(), Some("1"));
     }
-    assert!(team_gap(&ctx) < mixed_gap);
-    let target = ctx.accessibility().nodes.iter().filter_map(|(_, node)| {
-        (node.label().or(node.value()) == Some("伤转 125%")).then(|| node.bounds().unwrap())
-    }).nth(1).unwrap();
-    ctx.input.pointer = Some((target.x0 as f32 + 4., target.y0 as f32 + 4.));
-    ctx.input.down = true;
-    ctx.input.pressed = true;
-    ctx.frame(&mut buf, &mut app);
-    ctx.input.down = false;
-    ctx.input.released = true;
-    ctx.frame(&mut buf, &mut app);
-    assert_eq!(app.0.selected.as_deref(), Some("1"));
     Ok(())
 }
 
@@ -3314,34 +3239,10 @@ fn local_player_search() -> Result<()> {
         game("HN1", "private-a", "001A", 1),
         game("HN1", "private-d", "", 0),
     ];
-    for q in [
-        "旅人#",
-        "旅人#001",
-        "旅人#1A",
-        "#001A",
-        "987654#",
-        "旅#001A",
-        "旅人##001A",
-    ] {
-        app.queries[1] = q.into();
-        assert!(
-            matches!(app.local_search(),Search::Rows(r) if r.is_empty()),
-            "{q}"
-        );
+    for (n,t,count) in [("旅","",5),("","#001A",3),("＃001a","",3),("旅人","01a",1),("987654","",0),("旅人##001A","",0),(" 旅人 ＃ 001a ","",3)] {
+        app.submit_lookup(n.into(),t.into());
+        assert_eq!(app.players.lookup.rows.len(),count);
     }
-    app.queries[1] = "旅".into();
-    assert!(matches!(app.local_search(),Search::Players(r,false) if r.len()==5));
-    app.queries[1] = "旅人#01a".into();
-    assert!(matches!(app.local_search(),Search::Rows(r) if r==[(3,0)]));
-    app.queries[1] = "987654".into();
-    assert!(matches!(app.local_search(),Search::Rows(r) if r.len()==6));
-    app.games[0].participants[0].riot_name = "987654".into();
-    assert!(matches!(app.local_search(), Search::Players(_, true)));
-    app.queries[1] = "英雄：987654".into();
-    assert!(matches!(app.local_search(),Search::Rows(r) if r.len()==6));
-    app.games[0].participants[0].riot_name = "旅人".into();
-    app.queries[1] = " 旅人 ＃ 001a ".into();
-    assert!(matches!(app.local_search(),Search::Players(r,false) if r==[(0,0),(1,0),(2,0)]));
     let mut view = Review(app);
     let mut buf = cpui::Offscreen::new(1080., 760., 1.)?;
     let mut ctx = cpui::Context::new(Theme::light());
@@ -3381,12 +3282,10 @@ fn local_player_search() -> Result<()> {
             ctx.frame(&mut buf, &mut view);
         }
         if token == "祖安" {
-            assert!(matches!(view.0.local_search(),Search::Rows(r) if r==[(1,0)]));
+            assert_eq!(view.0.index,1);
         }
     }
     assert!(view.0.selected.is_none() && view.0.profile.is_none());
-    view.0.queries[1].clear();
-    assert!(matches!(view.0.local_search(),Search::Rows(r) if r.len()==6));
     Ok(())
 }
 

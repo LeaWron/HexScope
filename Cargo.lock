@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "app"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "analysis",
  "chrono",
@@ -1691,6 +1691,7 @@ dependencies = [
  "core-model",
  "regex",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
 ]

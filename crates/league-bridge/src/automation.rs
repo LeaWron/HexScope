@@ -1,11 +1,11 @@
 use super::*;
+#[path = "ready.rs"]
+mod ready;
+use ready::Rule;
 #[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AutomationConfig {
-    pub auto_accept: bool,
-    pub decline: bool,
-    pub pause: bool,
-    pub accept_delay: i32,
+    pub ready: std::collections::BTreeMap<u32, Rule>,
     pub honor: bool,
     pub strategy: usize,
     pub auto_play_again: bool,
@@ -32,7 +32,7 @@ pub struct AutomationConfig {
 impl AutomationConfig {
     pub fn load(db: &Storage) -> Result<Self> {
         Ok(match db.setting("automation")? {
-            Some(v) => serde_json::from_str(&v)?,
+            Some(v) => Self::decode(&v)?,
             None => Self {
                 size: 1,
                 count: 20,
@@ -50,8 +50,6 @@ impl AutomationConfig {
     }
     pub fn enabled(&self) -> usize {
         [
-            self.auto_accept && !self.pause,
-            self.decline && !self.pause,
             self.honor,
             self.auto_play_again,
             self.search && self.auto_play_again,
@@ -64,6 +62,7 @@ impl AutomationConfig {
         .into_iter()
         .filter(|b| *b)
         .count()
+            + self.ready_count()
     }
     fn target(&self, current: i64, bench: &[i64]) -> Option<i64> {
         let limit = if self.keep {
@@ -87,7 +86,7 @@ fn pool_and_settings() -> Result<()> {
     let db = Storage::open(&path)?;
     let mut c = AutomationConfig::load(&db)?;
     c.pool = vec![2, 5, 8];
-    c.accept_delay = 7;
+    c.ready.entry(2400).or_default().delay = 7;
     c.grab = true;
     c.theme = 2;
     c.size = 3;
@@ -127,6 +126,9 @@ pub(super) trait Actions {
     fn play_again(&self) -> Result<()>;
     fn accept_ready_check(&self) -> Result<()>;
     fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()>;
+    fn ready_region(&self) -> String {
+        resolve_platform(|path| self.read(path).ok())
+    }
     fn vote_ally(&self, strategy: usize, party: &[String], me: &str) -> Result<()> {
         let b = self.read("/lol-honor-v2/v1/ballot/")?;
         let mut allies: Vec<_> = b["eligibleAllies"]
@@ -200,6 +202,7 @@ impl Actions for LcuClient {
 pub(super) struct Flow {
     pub(super) selection: Option<Selection>,
     pub(super) blocked: bool,
+    ready: Option<ready::Pending>,
     start: i64,
     pending: Option<(i64, i64)>,
     party: Vec<String>,
@@ -252,6 +255,7 @@ impl Flow {
         }
         self.in_gap = phase == "None";
         self.reached_lobby = phase == "Lobby";
+        self.ready = None;
         self.start = time;
         self.selection = None;
         self.blocked = false;
@@ -295,18 +299,8 @@ impl Flow {
         }
         let due = |delay: i32| time - self.start >= i64::from(delay) * 1000;
         match phase {
-            "ReadyCheck"
-                if !*acted
-                    && !cfg.pause
-                    && due(cfg.accept_delay)
-                    && (cfg.decline || cfg.auto_accept) =>
-            {
-                if cfg.decline {
-                    c.post("/lol-matchmaking/v1/ready-check/decline")?;
-                } else {
-                    c.accept_ready_check()?
-                }
-                *acted = true
+            "ReadyCheck" if !*acted => {
+                self.check_ready(c, time, cfg, me, db, acted)?;
             }
             "PreEndOfGame" | "EndOfGame" => {
                 let mut honor = Ok(());

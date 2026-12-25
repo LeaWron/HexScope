@@ -6,6 +6,7 @@ pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
 pub(super) struct State {
     pub privacy: privacy::Cache,
+    pub search: player_search::Gate,
     pub connection: u64,
     pub denied: std::collections::HashSet<String>,
     restricted_until: std::collections::HashMap<String, i64>,
