@@ -7,7 +7,8 @@ param(
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
     [string]$Sequence,
-    [string]$UpgradeSequence
+    [string]$UpgradeSequence,
+    [switch]$Precheck
 )
 $ErrorActionPreference = 'Stop'
 Remove-Item Env:LOL_LOCKFILE -ErrorAction SilentlyContinue
@@ -34,19 +35,22 @@ $shell = New-Object -ComObject Shell.Application
 function Assert-Condition($Condition, $Reason) {
     if (!$Condition) { throw $Reason }
 }
-function Invoke-Setup($Path, [string]$Arguments, [int]$ExpectedExit = 0) {
+function Invoke-Setup($Path, [string]$Arguments, [int]$ExpectedExit = 0, [string]$Scenario = 'silent') {
+    $context = "$Scenario line=$($MyInvocation.ScriptLineNumber) package=$(Split-Path $Path -Leaf) expected=$ExpectedExit"
+    Write-Host "Setup $context"
     # NSIS consumes the entire unquoted tail after /D= or _?=, including spaces.
     $proc = Start-Process -FilePath (Resolve-Path -LiteralPath $Path).Path -ArgumentList $Arguments -PassThru
     try {
         if (!$proc.WaitForExit(180000)) {
             $proc.Kill()
-            throw "Timeout running $Path"
+            throw "Timeout $context"
         }
-        Assert-Condition ($proc.ExitCode -eq $ExpectedExit) "Unexpected exit $($proc.ExitCode) from $Path"
+        Assert-Condition ($proc.ExitCode -eq $ExpectedExit) "Unexpected exit $($proc.ExitCode) for $context"
     } finally { $proc.Dispose() }
 }
 # Load only PE resources. Match actual RT_ICON bytes to the project ICO,
 # so a shell fallback icon or a group with dangling IDs cannot pass.
+if (!$Precheck) {
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -154,6 +158,7 @@ public static class ProductIcons {
     }
 }
 '@
+}
 function Test-ProductIcons {
     foreach ($file in $launcher,$app) {
         [ProductIcons]::Verify($file,"$PSScriptRoot\LolHelper.ico")
@@ -201,6 +206,7 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
     foreach ($exe in $launcher,$app) {
         $original = Join-Path $Source (Split-Path $exe -Leaf)
         Assert-Condition ((Get-FileHash $exe).Hash -eq (Get-FileHash $original).Hash) "Payload mismatch $exe"
+        if ($Precheck) { continue }
         $stream = [IO.BinaryReader]::new([IO.File]::OpenRead($exe))
         try {
             Assert-Condition ($stream.ReadUInt16() -eq 0x5a4d) 'Missing MZ'
@@ -225,51 +231,55 @@ function Assert-Absent($Path) {
     $leaf = Split-Path $Path -Leaf
     Assert-Condition (!([IO.Directory]::GetFileSystemEntries($parent,$leaf).Length)) "Conflict $Path"
 }
+foreach ($link in $links) { Assert-Absent $link }
 Assert-Absent $defaultRoot
 Assert-Absent $firstSibling
 Assert-Absent $root
+if ($Precheck) {
+    Write-Host 'NSIS exits 2 restore, 3 version, 4-7 init, 10/11 validation/commit, 12 uninstall path, 20/21 create/pin, 22 root ACL, 23 registration, 24 existing ACL, 25/26 stage create/ACL, 27/28 extract/uninstaller, 29-31 app/launcher/helper ACL+owner, 32 output, 33 owner repair, 37-39 helper metadata/pending/current, 41-45 backup and 51-55 place launcher/app/icon/uninstaller/notice, 50 place helper, 61/62 desktop/menu, 63 registry'
+}
 $arguments = "/S /D=$root"
-Invoke-Setup $Setup "/S /D=$root\nested" 1
+Invoke-Setup $Setup "/S /D=$root\nested" $(if ($Precheck) { 10 } else { 1 }) nested-path
 Assert-Condition (!(Test-Path $root)) 'Unsafe path accepted'
-Invoke-Setup $Setup $arguments
+Invoke-Setup $Setup $arguments 0 first-install
 [IO.File]::WriteAllText($sentinel,'keep')
 Test-Installation $InputDir $Version $Sequence
 $Sequence = (Get-ItemProperty $key).BuildSeq
 # Prove that a same-build repair actually replaces a damaged file.
 [IO.File]::WriteAllText($notice,'damaged')
 [IO.File]::WriteAllText($launcher,'damaged')
-Invoke-Setup $Setup $arguments
+Invoke-Setup $Setup $arguments 0 repair
 Test-Installation $InputDir $Version $Sequence
 $before = (Get-FileHash $uninstaller).Hash
 # The launcher has already been moved when backup of app.exe fails.
 $lock = [IO.File]::Open($app,'Open','Read','None')
-try { Invoke-Setup $UpgradeSetup $arguments 1 } finally { $lock.Dispose() }
+try { Invoke-Setup $UpgradeSetup $arguments $(if ($Precheck) { 42 } else { 1 }) locked-app } finally { $lock.Dispose() }
 Test-Installation $InputDir $Version $Sequence
 Assert-Condition ((Get-FileHash $uninstaller).Hash -eq $before) 'Rollback changed uninstaller'
 $lock = [IO.File]::Open($notice,'Open','Read','None')
-try { Invoke-Setup $UpgradeSetup $arguments 1 } finally { $lock.Dispose() }
+try { Invoke-Setup $UpgradeSetup $arguments $(if ($Precheck) { 45 } else { 1 }) locked-notice } finally { $lock.Dispose() }
 Test-Installation $InputDir $Version $Sequence
 if ($UpgradeSequence -and [uint64]$UpgradeSequence -gt [uint64]$Sequence) {
     $lock = [IO.File]::Open("$root\Update-$Sequence.exe",'Open','Read','Read')
     try {
-        Invoke-Setup $UpgradeSetup $arguments
+        Invoke-Setup $UpgradeSetup $arguments 0 locked-old-helper
         Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence $Sequence
     } finally { $lock.Dispose() }
     # Interrupt cleanup by locking the current helper after the pending one is staged.
     $lock = [IO.File]::Open("$root\Update-$UpgradeSequence.exe",'Open','Read','Read')
-    try { Invoke-Setup $UpgradeSetup $arguments 1 } finally { $lock.Dispose() }
+    try { Invoke-Setup $UpgradeSetup $arguments $(if ($Precheck) { 39 } else { 1 }) locked-current-helper } finally { $lock.Dispose() }
     Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence $Sequence
     Write-Output 'PASS locked previous helper upgrade and pending cleanup rollback'
 }
-Invoke-Setup $UpgradeSetup $arguments
+Invoke-Setup $UpgradeSetup $arguments 0 upgrade
 Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence
 $UpgradeSequence = (Get-ItemProperty $key).BuildSeq
-Test-ProductIcons
+if (!$Precheck) { Test-ProductIcons }
 Write-Output "PASS Update-$UpgradeSequence.exe hash and cleanup"
 if ([version]$Version -lt [version]$UpgradeVersion -or [uint64]$Sequence -lt [uint64]$UpgradeSequence) {
     $stamp = [IO.Directory]::GetLastWriteTimeUtc($root)
     $before = (Get-FileHash $uninstaller).Hash
-    Invoke-Setup $Setup $arguments 3
+    Invoke-Setup $Setup $arguments 3 downgrade
     Assert-Condition ([IO.Directory]::GetLastWriteTimeUtc($root) -eq $stamp -and
         (Get-FileHash $uninstaller).Hash -eq $before) 'Downgrade touched installation'
     Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence
@@ -279,7 +289,7 @@ function Invoke-CheckedUninstall {
     # Run a copy synchronously so the installed uninstaller can be removed.
     $copy = Join-Path $env:TEMP ("uninstall-" + [guid]::NewGuid().ToString('N') + '.exe')
     [IO.File]::Copy($uninstaller,$copy,$false)
-    try { Invoke-Setup $copy "/S _?=$root" } finally { [IO.File]::Delete($copy) }
+    try { Invoke-Setup $copy "/S _?=$root" 0 uninstall } finally { [IO.File]::Delete($copy) }
     foreach ($item in (@($key,$notice,$launcher,$app,$uninstaller,"$root\LolHelper.ico","$root\.lh-stage") + $links)) {
         Assert-Condition (!(Test-Path $item)) "Uninstall residue $item"
     }
@@ -290,6 +300,11 @@ function Invoke-CheckedUninstall {
 }
 Invoke-CheckedUninstall
 Write-Output 'PASS install, same-build repair, locked upgrade rollback, upgrade and uninstall'
+
+if ($Precheck) {
+    foreach ($item in (@($root,$defaultRoot,$firstSibling) + $links)) { Assert-Absent $item }
+    return
+}
 
 # Only inspect visible controls of the launched installer. WM_GETTEXT works
 # across processes for the directory edit. Post BM_CLICK so modal errors cannot block polling.
@@ -573,7 +588,7 @@ foreach ($scenario in 'default','empty',3,2,1,0) {
     $pendingSeq = ''
     if ($previous) {
         Test-Installation $InputDir $Version $Sequence
-        Invoke-Setup $Setup '/S'
+        Invoke-Setup $Setup '/S' 0 "registered-repair-mask-$linkMask"
         Test-Installation $InputDir $Version $Sequence
         if ($linkMask -eq 0) {
             # Reproduce pre-helper registration only on this verified fixture.
@@ -586,9 +601,9 @@ foreach ($scenario in 'default','empty',3,2,1,0) {
             # Leave a pending previous helper for uninstall instead of repair.
             $pendingSeq = $Sequence
             $lock = [IO.File]::Open("$root\Update-$Sequence.exe",'Open','Read','Read')
-            try { Invoke-Setup $UpgradeSetup '/S' } finally { $lock.Dispose() }
+            try { Invoke-Setup $UpgradeSetup '/S' 0 "locked-upgrade-mask-$linkMask" } finally { $lock.Dispose() }
         } else {
-            Invoke-Setup $UpgradeSetup '/S'
+            Invoke-Setup $UpgradeSetup '/S' 0 "upgrade-mask-$linkMask"
         }
     }
     if (!$previous -and !$empty) {
@@ -636,7 +651,7 @@ foreach ($case in 'ordinary','hidden','junction','empty') {
         $attrs = [IO.File]::GetAttributes($file)
         $stamp = [IO.Directory]::GetLastWriteTimeUtc($fixture)
     }
-    Invoke-Setup $UpgradeSetup "/S /D=$fixture" 1
+    Invoke-Setup $UpgradeSetup "/S /D=$fixture" 1 "conflict-$case"
     Assert-Clean
     if ($case -eq 'junction') {
         $junction = Get-Item -LiteralPath $fixture -Force
@@ -719,7 +734,7 @@ Test-ReleaseLayout
 $registration = Get-ItemProperty $key
 Assert-Condition ($registration.Owner -ceq 'LolHelper.Archive.1') 'Incorrect custom install owner'
 [IO.File]::WriteAllText($launcher,'damaged')
-Invoke-Setup $UpgradeSetup '/S'
+Invoke-Setup $UpgradeSetup '/S' 0 "custom-repair"
 Assert-Outside
 Assert-PlainDirectory $root
 Test-Installation $UpgradeInputDir $UpgradeVersion $registration.BuildSeq
@@ -734,7 +749,7 @@ Write-Output "PASS GUI custom install, registered repair and uninstall target=$r
 $aliasPath = Join-Path $base 'redirect'
 New-Item -ItemType Junction -Path $aliasPath -Target $parentDir | Out-Null
 $stamp = [IO.Directory]::GetLastWriteTimeUtc($parentDir)
-Invoke-Setup $UpgradeSetup "/S /D=$aliasPath\LolHelper" 1
+Invoke-Setup $UpgradeSetup "/S /D=$aliasPath\LolHelper" 1 junction-parent
 Assert-Clean
 Assert-Outside
 $junction = Get-Item -LiteralPath $aliasPath -Force

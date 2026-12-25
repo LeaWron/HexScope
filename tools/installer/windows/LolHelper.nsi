@@ -21,6 +21,19 @@ VIAddVersionKey "FileDescription" "${PRODUCT} 安装程序"
 VIAddVersionKey "FileVersion" "${APP_VERSION} (build ${BUILD_SEQ})"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 !insertmacro MUI_PAGE_WELCOME
+; Diagnostic builds only. Keep failure reporting a single instruction
+; because the uninstaller uses a relative jump across the error block.
+!ifdef CI_DIAGNOSTIC
+Var ciStep
+!define FAILURE "$ciStep"
+!else
+!define FAILURE 1
+!endif
+!macro step code
+!ifdef CI_DIAGNOSTIC
+  StrCpy $ciStep ${code}
+!endif
+!macroend
 Var targetHandle
 Var explicitPath
 Var choice
@@ -151,14 +164,16 @@ FunctionEnd
 
 !macro initialize prefix callback
 Function ${callback}
+  !insertmacro step 4
   SetRegView 64
   SetShellVarContext all
   ${IfNot} ${RunningX64}
-    SetErrorLevel 1
+    SetErrorLevel ${FAILURE}
     Abort
   ${EndIf}
   ; Read the native view even in the x86 installer.
   ClearErrors
+  !insertmacro step 5
   ReadRegStr $root64 HKLM "Software\Microsoft\Windows\CurrentVersion" "ProgramFilesDir"
   IfErrors badRoot
   StrCmp $root64 "" badRoot
@@ -167,17 +182,19 @@ Function ${callback}
   IntCmp $0 16 rootOK badRoot badRoot
 badRoot:
   MessageBox MB_ICONSTOP "无法访问系统的 64 位程序目录。$\r$\n$root64" /SD IDOK
-  SetErrorLevel 1
+  SetErrorLevel ${FAILURE}
   Abort
 rootOK:
+  !insertmacro step 6
   Call ${prefix}Registration
   IfErrors 0 loaded
   MessageBox MB_ICONSTOP "无法核实原安装信息。$\r$\n$registered" /SD IDOK
-  SetErrorLevel 1
+  SetErrorLevel ${FAILURE}
   Abort
 loaded:
   StrCpy $previous $registered
 !if "${prefix}" == ""
+  !insertmacro step 7
   Push $INSTDIR
   StrCpy $INSTDIR $previous
   !insertmacro loadLink Desktop "$DESKTOP"
@@ -197,7 +214,7 @@ loaded:
   Goto initialized
 badArgs:
   MessageBox MB_ICONSTOP "安装参数过长或 /D= 路径为空。" /SD IDOK
-  SetErrorLevel 1
+  SetErrorLevel ${FAILURE}
   Abort
 implicit:
   StrCmp $INSTDIR "" 0 ready
@@ -665,6 +682,7 @@ FunctionEnd
   Goto ${fail}
 !macroend
 !macro backup file count
+  !insertmacro step 4${count}
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\${file}") i.r0'
   IntOp $0 $0 & 0x410
   IntCmp $0 0 +1 failed failed
@@ -675,6 +693,7 @@ FunctionEnd
   StrCpy $moved ${count}
 !macroend
 !macro place file count
+  !insertmacro step 5${count}
   !insertmacro move "$INSTDIR\.lh-stage\${file}" "$INSTDIR\${file}" failed
   StrCpy $placed ${count}
 !macroend
@@ -842,6 +861,7 @@ Var updatePlaced
 !macroend
 
 !macro prepareUpdates prefix
+  !insertmacro step 37
   System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "UpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
   ${If} $0 == 2
     System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "PendingUpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
@@ -861,8 +881,10 @@ Var updatePlaced
       StrCpy $incomingPart $currentUpdate
       Call ${prefix}ComparePart
       StrCmp $comparison -1 0 failed
+      !insertmacro step 38
       !insertmacro saveUpdate "${prefix}" $pendingUpdate $pendingSaved
     ${EndIf}
+    !insertmacro step 39
     !insertmacro saveUpdate "${prefix}" $currentUpdate $currentSaved
   ${EndIf}
 !macroend
@@ -981,14 +1003,16 @@ FunctionEnd
 !macroend
 
 Section
+  !insertmacro step 10
   Call Validate
   IfErrors pathError
   StrCpy $commitPath 1
+  !insertmacro step 11
   Call Validate
   IfErrors 0 validated
 pathError:
   MessageBox MB_ICONSTOP "$reason$\r$\n所选位置：$choice" /SD IDOK
-  SetErrorLevel 1
+  SetErrorLevel ${FAILURE}
   Abort
 validated:
   StrCpy $created 0
@@ -1004,27 +1028,35 @@ accepted:
   StrCpy $moved 0
   ${If} $previous == ""
     StrCpy $R3 $INSTDIR
+    !insertmacro step 20
     Call CreatePrivate
     StrCmp $0 1 +2
     Goto createFailed
     StrCpy $created 1
+    !insertmacro step 21
     Call Pin
     IfErrors createFailed
+    !insertmacro step 22
     !insertmacro secure "$INSTDIR" 16 0 removeEmpty
   ${Else}
     ClearErrors
+    !insertmacro step 23
     ReadRegStr $0 HKLM "${KEY}" "UninstallString"
     IfErrors stop
     StrCmpS $0 '"$INSTDIR\Uninstall.exe"' 0 stop
     ; Mode 2 checks the old protected DACL without changing the owner.
+    !insertmacro step 24
     !insertmacro secure "$INSTDIR" 16 2 stop
   ${EndIf}
+  !insertmacro step 25
   StrCpy $R3 "$INSTDIR\.lh-stage"
   Call CreatePrivate
   StrCmp $0 1 +2
   Goto removeEmpty
+  !insertmacro step 26
   !insertmacro secure "$INSTDIR\.lh-stage" 16 0 emptyStage
   ClearErrors
+  !insertmacro step 27
   SetOutPath "$INSTDIR\.lh-stage"
   IfErrors failed
   SetOverwrite off
@@ -1033,11 +1065,16 @@ accepted:
   File "${INPUT_DIR}\app.exe"
   File "LolHelper.ico"
   File "..\..\..\NOTICE.txt"
+  !insertmacro step 28
   WriteUninstaller "$OUTDIR\Uninstall.exe"
   IfErrors failed
+  !insertmacro step 29
   !insertmacro secure "$INSTDIR\.lh-stage\app.exe" 0 1 failed
+  !insertmacro step 30
   !insertmacro secure "$INSTDIR\.lh-stage\LolHelper.exe" 0 1 failed
+  !insertmacro step 31
   !insertmacro secure "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe" 0 1 failed
+  !insertmacro step 32
   SetOutPath "$INSTDIR"
   IfErrors failed
   ${If} $previous != ""
@@ -1045,14 +1082,19 @@ accepted:
     !insertmacro files backup
     ; Only after all registered originals passed backup. Owner-only
     ; hardening survives rollback, never propagate a DACL to children.
+    !insertmacro step 33
     !insertmacro secure "$INSTDIR" 16 1 failed
   ${EndIf}
+  !insertmacro step 50
   !insertmacro move "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe" "$INSTDIR\Update-${BUILD_SEQ}.exe" failed
   StrCpy $updatePlaced 1
   !insertmacro files place
+  !insertmacro step 61
   !insertmacro updateLink Desktop "$DESKTOP"
+  !insertmacro step 62
   !insertmacro updateLink Menu "$SMPROGRAMS"
   ClearErrors
+  !insertmacro step 63
   WriteRegStr HKLM "${KEY}" "DesktopStamp" "$DesktopNew"
   WriteRegStr HKLM "${KEY}" "MenuStamp" "$MenuNew"
   ${If} $previous == ""
@@ -1121,11 +1163,11 @@ removeEmpty:
   Goto stop
 createFailed:
   MessageBox MB_ICONSTOP "无法创建目录，位置已被占用或没有写入权限。$\r$\n$INSTDIR" /SD IDOK
-  SetErrorLevel 1
+  SetErrorLevel ${FAILURE}
   Abort
 stop:
   MessageBox MB_ICONSTOP "安装未完成。请退出峡谷档案，检查同名快捷方式、目录冲突和磁盘空间后重试。$\r$\n$INSTDIR" /SD IDOK
-  SetErrorLevel 1
+  SetErrorLevel ${FAILURE}
   Abort
 done:
 SectionEnd
@@ -1140,11 +1182,13 @@ SectionEnd
 
 Section "Uninstall"
   StrCpy $commitPath 1
+  !insertmacro step 12
   Call un.Validate
   IfErrors 0 +4
   MessageBox MB_ICONSTOP "$reason$\r$\n$choice" /SD IDOK
-  SetErrorLevel 1
+  SetErrorLevel ${FAILURE}
   Abort
+  !insertmacro step 25
   StrCpy $R3 "$INSTDIR\.lh-stage"
   Call un.CreatePrivate
   StrCmp $0 1 +2
@@ -1171,7 +1215,7 @@ failed:
   RMDir "$INSTDIR\.lh-stage"
 stop:
   MessageBox MB_ICONSTOP "卸载未完成，请退出峡谷档案并检查安装目录后重试。$\r$\n$INSTDIR" /SD IDOK
-  SetErrorLevel 1
+  SetErrorLevel ${FAILURE}
   Abort
 done:
 SectionEnd

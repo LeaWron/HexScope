@@ -24,6 +24,37 @@ $attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
 if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
 $seq = [uint64]($run * 1000000 + $attempt)
 $env:LOLHELPER_GH_SEQUENCE = "$seq"
+$nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+if (!(Test-Path $nsis)) {
+    choco install nsis --version=3.11 --source=https://community.chocolatey.org/api/v2/ --yes --no-progress
+}
+if ((& $nsis /VERSION) -notmatch '^v3\.') { throw 'NSIS 3 required' }
+$setup = "$out/LolHelper-Setup-x64.exe"
+function New-Installer([string]$Destination, [string]$PackageVersion, [uint64]$Sequence, [string]$Source, [switch]$Diagnostic) {
+    $flags = @()
+    if ($Diagnostic) { $flags += "/DCI_DIAGNOSTIC" }
+    & $nsis /V2 @flags /INPUTCHARSET UTF8 "/DOUTPUT_FILE=$Destination" "/DINPUT_DIR=$Source" "/DAPP_VERSION=$PackageVersion" "/DBUILD_SEQ=$Sequence" tools/installer/windows/LolHelper.nsi
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $Destination -PathType Leaf)) {
+        throw 'NSIS compilation failed'
+    }
+}
+$oldSeq = [uint64]([bigint]$seq - 1)
+$probe = Join-Path $base ("probe-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $probe | Out-Null
+try {
+    Write-Host 'Installer precheck before Rust build'
+    # Non-executable text fixtures. Only silent setup and its uninstaller run.
+    foreach ($file in 'LolHelper.exe','app.exe') {
+        [IO.File]::WriteAllText("$probe/$file","fixture $file")
+    }
+    New-Installer "$probe/previous setup.exe" '0.1.9' $oldSeq $probe -Diagnostic
+    New-Installer "$probe/current setup.exe" '0.2.2' $seq $probe -Diagnostic
+    & ./tools/installer/windows/verify-install.ps1 -Precheck -Setup "$probe/previous setup.exe" -InputDir $probe `
+        -Version '0.1.9' -Sequence "$oldSeq" -UpgradeSetup "$probe/current setup.exe" -UpgradeVersion '0.2.2' -UpgradeSequence "$seq"
+} finally {
+    [IO.Directory]::Delete($probe,$true)
+}
+
 $target = 'x86_64-pc-windows-msvc'
 $env:RUSTUP_TOOLCHAIN = "1.100.0-$target"
 rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
@@ -53,27 +84,14 @@ $release = "$base/build/$target/release"
 Copy-Item "$release/lolhelper-launcher.exe" "$payload/LolHelper.exe"
 Copy-Item "$release/app.exe" $payload
 
-$nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
-if (!(Test-Path $nsis)) {
-    choco install nsis --version=3.11 --source=https://community.chocolatey.org/api/v2/ --yes --no-progress
-}
-if ((& $nsis /VERSION) -notmatch '^v3\.') { throw 'NSIS 3 required' }
-$setup = "$out/LolHelper-Setup-x64.exe"
-function New-Installer([string]$Destination, [string]$PackageVersion, [uint64]$Sequence) {
-    & $nsis /V2 /INPUTCHARSET UTF8 "/DOUTPUT_FILE=$Destination" "/DINPUT_DIR=$payload" "/DAPP_VERSION=$PackageVersion" "/DBUILD_SEQ=$Sequence" tools/installer/windows/LolHelper.nsi
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $Destination -PathType Leaf)) {
-        throw 'NSIS compilation failed'
-    }
-}
-New-Installer $setup $version $seq
+New-Installer $setup $version $seq $payload
 $size = (Get-Item $setup).Length
 if ($size -lt 1 -or $size -gt 268435456) { throw 'Installer outside launcher size limit' }
 $hash = (Get-FileHash $setup).Hash.ToLowerInvariant()
 # CI-only metadata fixture. Both wrappers embed the same release binaries.
 $oldSetup = "$base/previous setup.exe"
-$oldSeq = [uint64]([bigint]$seq - 1)
 try {
-    New-Installer $oldSetup '0.1.9' $oldSeq
+    New-Installer $oldSetup '0.1.9' $oldSeq $payload
     & ./tools/installer/windows/verify-install.ps1 -Setup $oldSetup -InputDir $payload -Version '0.1.9' -Sequence "$oldSeq" `
         -UpgradeSetup $setup -UpgradeInputDir $payload -UpgradeVersion $version -UpgradeSequence "$seq" |
         Tee-Object "$out/verification.txt"
