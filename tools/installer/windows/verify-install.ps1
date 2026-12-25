@@ -2,13 +2,14 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.7',
+    [string]$Version = '0.2.8-rc.1',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
     [string]$Sequence,
     [string]$UpgradeSequence,
     [string]$V024Setup,
+    [string[]]$OrderCases,
     [switch]$Precheck
 )
 $ErrorActionPreference = 'Stop'
@@ -176,7 +177,7 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
     Assert-Condition ($entry.BuildSeq -cmatch '^[0-9]+$' -and (!$ExpectedSeq -or $entry.BuildSeq -ceq $ExpectedSeq)) 'Unexpected sequence'
     Assert-Condition ([IO.File]::ReadAllText($sentinel) -ceq 'keep') 'Existing data changed'
     Assert-Condition ($entry.InstallLocation -eq $root -and $entry.DisplayName -eq $name -and
-        $entry.DisplayVersion -eq $Expected -and $entry.UninstallString -eq ('"' + $uninstaller + '"') -and
+        $entry.DisplayVersion -ceq $Expected -and $entry.UninstallString -eq ('"' + $uninstaller + '"') -and
         $entry.Publisher -eq 'HexScope Project' -and (Test-Path $uninstaller)) 'Invalid uninstall registration'
     Assert-Condition ($entry.Owner -ceq 'LolHelper.Archive.1' -and $entry.DisplayIcon -eq "$root\LolHelper.ico" -and
         (Get-FileHash "$root\LolHelper.ico").Hash -eq (Get-FileHash "$PSScriptRoot\LolHelper.ico").Hash) 'Owner or icon mismatch'
@@ -192,12 +193,14 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
     foreach ($dir in $dirs) {
         $folder = Join-Path $root $dir
         $path = Join-Path $folder 'Update.exe'
-        $reference = if ($dir -ceq $dirs[0]) { $launcher } else { Join-Path $InputDir 'LolHelper.exe' }
+        $fixedHash = if ($dir -ceq $dirs[0]) { (Get-FileHash $launcher).Hash }
+            elseif ($PendingHash) { $PendingHash }
+            else { (Get-FileHash (Join-Path $InputDir 'LolHelper.exe')).Hash }
         Assert-Condition (([int][IO.File]::GetAttributes($folder) -band 0x410) -eq 16 -and
             (Get-Acl -LiteralPath $folder).AreAccessRulesProtected -and
             [IO.Directory]::GetFileSystemEntries($folder).Length -eq 1 -and
             ([int][IO.File]::GetAttributes($path) -band 0x410) -eq 0 -and
-            (Get-FileHash -LiteralPath $path).Hash -eq (Get-FileHash -LiteralPath $reference).Hash) "Invalid fixed helper $path"
+            (Get-FileHash -LiteralPath $path).Hash -eq $fixedHash) "Invalid fixed helper $path"
     }
     $helpers = @("Update-$($entry.BuildSeq).exe")
     if ($Pending) { $helpers += "Update-$Pending.exe" }
@@ -334,7 +337,15 @@ Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence
 $UpgradeSequence = (Get-ItemProperty $key).BuildSeq
 if (!$Precheck) { Test-ProductIcons }
 Write-Output "PASS Update-$UpgradeSequence.exe hash and cleanup"
-if ([version]$Version -lt [version]$UpgradeVersion -or [uint64]$Sequence -lt [uint64]$UpgradeSequence) {
+function Get-InstallerOrder([string]$Value) {
+    if ($Value -cnotmatch '\A((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.([1-9][0-9]*))?\z') {
+        throw 'Invalid verification version'
+    }
+    $revision = if ($Matches[2]) { [uint16]$Matches[2] } else { 65535 }
+    if ($Matches[2] -and $revision -eq 65535) { throw 'Reserved stable revision' }
+    return [version]"$($Matches[1]).$revision"
+}
+if ((Get-InstallerOrder $Version) -lt (Get-InstallerOrder $UpgradeVersion) -or [uint64]$Sequence -lt [uint64]$UpgradeSequence) {
     $stamp = [IO.Directory]::GetLastWriteTimeUtc($root)
     $before = (Get-FileHash $uninstaller).Hash
     Invoke-Setup $Setup $arguments 3 downgrade
@@ -420,6 +431,14 @@ foreach ($case in 'rename','deleted','protected') {
 }
 
 if ($Precheck) {
+    for ($i = 0; $i -lt $OrderCases.Count; $i++) {
+        $reject = $i -in 4,6
+        Invoke-Setup "$InputDir/order$i.exe" $arguments $(if ($reject) { 3 } else { 0 }) "order-$i"
+        if (!$i) { [IO.File]::WriteAllText($sentinel,'keep') }
+        if (!$reject) { $installed = $i }
+        Test-Installation $InputDir $OrderCases[$installed] "$(20000001 + $installed)"
+    }
+    if ($OrderCases) { Invoke-CheckedUninstall }
     foreach ($item in (@($root,$defaultRoot,$firstSibling) + $links)) { Assert-Absent $item }
     return
 }
@@ -1307,29 +1326,31 @@ Write-Output "PASS official v0.2.4 seq=12000001 sha256=$pin -> GUI $UpgradeVersi
 Assert-Condition ([uint64]$UpgradeSequence -gt 18000001) 'Expected newer sequence than v0.2.6'
 Assert-Clean
 Assert-Absent $new
-$tempDir = [IO.Directory]::CreateTempSubdirectory('HexScope-v026-').FullName
-$fixture = Join-Path $tempDir 'setup.exe'
-try {
-    Assert-PlainDirectory $tempDir
-    Assert-Absent $fixture
-    $url = 'https://github.com/LeaWron/HexScope/releases/download/v0.2.6/HexScope-Setup-x64.exe'
-    $client = [Net.Http.HttpClient]::new()
+function Install-PinnedRelease($Release, $Label, $Length, $pin) {
+    $tempDir = [IO.Directory]::CreateTempSubdirectory("HexScope-$Label-").FullName
+    $fixture = Join-Path $tempDir 'setup.exe'
     try {
-        $client.Timeout = [TimeSpan]::FromSeconds(60)
-        $bytes = $client.GetByteArrayAsync($url).GetAwaiter().GetResult()
-        [IO.File]::WriteAllBytes($fixture,$bytes)
-    } finally { $client.Dispose() }
-    $pin = '680f40d48bbbaa1b72e222a3f1ea84a34b80915d0342156914d07a6a2ae3510f'
-    $guard = [IO.File]::Open($fixture,'Open','Read','Read')
-    try {
-        Assert-Condition ($guard.Length -eq 8733648 -and
-            (Get-FileHash -InputStream $guard -Algorithm SHA256).Hash -eq $pin) 'Invalid v0.2.6 installer'
-        Invoke-Setup $fixture "/S /D=$new" 0 official-v026
-    } finally { $guard.Dispose() }
-} finally {
-    [IO.File]::Delete($fixture)
-    [IO.Directory]::Delete($tempDir,$false)
+        Assert-PlainDirectory $tempDir
+        Assert-Absent $fixture
+        $url = "https://github.com/LeaWron/HexScope/releases/download/v$Release/HexScope-Setup-x64.exe"
+        $client = [Net.Http.HttpClient]::new()
+        try {
+            $client.Timeout = [TimeSpan]::FromSeconds(60)
+            $bytes = $client.GetByteArrayAsync($url).GetAwaiter().GetResult()
+            [IO.File]::WriteAllBytes($fixture,$bytes)
+        } finally { $client.Dispose() }
+        $guard = [IO.File]::Open($fixture,'Open','Read','Read')
+        try {
+            Assert-Condition ($guard.Length -eq $Length -and
+                (Get-FileHash -InputStream $guard -Algorithm SHA256).Hash -eq $pin) "Invalid v$Release installer"
+            Invoke-Setup $fixture "/S /D=$new" 0 "official-$Label"
+        } finally { $guard.Dispose() }
+    } finally {
+        [IO.File]::Delete($fixture)
+        [IO.Directory]::Delete($tempDir,$false)
+    }
 }
+Install-PinnedRelease '0.2.6' v026 8733648 '680f40d48bbbaa1b72e222a3f1ea84a34b80915d0342156914d07a6a2ae3510f'
 Set-FixtureRoot $new
 $entry026 = Get-ItemProperty -LiteralPath $key
 Assert-Condition ($entry026.Owner -ceq 'LolHelper.Archive.1' -and $entry026.InstallLocation -ceq $new -and
@@ -1358,6 +1379,34 @@ Invoke-CheckedUninstall
 Assert-Clean
 Assert-Absent $new
 Write-Output 'PASS official v0.2.6 locked Update-18000001.exe upgrade, cache sentinel, repair and uninstall'
+
+if ([uint64]$UpgradeSequence -gt 19000001) {
+    Install-PinnedRelease '0.2.7' v027 8819113 '81945b8557fb05f086ecf9f8603b5b11ac138b9569eaefbc25993d91fa0d5476'
+    Set-FixtureRoot $new
+    $entry027 = Get-ItemProperty -LiteralPath $key
+    Assert-Condition ($entry027.Owner -ceq 'LolHelper.Archive.1' -and $entry027.InstallLocation -ceq $new -and
+        $entry027.DisplayVersion -ceq '0.2.7' -and $entry027.BuildSeq -ceq '19000001' -and
+        $entry027.UpdateSeq -ceq '19000001' -and $entry027.FixedUpdateSeq -ceq '19000001' -and
+        !$entry027.PendingUpdateSeq -and !$entry027.PendingFixedSeq) 'Unexpected original v0.2.7 registration'
+    $fixedHelper = Join-Path $root 'Update-19000001\Update.exe'
+    $originalHash = (Get-FileHash -LiteralPath $launcher).Hash
+    Assert-Condition ((Get-FileHash -LiteralPath $fixedHelper).Hash -eq $originalHash) 'Invalid v0.2.7 helper'
+    $sentinel = Join-Path $root 'history.db'
+    Assert-Absent $sentinel
+    [IO.File]::WriteAllText($sentinel,'keep')
+    $lock = [IO.File]::Open($fixedHelper,'Open','Read','Read')
+    try {
+        Invoke-Setup $UpgradeSetup '/S' 0 locked-v027-upgrade
+        Assert-Condition ((Get-ItemProperty $key).PendingFixedSeq -ceq '19000001') 'Lost locked v0.2.7 helper'
+        Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence '19000001' $originalHash
+    } finally { $lock.Dispose() }
+    Invoke-Setup $UpgradeSetup '/S' 0 v027-repair
+    Test-ReleaseLayout
+    Invoke-CheckedUninstall
+    Assert-Clean
+    Assert-Absent $new
+    Write-Output 'PASS official v0.2.7 locked Update.exe in-place upgrade, repair and uninstall'
+}
 
 [IO.Directory]::Delete($migrationParent,$false)
 [IO.Directory]::Delete($migrationBase,$false)

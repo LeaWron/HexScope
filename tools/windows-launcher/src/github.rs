@@ -32,39 +32,391 @@ fn allowed(url: &Url, name: &str) -> bool {
 }
 type Outcome<T> = Result<T, &'static str>;
 const STARTUP: Duration = Duration::from_secs(16);
-fn fetch(name: &'static str, limit: u64, timeout: Duration) -> Outcome<Vec<u8>> {
-    if !matches!(name, "manifest.json" | "manifest.sig" | SETUP) {
-        return Err("unsupported");
+use std::time::Instant;
+const HINT: &str = "https://cnb.cool/leawron/HexScope/-/git/raw/main/crates/app/Cargo.toml";
+const JSON: &str = "manifest.json";
+const SIG: &str = "manifest.sig";
+const HINT_LIMIT: u64 = 4096;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Source {
+    Hint,
+    RcHint,
+    Api(u8),
+    Cnb(String),
+    Latest,
+    Github(String),
+}
+impl Source {
+    fn url(&self, name: &str) -> Outcome<String> {
+        match self {
+            Self::Hint if name == "Cargo.toml" => return Ok(HINT.into()),
+            Self::RcHint if name == "Cargo.toml" => return Ok(HINT.replace("/main/", "/rc/")),
+            Self::Api(page @ 1..=4) if name == "releases" => {
+                return Ok(format!(
+                "https://api.github.com/repos/LeaWron/HexScope/releases?per_page=50&page={page}"
+            ))
+            }
+            _ => (),
+        }
+        if !matches!(name, JSON | SIG | SETUP) {
+            return Err("unsupported");
+        }
+        match self {
+            Self::Cnb(v) if version(v).is_some() => Ok(format!(
+                "https://cnb.cool/leawron/HexScope/-/releases/download/v{v}/{name}"
+            )),
+            Self::Github(v) if version(v).is_some() && (name == SETUP || is_rc(v)) => Ok(format!(
+                "https://github.com/LeaWron/HexScope/releases/download/v{v}/{name}"
+            )),
+            Self::Latest if name != SETUP => Ok(format!("{BASE}{name}")),
+            _ => Err("unsupported"),
+        }
     }
+    fn redirect(&self, url: &Url, name: &str) -> bool {
+        match self {
+            Self::Hint | Self::RcHint | Self::Api(_) => false,
+            Self::Cnb(_) => {
+                let parts: Vec<_> = url.path().split('/').collect();
+                url.scheme() == "https"
+                    && url.host_str() == Some("asset.cnb.cool")
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+                    && url.query().is_none()
+                    && parts.len() == 4
+                    && parts[..2] == ["", "assets"]
+                    && parts[2..].iter().all(|s| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+                    })
+            }
+            Self::Latest => allowed(url, name),
+            Self::Github(_) => allowed(url, name) && url.host_str() != Some("github.com"),
+        }
+    }
+}
+
+fn dependency(val: &str) -> bool {
+    fn quoted(s: &str) -> bool {
+        s.strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"./_=-".contains(&b))
+            })
+    }
+    if quoted(val) {
+        return true;
+    }
+    let Some(fields) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    if let Some(path) = fields.strip_prefix("path=") {
+        return quoted(path);
+    }
+    let Some((v, features)) = fields
+        .strip_prefix("version=")
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.split_once(",features=["))
+    else {
+        return false;
+    };
+    quoted(v) && features.split(',').all(quoted)
+}
+// Accept the release repository's narrow Cargo header syntax only.
+fn hint(data: &[u8]) -> Option<String> {
+    if data.len() > HINT_LIMIT as usize {
+        return None;
+    }
+    let mut lines = std::str::from_utf8(data)
+        .ok()?
+        .lines()
+        .map(|s| s.trim_matches([' ', '\t']))
+        .filter(|s| !s.is_empty());
+    if lines.next()? != "[package]" {
+        return None;
+    }
+    let mut app = false;
+    let mut v = None;
+    let mut edition = false;
+    let mut deps = false;
+    let mut keys = std::collections::HashSet::new();
+    for line in lines {
+        if line == "[dependencies]" && !deps {
+            deps = true;
+            continue;
+        }
+        let (k, val) = line.split_once('=')?;
+        let (k, val) = (
+            k.trim_end_matches([' ', '\t']),
+            val.trim_start_matches([' ', '\t']),
+        );
+        if deps {
+            if k.is_empty()
+                || !keys.insert(k)
+                || !k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                || !dependency(val)
+            {
+                return None;
+            }
+            continue;
+        }
+        match (k, val) {
+            ("name", "\"app\"") if !app => app = true,
+            ("edition.workspace", "true") if !edition => edition = true,
+            ("version", s) if v.is_none() => {
+                let s = s.strip_prefix('"')?.strip_suffix('"')?;
+                version(s)?;
+                v = Some(s.to_owned())
+            }
+            _ => return None,
+        }
+    }
+    if app {
+        v
+    } else {
+        None
+    }
+}
+fn remaining(end: Instant) -> Outcome<Duration> {
+    end.checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or("timeout")
+}
+fn fetch(source: Source, name: &'static str, limit: u64, end: Instant) -> Outcome<Vec<u8>> {
+    let url = source.url(name)?;
     let network = |e: reqwest::Error| if e.is_timeout() { "timeout" } else { "network" };
     let client = Client::builder()
         .https_only(true)
+        .user_agent("HexScope-Updater")
         .no_proxy()
-        .timeout(timeout)
-        .redirect(Policy::custom(move |a| {
-            if a.previous().len() < 6 && allowed(a.url(), name) {
-                a.follow()
-            } else {
-                a.stop()
-            }
-        }))
+        .referer(false)
+        .connect_timeout(Duration::from_secs(4).min(remaining(end)?))
+        .redirect(Policy::none())
         .build()
         .map_err(network)?;
-    let r = client
-        .get(format!("{BASE}{name}"))
-        .send()
-        .map_err(network)?;
-    if r.status() != 200 || !allowed(r.url(), name) {
-        return Err("network");
+    let mut url = Url::parse(&url).map_err(|_| "unsupported")?;
+    for hop in 0..6 {
+        let r = client
+            .get(url.clone())
+            .timeout(remaining(end)?)
+            .send()
+            .map_err(network)?;
+        if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let loc = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+                .ok_or("network")?;
+            let next = url.join(loc).map_err(|_| "network")?;
+            if !source.redirect(&next, name)
+                || (matches!(source, Source::Cnb(_)) && (hop != 0 || next.as_str() != loc))
+            {
+                return Err("network");
+            }
+            url = next;
+            continue;
+        }
+        if r.status() != 200 || (hop == 0 && source == Source::Latest) {
+            return Err("network");
+        }
+        let mut data = Vec::new();
+        let mut buf = [0; 16384];
+        let mut body = r.take(limit + 1);
+        loop {
+            remaining(end)?;
+            let n = body.read(&mut buf).map_err(|_| "network")?;
+            if n == 0 {
+                return Ok(data);
+            }
+            data.extend_from_slice(&buf[..n]);
+            if data.len() as u64 > limit {
+                return Err("verify");
+            }
+        }
     }
-    let mut data = Vec::new();
-    r.take(limit + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| "network")?;
-    if data.len() as u64 > limit {
-        return Err("verify");
+    Err("network")
+}
+trait Request:
+    Fn(Source, &'static str, u64, Instant) -> Outcome<Vec<u8>> + Clone + Send + 'static
+{
+}
+impl<F: Fn(Source, &'static str, u64, Instant) -> Outcome<Vec<u8>> + Clone + Send + 'static> Request
+    for F
+{
+}
+
+fn bounded_fetch(
+    request: impl Request,
+    src: Source,
+    name: &'static str,
+    limit: u64,
+    end: Instant,
+) -> Outcome<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(request(src, name, limit, end));
+        })
+        .map_err(|_| "busy")?;
+    rx.recv_timeout(remaining(end)?).map_err(|_| "timeout")?
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Stage {
+    Rc(u64),
+    Stable,
+}
+pub(super) fn version(s: &str) -> Option<([u64; 3], Stage)> {
+    let (s, stage) = match s.split_once("-rc.") {
+        Some((base, suffix)) => {
+            let n = suffix.parse::<u64>().ok()?;
+            if !(1..=65534).contains(&n) || n.to_string() != suffix {
+                return None;
+            }
+            (base, Stage::Rc(n))
+        }
+        None => (s, Stage::Stable),
+    };
+    let mut parts = s.split('.');
+    let mut result = [0; 3];
+    for n in &mut result {
+        let part = parts.next()?;
+        *n = part.parse().ok()?;
+        if *n > 65535 || n.to_string() != part {
+            return None;
+        }
     }
-    Ok(data)
+    parts.next().is_none().then_some((result, stage))
+}
+
+fn is_rc(v: &str) -> bool {
+    matches!(version(v), Some((_, Stage::Rc(_))))
+}
+
+fn github_rc(request: impl Request, end: Instant) -> Outcome<String> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        draft: bool,
+        prerelease: bool,
+        tag_name: String,
+    }
+    let mut best = None;
+    for page in 1..=4 {
+        let data = bounded_fetch(
+            request.clone(),
+            Source::Api(page),
+            "releases",
+            2 * 1024 * 1024,
+            end,
+        )?;
+        let entries: Vec<Entry> = serde_json::from_slice(&data).map_err(|_| "verify")?;
+        let count = entries.len();
+        for entry in entries {
+            if entry.draft || !entry.prerelease {
+                continue;
+            }
+            if let Some(v) = entry.tag_name.strip_prefix('v').filter(|v| is_rc(v)) {
+                if best.as_deref().is_none_or(|old| version(v) > version(old)) {
+                    best = Some(v.to_owned())
+                }
+            }
+        }
+        if count < 50 {
+            return best.ok_or("changed");
+        }
+    }
+    // Never claim a maximum from a truncated listing.
+    Err("verify")
+}
+
+fn discover<R: Request>(
+    key: [u8; 32],
+    v: &str,
+    seq: u64,
+    wanted: Option<&str>,
+    include_rc: bool,
+    request: R,
+) -> Outcome<Release> {
+    let start = Instant::now();
+    let end = start + Duration::from_secs(6);
+    let deadline = start + STARTUP;
+    let channel = move |rc: bool, request: R| -> Outcome<Release> {
+        let accept = |r: Release, tag: Option<&str>| {
+            let m = &r.manifest;
+            if is_rc(&m.version) != rc || tag.is_some_and(|t| t != m.version) {
+                return Err("verify");
+            }
+            // A stale CNB release must still trigger the GitHub fallback.
+            let status = if wanted.is_none() && tag.is_none() {
+                check_status(m, v, seq)
+            } else {
+                applicable(m, v, seq)
+            };
+            if status == Status::NoUpdate {
+                return Err("changed");
+            }
+            Ok(r)
+        };
+        let primary = || {
+            let src = if rc { Source::RcHint } else { Source::Hint };
+            let bytes = bounded_fetch(request.clone(), src, "Cargo.toml", HINT_LIMIT, end)?;
+            let tag = hint(&bytes).filter(|t| is_rc(t) == rc).ok_or("verify")?;
+            accept(
+                check(key, Source::Cnb(tag.clone()), end, request.clone())?,
+                Some(&tag),
+            )
+        };
+        primary().or_else(|_| {
+            if rc {
+                let tag = github_rc(request.clone(), deadline)?;
+                accept(
+                    check(key, Source::Github(tag.clone()), deadline, request.clone())?,
+                    Some(&tag),
+                )
+            } else {
+                accept(check(key, Source::Latest, deadline, request.clone())?, None)
+            }
+        })
+    };
+    let selected = if include_rc {
+        let other = request.clone();
+        let (stable, candidate) = std::thread::scope(|scope| {
+            let worker =
+                std::thread::Builder::new().spawn_scoped(scope, move || channel(true, other));
+            let stable = channel(false, request);
+            let candidate = worker.ok().and_then(|w| w.join().ok()).and_then(Result::ok);
+            (stable, candidate)
+        });
+        match (stable, candidate) {
+            (Ok(a), Some(b)) if version(&b.manifest.version) > version(&a.manifest.version) => b,
+            (Err(_), Some(b)) => b,
+            (a, _) => a?,
+        }
+    } else {
+        channel(false, request)?
+    };
+    if let Some(w) = wanted {
+        confirmed(&selected.manifest, v, seq, w)?;
+    }
+    Ok(selected)
+}
+
+fn download(m: &Manifest, request: impl Request) -> Outcome<Vec<u8>> {
+    let start = Instant::now();
+    let attempt = |source, budget| {
+        let data = bounded_fetch(request.clone(), source, SETUP, m.size, start + budget)?;
+        validate(m, &data).map_err(|_| "verify")?;
+        Ok::<_, &'static str>(data)
+    };
+    attempt(Source::Cnb(m.version.clone()), Duration::from_secs(75))
+        .or_else(|_| attempt(Source::Github(m.version.clone()), TRANSFER))
 }
 
 struct Release {
@@ -72,29 +424,25 @@ struct Release {
     raw: Vec<u8>,
     sig: Vec<u8>,
 }
-fn check(
-    key: [u8; 32],
-    request: fn(&'static str, u64, Duration) -> Outcome<Vec<u8>>,
-) -> Outcome<Release> {
-    let start = std::time::Instant::now();
+fn check(key: [u8; 32], source: Source, end: Instant, request: impl Request) -> Outcome<Release> {
+    remaining(end)?;
     let (tx, rx) = std::sync::mpsc::channel();
-    for (name, limit) in [("manifest.json", 4096), ("manifest.sig", 64)] {
+    for (name, limit) in [(JSON, 4096), (SIG, 64)] {
         let tx = tx.clone();
+        let request = request.clone();
+        let source = source.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let _ = tx.send((name, request(name, limit, STARTUP)));
+                let _ = tx.send((name, request(source, name, limit, end)));
             })
             .map_err(|_| "busy")?;
     }
     drop(tx);
-    let receive = || {
-        rx.recv_timeout(STARTUP.saturating_sub(start.elapsed()))
-            .map_err(|_| "timeout")
-    };
+    let receive = || rx.recv_timeout(remaining(end)?).map_err(|_| "timeout");
     let (name, first) = receive()?;
     let first = first?;
     let second = receive()?.1?;
-    let (raw, sig) = if name == "manifest.json" {
+    let (raw, sig) = if name == JSON {
         (first, second)
     } else {
         (second, first)
@@ -115,12 +463,23 @@ fn installation_probe(args: &[String]) -> bool {
     args == ["--check-installation"]
 }
 
-fn install_args(args: &[String]) -> Outcome<(u32, &str)> {
+fn options(args: &[String]) -> (&[String], bool) {
+    match args {
+        [rest @ .., last] if last == "--include-rc" => (rest, true),
+        _ => (args, false),
+    }
+}
+fn install_args(args: &[String], include_rc: bool) -> Outcome<(u32, &str)> {
     let [flag, id, v] = args else {
         return Err("unsupported");
     };
     let pid = id.parse::<u32>().map_err(|_| "unsupported")?;
-    if flag != "--install-update" || pid == 0 || pid.to_string() != *id || version(v).is_none() {
+    if flag != "--install-update"
+        || pid == 0
+        || pid.to_string() != *id
+        || version(v).is_none()
+        || (!include_rc && is_rc(v))
+    {
         return Err("unsupported");
     }
     Ok((pid, v))
@@ -143,10 +502,22 @@ fn unpack<'a>(packet: &'a [u8], key: &[u8; 32]) -> Outcome<(Manifest, &'a [u8])>
     validate(&m, data).map_err(|_| "verify")?;
     Ok((m, data))
 }
+fn check_status(m: &Manifest, v: &str, seq: u64) -> Status {
+    if m.sequence < seq
+        && matches!((version(&m.version), version(v)),
+            (Some((stable, Stage::Stable)), Some((installed, Stage::Rc(_)))) if stable < installed)
+    {
+        return Status::Current;
+    }
+    applicable(m, v, seq)
+}
+
 fn applicable(m: &Manifest, v: &str, seq: u64) -> Status {
     if m.sequence == seq && m.version == v {
         Status::Current
-    } else if m.sequence > seq && version(&m.version) >= version(v) {
+    } else if m.sequence > seq
+        && matches!((version(&m.version),version(v)),(Some(a),Some(b)) if a>=b)
+    {
         Status::Skipped
     } else {
         Status::NoUpdate
@@ -457,6 +828,16 @@ fn elevated_result(code: u32) -> Outcome<()> {
         3 => Err("recovery"),
         _ => Err("pending"),
     }
+}
+#[cfg(any(test, windows))]
+fn elevation_file(dir: &Path, seq: &str) -> Outcome<Vec<u16>> {
+    let file = dir.join(format!("Update-{seq}")).join("Update.exe");
+    Ok(file
+        .to_str()
+        .ok_or("unsupported")?
+        .encode_utf16()
+        .chain([0])
+        .collect())
 }
 #[cfg(windows)]
 pub use update::run;
@@ -849,13 +1230,9 @@ mod update {
     }
     fn elevate(dir: &Path, id: &str, size: usize, wanted: &str) -> Outcome<()> {
         let verb = wide("runas");
-        let path = wide(
-            dir.join(format!("Update-{SEQ}"))
-                .join("Update.exe")
-                .to_str()
-                .ok_or("unsupported")?,
-        );
-        let args = wide(&format!("--apply {id} {size} {wanted}"));
+        let path = elevation_file(dir, SEQ)?;
+        let flag = if is_rc(wanted) { " --include-rc" } else { "" };
+        let args = wide(&format!("--apply {id} {size} {wanted}{flag}"));
         let cwd = wide(dir.to_str().ok_or("unsupported")?);
         unsafe {
             let mut info: ShellInfo = std::mem::zeroed();
@@ -883,9 +1260,13 @@ mod update {
         }
     }
     fn apply(dir: &Path, seq: u64, key: &[u8; 32], args: &[String]) -> Outcome<()> {
+        let (args, include_rc) = options(args);
         let [_, id, size, wanted] = args else {
             return Err("unsupported");
         };
+        if !include_rc && is_rc(wanted) {
+            return Err("unsupported");
+        }
         let packet = receive(id, size.parse().map_err(|_| "unsupported")?)?;
         let (m, data) = unpack(&packet, key)?;
         confirmed(&m, V, seq, wanted)?;
@@ -959,15 +1340,16 @@ mod update {
             .map_err(|_| "cancel")
     }
     fn coordinate(dir: &Path, seq: u64, key: [u8; 32], args: &[String]) -> Outcome<()> {
+        let (args, include_rc) = options(args);
         if args == ["--check-update"] {
-            let r = check(key, fetch)?;
-            return match applicable(&r.manifest, V, seq) {
+            let r = discover(key, V, seq, None, include_rc, fetch)?;
+            return match check_status(&r.manifest, V, seq) {
                 Status::Current => line("CURRENT"),
                 Status::Skipped => line(&format!("AVAILABLE {}", r.manifest.version)),
                 _ => Err("changed"),
             };
         }
-        let (pid, wanted) = install_args(args)?;
+        let (pid, wanted) = install_args(args, include_rc)?;
         let app = parent(dir, pid)?;
         let mutex_name = wide(r"Global\LolHelper.Archive.Update.x64");
         let lock = unsafe { CreateMutexW(nil(), 0, mutex_name.as_ptr()) };
@@ -976,10 +1358,8 @@ mod update {
         if exists {
             return Err("busy");
         }
-        let r = check(key, fetch)?;
-        confirmed(&r.manifest, V, seq, wanted)?;
-        let data = fetch(SETUP, r.manifest.size, TRANSFER)?;
-        validate(&r.manifest, &data).map_err(|_| "verify")?;
+        let r = discover(key, V, seq, Some(wanted), include_rc, fetch)?;
+        let data = download(&r.manifest, fetch)?;
         let id = random()?;
         let (_mapping, size) = publish(&r, &data, &id)?;
         drop(data);
@@ -1124,7 +1504,339 @@ mod update {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rc_contract() {
+        let ordered = [
+            "0.2.7",
+            "0.2.8-rc.1",
+            "0.2.8-rc.2",
+            "0.2.8-rc.10",
+            "0.2.8",
+            "0.2.9-rc.1",
+        ];
+        for p in ordered.windows(2) {
+            assert!(version(p[0]).unwrap() < version(p[1]).unwrap());
+        }
+        assert!(version("65535.65535.65535-rc.65534").is_some());
+        for v in [
+            "65536.0.0",
+            "0.65536.0",
+            "0.0.65536",
+            "0.2.8-rc.65535",
+            "0.2.8-rc.0",
+            "0.2.8-rc.01",
+            "0.2.8-rc.+1",
+            "0.2.8-rc.18446744073709551616",
+            "0.2.8-RC.1",
+            "v0.2.8-rc.1",
+            "0.2.8-rc.1.0",
+        ] {
+            assert!(version(v).is_none());
+        }
+        let parse = |s: &str| {
+            let a = s.split_whitespace().map(String::from).collect::<Vec<_>>();
+            let (args, rc) = options(&a);
+            install_args(args, rc).is_ok()
+        };
+        assert!(!parse("--install-update 1 0.2.8-rc.1"));
+        assert!(parse("--install-update 1 0.2.8-rc.1 --include-rc"));
+        assert!(!parse(
+            "--install-update 1 0.2.8-rc.1 --include-rc --include-rc"
+        ));
+        assert_eq!(
+            Source::RcHint.url("Cargo.toml").unwrap(),
+            "https://cnb.cool/leawron/HexScope/-/git/raw/rc/crates/app/Cargo.toml"
+        );
+        assert!(!Source::Api(1).redirect(&Url::parse(HINT).unwrap(), "releases"));
+        assert_eq!(
+            github_rc(|_, _, _, _| Ok(vec![]), Instant::now()),
+            Err("timeout")
+        );
+    }
+    #[test]
+    fn rc_pages() {
+        let entry = serde_json::json!({"draft":false,"prerelease":true,"tag_name":"v0.2.8-rc.2"});
+        let page = serde_json::to_vec(&vec![entry; 50]).unwrap();
+        let full = page.clone();
+        assert_eq!(
+            github_rc(move |_, _, _, _| Ok(full.clone()), Instant::now() + STARTUP),
+            Err("verify")
+        );
+        let tag = github_rc(
+            move |src, _, _, _| match src {
+                Source::Api(1) => Ok(page.clone()),
+                Source::Api(2) => Ok(br#"[
+{"draft":true,"prerelease":true,"tag_name":"v0.2.8-rc.11"},
+{"draft":false,"prerelease":false,"tag_name":"v0.2.8-rc.12"},
+{"draft":false,"prerelease":true,"tag_name":"0.2.8-rc.13"},
+{"draft":false,"prerelease":true,"tag_name":"v0.2.8-rc.10"}]"#
+                    .to_vec()),
+                _ => Err("network"),
+            },
+            Instant::now() + STARTUP,
+        );
+        assert_eq!(tag.as_deref(), Ok("0.2.8-rc.10"));
+    }
+    #[test]
+    fn rc_selection() {
+        use signature::KeyPair;
+        let signer = signature::Ed25519KeyPair::from_seed_unchecked(&[18; 32]).unwrap();
+        let key = signer.public_key().as_ref().try_into().unwrap();
+        let rc = "0.2.8-rc.2";
+        let old = "0.2.7";
+        let stable = "0.2.8";
+        let run = |installed: &'static str,
+                   main: &'static str,
+                   enabled,
+                   wanted: Option<&str>,
+                   fault: &'static str| {
+            let signed = |v, n| {
+                let raw=serde_json::to_vec(&serde_json::json!({"schema":1,"product":"lolhelper","target":"windows-x86_64","version":v,"sequence":n,"size":3,"sha256":"0".repeat(64)})).unwrap();
+                let sig = signer.sign(&raw).as_ref().to_vec();
+                (raw, sig)
+            };
+            let a = signed(
+                if fault == "cross" { rc } else { main },
+                if main == old { 7 } else { 10 },
+            );
+            let newer = signed(stable, 10);
+            let b = signed(
+                if fault == "tag" { "0.2.8-rc.1" } else { rc },
+                if fault == "seq" { 7 } else { 9 },
+            );
+            let hint = |v: &str| format!("[package]\nname=\"app\"\nversion=\"{v}\"").into_bytes();
+            discover(
+                key,
+                installed,
+                if installed == "0.2.8-rc.1" { 8 } else { 7 },
+                wanted,
+                enabled,
+                move |src, name, _, _| {
+                    let pair =
+                        match src {
+                            Source::Hint if fault == "stable" => return Err("network"),
+                            Source::Hint => return Ok(hint(main)),
+                            Source::RcHint if fault == "slow" => {
+                                std::thread::sleep(Duration::from_millis(40));
+                                return Err("timeout");
+                            }
+                            Source::RcHint if fault == "fallback" => return Err("network"),
+                            Source::RcHint => return Ok(hint(rc)),
+                            Source::Api(1) if fault == "fallback" => return Ok(
+                                br#"[{"draft":false,"prerelease":true,"tag_name":"v0.2.8-rc.2"}]"#
+                                    .to_vec(),
+                            ),
+                            Source::Cnb(v) if v == main => &a,
+                            Source::Github(v) | Source::Cnb(v) if v == rc => &b,
+                            Source::Latest if fault == "newer" => &newer,
+                            Source::Latest if matches!(fault, "cross" | "older" | "bad") => &a,
+                            _ => return Err("network"),
+                        };
+                    Ok(if name == JSON {
+                        pair.0.clone()
+                    } else if fault == "bad" || fault == "sig" && pair.0 == b.0 {
+                        vec![0; 64]
+                    } else {
+                        pair.1.clone()
+                    })
+                },
+            )
+            .map(|r| r.manifest.version)
+        };
+        for fault in ["", "stable", "fallback"] {
+            assert_eq!(run(old, old, true, Some(rc), fault).as_deref(), Ok(rc));
+        }
+        for fault in ["tag", "seq", "sig", "slow"] {
+            assert_eq!(run(old, old, true, None, fault).as_deref(), Ok(old));
+        }
+        assert_eq!(run(old, old, false, None, "").as_deref(), Ok(old));
+        assert!(run(old, old, false, None, "cross").is_err());
+        assert_eq!(run(rc, stable, false, None, "").as_deref(), Ok(stable));
+        assert_eq!(run(old, stable, true, None, "").as_deref(), Ok(stable));
+        assert_eq!(run(old, stable, true, Some(rc), ""), Err("changed"));
+        assert!(run(rc, old, false, None, "").is_err());
+        let first = "0.2.8-rc.1";
+        assert_eq!(run(first, old, false, None, "older").as_deref(), Ok(old));
+        assert_eq!(run(first, old, true, None, "older").as_deref(), Ok(rc));
+        assert_eq!(run(first, old, false, None, "newer").as_deref(), Ok(stable));
+        assert_eq!(run(first, old, false, Some(old), "older"), Err("changed"));
+        assert_eq!(run(rc, old, false, None, "older"), Err("changed"));
+        assert_eq!(run(first, old, false, None, "bad"), Err("verify"));
+        assert_eq!(run(first, old, false, None, ""), Err("network"));
+    }
+
     use super::*;
+    #[test]
+    fn channel_order() {
+        use signature::KeyPair;
+        use std::sync::{Arc, Mutex};
+        let signer = signature::Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
+        let key = signer.public_key().as_ref().try_into().unwrap();
+        let pair = |v: &str, seq: u64| {
+            let raw=serde_json::to_vec(&serde_json::json!({"schema":1,"product":"lolhelper","target":"windows-x86_64","version":v,"sequence":seq,"size":3,"sha256":hex(digest::digest(&digest::SHA256,b"abc").as_ref())})).unwrap();
+            let sig = signer.sign(&raw).as_ref().to_vec();
+            (raw, sig)
+        };
+        let current = "0.2.7";
+        let next = "0.2.8";
+        for (tag, v, seq, wanted, fault, expected) in [
+            (current, current, 7, None, "", 7),
+            (current, current, 8, None, "", 8),
+            (next, next, 8, Some(next), "", 8),
+            (current, current, 7, None, "offline", 9),
+            (current, next, 8, None, "", 9),
+            ("0.2.6", "0.2.6", 10, None, "", 9),
+            (current, current, 6, None, "", 9),
+            ("0.2.9", "0.2.9", 10, Some(next), "", 0),
+            (next, next, 8, None, "signature", 9),
+            (next, next, 8, None, "split", 0),
+            (next, next, 8, Some("0.2.9"), "", 0),
+        ] {
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let log = trace.clone();
+            let c = pair(v, seq);
+            let g = pair(next, 9);
+            let result = discover(key, current, 7, wanted, false, move |src, name, _, end| {
+                log.lock().unwrap().push((src.clone(), name, end));
+                let p = match src {
+                    Source::Hint if fault == "offline" => return Err("network"),
+                    Source::Hint => {
+                        return Ok(
+                            format!("[package]\nname=\"app\"\nversion=\"{tag}\"").into_bytes()
+                        )
+                    }
+                    Source::Cnb(_) if name == SIG && matches!(fault, "signature" | "split") => {
+                        return Ok(vec![0; 64])
+                    }
+                    Source::Cnb(_) => &c,
+                    Source::Latest if fault == "split" && name == JSON => return Ok(vec![]),
+                    Source::Latest if fault == "split" => &c,
+                    Source::Latest => &g,
+                    _ => return Err("unsupported"),
+                };
+                Ok(if name == JSON {
+                    p.0.clone()
+                } else {
+                    p.1.clone()
+                })
+            });
+            assert_eq!(
+                result.map(|r| r.manifest.sequence).unwrap_or(0),
+                expected,
+                "{fault} {v}"
+            );
+            let log = trace.lock().unwrap();
+            assert_eq!(log[0].0, Source::Hint);
+            let split = if fault == "offline" { 1 } else { 3 };
+            assert_eq!(
+                log.len(),
+                split
+                    + if matches!(expected, 7 | 8) || (wanted.is_some() && expected == 0) {
+                        0
+                    } else {
+                        2
+                    }
+            );
+            for (source, _, deadline) in &log[1..split] {
+                assert_eq!(source, &Source::Cnb(tag.into()));
+                assert_eq!(*deadline, log[0].2)
+            }
+            for (source, _, deadline) in &log[split..] {
+                assert_eq!(source, &Source::Latest);
+                assert_eq!(*deadline - log[0].2, Duration::from_secs(10))
+            }
+        }
+        let m: Manifest = serde_json::from_slice(&pair(next, 8).0).unwrap();
+        for (first, last) in [("abc", ""), ("ab", "abc"), ("bad", "abc"), ("bad", "bad")] {
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let log = trace.clone();
+            let result = download(&m, move |src, name, limit, _| {
+                log.lock().unwrap().push((src.url(name)?, limit));
+                Ok(if matches!(src, Source::Cnb(_)) {
+                    first
+                } else {
+                    last
+                }
+                .as_bytes()
+                .to_vec())
+            });
+            assert_eq!(result.is_ok(), last != "bad");
+            let log = trace.lock().unwrap();
+            assert_eq!(log.len(), if first == "abc" { 1 } else { 2 });
+            assert!(log[0].0.starts_with("https://cnb.cool/"));
+            if log.len() == 2 {
+                assert!(log[1].0.starts_with("https://github.com/"))
+            }
+            assert!(log.iter().all(|(url, n)| url
+                .ends_with("/download/v0.2.8/HexScope-Setup-x64.exe")
+                && *n == 3));
+        }
+    }
+    #[test]
+    fn channel_boundaries() {
+        let header = "[package]\nname=\"app\"\nversion=\"0.2.7\"";
+        assert_eq!(hint(header.as_bytes()).as_deref(), Some("0.2.7"));
+        for extra in [
+            "[package]",
+            "version=\"1.2.3\"",
+            "name=\"app\"",
+            "[dependencies]\n[package]",
+            "x=1",
+        ] {
+            assert!(hint(format!("{header}\n{extra}").as_bytes()).is_none());
+        }
+        for bad in ["1.2", "01.2.3", "1.2.3/..", "1.2.3?x", "1.2.3-beta"] {
+            assert!(hint(header.replace("0.2.7", bad).as_bytes()).is_none());
+            assert!(Source::Cnb(bad.into()).url(JSON).is_err());
+        }
+        let c = Source::Cnb("0.2.7".into());
+        assert!(c.url("../manifest.json").is_err());
+        assert!(Source::Latest.url(SETUP).is_err());
+        let ok = Url::parse("https://asset.cnb.cool/assets/a/b").unwrap();
+        assert!(c.redirect(&ok, SIG));
+        assert!(!Source::Latest.redirect(&ok, SIG));
+        assert!(!Source::Hint.redirect(&ok, SIG));
+        for bad in [
+            "http://asset.cnb.cool/assets/a/b",
+            "https://asset.cnb.cool.evil/assets/a/b",
+            "https://asset.cnb.cool/assets/a/b?x",
+            "https://asset.cnb.cool/assets/a/b/c",
+            "https://asset.cnb.cool/assets/a/%2f",
+            "https://asset.cnb.cool/assets//b",
+            "https://objects.githubusercontent.com/github-production-release-asset/a/b",
+        ] {
+            assert!(!c.redirect(&Url::parse(bad).unwrap(), JSON))
+        }
+        assert_eq!(remaining(Instant::now()), Err("timeout"));
+        assert_eq!(
+            bounded_fetch(
+                |_, _, _, _| {
+                    std::thread::sleep(Duration::from_millis(80));
+                    Ok(vec![])
+                },
+                Source::Hint,
+                "Cargo.toml",
+                HINT_LIMIT,
+                Instant::now() + Duration::from_millis(5)
+            ),
+            Err("timeout")
+        );
+    }
+
+    #[test]
+    fn elevation_uses_fixed_filename_in_installed_sequence_directory() {
+        let root = Path::new("Program Files").join("测试 HexScope");
+        for seq in ["19000001", "20000001"] {
+            let wide = elevation_file(&root, seq).unwrap();
+            let file = std::path::PathBuf::from(
+                String::from_utf16(wide.strip_suffix(&[0]).unwrap()).unwrap(),
+            );
+            assert_eq!(file.file_name().unwrap(), "Update.exe");
+            assert_eq!(file, root.join(format!("Update-{seq}")).join("Update.exe"));
+            assert_ne!(file, root.join(format!("Update-{seq}.exe")));
+        }
+    }
+
     #[test]
     fn installer_exit_propagation() {
         for (status, expected) in [
@@ -1171,18 +1883,32 @@ mod tests {
         assert!(TRANSFER >= Duration::from_secs(120));
         assert!((12..=20).contains(&STARTUP.as_secs()));
         assert!(matches!(
-            check([0; 32], |_, _, _| Err("network")),
+            check(
+                [0; 32],
+                Source::Latest,
+                Instant::now() + STARTUP,
+                |_, _, _, _| Err("network")
+            ),
             Err("network")
         ));
         assert!(matches!(
-            check([0; 32], |_, _, _| Ok(vec![])),
+            check(
+                [0; 32],
+                Source::Latest,
+                Instant::now() + STARTUP,
+                |_, _, _, _| Ok(vec![])
+            ),
             Err("verify")
         ));
     }
     #[test]
     fn strict_arguments() {
         let parse = |s: &str| {
-            install_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>()).map(|x| x.0)
+            install_args(
+                &s.split_whitespace().map(String::from).collect::<Vec<_>>(),
+                false,
+            )
+            .map(|x| x.0)
         };
         assert_eq!(parse("--install-update 42 0.2.3"), Ok(42));
         for bad in [
@@ -1271,6 +1997,9 @@ mod tests {
         assert!(validate(&m, b"abd").is_err());
         assert!(validate(&m, b"ab").is_err());
         assert_eq!(applicable(&m, "0.2.0", 1), Status::Skipped);
+        assert_eq!(check_status(&m, "0.3.0-rc.1", 3), Status::Current);
+        assert_eq!(applicable(&m, "0.3.0-rc.1", 3), Status::NoUpdate);
+        assert_eq!(check_status(&m, "0.3.0-rc.1", 1), Status::NoUpdate);
         assert_eq!(applicable(&m, "0.3.0", 1), Status::NoUpdate);
         assert_eq!(applicable(&m, "0.2.0", 2), Status::Current);
     }

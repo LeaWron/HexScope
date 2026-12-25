@@ -1,0 +1,450 @@
+//! Display-only snapshot from Riot's Live Client Data API. No LCU seat keys.
+use reqwest::{Certificate, StatusCode, blocking::Client, redirect::Policy};
+use serde_json::Value;
+use std::{collections::HashSet, io::Read, time::Duration};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InGamePlayer {
+    pub team_id: i32,
+    pub display_name: String,
+    pub champion_name: String,
+    pub is_self: bool,
+}
+
+pub(crate) struct GameNames {
+    pub(crate) players: Vec<InGamePlayer>,
+    pub(crate) game_time: f64,
+}
+
+const URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
+const LIMIT: u64 = 2 * 1024 * 1024;
+
+fn client() -> Option<Client> {
+    let ca = Certificate::from_pem(include_bytes!("riotgames.pem")).ok()?;
+    Client::builder()
+        .https_only(true)
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .no_proxy()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(1500))
+        .build()
+        .ok()
+}
+
+pub(crate) fn fetch(me: &str) -> Option<GameNames> {
+    full_id(me)?;
+    let response = client()?.get(URL).send().ok()?;
+    if response.status() != StatusCode::OK || response.content_length().is_some_and(|n| n > LIMIT) {
+        return None;
+    }
+    decode(response, me)
+}
+
+fn decode(input: impl Read, me: &str) -> Option<GameNames> {
+    let mut bytes = Vec::new();
+    input.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    parse(&serde_json::from_slice(&bytes).ok()?, me)
+}
+
+fn label(s: &str) -> Option<&str> {
+    let lower = s.to_lowercase();
+    let base = lower.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | '_' | '-'));
+    const PLACEHOLDERS: &[&str] = &[
+        "anonymous",
+        "anon",
+        "anonymized",
+        "hidden",
+        "masked",
+        "obfuscated",
+        "redacted",
+        "private",
+        "restricted",
+        "unknown",
+        "unauthorized",
+        "forbidden",
+        "null",
+        "none",
+        "unnamed",
+        "player",
+        "summoner",
+        "bot",
+        "alias",
+        "pseudonym",
+        "匿名",
+        "匿名玩家",
+        "匿名召唤师",
+        "召唤师",
+        "玩家",
+        "未知",
+        "未知玩家",
+        "隐藏",
+        "已隐藏",
+        "化名",
+        "未公开",
+        "身份未公开",
+        "机器人",
+        "电脑",
+        "未授权",
+        "未命名",
+    ];
+    let invalid = |c: char| {
+        c.is_control()
+            || matches!(c, '#' | '*' | '?' | '？' | '•' | '＊'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    if s.trim() != s
+        || s.len() > 128
+        || !s.chars().any(char::is_alphanumeric)
+        || s.chars().any(invalid)
+        || PLACEHOLDERS.contains(&base)
+    {
+        return None;
+    }
+    Some(s)
+}
+
+fn full_id(s: &str) -> Option<(&str, &str)> {
+    let (name, tag) = s.split_once('#')?;
+    if !tag.chars().all(char::is_alphanumeric) {
+        return None;
+    }
+    Some((label(name)?, label(tag)?))
+}
+
+// Reject unrecognized identity/visibility fields instead of ignoring a new mask flag.
+fn fields(v: &Value, allowed: &[&str]) -> Option<()> {
+    v.as_object()?
+        .keys()
+        .all(|k| allowed.contains(&k.as_str()))
+        .then_some(())
+}
+
+fn identity(v: &Value, active: bool) -> Option<(&str, Option<&str>)> {
+    let mut name = None;
+    let mut tag = None;
+    let mut empty_legacy_name = false;
+    for (key, value) in v.as_object()? {
+        let (n, t) = match key.as_str() {
+            "riotId" => {
+                let (n, t) = full_id(value.as_str()?)?;
+                (Some(n), Some(t))
+            }
+            "summonerName" if value.is_null() || value.as_str() == Some("") => {
+                empty_legacy_name = true;
+                continue;
+            }
+            "summonerName" if value.as_str()?.contains('#') => {
+                let (n, t) = full_id(value.as_str()?)?;
+                (Some(n), Some(t))
+            }
+            "summonerName" | "riotIdGameName" => (Some(label(value.as_str()?)?), None),
+            "riotIdTagLine" | "riotIdTagline" | "tagLine" => {
+                if value.is_null() || value.as_str()?.trim().is_empty() {
+                    continue;
+                }
+                let t = label(value.as_str()?)?;
+                if !t.chars().all(char::is_alphanumeric) {
+                    return None;
+                }
+                (None, Some(t))
+            }
+            "abilities" | "championStats" | "currentGold" | "fullRunes" | "level" if active => {
+                continue;
+            }
+            "championName" | "isBot" | "isDead" | "items" | "level" | "position"
+            | "rawChampionName" | "respawnTimer" | "runes" | "scores" | "skinID" | "skinName"
+            | "rawSkinName" | "summonerSpells" | "team"
+                if !active =>
+            {
+                continue;
+            }
+            _ => return None,
+        };
+        if let Some(n) = n
+            && name.replace(n).is_some_and(|old| old != n)
+        {
+            return None;
+        }
+        if let Some(t) = t
+            && tag.replace(t).is_some_and(|old| old != t)
+        {
+            return None;
+        }
+    }
+    // An explicitly empty legacy field requires a complete public Riot ID.
+    if empty_legacy_name && tag.is_none() {
+        return None;
+    }
+    Some((name?, tag))
+}
+
+fn parse(frame: &Value, me: &str) -> Option<GameNames> {
+    fields(frame, &["gameData", "activePlayer", "allPlayers", "events"])?;
+    let game = &frame["gameData"];
+    fields(
+        game,
+        &["gameTime", "gameMode", "mapName", "mapNumber", "mapTerrain"],
+    )?;
+    let game_time = game["gameTime"].as_f64()?;
+    let (my_name, my_tag) = full_id(me)?;
+    let (active, tag) = identity(&frame["activePlayer"], true)?;
+    let rows = frame["allPlayers"].as_array()?;
+    if !game_time.is_finite()
+        || game_time < 0.0
+        || rows.len() != 10
+        || active != my_name
+        || tag.is_some_and(|t| t != my_tag)
+    {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut players = Vec::with_capacity(10);
+    let mut same_name = 0;
+    for row in rows {
+        let team_id = match row["team"].as_str()? {
+            "ORDER" => 100,
+            "CHAOS" => 200,
+            _ => return None,
+        };
+        if row["isBot"].as_bool()? {
+            return None;
+        }
+        let (name, line) = identity(row, false)?;
+        let display_name = format!("{name}#{}", line?);
+        if !seen.insert(display_name.to_lowercase()) {
+            return None;
+        }
+        if name.to_lowercase() == my_name.to_lowercase() {
+            same_name += 1;
+        }
+        players.push(InGamePlayer {
+            team_id,
+            is_self: display_name == me,
+            display_name,
+            champion_name: label(row["championName"].as_str()?)?.to_owned(),
+        });
+    }
+    if (tag.is_none() && same_name != 1)
+        || !players.iter().any(|p| p.is_self)
+        || players.iter().filter(|p| p.team_id == 100).count() != 5
+    {
+        return None;
+    }
+    Some(GameNames { players, game_time })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    const ME: &str = "青云零#一区1";
+    fn frame() -> Value {
+        let rows=(0..10).map(|i|{
+            let name=if i==0 {"青云零".to_owned()} else {format!("青云{i}")};
+            json!({"team":if i<5 {"CHAOS"}else{"ORDER"},"championName":"九尾妖狐","isBot":false,"riotIdGameName":name,"riotIdTagLine":"一区1","summonerName":name,"riotId":format!("{name}#一区1")})
+        }).collect::<Vec<_>>();
+        json!({"gameData":{"gameTime":32.25},"activePlayer":{"summonerName":"青云零"},"allPlayers":rows})
+    }
+
+    #[test]
+    fn optional_legacy_name_with_complete_id() {
+        let me = "青云零#00123";
+        for spelling in ["riotIdTagLine", "riotIdTagline"] {
+            let mut v = frame();
+            v["activePlayer"] = json!({"riotIdGameName":"青云零"});
+            v["activePlayer"][spelling] = json!("00123");
+            v["allPlayers"][0]["riotId"] = json!(me);
+            v["allPlayers"][0]["riotIdTagLine"] = json!("00123");
+            for row in v["allPlayers"].as_array_mut().unwrap() {
+                row.as_object_mut().unwrap().remove("summonerName");
+            }
+            for legacy in [
+                None,
+                Some(json!("")),
+                Some(Value::Null),
+                Some(json!("青云零")),
+            ] {
+                if let Some(value) = legacy {
+                    v["activePlayer"]["summonerName"] = value.clone();
+                    v["allPlayers"][0]["summonerName"] = value;
+                }
+                let list = decode(v.to_string().as_bytes(), me).unwrap().players;
+                assert_eq!(list.len(), 10);
+                assert_eq!(list.iter().filter(|p| p.is_self).count(), 1);
+                assert_eq!(list[0].display_name, me);
+                assert!(parse(&v, "青云零#123").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_name_does_not_relax_identity_checks() {
+        for path in ["/activePlayer", "/allPlayers/3"] {
+            for (key, value) in [
+                ("privacy", json!("PRIVATE")),
+                ("isAnonymous", json!(true)),
+                ("summonerName", json!(false)),
+                ("summonerName", json!("匿名")),
+                ("summonerName", json!("其他名字")),
+                ("riotIdTagline", json!("冲突")),
+            ] {
+                let mut v = frame();
+                v["activePlayer"]["riotId"] = json!(ME);
+                let row = v.pointer_mut(path).unwrap();
+                row["summonerName"] = Value::Null;
+                row[key] = value;
+                assert!(parse(&v, ME).is_none(), "{path} {key}");
+            }
+            let mut v = frame();
+            let row = v.pointer_mut(path).unwrap();
+            row["riotIdGameName"] = row["summonerName"].clone();
+            row["summonerName"] = json!("");
+            row.as_object_mut().unwrap().remove("riotId");
+            row.as_object_mut().unwrap().remove("riotIdTagLine");
+            assert!(parse(&v, ME).is_none());
+        }
+    }
+
+    #[test]
+    fn builds_tls_without_sending() {
+        assert!(client().is_some());
+        let _: fn(&str) -> Option<GameNames> = fetch;
+    }
+
+    #[test]
+    fn login_to_game_list_with_opposite_tag_spellings() {
+        for (login, game) in [
+            ("riotIdTagLine", "riotIdTagline"),
+            ("riotIdTagline", "riotIdTagLine"),
+        ] {
+            let mut account = json!({"riotIdGameName":"青云零"});
+            account[login] = json!("001AB");
+            let (name, tag) = crate::public_name(&account, true);
+            let me = crate::riot_id(name, tag);
+            let mut v = frame();
+            for row in v["allPlayers"].as_array_mut().unwrap() {
+                let obj = row.as_object_mut().unwrap();
+                obj.remove("riotId");
+                obj.remove("riotIdTagLine");
+                row[game] = json!("001AB");
+            }
+            let list = decode(v.to_string().as_bytes(), &me).unwrap().players;
+            assert_eq!(list.iter().filter(|p| p.is_self).count(), 1);
+            assert!(list[0].is_self);
+            for team in [100, 200] {
+                assert_eq!(list.iter().filter(|p| p.team_id == team).count(), 5);
+            }
+        }
+    }
+
+    #[test]
+    fn split_tags_require_exact_agreement() {
+        for key in ["riotIdTagLine", "riotIdTagline", "tagLine"] {
+            let mut v = frame();
+            let row = &mut v["allPlayers"][0];
+            row.as_object_mut().unwrap().remove("riotId");
+            row["riotIdTagLine"] = json!("");
+            row["riotIdTagline"] = Value::Null;
+            let me = "青云零#001AB";
+            assert!(parse(&v, me).is_none());
+            v["allPlayers"][0][key] = json!("001AB");
+            v["activePlayer"][key] = json!("001AB");
+            assert!(parse(&v, me).unwrap().players[0].is_self);
+            assert!(parse(&v, "青云零#1AB").is_none());
+            v["allPlayers"][1]["riotIdTagline"] = json!("其他");
+            assert!(parse(&v, me).is_none());
+        }
+    }
+
+    #[test]
+    fn complete_snapshot() {
+        let v = frame();
+        let snapshot = decode(v.to_string().as_bytes(), ME).unwrap();
+        assert_eq!(snapshot.game_time, 32.25);
+        assert_eq!(snapshot.players.len(), 10);
+        for (i, p) in snapshot.players.iter().enumerate() {
+            assert_eq!(p.is_self, i == 0);
+            assert_eq!(p.team_id, if i < 5 { 200 } else { 100 });
+            assert_eq!(p.display_name, v["allPlayers"][i]["riotId"]);
+            assert_eq!(p.champion_name, "九尾妖狐");
+        }
+    }
+
+    #[test]
+    fn requires_unique_self_or_full_active_id() {
+        let mut v = frame();
+        for wrong in [
+            "",
+            "青云零",
+            "青云零#二区1",
+            "青云1#一区1",
+            "青云零#一区1#x",
+        ] {
+            assert!(parse(&v, wrong).is_none());
+        }
+        v["allPlayers"][1] =
+            json!({"team":"CHAOS","isBot":false,"championName":"冰晶凤凰","riotId":"青云零#二区2"});
+        assert!(parse(&v, ME).is_none());
+        v["activePlayer"]["riotId"] = json!(ME);
+        assert!(parse(&v, ME).is_some());
+        v["activePlayer"]["riotIdTagLine"] = json!("二区2");
+        assert!(parse(&v, ME).is_none());
+    }
+
+    #[test]
+    fn rejects_masks_conflicts_and_bots() {
+        for (key, value) in [
+            ("isAnonymous", json!(true)),
+            ("isBot", json!(true)),
+            ("privacy", json!("PRIVATE")),
+            ("nameVisibilityType", json!("HIDDEN")),
+            ("isPseudonym", json!(true)),
+            ("summonerName", json!("其他名字")),
+            ("riotIdTagLine", json!("其他")),
+            ("team", json!("ORDER")),
+            ("team", json!("NONE")),
+            ("championName", Value::Null),
+        ] {
+            let mut v = frame();
+            v["allPlayers"][2][key] = value;
+            assert!(parse(&v, ME).is_none(), "{key}");
+        }
+        for id in [
+            "匿名#123",
+            "Hidden 2#ABC",
+            "召唤师1#123",
+            "***#123",
+            "青云零#一区1",
+            "青云零",
+            "青云零#",
+            "青云零#A B",
+        ] {
+            let mut v = frame();
+            v["allPlayers"][2] =
+                json!({"team":"CHAOS","isBot":false,"championName":"冰晶凤凰","riotId":id});
+            assert!(parse(&v, ME).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_envelopes() {
+        let mut v = frame();
+        v["activePlayer"]["privacy"] = json!("PRIVATE");
+        assert!(parse(&v, ME).is_none());
+        let mut v = frame();
+        v["allPlayers"].as_array_mut().unwrap().pop();
+        assert!(parse(&v, ME).is_none());
+        for time in ["-1", "null", "1e999", "NaN"] {
+            assert!(decode(frame().to_string().replace("32.25", time).as_bytes(), ME).is_none());
+        }
+        let mut bytes = frame().to_string().into_bytes();
+        bytes.resize(LIMIT as usize + 1, b' ');
+        assert!(decode(bytes.as_slice(), ME).is_none());
+    }
+}

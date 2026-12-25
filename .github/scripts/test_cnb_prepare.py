@@ -20,7 +20,7 @@ class Prepare(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
-        env = patch.dict(os.environ, GITHUB_EVENT_NAME="release", RELEASE_ID="123",
+        env = patch.dict(os.environ, GITHUB_EVENT_NAME="release", RELEASE_ID="123", EVENT_PRERELEASE="false",
                          GITHUB_SHA=SHA, GITHUB_REF="refs/tags/" + TAG)
         env.start()
         self.addCleanup(env.stop)
@@ -32,7 +32,13 @@ class Prepare(unittest.TestCase):
 
     def download(self):
         with patch.object(p, "fetch", side_effect=[json.dumps(self.release)] + [b"x"] * 4):
-            p.download(TAG, self.folder)
+            p.download(self.release["tag_name"], self.folder)
+
+    def test_windows_versions(self):
+        self.assertLess(p.version("v65535.65535.65535-rc.65534"), p.version("v65535.65535.65535"))
+        for tag in ("v65536.0.0", "v0.65536.0", "v0.0.65536", "v0.0.0-rc.65535",
+                    "v0.0.0-rc.0", "v0.0.0-rc.01", "v0.00.0"):
+            self.assertRaises(ValueError, p.version, tag)
 
     def test_download(self):
         self.download()
@@ -64,7 +70,23 @@ class Prepare(unittest.TestCase):
             with self.assertRaises(ValueError):
                 redirect(req, None, 302, "", {}, host + "/github-production-release-asset/1510948945/x")
 
+    def test_rc(self):
+        tag = "v0.2.8-rc.1"
+        self.release.update(tag_name=tag, prerelease=True)
+        for asset in self.release["assets"]:
+            asset["browser_download_url"] = asset["browser_download_url"].replace(TAG, tag)
+        self.assertRaises(ValueError, self.download)
+        with patch.dict(os.environ, EVENT_PRERELEASE="true"):
+            self.download()
+            for change in (dict(draft=True), dict(prerelease=False), dict(prerelease=1)):
+                with patch.dict(self.release, change):
+                    self.assertRaises(ValueError, self.download)
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
+            self.download()
+
     def test_tags(self):
+        for suffix in ("-rc.0", "-rc.01", "-RC.1", "-beta.1", "-rc.1+x", "-rc.18446744073709551616"):
+            self.assertRaises(ValueError, p.version, TAG + suffix)
         for tag in ("v01.2.3", "v1.2.3-rc", "v1.2.3\n", "../main", "v1.2.3;id"):
             with self.assertRaises(ValueError):
                 p.source(tag)
@@ -74,13 +96,14 @@ class Prepare(unittest.TestCase):
                 ("release", "refs/tags/" + TAG, True), ("release", "refs/tags/v1.0.0", False),
                 ("workflow_dispatch", "refs/heads/main", True), ("workflow_dispatch", "refs/heads/dev", False)]:
             with patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref), patch.object(
-                    p, "git", side_effect=["refs/heads/main", SHA, SHA, "false", SHA, ""]) as git:
+                    p, "git", side_effect=["refs/heads/main", SHA, SHA, "false", SHA, "",
+                                          '[package]\nversion="0.2.7"']) as git:
                 if valid:
                     self.assertEqual(p.source(TAG), SHA)
                 else:
                     with self.assertRaises(ValueError):
                         p.source(TAG)
-                git.assert_called_with("merge-base", "--is-ancestor", SHA, "HEAD")
+                git.assert_any_call("merge-base", "--is-ancestor", SHA, "HEAD")
 
     @patch.object(p, "git", return_value="ab" * 32)
     @patch.object(p.subprocess, "run")

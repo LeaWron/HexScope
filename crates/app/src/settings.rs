@@ -35,7 +35,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         4,
         "关于",
-        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 立即更新 帮助 许可 关于与致谢 独立产品声明 riot games",
+        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 接收测试版更新 立即更新 帮助 许可 关于与致谢 独立产品声明 riot games",
     ),
 ];
 
@@ -265,6 +265,11 @@ fn settings_navigation_offscreen() -> Result<()> {
                         Some(value)
                     );
                     if value == "0" {
+                        for rc in ["1", "0"] {
+                            click!("接收测试版更新");
+                            assert_eq!(app.db.setting("include_rc_updates")?.as_deref(), Some(rc));
+                            assert_eq!(app.db.setting("auto_check_updates")?.as_deref(), Some("0"));
+                        }
                         click!("检查更新");
                         settle!();
                         locate!("请使用正式版安装包升级");

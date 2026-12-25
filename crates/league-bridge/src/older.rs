@@ -11,6 +11,11 @@ pub enum Error {
     Stale,
     CrossRegion,
     Forbidden,
+    Hidden,
+    Unverified,
+    LoginExpired,
+    Refused,
+    SessionMissing,
     Unavailable,
     Busy,
     RateLimited,
@@ -35,8 +40,10 @@ pub(super) enum Work {
 }
 #[derive(Clone)]
 struct Target {
+    started: std::time::Instant,
     selected: Arc<std::sync::atomic::AtomicBool>,
     visible: bool,
+    client: Option<std::sync::Weak<LcuClient>>,
     owner: String,
     region: String,
     player: String,
@@ -44,9 +51,21 @@ struct Target {
     active: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Target {
+    fn same_client(&self, state: &history::State) -> bool {
+        self.client
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|previous| {
+                state
+                    .privacy
+                    .current()
+                    .is_some_and(|current| Arc::ptr_eq(current, &previous))
+            })
+    }
     fn deny(&self, state: &history::Shared, status: u16, expires: i64) {
         let mut st = state.lock().unwrap();
-        if self.generation == st.generation
+        if (self.owner == self.player || self.same_client(&st))
+            && self.generation == st.generation
             && self.active.load(Ordering::Acquire)
             && st
                 .owner
@@ -75,9 +94,7 @@ impl Target {
         if sgp_base_url(region).is_none() {
             return Err(Error::Unavailable);
         }
-        if state.denied.contains(&self.player)
-            || self.player.is_empty()
-            || (self.visible && state.privacy.public(&self.player) != Some(true))
+        if self.player.is_empty()
             || (!self.visible
                 && self.player != *owner
                 && !state.scope.as_ref().is_some_and(|(o, r, _, ids)| {
@@ -85,6 +102,22 @@ impl Target {
                 }))
         {
             return Err(Error::Forbidden);
+        }
+        if state.denied.contains(&self.player) {
+            return Err(if state.expired.contains(&self.player) {
+                Error::LoginExpired
+            } else {
+                Error::Refused
+            });
+        }
+        if self.player != *owner || self.visible {
+            state.privacy.access(&self.player)?;
+            if state.privacy.revoked_since(&self.player, self.started) {
+                return Err(Error::Hidden);
+            }
+            if !self.same_client(state) {
+                return Err(Error::Stale);
+            }
         }
         Ok(())
     }
@@ -115,21 +148,20 @@ impl BridgeWorker {
         {
             return Err(Error::Forbidden);
         }
-        if self.state.lock().unwrap().denied.contains(id) {
+        if account == id {
             return Err(Error::Forbidden);
         }
         self.archived_profile_hidden(account, m, id, &p.riot_name);
-        if self.state.lock().unwrap().privacy.public(id).is_none() {
-            return Err(Error::Busy);
-        }
         self.cursor(account, &m.platform_id, id, true)
     }
     fn cursor(&self, account: &str, platform: &str, puuid: &str, visible: bool) -> Outcome<Cursor> {
         let active = self.control.lock().unwrap().active.clone();
         let state = self.state.lock().unwrap();
         let target = Target {
+            started: std::time::Instant::now(),
             selected: Arc::new(true.into()),
             visible,
+            client: state.privacy.current().map(Arc::downgrade),
             owner: account.into(),
             region: platform.into(),
             player: puuid.into(),
@@ -252,7 +284,7 @@ impl Request {
         let s = db
             .load_valid_session_cache(now())
             .map_err(|_| Error::Storage)?
-            .ok_or(Error::Unavailable)?;
+            .ok_or(Error::SessionMissing)?;
         if s.puuid != self.target.owner || s.platform_id != self.target.region {
             return Err(Error::Stale);
         }
@@ -302,7 +334,11 @@ impl Request {
             .map_err(|e| match history::denial(e.as_ref()) {
                 Some(status) => {
                     self.target.deny(state, status, expires);
-                    Error::Forbidden
+                    if status == 401 {
+                        Error::LoginExpired
+                    } else {
+                        Error::Refused
+                    }
                 }
                 _ if state.lock().unwrap().throttle(e.as_ref()) => Error::RateLimited,
                 _ if e
@@ -363,6 +399,7 @@ pub(crate) mod tests {
         .unwrap();
         st.privacy.bind(&client);
         st.privacy.roster(&game);
+        st.privacy.seed_public("p");
     }
     pub(crate) fn fixture() -> (BridgeWorker, mpsc::Receiver<Work>) {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -376,6 +413,7 @@ pub(crate) mod tests {
             1,
             vec!["p".into(), String::new()],
         ));
+        bind_live(&mut state.lock().unwrap());
         (
             BridgeWorker {
                 commands,
@@ -402,7 +440,7 @@ pub(crate) mod tests {
             assert_eq!(badge(), expected);
             assert!(matches!(
                 w.older_history("me", "HN1", "p"),
-                Err(Error::Forbidden)
+                Err(e) if e == if code==401 {Error::LoginExpired}else{Error::Refused}
             ));
             for (a, r, p, n) in [
                 ("other", "HN1", "p", "Player"),
@@ -550,6 +588,17 @@ pub(crate) mod tests {
         assert!(!c.valid());
     }
     #[test]
+    fn rebind_discards_pending_page() {
+        let (w, rx) = fixture();
+        let mut c = w.older_history("me", "HN1", "p").unwrap();
+        c.request(1).unwrap();
+        reply(&w, &rx, 0, 1..3, None);
+        bind_live(&mut w.state.lock().unwrap());
+        assert_eq!(c.poll().unwrap().1.err(), Some(Error::Stale));
+        c.target.deny(&w.state, 403, now() + 30000);
+        assert!(w.older_history("me", "HN1", "p").is_ok());
+    }
+    #[test]
     fn repeated_and_empty() {
         let (w, rx) = fixture();
         let mut c = w.older_history("me", "HN1", "p").unwrap();
@@ -573,6 +622,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn expired_self_session() -> Result<()> {
+        let (w, rx) = fixture();
+        let mut cursor = w.older_history("me", "HN1", "me").unwrap();
+        let mut db = Storage::open(":memory:")?;
+        db.save_session_cache(&SessionCache {
+            puuid: "me".into(),
+            platform_id: "HN1".into(),
+            sgp_token: "synthetic".into(),
+            expires_at: now() - 1,
+            updated_at: now(),
+        })?;
+        cursor.request(7).unwrap();
+        let Work::Page(req) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        req.run(&mut db, &w.state);
+        assert_eq!(cursor.poll().unwrap().1.err(), Some(Error::SessionMissing));
+        assert!(w.state.lock().unwrap().denied.is_empty());
+        Ok(())
+    }
+    #[test]
     fn permission_and_malformed() -> Result<()> {
         let (w, rx) = fixture();
         let mut c = w.older_history("me", "HN1", "p").unwrap();
@@ -589,7 +659,10 @@ pub(crate) mod tests {
         assert_eq!(req.session(&db, &w.state).err(), Some(Error::Forbidden));
         cfg.history = true;
         cfg.save(&db)?;
-        assert_eq!(req.session(&db, &w.state).err(), Some(Error::Unavailable));
+        assert_eq!(
+            req.session(&db, &w.state).err(),
+            Some(Error::SessionMissing)
+        );
         for (row, expected) in [
             (
                 serde_json::json!({"gameId":2,"participants":[{"puuid":"other"}]}),

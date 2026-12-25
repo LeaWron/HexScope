@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Official release tag (vX.Y.Z)
+        description: Release tag (vX.Y.Z or vX.Y.Z-rc.N)
         required: true
         type: string
       write:
@@ -22,7 +22,7 @@ jobs:
       github.repository == 'LeaWron/HexScope' && github.repository_id == '1510948945' &&
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'release' && !github.event.release.draft &&
-        !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')))
+        startsWith(github.ref, 'refs/tags/v')))
     environment: cnb-mirror
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -44,6 +44,7 @@ jobs:
       - name: Verify public release and signed assets
         env:
           REQUEST_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+          EVENT_PRERELEASE: ${{ toJSON(github.event.release.prerelease) }}
           RELEASE_ID: ${{ github.event.release.id }}
         run: python3 -I .github/scripts/cnb_prepare.py
       - name: Validate publisher inputs offline

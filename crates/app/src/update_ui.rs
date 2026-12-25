@@ -6,6 +6,7 @@ use std::{
 };
 
 const KEY: &str = "auto_check_updates";
+const RC_KEY: &str = "include_rc_updates";
 const DAY: Duration = Duration::from_secs(24 * 3600);
 type Failure = &'static str;
 const FAILED: Failure = "更新失败，请重试";
@@ -37,7 +38,7 @@ fn parse(input: impl Read, pipe: Option<ChildStdin>) -> Outcome {
         "ERROR unsupported" => Err(UNSUPPORTED),
         line if pipe.is_none() => {
             let v = line.strip_prefix("AVAILABLE ").ok_or(FAILED)?;
-            if v.split('.').count() != 3 || !v.split('.').all(super::release::canonical) {
+            if !super::release::valid_version(v, true) {
                 return Err(FAILED);
             }
             Ok(Reply::Available(v.into()))
@@ -45,7 +46,7 @@ fn parse(input: impl Read, pipe: Option<ChildStdin>) -> Outcome {
         _ => Err(FAILED),
     }
 }
-fn run(path: std::path::PathBuf, version: Option<String>) -> Outcome {
+fn run(path: std::path::PathBuf, version: Option<String>, include_rc: bool) -> Outcome {
     let mut command = Command::new(path);
     #[cfg(windows)]
     {
@@ -60,6 +61,9 @@ fn run(path: std::path::PathBuf, version: Option<String>) -> Outcome {
             .stdin(Stdio::piped());
     } else {
         command.arg("--check-update").stdin(Stdio::null());
+    }
+    if include_rc {
+        command.arg("--include-rc");
     }
     let mut child = command
         .stdout(Stdio::piped())
@@ -82,7 +86,8 @@ struct Job {
 #[derive(Default)]
 pub(super) struct Updates {
     job: Option<Job>,
-    pub(super) available: Option<String>,
+    include_rc: bool,
+    available: Option<String>,
     message: Failure,
     notify: bool,
     disabled: bool,
@@ -97,6 +102,7 @@ fn handoff(mut pipe: impl Write, safe: bool) -> Result<(), Failure> {
 }
 impl Updates {
     pub(super) fn load_preference(&mut self, db: &crate::Storage) {
+        self.include_rc = matches!(db.setting(RC_KEY),Ok(Some(v)) if v=="1");
         match db.setting(KEY) {
             Ok(value) => self.disabled = value.as_deref() == Some("0"),
             Err(_) => {
@@ -104,6 +110,28 @@ impl Updates {
                 self.preference_error = true;
             }
         }
+    }
+    #[cfg(test)]
+    pub(super) fn preview_rc(&mut self) {
+        self.include_rc = true;
+        self.available = Some("0.2.8-rc.10".into());
+    }
+    fn set_rc(&mut self, db: &crate::Storage, enabled: bool) {
+        if self.job.as_ref().is_some_and(|j| j.install) {
+            return;
+        }
+        self.preference_error = db
+            .save_setting(RC_KEY, if enabled { "1" } else { "0" })
+            .is_err();
+        if self.preference_error {
+            return;
+        }
+        // Dropping the receiver invalidates even queued replies across repeated toggles.
+        self.job = None;
+        self.notify = false;
+        self.available = None;
+        self.include_rc = enabled;
+        self.message = "请点击「检查更新」查看可用版本";
     }
     fn save_preference(&mut self, db: &crate::Storage, enabled: bool) {
         self.preference_error = db
@@ -138,6 +166,9 @@ impl Updates {
             let Some(v) = self.available.clone() else {
                 return;
             };
+            if !super::release::valid_version(&v, self.include_rc) {
+                return;
+            }
             Some(v)
         } else {
             None
@@ -154,11 +185,12 @@ impl Updates {
             install,
             deadline: now + Duration::from_secs(if install { 600 } else { 60 }),
         });
+        let include_rc = self.include_rc;
         let _ = std::thread::Builder::new().spawn(move || {
             let _ = tx.send(
                 seq.and_then(super::release::helper)
                     .ok_or(UNSUPPORTED)
-                    .and_then(|p| run(p, version)),
+                    .and_then(|p| run(p, version, include_rc)),
             );
         });
     }
@@ -184,6 +216,12 @@ impl Updates {
         if automatic && self.disabled {
             return false;
         }
+        let result = match result {
+            Ok(Reply::Available(v)) if !super::release::valid_version(&v, self.include_rc) => {
+                Err(FAILED)
+            }
+            other => other,
+        };
         match result {
             Ok(Reply::Current) => {
                 self.available = None;
@@ -229,7 +267,12 @@ impl Updates {
                     "正在检查…"
                 });
             } else if let Some(v) = &self.available {
-                ui.text(format!("发现新版 v{v}")).truncate();
+                let kind = if v.contains("-rc.") {
+                    "测试版"
+                } else {
+                    "新版"
+                };
+                ui.text(format!("发现{kind} v{v}"));
                 if ui.button("立即更新").clicked() {
                     self.start(seq, false, true);
                 }
@@ -246,11 +289,21 @@ impl Updates {
                 self.notify = false;
             }
         });
+        if let Some(db) = db {
+            if self.job.as_ref().is_some_and(|j| j.install) {
+                ui.text("更新期间无法更改测试版设置").muted();
+            } else {
+                let mut enabled = self.include_rc;
+                if ui.switch(&mut enabled, "接收测试版更新").changed() {
+                    self.set_rc(db, enabled);
+                }
+            }
+        }
         if !self.message.is_empty() {
             ui.text(self.message).muted();
         }
         if !banner && self.preference_error {
-            ui.text("无法读写自动检查设置，请重试");
+            ui.text("无法读写更新设置，请重试");
         }
     }
 }
@@ -266,6 +319,39 @@ mod tests {
         assert!(u.job.is_none());
     }
 
+    #[test]
+    fn channels() -> crate::Result<()> {
+        let db = crate::Storage::open(":memory:")?;
+        let mut u = Updates::default();
+        u.load_preference(&db);
+        assert!(!u.include_rc);
+        let rc = || parse(&b"AVAILABLE 0.2.8-rc.10\n"[..], None);
+        u.start(None, false, false);
+        complete(&mut u, rc());
+        assert!(u.available.is_none());
+        u.save_preference(&db, false);
+        u.set_rc(&db, true);
+        let mut u = Updates::default();
+        u.load_preference(&db);
+        assert!(u.disabled && u.include_rc);
+        u.start(None, false, false);
+        complete(&mut u, rc());
+        assert!(u.notify && u.available.is_some());
+        u.set_rc(&db, false);
+        assert!(!u.notify && u.available.is_none());
+        u.start(None, false, false);
+        let (tx, rx) = mpsc::channel();
+        u.job.as_mut().unwrap().rx = rx;
+        u.set_rc(&db, true);
+        assert!(tx.send(rc()).is_err());
+        u.save_preference(&db, true);
+        u.start(None, true, false);
+        complete(&mut u, rc());
+        u.start(None, false, true);
+        u.set_rc(&db, false);
+        assert!(u.include_rc && u.job.unwrap().install);
+        Ok(())
+    }
     #[test]
     fn automatic_schedule() -> crate::Result<()> {
         let db = crate::Storage::open(":memory:")?;
@@ -427,6 +513,10 @@ mod tests {
         for bad in [
             "READY\n",
             "CURRENT",
+            "AVAILABLE 1.2.3-rc.0\n",
+            "AVAILABLE 1.2.3-rc.01\n",
+            "AVAILABLE 1.2.3-rc.2+build\n",
+            "AVAILABLE v1.2.3-rc.1\n",
             "AVAILABLE 1.02.3\n",
             "AVAILABLE 1.2\n",
             "AVAILABLE 1.2.3 x\n",

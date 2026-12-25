@@ -72,17 +72,59 @@ pub(super) type Shared = Arc<Mutex<Cache>>;
 #[derive(Default)]
 pub(super) struct Cache {
     generation: u64,
+    frame: u64,
     retry: HashMap<String, (u8, Instant)>,
     next_start: Option<Instant>,
     values: HashMap<String, SoloRank>,
 }
+fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
+    let Some((owner, region)) = &st.owner else {
+        return false;
+    };
+    let Some((_, frame, seats)) = &st.roster_view else {
+        return false;
+    };
+    if st.generation != g
+        || region != &m.platform_id
+        || owner.is_empty()
+        || frame != m
+        || seats.len() != m.participants.len()
+        || st.denied.contains(id)
+        || st.expired.contains(id)
+        || st.rank_denied.contains(id)
+        || st.scope.as_ref() != Some(&scope(owner, m))
+    {
+        return false;
+    }
+    let mut rows = m
+        .participants
+        .iter()
+        .zip(seats)
+        .filter(|(p, _)| p.puuid == id);
+    let Some((p, seat)) = rows.next() else {
+        return false;
+    };
+    rows.next().is_none()
+        && seat.identity == SeatIdentity::Public
+        && public_identity(id, &p.riot_name)
+        && (p.platform_id.is_empty() || &p.platform_id == region)
+        && st.privacy.live_current(region, id, &p.riot_name)
+        && (owner == id || st.privacy.visible_public(id))
+}
 impl Cache {
-    pub(super) fn snapshot(&self, g: u64) -> HashMap<String, SoloRank> {
-        if g == self.generation {
-            self.values.clone()
-        } else {
-            Default::default()
+    pub(super) fn snapshot(
+        &self,
+        st: &history::State,
+        m: &MatchRecord,
+    ) -> HashMap<String, SoloRank> {
+        if st.roster_view.as_ref().map(|v| v.0) != Some(self.frame) {
+            return HashMap::new();
         }
+        self.values
+            .iter()
+            .filter(|(id, _)| allowed(st, self.generation, m, id))
+            .map(|(id, r)| (id.clone(), r.clone()))
+            .collect()
     }
     fn record(&mut self, uid: String, result: SoloRank, denied: bool, now: Instant) {
         if !denied && matches!(result, SoloRank::Unknown | SoloRank::Failed) {
@@ -105,7 +147,12 @@ impl Cache {
         now: Instant,
         st: &history::State,
     ) -> Option<String> {
-        if self.generation != g {
+        if st.generation != g {
+            return None;
+        }
+        let frame = st.roster_view.as_ref()?.0;
+        if self.generation != g || self.frame != frame {
+            self.frame = frame;
             self.generation = g;
             self.values.clear();
             self.retry.clear();
@@ -120,9 +167,7 @@ impl Cache {
         let uid = m
             .participants
             .iter()
-            .filter(|p| {
-                public_identity(&p.puuid, &p.riot_name) && !st.rank_denied.contains(&p.puuid)
-            })
+            .filter(|p| allowed(st, g, m, &p.puuid))
             .filter(|p| {
                 !self.values.contains_key(&p.puuid)
                     || self.retry.get(&p.puuid).is_some_and(|(_, t)| now >= *t)
@@ -161,28 +206,45 @@ impl Loader {
         else {
             return;
         };
+        let Some((frame, _, _)) = &guard.roster_view else {
+            return;
+        };
+        let frame = *frame;
         let connection = guard.connection;
+        let Some(session) = guard
+            .privacy
+            .current()
+            .filter(|s| Arc::ptr_eq(&s.active, &c.active))
+            .cloned()
+        else {
+            return;
+        };
+        let m = m.clone();
+        let started = Instant::now();
         drop(guard);
         let cache = self.cache.clone();
         let state = state.clone();
-        let client = LcuClient {
-            http: c.http.clone(),
-            c: c.c.clone(),
-            active: c.active.clone(),
-        };
         self.pending = Some(thread::spawn(move || {
-            if state.lock().unwrap().generation != g {
+            let current = |st: &history::State| {
+                st.connection == connection
+                    && st.roster_view.as_ref().map(|v| v.0) == Some(frame)
+                    && st
+                        .privacy
+                        .current()
+                        .is_some_and(|c| Arc::ptr_eq(c, &session))
+                    && !st.privacy.revoked_since(&uid, started)
+                    && allowed(st, g, &m, &uid)
+            };
+            if !current(&state.lock().unwrap()) {
                 return;
             }
-            let (result, denied) = fetch(&uid, |path| client.read(path));
+            let (result, denied) = fetch(&uid, |path| session.read(path));
             let mut guard = state.lock().unwrap();
-            if !client.active.load(Ordering::Acquire) || guard.connection != connection {
+            if denied && guard.connection == connection {
+                guard.rank_denied.insert(uid.clone());
                 return;
             }
-            if denied {
-                guard.rank_denied.insert(uid.clone());
-            }
-            if guard.generation == g {
+            if current(&guard) {
                 cache
                     .lock()
                     .unwrap()
@@ -226,17 +288,93 @@ mod tests {
         );
         assert_eq!(LiveSnapshot::default().solo_rank("p"), SoloRank::NotLoaded);
     }
+    fn ready(m: &MatchRecord, g: u64) -> history::State {
+        let c = LcuClient::new(config("1", "fixture", "HN1").unwrap()).unwrap();
+        let mut st = history::State::default();
+        st.owner = Some(("me".into(), "HN1".into()));
+        st.generation = g;
+        st.scope = Some(scope("me", m));
+        st.privacy.bind(&c);
+        st.privacy.roster(m);
+        st.roster_view = Some((
+            1,
+            m.clone(),
+            m.participants
+                .iter()
+                .map(|_| LiveSeat {
+                    identity: SeatIdentity::Public,
+                    is_self: false,
+                })
+                .collect(),
+        ));
+        for p in &m.participants {
+            st.privacy.seed_public(&p.puuid);
+            st.privacy.seed_visible(&p.puuid);
+        }
+        st
+    }
+    #[test]
+    fn revoke_before_fetch_and_snapshot() {
+        let (m, seats) = roster::parse_live(
+            "HN1",
+            &json!({"myTeam":[{"puuid":"p","gameName":"Player"}]}),
+            true,
+            None,
+        );
+        let mut st = ready(&m, 1);
+        st.roster_view = Some((1, m.clone(), seats));
+        let mut cache = Cache::default();
+        let now = Instant::now();
+        assert_eq!(cache.next(1, &m, now, &st).as_deref(), Some("p"));
+        cache.record("p".into(), SoloRank::Unranked, false, now);
+        assert_eq!(cache.snapshot(&st, &m).len(), 1);
+        let blocked = |st: &history::State| {
+            assert!(cache.snapshot(st, &m).is_empty());
+            assert!(Cache::default().next(1, &m, now, st).is_none());
+        };
+        st.roster_view.as_mut().unwrap().0 = 2;
+        assert!(cache.snapshot(&st, &m).is_empty());
+        st.roster_view.as_mut().unwrap().0 = 1;
+        st.rank_denied.insert("p".into());
+        blocked(&st);
+        st.rank_denied.clear();
+        st.roster_view.as_mut().unwrap().2[0].identity = SeatIdentity::Hidden;
+        blocked(&st);
+        st = ready(&m, 1);
+        st.owner.as_mut().unwrap().1 = "HN2".into();
+        blocked(&st);
+        for code in [401, 403] {
+            st = ready(&m, 1);
+            st.deny("p", code, 0);
+            blocked(&st);
+        }
+        st = ready(&m, 2);
+        blocked(&st);
+        st = ready(&m, 1);
+        st.privacy.invalidate();
+        blocked(&st);
+        let c = LcuClient::new(config("1", "fixture", "HN1").unwrap()).unwrap();
+        st.privacy.bind(&c);
+        st.privacy.roster(&m);
+        blocked(&st);
+        st.privacy.seed_public("p");
+        blocked(&st);
+        st.owner.as_mut().unwrap().0 = "p".into();
+        st.scope = Some(scope("p", &m));
+        assert!(allowed(&st, 1, &m, "p"));
+    }
     #[test]
     fn reveal_denial_and_owner_change() {
         let mut data = json!({"gameId":52,"myTeam":[],"theirTeam":[{"puuid":"p","gameName":"Player","nameVisibilityType":"HIDDEN"}]});
         let mut cache = Cache::default();
         let t = Instant::now();
         let st = history::State::default();
-        let hidden = roster::parse("TEST", &data, true);
+        let hidden = roster::parse("HN1", &data, true);
         assert!(cache.next(1, &hidden, t, &st).is_none());
         data["theirTeam"][0]["nameVisibilityType"] = json!("VISIBLE");
-        let shown = roster::parse("TEST", &data, true);
+        let shown = roster::parse("HN1", &data, true);
         assert_ne!(scope("one", &hidden), scope("one", &shown));
+        let st = ready(&shown, 2);
         let uid = cache.next(2, &shown, t, &st).unwrap();
         let (denied, _) = fetch(&uid, |path| {
             assert_eq!(path, "/lol-ranked/v1/ranked-stats/p");
@@ -250,7 +388,8 @@ mod tests {
                 .is_none()
         );
         assert_ne!(scope("one", &shown), scope("two", &shown));
-        assert!(cache.snapshot(3).is_empty());
+        assert!(cache.snapshot(&st, &hidden).is_empty());
+        let st = ready(&hidden, 3);
         assert!(cache.next(3, &hidden, t, &st).is_none());
         assert!(cache.values.is_empty());
     }
@@ -258,7 +397,7 @@ mod tests {
     #[test]
     fn retry_order() {
         let mut m = roster::parse(
-            "TEST",
+            "HN1",
             &json!({"myTeam":[{"puuid":"a","gameName":"Alpha"},{"puuid":"b","gameName":"Bravo"}]}),
             true,
         );
@@ -267,7 +406,7 @@ mod tests {
         assert_eq!(scope("me", &m), key);
         let mut c = Cache::default();
         let t = Instant::now();
-        let st = history::State::default();
+        let st = ready(&m, 1);
         for (secs, id) in [
             (0, "b"),
             (0, ""),

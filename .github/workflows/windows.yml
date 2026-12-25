@@ -22,6 +22,7 @@ jobs:
             /crates/*/Cargo.toml
             /crates/app/build.rs
             /crates/*/src/**/*.rs
+            /crates/league-bridge/src/riotgames.pem
             /crates/storage/src/schema.sql
             /crates/meta-data/src/item_translations.json
             /tools/windows-launcher/Cargo.*

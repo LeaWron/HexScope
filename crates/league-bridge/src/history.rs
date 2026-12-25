@@ -6,9 +6,12 @@ pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
 pub(super) struct State {
     pub privacy: privacy::Cache,
+    pub panel: game_roster::Panel,
     pub search: player_search::Gate,
     pub connection: u64,
     pub denied: std::collections::HashSet<String>,
+    pub expired: std::collections::HashSet<String>,
+    sources: std::collections::HashMap<i64, String>,
     restricted_until: std::collections::HashMap<String, i64>,
     pub rank_denied: std::collections::HashSet<String>,
     pub timeline: timeline::Gate,
@@ -18,30 +21,53 @@ pub(super) struct State {
     pub owner: Option<(String, String)>,
     pub games: Arc<Vec<Arc<(MatchRecord, Details)>>>,
     pub scope: Option<(String, String, i64, Vec<String>)>,
+    pub roster_view: Option<(u64, MatchRecord, Vec<LiveSeat>)>,
     pub locked: bool,
     pub disabled: bool,
     pub error: Option<(&'static str, i64)>,
 }
 pub(super) type Shared = Arc<Mutex<State>>;
 impl State {
+    pub(super) fn publish_roster(&mut self, game: &MatchRecord, seats: Vec<LiveSeat>) -> u64 {
+        // Independent of history generation. Never reuse a frame across worker restarts.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if let Some((frame, previous, view)) = &self.roster_view
+            && previous == game
+            && *view == seats
+        {
+            return *frame;
+        }
+        let frame = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.panel.clear();
+        self.roster_view = Some((frame, game.clone(), seats));
+        frame
+    }
+
     pub fn reset(&mut self) {
         if self.owner.is_none() {
             self.connection += 1;
             self.denied.clear();
+            self.expired.clear();
             self.rank_denied.clear();
         }
         self.timeline.reset(self.owner.is_none());
         self.privacy.invalidate();
         self.restricted_until.clear();
         self.generation += 1;
+        self.sources.clear();
         self.games = Default::default();
         self.scope = None;
+        self.panel.clear();
+        self.roster_view = None;
         self.locked = false;
         self.disabled = false;
     }
     // The connection-level stop list outlives the short-lived UI indication.
     pub(super) fn deny(&mut self, player: &str, status: u16, expires: i64) {
         self.denied.insert(player.to_owned());
+        if status == 401 {
+            self.expired.insert(player.into());
+        }
         let t = now();
         if status == 403
             && expires > t
@@ -52,6 +78,16 @@ impl State {
         {
             self.restricted_until
                 .insert(player.to_owned(), expires.min(t + 60_000));
+        }
+    }
+    pub fn prune_games(&mut self) {
+        self.sources.retain(|_, id| {
+            !self.denied.contains(id)
+                && (self.owner.as_ref().is_some_and(|(o, _)| o == id)
+                    || self.privacy.public(id) == Some(true))
+        });
+        if self.sources.len() != self.games.len() {
+            Arc::make_mut(&mut self.games).retain(|g| self.sources.contains_key(&g.0.game_id));
         }
     }
     pub fn cooling_down(&self) -> bool {
@@ -177,6 +213,7 @@ impl Job {
                         matches!(k.as_str(), "win" | "kills" | "deaths" | "assists" | "kda")
                     });
                 }
+                state.sources.insert(record.game_id, self.player.clone());
                 Arc::make_mut(&mut state.games).push(Arc::new((record, stats)));
             }
             return Ok(None);
@@ -221,10 +258,14 @@ impl Job {
                         if self.live == Some(st.generation) && self.allowed(&st, &cfg) {
                             st.deny(&self.player, status, self.session.expires_at);
                         } else {
-                            st.denied.insert(self.player.clone());
+                            st.deny(&self.player, status, 0);
                         }
                     }
-                    "无权读取战绩"
+                    if status == 401 {
+                        "登录已失效，请重新登录客户端"
+                    } else {
+                        "服务拒绝访问战绩（403）"
+                    }
                 } else {
                     "战绩请求失败"
                 }
@@ -318,18 +359,25 @@ fn scoped_snapshot() {
         game_id: 3,
         ..Default::default()
     };
-    worker.state.lock().unwrap().scope = Some(scope("local", &m));
-    let first = worker.live_snapshot("local", &m).unwrap();
+    let frame = {
+        let mut state = worker.state.lock().unwrap();
+        state.owner = Some(("local".into(), "A".into()));
+        state.scope = Some(scope("local", &m));
+        state.publish_roster(&m, vec![])
+    };
+    let first = worker.live_snapshot("local", &m, frame).unwrap();
     assert!(Arc::ptr_eq(
         &first.games,
-        &worker.live_snapshot("local", &m).unwrap().games
+        &worker.live_snapshot("local", &m, frame).unwrap().games
     ));
-    assert!(worker.live_snapshot("other", &m).is_none());
+    assert!(worker.live_snapshot("other", &m, frame).is_none());
     m.platform_id = "B".into();
-    assert!(worker.live_snapshot("local", &m).is_none());
+    assert!(worker.live_snapshot("local", &m, frame).is_none());
     m.platform_id = "A".into();
+    worker.state.lock().unwrap().owner = None;
+    assert!(worker.live_snapshot("local", &m, frame).is_none());
     worker.state.lock().unwrap().reset();
-    assert!(worker.live_snapshot("local", &m).is_none());
+    assert!(worker.live_snapshot("local", &m, frame).is_none());
 }
 
 #[test]
@@ -376,4 +424,53 @@ fn archive_requires_current_owner_and_directory() {
     assert!(job.allowed(&state, &cfg));
     job.active.store(false, Ordering::Release);
     assert!(!job.allowed(&state, &cfg));
+}
+
+#[test]
+fn roster_frame_swap_and_withdrawal() {
+    let (worker, _) = older::tests::fixture();
+    let mut data = serde_json::json!({"myTeam":[
+        {"championId":8,"gameName":"Sample","visibilityType":"VISIBLE"},
+        {"championId":8,"isAnonymous":true},
+        {"championId":9,"puuid":"synthetic-public","gameName":"Visible","visibilityType":"VISIBLE"}
+    ]});
+    let publish = |data: &serde_json::Value| {
+        let (game, seats) = roster::parse_live("HN1", data, true, None);
+        let mut st = worker.state.lock().unwrap();
+        st.scope = Some(scope("me", &game));
+        let frame = st.publish_roster(&game, seats);
+        (game, frame)
+    };
+    let old = publish(&data);
+    let first = worker.live_snapshot("me", &old.0, old.1).unwrap();
+    assert!(matches!(
+        first.seats[0].identity,
+        SeatIdentity::DisplayOnly(_)
+    ));
+    assert_eq!(first.seats[2].identity, SeatIdentity::Public);
+    data["myTeam"].as_array_mut().unwrap().swap(0, 1);
+    let new = publish(&data);
+    assert_eq!(old.0, new.0);
+    assert_eq!(new, publish(&data));
+    assert_eq!(scope("me", &new.0).3, ["synthetic-public"]);
+    assert!(worker.live_snapshot("me", &old.0, old.1).is_none());
+    let current = worker.live_snapshot("me", &new.0, new.1).unwrap();
+    assert_eq!(current.seats[0].identity, SeatIdentity::Hidden);
+    assert_eq!(current.seats[1], first.seats[0]);
+    assert!(Arc::ptr_eq(&first.games, &current.games));
+    data["myTeam"][1]["isAnonymous"] = true.into();
+    let hidden = publish(&data);
+    assert!(worker.live_snapshot("me", &new.0, new.1).is_none());
+    assert_eq!(
+        worker
+            .live_snapshot("me", &hidden.0, hidden.1)
+            .unwrap()
+            .seats[1]
+            .identity,
+        SeatIdentity::Hidden
+    );
+    worker.state.lock().unwrap().reset();
+    let restored = publish(&data);
+    assert_ne!(restored.1, hidden.1);
+    assert!(worker.live_snapshot("me", &hidden.0, hidden.1).is_none());
 }

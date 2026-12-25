@@ -10,11 +10,13 @@ AllowSkipFiles off
 !define MUI_ICON "LolHelper.ico"
 !define MUI_UNICON "LolHelper.ico"
 Name "${PRODUCT}"
+Caption "${PRODUCT} ${APP_VERSION} 安装程序"
 OutFile "${OUTPUT_FILE}"
 ; Leave INSTDIR empty until .onInit unless NSIS supplied /D=.
 RequestExecutionLevel admin
 ManifestSupportedOS all
-VIProductVersion "${APP_VERSION}.0"
+VIProductVersion "${FIXED_VERSION}"
+VIFileVersion "${FIXED_VERSION}"
 VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "CompanyName" "HexScope Project"
 VIAddVersionKey "LegalCopyright" "Copyright HexScope contributors"
@@ -681,10 +683,13 @@ Function CheckUpgrade
   StrCpy $installedPart $oldSeq
   StrCpy $incomingPart "${BUILD_SEQ}"
   Call ComparePart
-  IntCmp $comparison 0 checkVersion checkVersion reject
+  IntCmp $comparison 0 sameSequence checkVersion reject
+sameSequence:
+  StrCmpS $oldVersion "${APP_VERSION}" checkVersion reject
 checkVersion:
   StrCpy $R0 $oldVersion
-  StrCpy $R1 "${APP_VERSION}"
+  StrCpy $R1 "${VERSION_CORE}"
+  StrCpy $R5 ""
   StrCpy $R2 0
   StrCpy $versionOrder 0
 
@@ -694,6 +699,15 @@ component:
 readOld:
   StrCpy $R3 $R0 1
   StrCmp $R3 "" oldEnd
+  StrCmp $R3 "-" 0 normalDigit
+  StrCpy $R5 $R0 4
+  StrCmpS $R5 "-rc." 0 reject
+  StrCpy $R5 $R0 "" 4
+  StrCmp $R5 "" reject
+  StrCmp $R5 "0" reject
+  StrCpy $R3 ""
+  Goto oldEnd
+normalDigit:
   StrCpy $R0 $R0 "" 1
   StrCmp $R3 "." readNew
   StrCpy $installedPart "$installedPart$R3"
@@ -717,7 +731,24 @@ ordered:
   IntOp $R2 $R2 + 1
   IntCmp $R2 3 complete component reject
 complete:
+  ; Validate RC even when the core already decided the order.
+  StrCpy $incomingPart "${VERSION_RC}"
+  StrCmp $R5 "" installedStable
+  StrCpy $installedPart $R5
+  StrCmp $incomingPart "" 0 compareRC
+  StrCpy $incomingPart "0"
+compareRC:
+  Call ComparePart
+  StrCmp $comparison 2 reject
+  StrCmp $versionOrder 0 0 decided
+  StrCmp "${VERSION_RC}" "" accept
+  StrCmp $comparison 1 reject accept
+installedStable:
+  StrCmp $versionOrder 0 0 decided
+  StrCmp $incomingPart "" accept reject
+decided:
   StrCmp $versionOrder 1 reject
+accept:
   ClearErrors
   Return
 reject:

@@ -180,7 +180,7 @@ pub enum BridgeEvent {
     Mode(AppMode),
     State(GameState),
     Archived(MatchRecord),
-    Live(MatchRecord),
+    Live((MatchRecord, u64)),
 }
 #[derive(Default)]
 pub struct OverlayState {

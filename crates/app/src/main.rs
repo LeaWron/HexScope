@@ -239,6 +239,7 @@ struct Dashboard {
     all_metrics: std::cell::Cell<bool>,
     pool_query: String,
     live: Option<MatchRecord>,
+    live_frame: u64,
     worker: Option<BridgeWorker>,
     automation: AutomationConfig,
     connected: Option<sidebar::Card>,
@@ -346,6 +347,7 @@ impl Dashboard {
             all_metrics: Default::default(),
             pool_query: String::new(),
             live: None,
+            live_frame: 0,
             worker: None,
             automation: cfg.clone(),
             connected: None,
@@ -617,7 +619,8 @@ impl Dashboard {
                 }
                 BridgeEvent::Cached(region, exp) => self.cache = Some((region, exp)),
                 BridgeEvent::Bench(ids) => self.bench = ids,
-                BridgeEvent::Live(m) => {
+                BridgeEvent::Live((m, frame)) => {
+                    self.live_frame = frame;
                     if m.participants.is_empty() {
                         self.pinned = None;
                     }

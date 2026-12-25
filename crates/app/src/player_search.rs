@@ -33,15 +33,26 @@ fn lookup_error(e: lookup::Error) -> &'static str {
         Unauthorized => "未授权，请重新登录客户端",
         NotFound => "未找到该玩家或战绩",
         Malformed => "客户端返回的数据格式异常",
+        FriendsUnavailable => "暂无匹配，好友服务不可用",
+        Hidden => "玩家已隐藏战绩",
+        Unverified => "公开状态未知，请重试",
         Forbidden => "访问受限，当前无权查看",
         RateLimited => "查询频繁，请稍后再试",
-        Timeout => "网络超时",
-        Unavailable => "客户端查询暂不可用",
+        Timeout => "查询超时，请重试",
+        Unavailable => "客户端服务不可用，请稍后重试",
     }
 }
 impl Lookup {
     fn merge(&mut self, result: lookup::Results) {
-        self.note = result.warning.map(lookup_error).unwrap_or("");
+        self.note = match result.warning {
+            Some(lookup::Error::Unavailable | lookup::Error::Malformed)
+                if !self.name.is_empty() && self.tag.is_empty() =>
+            {
+                "查名服务异常，请试完整名字＃编号"
+            }
+            Some(e) => lookup_error(e),
+            None => "",
+        };
         for p in result.players.into_iter().rev() {
             use lookup::Source::*;
             let source = match p.source {
@@ -102,8 +113,10 @@ impl Lookup {
         }
         // The worker can register a denial just before delivering the exact HTTP error.
         // Pending requests have no records. Only re-check cached successes here.
-        if !self.records.is_empty() && self.history.as_ref().is_some_and(|h| !h.valid()) {
-            self.history_error(lookup::Error::Forbidden);
+        if !self.records.is_empty()
+            && let Some(e) = self.history.as_ref().and_then(|h| h.access().err())
+        {
+            self.history_error(e);
         }
     }
     fn expire(&mut self) {
@@ -125,9 +138,21 @@ impl Lookup {
             return;
         }
 
-        if matches!(e, lookup::Error::Forbidden | lookup::Error::Unauthorized) {
+        if matches!(
+            e,
+            lookup::Error::Hidden
+                | lookup::Error::Unverified
+                | lookup::Error::Forbidden
+                | lookup::Error::Unauthorized
+        ) {
             self.records.clear();
             self.expanded = None;
+            self.offset = 0;
+            if let Some(h) = &self.chosen {
+                self.saved.remove(&h.id);
+            }
+        }
+        if matches!(e, lookup::Error::Forbidden | lookup::Error::Unauthorized) {
             self.history = None;
         }
         self.message = lookup_error(e);
@@ -326,9 +351,14 @@ impl Dashboard {
             ""
         };
         if let Some((job, records, message)) = l.saved.remove(&h.id) {
+            let access = job.access();
             l.history = Some(job);
-            l.records = records;
-            l.message = message;
+            if let Err(e) = access {
+                l.history_error(e);
+            } else {
+                l.records = records;
+                l.message = message;
+            }
         } else if let (Some(s), Some(p)) = (&mut l.search, &h.online) {
             match s.history(p) {
                 Ok(job) => {
@@ -365,7 +395,15 @@ impl Dashboard {
                 if let Some(job) = &mut l.history {
                     if job.ended() {
                         ui.text("已到末页").muted();
-                    } else if !job.pending() && ui.button("加载更早战绩").clicked() {
+                    } else if !job.pending()
+                        && ui
+                            .button(if !l.message.is_empty() {
+                                "重试"
+                            } else {
+                                "加载更早战绩"
+                            })
+                            .clicked()
+                    {
                         l.message = match job.more() {
                             Ok(()) => "正在加载可见战绩…",
                             Err(e) => lookup_error(e),
@@ -563,6 +601,9 @@ fn player_lookup_remote_view() -> Result<()> {
     assert_eq!(v.0.queries[1], "#00a");
     assert!(v.0.players.lookup.rows.is_empty());
     v.0.games.clear();
+    v.0.players.lookup.name = "测试！＃00A".into();
+    click!("搜索");
+    assert_eq!(v.0.queries[1], "测试！#00A");
     let p = lookup::Player {
         puuid: "never-met".into(),
         platform: "HN1".into(),
@@ -587,6 +628,9 @@ fn player_lookup_remote_view() -> Result<()> {
     assert_eq!(v.0.players.lookup.chosen.as_ref().unwrap().id, "never-met");
     assert!(v.0.games.is_empty() && v.0.profile.is_none());
     for (error, label) in [
+        (lookup::Error::Hidden, "已隐藏"),
+        (lookup::Error::Unverified, "公开状态未知"),
+        (lookup::Error::Timeout, "查询超时"),
         (lookup::Error::Unauthorized, "未授权"),
         (lookup::Error::Forbidden, "访问受限"),
         (lookup::Error::NotFound, "未找到该玩家或战绩"),
@@ -641,6 +685,8 @@ fn player_lookup_remote_view() -> Result<()> {
     v.0.leave_players();
     v.0.resume_players();
     assert_eq!(v.0.players.lookup.records.len(), 20);
+    v.0.players.lookup.history_error(lookup::Error::Forbidden);
+    assert!(v.0.players.lookup.records.is_empty() && v.0.players.lookup.expanded.is_none());
     v.0.players.lookup.history_error(lookup::Error::Stale);
     draw!();
     assert!(v.0.players.lookup.chosen.is_none() && v.0.players.lookup.records.is_empty());

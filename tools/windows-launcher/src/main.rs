@@ -34,6 +34,9 @@ struct Manifest {
     size: u64,
     sha256: String,
 }
+#[cfg(feature = "github")]
+use github::version;
+#[cfg(not(feature = "github"))]
 fn version(s: &str) -> Option<[u64; 3]> {
     let mut parts = s.split('.');
     let mut result = [0; 3];

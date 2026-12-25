@@ -1,3 +1,4 @@
+use league_bridge::{LiveSeat, SeatIdentity};
 #[derive(Clone, Copy)]
 struct LiveGame<'a> {
     game: &'a MatchRecord,
@@ -90,6 +91,62 @@ fn rank_text(rank: league_bridge::SoloRank) -> String {
             let grade = division.map(|d| format!(" {d}")).unwrap_or_default();
             format!("{tier}{grade} · {lp} 胜点")
         }
+    }
+}
+
+fn complete_game_names(players: &[league_bridge::InGamePlayer]) -> bool {
+    let mut names = std::collections::HashSet::new();
+    players.len() == 10
+        && players.iter().filter(|p| p.is_self).count() == 1
+        && [100, 200]
+            .iter()
+            .all(|id| players.iter().filter(|p| p.team_id == *id).count() == 5)
+        && players.iter().all(|p| {
+            [&p.display_name, &p.champion_name]
+                .iter()
+                .all(|s| !s.trim().is_empty() && !s.contains(char::is_control))
+                && names.insert(p.display_name.trim().to_lowercase())
+        })
+}
+
+// Keep the game's display data entirely separate from client roster actions.
+fn game_names_panel(
+    ui: &mut Ui,
+    players: &[league_bridge::InGamePlayer],
+    columns: usize,
+    width: i32,
+) {
+    ui.heading("游戏内公开名单");
+    ui.text("来自本机当前游戏 · 仅展示，不关联战绩").muted();
+    let mut teams = [100, 200];
+    teams.sort_by_key(|id| !players.iter().any(|p| p.is_self && p.team_id == *id));
+    for group in teams.chunks(columns) {
+        ui.row().items_start().gap(12).children(|ui| {
+            for &team in group {
+                ui.card().w(width).p(14).gap(12).children(|ui| {
+                    let own = team == teams[0];
+                    ui.heading(if own { "我方" } else { "对手" });
+                    let champ = (width / 3).min(175);
+                    for p in players.iter().filter(|p| p.team_id == team) {
+                        ui.row().gap(8).children(|ui| {
+                            ui.text(&p.champion_name)
+                                .w(champ)
+                                .muted()
+                                .truncate()
+                                .tooltip(&p.champion_name);
+                            if p.is_self {
+                                ui.text("本人").font_bold();
+                            }
+                            ui.text(&p.display_name)
+                                .w((width - champ - if p.is_self { 92 } else { 44 }).max(1))
+                                .font_bold()
+                                .truncate()
+                                .tooltip(&p.display_name);
+                        });
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -228,6 +285,8 @@ impl Dashboard {
         ui: &mut Ui,
         live: &MatchRecord,
         badges: &PrivacyBadges,
+        seat: Option<&LiveSeat>,
+        compact: bool,
         p: &P,
         snapshot: &league_bridge::LiveSnapshot,
         archive: &Records<'_>,
@@ -242,18 +301,36 @@ impl Dashboard {
             } else {
                 ui.text("待选");
             }
-            if public && p.puuid == self.account {
+            if seat.map_or(public && p.puuid == self.account, |s| {
+                s.is_self && s.identity != SeatIdentity::Hidden
+            }) {
                 ui.badge("我").primary();
             }
         });
         if !public {
-            tag_row(ui, |ui| {
-                ui.text("身份未公开").font_bold();
+            if compact {
+                return;
+            }
+            tag_row(ui, |ui| match seat.map(|s| &s.identity) {
+                Some(SeatIdentity::DisplayOnly(label)) => {
+                    ui.text(label).w(220).font_bold().truncate().tooltip(label);
+                    ui.badge("仅显示姓名");
+                }
+                Some(SeatIdentity::Hidden) => {
+                    ui.text("身份已隐藏").muted();
+                }
+                _ => {
+                    ui.text("资料不完整").muted();
+                }
             });
             return;
         }
         tag_row(ui, |ui| {
-            ui.text(name(p)).w(300).font_bold().truncate().tooltip(name(p));
+            ui.text(name(p))
+                .w(300)
+                .font_bold()
+                .truncate()
+                .tooltip(name(p));
             badges.draw(ui, p);
         });
         ui.text(format!(
@@ -286,8 +363,7 @@ impl Dashboard {
         let cache = std::cell::RefCell::new(summary);
         let records = Records(cache.borrow());
         if count > 0 {
-            ui.text(format!("含临时战绩 {count} 场"))
-                .muted();
+            ui.text(format!("含临时战绩 {count} 场")).muted();
         }
         let (wr, k) = records.stats(&h);
         let wins = |rows: &[&P]| rows.iter().filter(|q| records.win(q).is_some()).count();
@@ -381,7 +457,10 @@ impl Dashboard {
             );
             ui.row().items_center().gap(6).text_size(12).children(|ui| {
                 if i.temporary.is_some() {
-                    ui.text(format!("临时 {label}")).muted().truncate().tooltip(&label);
+                    ui.text(format!("临时 {label}"))
+                        .muted()
+                        .truncate()
+                        .tooltip(&label);
                 } else if ui.button(format!("复盘 {label}")).tooltip(&label).clicked()
                     && let Some(idx) = saved_target(&self.games, i, &p.puuid)
                 {
@@ -396,9 +475,11 @@ impl Dashboard {
         let snapshot = self
             .worker
             .as_ref()
-            .and_then(|w| w.live_snapshot(&self.account, &live));
+            .and_then(|w| w.live_snapshot(&self.account, &live, self.live_frame));
+        #[cfg(test)]
+        let snapshot = snapshot.or_else(|| live_tests::GAME_FRAME.get().map(|make| make()));
         if self.worker.is_some() && !live.participants.is_empty() && snapshot.is_none() {
-            ui.text("实时阵容更新中");
+            ui.text("实时阵容暂不可用");
             return;
         }
         let mut snapshot = snapshot.unwrap_or_default();
@@ -414,36 +495,114 @@ impl Dashboard {
         live: MatchRecord,
         snapshot: &league_bridge::LiveSnapshot,
     ) {
-        let me = my_player(&live, &self.account);
+        let seats = &snapshot.seats;
+        if (self.worker.is_some() || !seats.is_empty()) && seats.len() != live.participants.len() {
+            ui.text("实时阵容暂不可用");
+            return;
+        }
+        let mut live = live;
+        let mut seats = seats.clone();
+        for (p, seat) in live.participants.iter_mut().zip(&mut seats) {
+            if !p.platform_id.is_empty() && p.platform_id != live.platform_id {
+                seat.is_self = false;
+                seat.identity = SeatIdentity::Hidden;
+            }
+            if seat.identity != SeatIdentity::Public {
+                p.puuid.clear();
+                p.riot_name.clear();
+                p.riot_tag.clear();
+            }
+        }
+        let me = if seats.is_empty() {
+            my_player(&live, &self.account)
+        } else {
+            live.participants
+                .iter()
+                .zip(&seats)
+                .find(|(p, s)| {
+                    s.is_self
+                        && s.identity != SeatIdentity::Hidden
+                        && (p.platform_id.is_empty() || p.platform_id == live.platform_id)
+                })
+                .map(|(p, _)| p)
+        };
+        let width = (ui.available_width() as i32 - 20).max(1);
+        let columns = if width >= 808 { 2 } else { 1 };
+        let team_width = if columns == 2 {
+            (width - 12) / 2
+        } else {
+            width
+        };
+        let show_names = self.automation.history
+            && self.connected.is_some()
+            && self.live_frame != 0
+            && self.sidebar_verified
+            && !self.account.is_empty()
+            && !live.platform_id.is_empty()
+            && seats.len() == 10
+            && seats.iter().all(|s| s.identity != SeatIdentity::Hidden)
+            && seats.iter().any(|s| s.identity == SeatIdentity::Pending)
+            && complete_game_names(&snapshot.game_players);
         let mut jump = None;
         let mut public_player = None;
         ui.scroll().both_axes().fill().children(|ui| {
             ui.column().gap(12).children(|ui| {
-                if snapshot.locked {
-                    ui.text("选人确认阶段 · 仅供比较");
+                if show_names {
+                    game_names_panel(ui, &snapshot.game_players, columns, team_width);
+                    if !live.participants.iter().any(|p| disclosed(&live, p)) {
+                        ui.text("客户端资料不完整，暂无公开战绩").muted();
+                        return;
+                    }
                 }
-                if snapshot.disabled {
-                    ui.text("备战席已停用");
+                if !show_names {
+                    if snapshot.locked {
+                        ui.text("选人确认阶段 · 仅供比较");
+                    }
+                    if snapshot.disabled {
+                        ui.text("备战席已停用");
+                    }
+                    self.picks(
+                        ui,
+                        me.map(|p| p.champion_id),
+                        snapshot.locked || snapshot.disabled,
+                    );
                 }
-                self.picks(
-                    ui,
-                    me.map(|p| p.champion_id),
-                    snapshot.locked || snapshot.disabled,
-                );
                 if live.participants.is_empty() {
-                    ui.text("实时阵容不可用 · 等待公开数据");
+                    ui.text("暂无实时阵容");
                     return;
                 }
                 ui.heading(format!(
-                    "实时阵容 · {} · 同区最近 {} 场（所有模式）",
+                    "{} · {} · 同区最近 {} 场（所有模式）",
+                    if show_names {
+                        "客户端公开战绩"
+                    } else {
+                        "实时阵容"
+                    },
                     crate::region_label(&live.platform_id),
                     self.automation.count
                 ));
-                ui.text(format!(
-                    "公开席位 · 同队 ≥ {} 场仅提示可能开黑",
-                    self.min
-                ))
-                .muted();
+                let compact = !live.participants.iter().any(|p| disclosed(&live, p))
+                    && !seats
+                        .iter()
+                        .any(|s| matches!(s.identity, SeatIdentity::DisplayOnly(_)));
+                let hidden = seats
+                    .iter()
+                    .filter(|s| s.identity == SeatIdentity::Hidden)
+                    .count();
+                let uniform = compact && (hidden == 0 || hidden == live.participants.len());
+                if compact {
+                    ui.text(if hidden == 0 {
+                        "当前仅有英雄信息，玩家资料不完整"
+                    } else if uniform {
+                        "玩家身份均已隐藏，仅显示英雄信息"
+                    } else {
+                        "部分身份已隐藏，其余玩家资料不完整"
+                    })
+                    .muted();
+                } else if live.participants.iter().any(|p| disclosed(&live, p)) {
+                    ui.text(format!("公开席位 · 同队 ≥ {} 场仅提示可能开黑", self.min))
+                        .muted();
+                }
                 let records = Self::records(&self.db, &self.games, &self.details);
                 let games = merged_games(&live, &self.games, snapshot);
                 let badges = self.privacy_badges(&live, BadgeView::Live);
@@ -461,18 +620,25 @@ impl Dashboard {
                 );
                 teams.sort_unstable();
                 teams.dedup();
-                if teams.len() == 1 {
+                if show_names {
+                    teams.retain(|team| {
+                        live.participants
+                            .iter()
+                            .any(|p| p.team_id == *team && disclosed(&live, p))
+                    });
+                }
+                if !show_names && teams.len() == 1 {
                     ui.text("其他队伍未公开").muted();
                 }
                 let own = me.and_then(known_team);
                 if let Some(team) = own {
                     teams.sort_by_key(|t| *t != team);
                 }
-                let columns = if ui.window_size().0 >= 1056. { 2 } else { 1 };
+
                 for pair in teams.chunks(columns) {
                     ui.row().items_start().gap(12).children(|ui| {
                         for &team in pair {
-                            ui.column().w(398).gap(8).children(|ui| {
+                            ui.column().w(team_width).gap(8).children(|ui| {
                                 let label = if team <= 0 {
                                     "队伍未知"
                                 } else if own == Some(team) {
@@ -496,33 +662,68 @@ impl Dashboard {
                                 let roster: Vec<_> = live
                                     .participants
                                     .iter()
-                                    .filter(|p| p.team_id == team)
+                                    .enumerate()
+                                    .filter(|(_, p)| p.team_id == team)
                                     .collect();
-                                let visible = roster.iter().filter(|p| disclosed(&live, p)).count();
+                                let visible =
+                                    roster.iter().filter(|(_, p)| disclosed(&live, p)).count();
                                 let missing = counts
                                     .iter()
                                     .find(|c| c.team_id == team)
                                     .and_then(|c| c.missing)
                                     .unwrap_or_default();
-                                ui.text(format!(
-                                    "已收到 {} 人 · 身份可见 {visible} 人",
-                                    roster.len()
-                                ))
-                                .muted();
-                                for p in roster {
+                                let summary = if uniform || visible > 0 || roster.is_empty() {
+                                    ""
+                                } else if roster.iter().all(|(i, _)| {
+                                    seats
+                                        .get(*i)
+                                        .is_some_and(|s| s.identity == SeatIdentity::Hidden)
+                                }) {
+                                    " · 身份均已隐藏"
+                                } else if roster.iter().all(|(i, _)| {
+                                    seats
+                                        .get(*i)
+                                        .is_none_or(|s| s.identity == SeatIdentity::Pending)
+                                }) {
+                                    " · 资料不完整"
+                                } else {
+                                    ""
+                                };
+                                if !show_names {
+                                    ui.text(format!(
+                                        "已收到 {} 人 · 可查询 {visible} 人{summary}",
+                                        roster.len()
+                                    ))
+                                    .muted();
+                                }
+                                for (index, p) in roster {
+                                    if show_names && !disclosed(&live, p) {
+                                        continue;
+                                    }
                                     ui.card().w_fill().p(12).gap(6).children(|ui| {
-                                        if disclosed(&live,p) && self.worker.is_some()
-                                            && ui.button("查询公开战绩").clicked() {
+                                        if disclosed(&live, p)
+                                            && self.worker.is_some()
+                                            && ui.button("查询公开战绩").clicked()
+                                        {
                                             public_player = Some(p.clone());
                                         }
                                         self.live_card(
-                                            ui, &live, &badges, p, snapshot, &records, &games, &mut jump,
+                                            ui,
+                                            &live,
+                                            &badges,
+                                            seats.get(index),
+                                            uniform || !summary.is_empty(),
+                                            p,
+                                            snapshot,
+                                            &records,
+                                            &games,
+                                            &mut jump,
                                         );
                                     });
                                 }
                                 for _ in 0..missing {
                                     ui.card().w_fill().p(12).children(|ui| {
-                                        ui.text("玩家待同步 · 位置未知").muted();
+                                        ui.text("未收到玩家资料 · 位置未知").muted();
                                     });
                                 }
                             });
@@ -532,7 +733,7 @@ impl Dashboard {
             });
         });
         if let Some(p) = public_player {
-            self.open_live_history(&live,&p);
+            self.open_live_history(&live, &p);
         } else if let Some((i, id)) = jump {
             self.previous_player = None;
             self.inspect(i, id);
@@ -543,6 +744,9 @@ impl Dashboard {
 
 #[cfg(test)]
 mod live_tests {
+    thread_local! {
+        pub(super) static GAME_FRAME: std::cell::Cell<Option<fn()->league_bridge::LiveSnapshot>> = const { std::cell::Cell::new(None) };
+    }
     use super::*;
     #[test]
     fn merge_and_resolve() -> Result<()> {
@@ -619,6 +823,234 @@ mod live_tests {
         Ok(())
     }
     #[test]
+    fn live_seats() -> Result<()> {
+        use SeatIdentity::*;
+        struct Preview(Dashboard, MatchRecord, league_bridge::LiveSnapshot);
+        impl App for Preview {
+            fn ui(&mut self, ui: &mut Ui) {
+                self.0.render_live(ui, self.1.clone(), &self.2);
+            }
+        }
+        fn frame(
+            app: &mut impl App,
+            file: &str,
+            w: usize,
+            dark: bool,
+            scale: f32,
+        ) -> Result<String> {
+            let mut ctx = cpui::Context::new(palette(dark));
+            let mut buf = cpui::Offscreen::new(w as f32, 1000., scale)?;
+            for _ in 0..5 {
+                ctx.frame(&mut buf, app);
+            }
+            if let Some(dir) = std::env::var_os("LIVE_SEAT_CAPTURE") {
+                let width = (w as f32 * scale) as usize;
+                let pixels = &buf.snapshot().pixels;
+                let mut rgb = format!("P6\n{width} {}\n255\n", pixels.len() / width).into_bytes();
+                rgb.extend(
+                    pixels
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+                );
+                std::fs::write(
+                    std::path::PathBuf::from(dir).join(format!("{file}.ppm")),
+                    rgb,
+                )?;
+            }
+            Ok(ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().or(n.value()))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+        app.account = "fixture-0".into();
+        app.page = 1;
+        app.sidebar_verified = true;
+        app.automation.history = true;
+        let mut game = MatchRecord {
+            platform_id: "TEST".into(),
+            queue_id: 420,
+            participants: (0..10)
+                .map(|i| P {
+                    team_id: if i < 5 { 100 } else { 200 },
+                    champion_id: i + 1,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        app.live = Some(game.clone());
+        fn fixture() -> league_bridge::LiveSnapshot {
+            league_bridge::LiveSnapshot {
+                seats: vec![
+                    LiveSeat {
+                        identity: Pending,
+                        is_self: false
+                    };
+                    10
+                ],
+                game_players: (0..10)
+                    .map(|i| league_bridge::InGamePlayer {
+                        team_id: if i % 2 == 0 { 200 } else { 100 },
+                        display_name: if i == 3 {
+                            format!("{}#TEST", "合成长名称".repeat(6))
+                        } else {
+                            format!("模拟队员{i}#TEST")
+                        },
+                        champion_name: [
+                            "安妮",
+                            "奥拉夫",
+                            "加里奥",
+                            "卡牌大师",
+                            "赵信",
+                            "厄加特",
+                            "乐芙兰",
+                            "弗拉基米尔",
+                            "费德提克",
+                            "凯尔",
+                        ][i]
+                            .into(),
+                        is_self: i == 4,
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        }
+        app.connected = Some(crate::sidebar::Card::new(
+            &app.db,
+            "TEST".into(),
+            "模拟队员4#TEST".into(),
+            &app.account,
+        ));
+        app.live_frame = 42;
+        GAME_FRAME.set(Some(fixture));
+        for w in [720, 1600] {
+            let text = frame(&mut app, &format!("names-{w}"), w, false, 1.)?;
+            assert!(
+                text.contains("游戏内公开名单") && text.contains("本人") && text.contains("对手"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("查询公开战绩")
+                    && !text.contains("已收到")
+                    && !text.contains("仅有英雄")
+            );
+            assert_eq!(text.matches("模拟队员").count(), 10, "{text}");
+        }
+        let mut ctx = cpui::Context::new(palette(false));
+        let mut buf = cpui::Offscreen::new(720., 1000., 1.)?;
+        for _ in 0..4 {
+            ctx.frame(&mut buf, &mut app);
+        }
+        let name_bounds = |ctx: &cpui::Context| {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label().or(n.value()) == Some("模拟队员1#TEST"))
+                .and_then(|(_, n)| n.bounds())
+        };
+        let r = name_bounds(&ctx).unwrap();
+        ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+        ctx.frame(&mut buf, &mut app);
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(&mut buf, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut buf, &mut app);
+        assert_eq!(app.page, 1);
+        assert!(name_bounds(&ctx).is_some());
+        GAME_FRAME.set(Some(|| {
+            let mut v = fixture();
+            v.game_players.clear();
+            v
+        }));
+        ctx.frame(&mut buf, &mut app);
+        assert!(name_bounds(&ctx).is_none());
+        let mut bad = fixture().game_players;
+        bad[0].display_name = bad[1].display_name.clone();
+        assert!(!complete_game_names(&bad));
+        assert!(!complete_game_names(&bad[1..]));
+        GAME_FRAME.set(Some(|| {
+            let mut v = fixture();
+            v.seats[0].identity = Hidden;
+            v
+        }));
+        assert!(!frame(&mut app, "masked", 720, false, 1.)?.contains("游戏内公开名单"));
+        let p = &mut app.live.as_mut().unwrap().participants[2];
+        p.puuid = "fixture-public".into();
+        p.riot_name = "客户端样例".into();
+        GAME_FRAME.set(Some(|| {
+            let mut v = fixture();
+            v.seats[2].identity = Public;
+            v
+        }));
+        let mixed = frame(&mut app, "mixed", 1600, false, 1.)?;
+        assert!(
+            mixed.contains("游戏内公开名单") && mixed.contains("客户端样例"),
+            "{mixed}"
+        );
+        assert_eq!(mixed.matches("单/双排").count(), 1);
+        app.live = Some(game.clone());
+        GAME_FRAME.set(None);
+        app.connected = None;
+        app.live_frame = 0;
+        for w in [720, 960, 1600] {
+            let text = frame(&mut app, &format!("window-{w}"), w, w == 960, 1.)?;
+            assert_eq!(text.matches("资料不完整").count(), 1);
+            assert_eq!(text.matches("已收到 5 人 · 可查询 0 人").count(), 2);
+        }
+        for (i, p) in game.participants.iter_mut().enumerate() {
+            p.puuid = format!("fixture-{i}");
+            p.riot_name = format!("测试队员{i}");
+        }
+        let mut view = Preview(app, game, Default::default());
+        view.2.seats = vec![
+            LiveSeat {
+                identity: Hidden,
+                is_self: false
+            };
+            10
+        ];
+        let text = frame(&mut view, "hidden", 1600, true, 1.25)?;
+        assert_eq!(text.matches("身份均已隐藏").count(), 1);
+        assert!(!text.contains("测试队员") && !text.contains("单/双排"));
+        view.2.seats[0] = LiveSeat {
+            identity: Public,
+            is_self: true,
+        };
+        view.2.seats[1].identity = DisplayOnly("合成长姓名".repeat(12));
+        view.2.seats[2].identity = Pending;
+        view.2.seats[3].identity = DisplayOnly("异区姓名".into());
+        view.1.participants[3].platform_id = "OTHER".into();
+        view.2.seats[5].identity = Public;
+        let text = frame(&mut view, "mixed", 960, false, 1.25)?;
+        assert_eq!(text.matches("可查询 1 人").count(), 2);
+        assert_eq!(text.lines().filter(|l| *l == "我").count(), 1);
+        assert!(
+            text.contains("合成长姓名")
+                && text.contains("仅显示姓名")
+                && text.contains("资料不完整")
+                && text.contains("身份已隐藏")
+        );
+        assert!(!text.contains("测试队员1") && !text.contains("测试队员2"));
+        assert_eq!(text.matches("单/双排").count(), 2);
+        assert!(!text.contains("异区姓名"));
+        view.1.participants[3].platform_id.clear();
+        for s in &mut view.2.seats {
+            s.identity = Public;
+        }
+        let text = frame(&mut view, "restored", 720, true, 1.)?;
+        assert_eq!(text.matches("可查询 5 人").count(), 2);
+        assert_eq!(text.matches("单/双排").count(), 10);
+        assert!(!text.contains("仅显示姓名"));
+        Ok(())
+    }
+
+    #[test]
     fn live_rank_updates() -> Result<()> {
         use league_bridge::{LiveSnapshot, SoloRank::*};
         struct Preview(Dashboard, MatchRecord, LiveSnapshot);
@@ -682,7 +1114,7 @@ mod live_tests {
             }};
         }
         let full = draw!();
-        assert_eq!(full.matches("已收到 5 人 · 身份可见 5 人").count(), 2);
+        assert_eq!(full.matches("已收到 5 人 · 可查询 5 人").count(), 2);
         for t in [
             "流光翡翠 III · 73 胜点",
             "超凡大师 · 356 胜点",
@@ -731,9 +1163,9 @@ mod live_tests {
         view.1.participants[1].riot_name = "隐藏".into();
         let hidden = draw!();
         capture(&buf, "partial")?;
-        assert!(hidden.contains("已收到 5 人 · 身份可见 4 人") && !hidden.contains("未定级"));
-        assert_eq!(hidden.matches("玩家待同步").count(), 1);
-        let y = bounds(&ctx, "身份未公开").y0;
+        assert!(hidden.contains("已收到 5 人 · 可查询 4 人") && !hidden.contains("未定级"));
+        assert_eq!(hidden.matches("未收到玩家资料").count(), 1);
+        let y = bounds(&ctx, "资料不完整").y0;
         view.1.participants[1].riot_name = "合成玩家1".into();
         assert!(draw!().contains("未定级"));
         assert!((bounds(&ctx, "合成玩家1").y0 - y).abs() < 1.);
@@ -744,7 +1176,7 @@ mod live_tests {
         let switched = draw!();
         assert!(
             switched.contains("我方 · 200")
-                && !switched.contains("玩家待同步")
+                && !switched.contains("未收到玩家资料")
                 && !switched.contains("胜点")
         );
         view.1.participants[5].platform_id = "OTHER".into();
@@ -801,12 +1233,17 @@ mod live_tests {
                 let snapshot = league_bridge::LiveSnapshot::default();
                 let games = merged_games(&self.1, &self.0.games, &snapshot);
                 let records = Dashboard::records(&self.0.db, &self.0.games, &self.0.details);
-                let badges = PrivacyBadges::collect(&self.1, Some("test-0"), BadgeView::Live,
-                    |_, p| (p.puuid == "test-1", false));
+                let badges =
+                    PrivacyBadges::collect(&self.1, Some("test-0"), BadgeView::Live, |_, p| {
+                        (p.puuid == "test-1", false)
+                    });
                 ui.row().items_start().children(|ui| {
                     for p in &self.1.participants[..2] {
                         ui.card().w(398).p(12).gap(6).children(|ui| {
-                            self.0.live_card(ui, &self.1, &badges, p, &snapshot, &records, &games, &mut None);
+                            self.0.live_card(
+                                ui, &self.1, &badges, None, false, p, &snapshot, &records, &games,
+                                &mut None,
+                            );
                         });
                     }
                 });
@@ -821,18 +1258,36 @@ mod live_tests {
         }
         if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
             let mut bytes = b"P6\n840 520\n255\n".to_vec();
-            bytes.extend(buf.snapshot().pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            bytes.extend(
+                buf.snapshot()
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+            );
             std::fs::write(std::path::Path::new(&dir).join("live.ppm"), bytes)?;
         }
         for prefix in ["访客", "单/双排", "近 2 场", "常用", "复盘 #12"] {
-            let ys: Vec<_> = ctx.accessibility().nodes.iter().filter_map(|(_, n)| {
-                n.label().or(n.value())?.starts_with(prefix).then(|| n.bounds().unwrap().y0)
-            }).collect();
+            let ys: Vec<_> = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| {
+                    n.label()
+                        .or(n.value())?
+                        .starts_with(prefix)
+                        .then(|| n.bounds().unwrap().y0)
+                })
+                .collect();
             eprintln!("live {prefix} {ys:?}");
             assert_eq!(ys.len(), 2);
             assert_eq!(ys[0], ys[1]);
         }
-        assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("生涯隐藏")));
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label().or(n.value()) == Some("生涯隐藏"))
+        );
         let mut app = pair.0;
         app.live = Some(m);
         app.automation.history = true;
@@ -896,7 +1351,7 @@ mod live_tests {
             "胜率 —（0）· KDA —（0）",
             "2 连胜",
             "可能开黑",
-            "身份未公开",
+            "资料不完整",
             "复盘 #11",
         ] {
             assert!(labels.contains(token), "{token}: {labels}")

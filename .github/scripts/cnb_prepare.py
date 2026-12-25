@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.parse
 import urllib.request
 
@@ -45,15 +46,26 @@ def git(*args):
                                    timeout=60).decode().strip()
 
 
+def version(tag):
+    match = re.fullmatch(r"v((?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2})"
+                         r"(?:-rc\.([1-9][0-9]{0,19}))?", tag)
+    require(match, "invalid tag")
+    base, rc = match.groups()
+    parts = tuple(map(int, base.split("."))) + (rc is None, int(rc or 0))
+    require(max(parts[:3]) <= 65535 and parts[4] <= 65534, "version overflow")
+    return parts
+
+
 def source(tag):
-    require(re.fullmatch(r"v(?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2}", tag)
-            and all(int(n) < 2**64 for n in tag[1:].split(".")), "invalid tag")
+    version(tag)
     require(git("symbolic-ref", "HEAD") == "refs/heads/main"
             and git("rev-parse", "HEAD") == git("rev-parse", "refs/remotes/origin/main")
             and git("rev-parse", "--is-shallow-repository") == "false", "expected full main")
     sha = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
     require(re.fullmatch("[0-9a-f]{40}", sha), "commit")
     git("merge-base", "--is-ancestor", sha, "HEAD")
+    app = tomllib.loads(git("show", sha + ":crates/app/Cargo.toml"))
+    require(app["package"]["version"] == tag[1:], "source version mismatch")
     event = os.environ["GITHUB_EVENT_NAME"]
     ref = os.environ["GITHUB_REF"]
     if event == "release":
@@ -64,11 +76,13 @@ def source(tag):
 
 
 def download(tag, folder):
+    candidate = not version(tag)[3]
     release = json.loads(fetch(f"{API}/releases/tags/{tag}", 2 << 20))
     require(release["tag_name"] == tag and release["draft"] is False
-            and release["prerelease"] is False and release["published_at"]
+            and release["prerelease"] is candidate and release["published_at"]
             and type(release["id"]) is int and release["id"] > 0, "unpublished release")
     if os.environ["GITHUB_EVENT_NAME"] == "release":
+        require(os.environ["EVENT_PRERELEASE"] == json.dumps(candidate), "event prerelease")
         require(str(release["id"]) == os.environ["RELEASE_ID"], "release ID")
     assets = release["assets"]
     require(len(assets) == 4 and {a["name"] for a in assets} == LIMIT.keys(), "asset list")

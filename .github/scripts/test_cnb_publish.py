@@ -16,6 +16,12 @@ STORE = "https://storage.cnb.cool/object"
 
 
 class Tests(unittest.TestCase):
+    def test_windows_versions(self):
+        self.assertLess(c.version("v65535.65535.65535-rc.65534"), c.version("v65535.65535.65535"))
+        for tag in ("v65536.0.0", "v0.65536.0", "v0.0.65536", "v0.0.0-rc.65535",
+                    "v0.0.0-rc.0", "v0.0.0-rc.01", "v0.00.0"):
+            self.assertRaises(ValueError, c.version, tag)
+
     def test_confirmation(self):
         prefix = c.BASE + "/123/asset-upload-confirmation/"
         url = prefix + "abc%2Bdef=/file.zip?x=a%2Fb+c==&ttl=0"
@@ -107,13 +113,33 @@ class Tests(unittest.TestCase):
             self.assertEqual(call.args, ("cnb.cool",))
             self.assertEqual(req.args, ("GET", f"/leawron/HexScope/-/releases/download/{TAG}/{name}", None, {}))
 
+    def test_channels(self):
+        rc = "refs/heads/rc"
+        tag = "v0.2.8-rc."
+        stable = {MAIN: OLD, "refs/tags/v0.2.7": OLD}
+        refs = {**stable, rc: NEW, "refs/tags/" + tag + "2": NEW}
+        third = "c" * 40
+        def plan(state, name, oid):
+            return c.plan(state, name, oid, lambda a, b: a <= b)
+        self.assertEqual(plan(stable, tag+"2", NEW), [NEW+":"+rc, NEW+":refs/tags/"+tag+"2"])
+        self.assertEqual(plan(refs, tag+"2", NEW), [])
+        self.assertEqual(plan(refs, tag+"10", third)[0], third+":"+rc)
+        self.assertEqual(plan(refs, "v0.2.8", third)[0], third+":"+MAIN)
+        self.assertEqual(plan(refs, tag+"1", "ab"*20), ["ab"*20+":refs/tags/"+tag+"1"])
+        for state, name in [(refs, tag+"1"), (refs, tag+"2"), (refs, "v0.2.6"),
+                            ({}, tag+"1"), (refs | {rc: OLD}, tag+"3")]:
+            self.assertRaises(ValueError, plan, state, name, third)
+        c.check_hint("rc", "hint", tag+"2", NEW, refs, ".", None)
+        self.assertRaises(ValueError, c.check_hint, "main", "hint", tag+"2", NEW, refs, ".", None)
+
     def test_git(self):
         def plan(refs):
             return c.plan(refs, TAG, OLD, lambda a, b: a <= b)
         self.assertEqual(plan({}), [OLD + ":" + MAIN, OLD + ":" + REF])
-        self.assertEqual(plan({MAIN: NEW}), [OLD + ":" + REF])
-        self.assertEqual(plan({MAIN: NEW, REF: OLD}), [])
-        for bad in ({MAIN: NEW, REF: NEW}, {REF: OLD}, {MAIN: NEW, "other": OLD}):
+        newer = {MAIN: NEW, "refs/tags/v1.2.4": NEW}
+        self.assertEqual(plan(newer), [OLD + ":" + REF])
+        self.assertEqual(plan(newer | {REF: OLD}), [])
+        for bad in ({MAIN: NEW}, {MAIN: NEW, REF: OLD}, {MAIN: NEW, REF: NEW}, {REF: OLD}, {MAIN: NEW, "other": OLD}):
             self.assertRaises(ValueError, plan, bad)
         self.assertRaises(ValueError, c.plan, {MAIN: NEW}, TAG, OLD, lambda *_: False)
 
@@ -168,9 +194,28 @@ class Tests(unittest.TestCase):
                                c.write, "v0.2.7", OLD, FILES, "dummy")
         self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "GET"])
 
-    @patch.object(c, "refs_at", return_value={REF: OLD, MAIN: OLD})
-    def test_lifecycle(self, refs):
+    def test_lifecycle(self):
+        self.lifecycle(TAG, False)
+
+    def test_rc_lifecycle(self):
+        self.lifecycle("v0.2.8-rc.1", True)
+
+    def test_old_stable_backfill(self):
+        self.lifecycle(TAG, False, old=True)
+
+    def lifecycle(self, tag, candidate, old=False):
+        ref = "refs/tags/" + tag
+        state = {ref: OLD, MAIN: OLD}
+        if old:
+            state.update({MAIN: NEW, "refs/tags/v1.2.4": NEW})
+        with patch.object(c, "refs_at", return_value=state) as refs:
+            self.exercise_release(refs, tag, ref, candidate)
+
+    def exercise_release(self, refs, tag, ref, candidate):
+        state = refs.return_value
+        promote = not candidate and state[MAIN] == OLD
         hide_list = hide_tag = False
+        corrupt = {}
         row = {}
         writes = []
         endpoint = c.BASE + "/123"
@@ -185,15 +230,21 @@ class Tests(unittest.TestCase):
             if method == "GET":
                 if "?page=" in url:
                     return json.dumps([row] if row and not hide_list and "?page=1&" in url else [])
-                self.assertIn(url, (endpoint, c.BASE + "/tags/" + TAG))
+                self.assertIn(url, (endpoint, c.BASE + "/tags/" + tag))
                 if hide_tag and url != endpoint and row["draft"]:
                     return None
                 return json.dumps(row) if row else None
             writes.append(method)
+            if url == c.BASE or method == "PATCH":
+                self.assertIs(data["prerelease"], candidate)
+                self.assertEqual(data["make_latest"], "true" if promote and method == "PATCH" else "false")
             if url == c.BASE:
+                if candidate:
+                    self.assertIn("预发布", data["name"])
+                    self.assertIn("测试", data["body"])
                 self.assertFalse(row)
                 self.assertEqual(status, 201)
-                self.assertIn(f"https://cnb.cool/leawron/HexScope/-/releases/download/{TAG}/{c.EXE}", data["body"])
+                self.assertIn(f"https://cnb.cool/leawron/HexScope/-/releases/download/{tag}/{c.EXE}", data["body"])
                 row.update(data, id="123", tag_commitish=data["target_commitish"], assets=[])
                 return json.dumps(row)
             if url == endpoint + "/asset-upload-url":
@@ -203,7 +254,8 @@ class Tests(unittest.TestCase):
                     verify_url=endpoint + "/asset-upload-confirmation/test%252F%2B/%2Fdir%2F" + self.name + "?x=a%2Fb+c==&ttl=0"))
             if method == "PATCH":
                 self.assertEqual(len(row["assets"]), 4)
-                row.update(data)
+                row.update(data, is_latest=promote)
+                row.update(corrupt)
                 return
             self.assertEqual(url, endpoint + "/asset-upload-confirmation/test%252F%2B/%2Fdir%2F" + self.name + "?x=a%2Fb+c==&ttl=0")
             if row["assets"] is None:
@@ -212,18 +264,32 @@ class Tests(unittest.TestCase):
                 hash_algo="sha256", hash_value=c.digest(FILES[self.name])))
 
         def git(root, tag, commit, token, check):
-            check({REF: OLD, MAIN: OLD} if row else {})
+            check(state if row else {})
 
         with patch.object(c, "request", api), patch.object(c, "publish_git", git):
-            args = TAG, OLD, FILES, "dummy"
+            args = tag, OLD, FILES, "dummy"
             c.write(*args)
             self.assertEqual(writes.count("PUT"), 4)
             writes.clear()
             c.write(*args)
             self.assertFalse(writes)
+            with patch.dict(row):
+                del row["prerelease"], row["is_latest"]
+                if candidate:
+                    self.assertRaisesRegex(c.Validation, "prerelease", c.write, *args)
+                else:
+                    c.write(*args)
+            for bad in ([1, "false"] if promote else [1, "false", True]):
+                with patch.dict(row, is_latest=bad):
+                    self.assertRaisesRegex(c.Validation, "is_latest", c.write, *args)
+            self.assertFalse(writes)
             row["draft"] = True
             c.write(*args)
             self.assertEqual(writes, ["PATCH"])
+            for change in (dict(id="456"), dict(tag_name="wrong"), dict(target_commitish=NEW),
+                           dict(prerelease=not candidate), dict(is_latest=not promote)):
+                with patch.dict(row, draft=True), patch.dict(corrupt, change):
+                    self.assertRaises(c.Validation, c.write, *args)
             writes.clear()
             row["assets"].pop()
             self.assertRaises(ValueError, c.write, *args)
@@ -234,10 +300,10 @@ class Tests(unittest.TestCase):
             self.assertEqual(writes.count("PUT"), 1)
             writes.clear()
             hide_list, hide_tag = True, False
-            row.update(draft=True, assets=None, tag_commitish="", target_commitish="main")
+            row.update(draft=True, assets=None, tag_commitish="", target_commitish=OLD)
             for key, value in (("id", 1), ("body", "private"), ("name", "wrong"),
                                ("tag_commitish", NEW), ("target_commitish", NEW),
-                               ("prerelease", True), ("draft", 1), ("assets", {})):
+                               ("prerelease", not candidate), ("draft", 1), ("assets", {})):
                 with self.subTest(key=key), patch.dict(row, {key: value}):
                     with self.assertRaisesRegex(c.Validation, "release[.]" + key) as err:
                         c.write(*args)
@@ -246,10 +312,10 @@ class Tests(unittest.TestCase):
             with patch.dict(row):
                 del row["name"]
                 self.assertRaisesRegex(c.Validation, "name missing", c.write, *args)
-            refs.return_value = {REF: NEW, MAIN: OLD}
+            refs.return_value = {ref: NEW, MAIN: OLD}
             self.assertRaisesRegex(c.Validation, "git.tag conflict", c.write, *args)
             self.assertFalse(writes)
-            refs.return_value = {REF: OLD, MAIN: OLD}
+            refs.return_value = state
             c.write(*args)
             self.assertEqual(writes, ["POST", "PUT", "POST"] * 4 + ["PATCH"])
             writes.clear()

@@ -529,16 +529,23 @@ impl SgpClient {
 mod timeline;
 pub use timeline::{TimelineError, TimelineQuery};
 mod automation;
+mod game_names;
+mod game_roster;
 mod history;
 pub mod older;
 pub mod player_search;
 mod privacy;
 mod ranks;
+pub use game_names::InGamePlayer;
 mod roster;
 pub use ranks::SoloRank;
-pub use roster::{SideCount, public_identity, roster_counts};
+pub use roster::{LiveSeat, SeatIdentity, SideCount, public_identity, roster_counts};
 #[derive(Default)]
 pub struct LiveSnapshot {
+    /// Independent game-client list. No positional relationship to seats.
+    pub game_players: Vec<InGamePlayer>,
+    /// Same order as MatchRecord.participants. Returned only for the current frame.
+    pub seats: Vec<LiveSeat>,
     pub solo_ranks: std::collections::HashMap<String, SoloRank>,
     pub games: std::sync::Arc<Vec<std::sync::Arc<(MatchRecord, Details)>>>,
     pub locked: bool,
@@ -764,19 +771,36 @@ impl BridgeWorker {
     }
 
     pub fn temporary_matches(&self) -> Vec<MatchRecord> {
-        let games = self.state.lock().unwrap().games.clone();
+        let mut state = self.state.lock().unwrap();
+        state.prune_games();
+        let games = state.games.clone();
+        drop(state);
         games.iter().map(|g| g.0.clone()).collect()
     }
-    pub fn live_snapshot(&self, account: &str, m: &MatchRecord) -> Option<LiveSnapshot> {
-        let state = self.state.lock().unwrap();
-        (state.scope.as_ref() == Some(&scope(account, m))).then(|| LiveSnapshot {
+    pub fn live_snapshot(
+        &self,
+        account: &str,
+        m: &MatchRecord,
+        frame: u64,
+    ) -> Option<LiveSnapshot> {
+        let mut state = self.state.lock().unwrap();
+        state.prune_games();
+        let (current, record, seats) = state.roster_view.as_ref()?;
+        if *current != frame
+            || record != m
+            || !state
+                .owner
+                .as_ref()
+                .is_some_and(|(id, region)| id == account && region == &m.platform_id)
+            || state.scope.as_ref() != Some(&scope(account, m))
+        {
+            return None;
+        }
+        Some(LiveSnapshot {
+            game_players: game_roster::snapshot(&state),
+            seats: seats.clone(),
             games: state.games.clone(),
-            solo_ranks: self
-                .commands
-                .ranks
-                .lock()
-                .unwrap()
-                .snapshot(state.generation),
+            solo_ranks: self.commands.ranks.lock().unwrap().snapshot(&state, m),
             locked: state.locked,
             disabled: state.disabled,
         })
@@ -796,9 +820,9 @@ impl BridgeWorker {
     pub fn set_client_dir(&self, dir: Option<PathBuf>) {
         self.control.lock().unwrap().replace(dir);
         let mut state = self.state.lock().unwrap();
+        state.owner = None;
         state.reset();
         state.error = None;
-        state.owner = None;
     }
     pub fn connection_hint(&self) -> (&'static str, &'static str) {
         self.control.lock().unwrap().stage.hint()
@@ -1064,7 +1088,7 @@ impl BridgeWorker {
                         }
                         retry_at.clear();
                         seen.clear();
-                        emit(BridgeEvent::Live(MatchRecord::default()));
+                        emit(BridgeEvent::Live(Default::default()));
                         last = phase.clone();
                     }
 
@@ -1097,10 +1121,12 @@ impl BridgeWorker {
                         } else {
                             "/lol-gameflow/v1/session"
                         })
+                        && s.expires_at > now()
+                        && active.load(Ordering::Acquire)
                     {
                         let select = phase == "ChampSelect";
-                        let live = roster::parse(&region, &game, select);
-                        let (generation, connection) = {
+                        let (live, seats) = roster::parse_live(&region, &game, select, Some(&me));
+                        let (generation, connection, frame) = {
                             let mut state = shared.lock().unwrap();
                             let key = scope(&id, &live);
                             if state.scope.as_ref() != Some(&key) {
@@ -1111,12 +1137,23 @@ impl BridgeWorker {
                             }
                             state.privacy.bind(c);
                             state.privacy.roster(&live);
+                            let frame = state.publish_roster(&live, seats);
                             state.locked = select && game["timer"]["phase"] == "FINALIZATION";
                             state.disabled = select && game["benchEnabled"] == false;
                             if state.disabled {
                                 next.clear();
                             }
-                            (state.generation, state.connection)
+                            let panel_key = game_roster::eligible(
+                                &state,
+                                frame,
+                                cfg.history,
+                                &phase,
+                                &me,
+                                &s,
+                                &game,
+                            );
+                            game_roster::tick(&shared, &mut state, panel_key);
+                            (state.generation, state.connection, frame)
                         };
                         if cfg.history {
                             ranks.tick(c, &shared, generation, &live);
@@ -1132,7 +1169,7 @@ impl BridgeWorker {
                                 seen.insert(uid);
                             }
                         }
-                        emit(BridgeEvent::Live(live));
+                        emit(BridgeEvent::Live((live, frame)));
                     } else if matches!(phase.as_str(), "ChampSelect" | "InProgress") {
                         shared.lock().unwrap().reset();
                         seen.clear();
@@ -1176,7 +1213,7 @@ impl BridgeWorker {
                         discovery::clear_resume_cache();
                     }
                     if !last.is_empty() {
-                        emit(BridgeEvent::Live(MatchRecord::default()));
+                        emit(BridgeEvent::Live(Default::default()));
                         flow = automation::Flow::default();
                         let mut state = shared.lock().unwrap();
                         state.owner = None;
@@ -1535,10 +1572,50 @@ fn reconnect_requires_ready_then_transient_loss() {
 fn public_name(p: &Value, current: bool) -> (&str, &str) {
     let field = |key: &str| p[key].as_str().unwrap_or_default();
     let game = riot_id_parts(field("gameName"), field("tagLine"));
-    let riot = riot_id_parts(field("riotIdGameName"), field("riotIdTagline"));
+    let mut line = "";
+    for key in ["riotIdTagline", "riotIdTagLine"] {
+        if p[key].is_null() {
+            continue;
+        }
+        let Some(raw) = p[key].as_str() else {
+            return ("", "");
+        };
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let tag = raw.strip_prefix('#').unwrap_or(raw);
+        if tag.is_empty() || tag.contains('#') || (!line.is_empty() && line != tag) {
+            return ("", "");
+        }
+        line = tag;
+    }
+    let riot = riot_id_parts(field("riotIdGameName"), line);
     let display = riot_id_parts(field("displayName"), "");
     let legacy = riot_id_parts(field("summonerName"), "");
     let full = riot_id_parts(field("riotId"), "");
+    if current {
+        let mut agreed = "";
+        for tag in [
+            line,
+            field("tagLine")
+                .trim()
+                .strip_prefix('#')
+                .unwrap_or(field("tagLine").trim()),
+            riot_id_parts(field("gameName"), "").1,
+            riot_id_parts(field("riotIdGameName"), "").1,
+            full.1,
+            display.1,
+            legacy.1,
+        ] {
+            if !tag.is_empty() {
+                if !agreed.is_empty() && agreed != tag {
+                    return ("", "");
+                }
+                agreed = tag;
+            }
+        }
+    }
     if !current
         && (!roster::name_visible(p)
             || [riot, game, full, legacy, display]
@@ -1557,6 +1634,26 @@ fn public_name(p: &Value, current: bool) -> (&str, &str) {
         .find(|(_, tag)| !tag.is_empty())
         .or_else(|| candidates.into_iter().find(|(name, _)| !name.is_empty()))
         .unwrap_or_default()
+}
+
+#[test]
+fn login_tag_aliases() {
+    for key in ["riotIdTagLine", "riotIdTagline"] {
+        let mut me =
+            serde_json::json!({"riotIdGameName":"青云零","riotIdTagLine":"","riotIdTagline":" "});
+        assert_eq!(public_name(&me, true), ("青云零", ""));
+        me[key] = Value::from("001AB");
+        assert_eq!(public_name(&me, true), ("青云零", "001AB"));
+        for conflict in ["tagLine", "riotIdTagLine", "riotIdTagline"] {
+            if conflict != key {
+                let mut bad = me.clone();
+                bad[conflict] = Value::from("001ab");
+                assert_eq!(public_name(&bad, true), ("", ""));
+            }
+        }
+        me["riotId"] = Value::from("青云零#1AB");
+        assert_eq!(public_name(&me, true), ("", ""));
+    }
 }
 
 #[test]

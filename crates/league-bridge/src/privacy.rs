@@ -13,7 +13,8 @@ pub(super) struct Cache {
     live: Option<(HashMap<String, String>, Instant)>,
     visible_live: HashMap<String, Instant>,
     queue: VecDeque<(String, Instant)>,
-    results: HashMap<String, (bool, Instant, bool)>,
+    revoked: HashMap<String, Instant>,
+    results: HashMap<String, (Outcome, Instant)>,
     retry: Option<Instant>,
 }
 
@@ -65,12 +66,33 @@ impl Cache {
                 t.elapsed() < LEASE && rows.get(id).is_some_and(|n| n == name)
             })
     }
+    pub(super) fn access(&self, id: &str) -> std::result::Result<(), older::Error> {
+        use older::Error::*;
+        self.current().ok_or(Unavailable)?;
+        let now = Instant::now();
+        match self.results.get(id).filter(|v| v.1 > now).map(|v| v.0) {
+            Some(Outcome::Known(false)) => Ok(()),
+            Some(Outcome::Known(true)) => Err(Hidden),
+            _ if self.retry.is_some_and(|end| end > now) => Err(RateLimited),
+            Some(Outcome::Unknown) => Err(Unverified),
+            _ => Err(Busy),
+        }
+    }
     pub(super) fn public(&self, id: &str) -> Option<bool> {
-        self.current()?;
+        match self.access(id) {
+            Ok(()) => Some(true),
+            Err(older::Error::Hidden) => Some(false),
+            _ => None,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn seed_visible(&mut self, id: &str) {
+        self.visible_live.insert(id.into(), Instant::now());
+    }
+    #[cfg(test)]
+    pub(super) fn seed_public(&mut self, id: &str) {
         self.results
-            .get(id)
-            .filter(|v| v.1 > Instant::now())
-            .map(|v| v.2)
+            .insert(id.into(), (Outcome::Known(false), Instant::now() + LEASE));
     }
     pub(super) fn visible_public(&self, id: &str) -> bool {
         self.visible_live
@@ -78,13 +100,19 @@ impl Cache {
             .is_some_and(|t| t.elapsed() < VISIBLE)
             && self.public(id) == Some(true)
     }
+    #[cfg(all(test, not(windows)))]
+    pub(super) fn expire_unknown(&mut self, id: &str) {
+        let entry = self.results.get_mut(id).unwrap();
+        assert_eq!(entry.0, Outcome::Unknown);
+        entry.1 = Instant::now();
+    }
     fn demand(&mut self, id: &str) -> bool {
         let now = Instant::now();
-        if let Some(&(hidden, end, public)) = self.results.get(id)
+        if let Some(&(result, end)) = self.results.get(id)
             && now < end
-            && (!public || end > now + Duration::from_secs(10))
+            && (result != Outcome::Known(false) || end > now + Duration::from_secs(10))
         {
-            return hidden;
+            return result == Outcome::Known(true);
         }
         if self.retry.is_some_and(|end| now < end) {
             return false;
@@ -106,35 +134,54 @@ impl Cache {
         }
         None
     }
+    // Keep old handles revoked even after a later successful verification.
+    pub(super) fn revoked_since(&self, id: &str, start: Instant) -> bool {
+        self.revoked.get(id).is_some_and(|t| *t >= start)
+    }
+    pub(super) fn hide(&mut self, c: &Arc<LcuClient>, id: &str) {
+        self.finish(c, id.into(), Outcome::Known(true));
+    }
     fn finish(&mut self, c: &Arc<LcuClient>, id: String, result: Outcome) {
         if !self.current().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
             return;
         }
         self.queue.retain(|(p, _)| p != &id);
         let now = Instant::now();
-        let public = result == Outcome::Known(false);
-        let (hidden, ttl) = match result {
-            Outcome::Denied => {
-                self.results.clear();
-                self.queue.clear();
+        if result == Outcome::Known(true) {
+            self.revoked.insert(id.clone(), now);
+        } else if self.public(&id) == Some(false) {
+            if result == Outcome::Limited {
                 self.retry = Some(now + Duration::from_secs(60));
+                self.queue.clear();
+            }
+            return;
+        }
+        let ttl = match result {
+            Outcome::Limited => {
+                self.retry = Some(now + Duration::from_secs(60));
+                self.queue.clear();
+                self.results.remove(&id);
                 return;
             }
-            Outcome::Unknown => {
-                self.retry = Some(now + Duration::from_secs(2));
-                self.queue.clear();
-                (false, 20)
+            Outcome::Denied(_) => {
+                self.results.remove(&id);
+                return;
             }
-            Outcome::Known(v) => (v, 60),
+            Outcome::Unknown => 5,
+            Outcome::Known(_) => 60,
         };
-        self.results.retain(|_, (_, end, _)| *end > now);
+        self.results.retain(|_, (_, end)| *end > now);
         if self.results.len() >= 128
-            && let Some(key) = self.results.keys().next().cloned()
+            && let Some(key) = self
+                .results
+                .iter()
+                .find(|(_, v)| v.0 != Outcome::Known(true))
+                .map(|(k, _)| k.clone())
         {
             self.results.remove(&key);
         }
         self.results
-            .insert(id, (hidden, now + Duration::from_secs(ttl), public));
+            .insert(id, (result, now + Duration::from_secs(ttl)));
     }
 }
 
@@ -213,27 +260,43 @@ impl BridgeWorker {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Copy, Clone)]
 enum Outcome {
     Known(bool),
     Unknown,
-    Denied,
+    Denied(u16),
+    Limited,
 }
 fn parse(id: &str, v: &Value) -> Outcome {
-    match (v["puuid"].as_str(), v["privacy"].as_str()) {
-        (Some(p), Some("PRIVATE" | "PUBLIC"))
-            if p == id && roster::name_visible(v) && v["unnamed"] != true =>
-        {
-            Outcome::Known(v["privacy"] == "PRIVATE")
-        }
-        _ => Outcome::Unknown,
+    if v["puuid"].as_str() != Some(id) {
+        return Outcome::Unknown;
+    }
+    if v["privacy"] == "PRIVATE" || v["profilePrivacy"] == "PRIVATE" || v["isPrivate"] == true {
+        return Outcome::Known(true);
+    }
+    if v["privacy"] == "PUBLIC" && roster::profile_allowed(v) {
+        Outcome::Known(false)
+    } else {
+        Outcome::Unknown
     }
 }
 fn fetch(c: &LcuClient, id: &str) -> Outcome {
     let path = format!("/lol-summoner/v2/summoners/puuid/{id}");
     let response = match c.request(&path, false) {
         Ok(r) if r.status().as_u16() == 200 && r.url().path() == path => r,
-        Err(e) if history::denial(e.as_ref()).is_some() => return Outcome::Denied,
+        Err(e) => {
+            return match history::denial(e.as_ref()) {
+                Some(code) => Outcome::Denied(code),
+                None if e
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(|e| e.status())
+                    .is_some_and(|s| s.as_u16() == 429) =>
+                {
+                    Outcome::Limited
+                }
+                _ => Outcome::Unknown,
+            };
+        }
         _ => return Outcome::Unknown,
     };
     let mut data = Vec::new();
@@ -242,12 +305,7 @@ fn fetch(c: &LcuClient, id: &str) -> Outcome {
     }
     serde_json::from_slice(&data)
         .map(|v: Value| {
-            if ["platformId", "currentPlatformId"].iter().any(|k| {
-                v.get(*k).is_some_and(|r| {
-                    !r.as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&c.c.platform_id))
-                })
-            }) {
+            if !player_search::same_region(&v, &c.c.platform_id) {
                 return Outcome::Unknown;
             }
             parse(id, &v)
@@ -261,19 +319,36 @@ pub(super) fn start(state: &history::Shared) {
         loop {
             thread::sleep(Duration::from_millis(300));
             let Some(state) = weak.upgrade() else { break };
-            let job = state.lock().unwrap().privacy.next();
+            let started = Instant::now();
+            let (job, owner, connection) = {
+                let mut st = state.lock().unwrap();
+                (st.privacy.next(), st.owner.clone(), st.connection)
+            };
             if let Some((client, id)) = job {
+                if !owner
+                    .as_ref()
+                    .is_some_and(|(a, r)| !a.is_empty() && r == &client.c.platform_id)
+                {
+                    continue;
+                }
                 let result = fetch(&client, &id);
                 let mut st = state.lock().unwrap();
-                if result == Outcome::Denied
+                if st.connection != connection || st.owner != owner {
+                    continue;
+                }
+                if let Outcome::Denied(code) = result
                     && st
                         .privacy
                         .current()
                         .is_some_and(|c| Arc::ptr_eq(c, &client))
                 {
-                    st.deny(&id, 403, 0);
+                    st.deny(&id, code, 0);
                 }
-                st.privacy.finish(&client, id, result);
+                if !matches!(result, Outcome::Known(false) | Outcome::Unknown)
+                    || !st.privacy.revoked_since(&id, started)
+                {
+                    st.privacy.finish(&client, id, result);
+                }
             }
         }
     });
@@ -374,6 +449,14 @@ mod tests {
         SUMMARY_PORT.set(0);
         assert_eq!(w.temporary_matches().len(), 2);
         assert!(db.list_matches()?.is_empty());
+        {
+            let mut st = w.state.lock().unwrap();
+            let c = st.privacy.current().unwrap().clone();
+            st.privacy.finish(&c, "enemy".into(), Outcome::Known(true));
+        }
+        let remaining = w.temporary_matches();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].participants[0].puuid, "ally");
         w.finish_privacy_frame(Instant::now());
         assert!(jobs(&cfg).is_empty());
         cfg.history = false;
@@ -403,6 +486,9 @@ mod tests {
                     Outcome::Known(true),
                     Outcome::Known(false),
                 ] {
+                    if outcome == Outcome::Known(false) {
+                        st.privacy.results.get_mut("p").unwrap().1 = Instant::now();
+                    }
                     st.privacy.finish(&c, "p".into(), outcome);
                     if st.privacy.public("p") != Some(true) {
                         drop(st);
@@ -574,6 +660,45 @@ mod tests {
         assert!(w.state.lock().unwrap().privacy.queue.is_empty());
     }
     #[test]
+    fn private_wins_over_late_public() {
+        let (_, c, _) = fixture();
+        let mut cache = Cache::default();
+        cache.bind(&c);
+        cache.demand("p");
+        let (client, id) = cache.next().unwrap();
+        cache.hide(&client, &id);
+        cache.finish(&client, id.clone(), Outcome::Known(false));
+        assert_eq!(cache.public(&id), Some(false));
+        cache.invalidate();
+        cache.bind(&c);
+        cache.hide(&client, &id);
+        assert_eq!(cache.public(&id), None);
+        let generic = json!({"platformId":"TENCENT"});
+        for region in ["", "TENCENT", "LAB"] {
+            assert!(!player_search::same_region(&generic, region));
+        }
+        assert!(!player_search::same_region(
+            &json!({"platformId":"TENCENT","currentPlatformId":"HN2"}),
+            "HN1"
+        ));
+    }
+    #[test]
+    fn conflicting_public_flags() {
+        let mut v = json!({"puuid":"p","privacy":"PUBLIC"});
+        assert_eq!(parse("p", &v), Outcome::Known(false));
+        for (key, value) in [
+            ("isPrivate", json!(true)),
+            ("profilePrivacy", json!("PRIVATE")),
+            ("isAnonymous", json!(true)),
+            ("unnamed", json!(null)),
+            ("profilePrivacy", json!("UNKNOWN")),
+        ] {
+            v[key] = value;
+            assert_ne!(parse("p", &v), Outcome::Known(false));
+            v.as_object_mut().unwrap().remove(key);
+        }
+    }
+    #[test]
     fn stale_denial_and_backoff() {
         for v in [
             json!({"puuid":"p"}),
@@ -603,15 +728,15 @@ mod tests {
             *time -= VISIBLE;
         }
         assert!(cache.next().is_none());
-        for (target, result) in [("q", Outcome::Unknown), ("s", Outcome::Denied)] {
+        for (target, result) in [("q", Outcome::Unknown), ("s", Outcome::Limited)] {
             cache.retry = None;
             cache.demand(target);
             let (client, id) = cache.next().unwrap();
             cache.finish(&client, id, result);
-            cache.demand("r");
+            cache.demand(target);
             assert!(cache.next().is_none());
         }
-        assert!(cache.results.is_empty());
+        assert_eq!(cache.public("q"), None);
         c.active.store(false, Ordering::Release);
         assert!(cache.current().is_none());
     }

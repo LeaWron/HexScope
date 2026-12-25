@@ -248,7 +248,17 @@ fn worker_loopback_lifecycle() -> Result<()> {
 #[test]
 fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
     use ProfileCase::*;
-    for case in [DeniedBefore, Allowed, Reset, Disconnect, DeniedDuring] {
+    for case in [
+        DeniedBefore,
+        Allowed,
+        Reset,
+        Disconnect,
+        DeniedDuring,
+        Response(401),
+        Response(403),
+        Response(429),
+        Response(503),
+    ] {
         check_live_profile(case)?;
     }
     Ok(())
@@ -256,6 +266,7 @@ fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
 
 #[derive(Clone, Copy, Debug)]
 enum ProfileCase {
+    Response(u16),
     DeniedBefore,
     Allowed,
     Reset,
@@ -276,12 +287,7 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
     }
     PROFILE_PORT.store(port, Ordering::Release);
     let _registration = Registration;
-    let worker = BridgeWorker {
-        commands: CommandSender::channel().0,
-        state: Default::default(),
-        control: Arc::new(std::sync::Mutex::new(Control::new(None))),
-        events: mpsc::channel().1,
-    };
+    let (worker, rx) = older::tests::fixture();
     let client = LcuClient::new(config(&port.to_string(), "synthetic", "HN1").unwrap())?;
     let game = parse_sgp_match_json(
         "HN1",
@@ -328,7 +334,57 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
     stream.set_nonblocking(false)?;
     assert_get(&mut stream, path, deadline);
     assert!(!hidden());
+    let page = || worker.visible_history("me", &game, "p");
     match case {
+        Response(code) => {
+            use older::Error::*;
+            write!(
+                stream,
+                "HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            )?;
+            while Arc::strong_count(&worker.state) > 1 {
+                assert!(std::time::Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            let expected = match code {
+                401 => LoginExpired,
+                403 => Refused,
+                429 => RateLimited,
+                _ => Unverified,
+            };
+            for _ in 0..40 {
+                assert_eq!(page().err(), Some(expected));
+                assert_eq!(worker.older_history("me", "HN1", "p").err(), Some(expected));
+            }
+            assert!(rx.try_recv().is_err());
+            if code == 503 {
+                worker.state.lock().unwrap().privacy.expire_unknown("p");
+                assert_eq!(page().err(), Some(Busy));
+                let mut retry = loop {
+                    assert!(std::time::Instant::now() < deadline);
+                    if let Ok((socket, _)) = listener.accept() {
+                        break socket;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                };
+                retry.set_nonblocking(false)?;
+                assert_get(&mut retry, PROFILE, deadline);
+                let body = r#"{"puuid":"p","privacy":"PUBLIC","platformId":"TENCENT"}"#;
+                write!(
+                    retry,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )?;
+                while Arc::strong_count(&worker.state) > 1 {
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                page().unwrap().request(1).unwrap();
+                assert!(matches!(rx.try_recv(), Ok(older::Work::Page(_))));
+            }
+            client.active.store(false, Ordering::Release);
+            return Ok(());
+        }
         Reset => {
             let mut st = worker.state.lock().unwrap();
             st.reset();
@@ -339,7 +395,7 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
         DeniedDuring => worker.state.lock().unwrap().deny("p", 403, now() + 30000),
         Allowed | DeniedBefore => {}
     }
-    let body = format!(r#"{{"puuid":"{id}","privacy":"PRIVATE"}}"#);
+    let body = format!(r#"{{"puuid":"{id}","privacy":"PRIVATE","currentPlatformId":"TENCENT"}}"#);
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -349,6 +405,14 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
     while Arc::strong_count(&worker.state) > 1 {
         assert!(std::time::Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
+    }
+    if matches!(case, Allowed) {
+        assert_eq!(page().err(), Some(older::Error::Hidden));
+        assert_eq!(
+            worker.older_history("me", "HN1", "p").err(),
+            Some(older::Error::Hidden)
+        );
+        assert!(rx.try_recv().is_err());
     }
     assert_eq!(hidden(), matches!(case, Allowed), "{case:?}");
     assert_eq!(restricted(), matches!(case, DeniedBefore | DeniedDuring));

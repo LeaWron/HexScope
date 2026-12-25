@@ -17,6 +17,15 @@ pub(super) fn canonical(s: &str) -> bool {
     s.parse::<u64>().is_ok_and(|n| n.to_string() == s)
 }
 
+pub(super) fn valid_version(v: &str, include_rc: bool) -> bool {
+    let core = match v.split_once("-rc.") {
+        Some((core, n)) if include_rc && canonical(n) && n != "0" => core,
+        Some(_) => return false,
+        None => v,
+    };
+    core.split('.').count() == 3 && core.split('.').all(canonical)
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -53,8 +62,7 @@ fn matched(exe: &Path) -> Option<Manifest> {
         || m.product != "lolhelper"
         || m.target != "windows-x86_64"
         || m.sequence.to_string() != name
-        || m.version.split('.').count() != 3
-        || !m.version.split('.').all(canonical)
+        || !valid_version(&m.version, true)
         || !(1..=256 * 1024 * 1024).contains(&m.size)
         || regular(exe)? != m.size
         || m.sha256.len() != 64
@@ -446,7 +454,11 @@ impl Info {
     }
     fn github(version: Option<&str>, seq: Option<&str>) -> Option<Self> {
         let n = seq?;
-        if version != Some(env!("CARGO_PKG_VERSION")) || !canonical(n) || n == "0" {
+        if !valid_version(version?, true)
+            || version != Some(env!("CARGO_PKG_VERSION"))
+            || !canonical(n)
+            || n == "0"
+        {
             return None;
         }
         Some(Self {
@@ -567,7 +579,7 @@ mod tests {
                 app.release =
                     Info::github(Some(env!("CARGO_PKG_VERSION")), Some("987654321")).unwrap();
                 if dark {
-                    app.release.updates.available = Some("0.2.4".into());
+                    app.release.updates.preview_rc();
                 }
                 let mut ctx = cpui::Context::new(palette(dark));
                 let mut buf = cpui::Offscreen::new(width as f32, 680., scale)?;
@@ -637,8 +649,9 @@ mod tests {
                 let button = if dark { "立即更新" } else { "检查更新" };
                 let version = concat!("当前版本  v", env!("CARGO_PKG_VERSION"));
                 locate!(version);
+                locate!("接收测试版更新");
                 if dark {
-                    locate!("发现新版 v0.2.4");
+                    locate!("发现测试版 v0.2.8-rc.10");
                 }
                 for label in [version, button, "关于与致谢"] {
                     assert!(labels.contains(label), "{labels}");

@@ -19,7 +19,6 @@ BASE = "https://api.cnb.cool/" + REPO + "/-/releases"
 EXE = "HexScope-Setup-x64.exe"
 SUMS = "SHA256SUMS.txt"
 FILES = (EXE, "manifest.json", "manifest.sig", SUMS)
-VERSION = r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 SHA = r"[0-9a-f]{40}"
 SECRET = "CNB_MIRROR_TOKEN"
 
@@ -59,7 +58,8 @@ def digest(data):
 
 
 def local(path, tag, commit):
-    require(re.fullmatch(VERSION, tag) and re.fullmatch(SHA, commit))
+    version(tag)
+    require(re.fullmatch(SHA, commit))
     require(all(not p.is_symlink() for p in (path, *path.parents)))
     require({p.name for p in path.iterdir()} == set(FILES))
     files = {}
@@ -162,21 +162,52 @@ def verify(tag, files):
                     raise
 
 
+def version(tag):
+    match = re.fullmatch(r"v((?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2})"
+                         r"(?:-rc\.([1-9][0-9]{0,19}))?", tag)
+    require(match, "invalid tag")
+    base, rc = match.groups()
+    parts = tuple(map(int, base.split("."))) + (rc is None, int(rc or 0))
+    require(max(parts[:3]) <= 65535 and parts[4] <= 65534, "version overflow")
+    return parts
+
+
 def plan(refs, tag, commit, ancestor):
     target = "refs/tags/" + tag
-    main = "refs/heads/main"
-    require(not refs or main in refs)
-    require(not refs or re.fullmatch(SHA, refs[main]))
+    main, rc = "refs/heads/main", "refs/heads/rc"
+    requested = version(tag)
+    branch = main if requested[3] else rc
+    require(re.fullmatch(SHA, commit) and (main in refs or not refs and branch == main))
+    require(refs.get(target, commit) == commit)
+    highest = {}
     for ref, oid in refs.items():
         require(re.fullmatch(SHA, oid))
-        if ref != main:
-            require(re.fullmatch("refs/tags/" + VERSION, ref) and ancestor(oid, refs[main]))
-    require(refs.get(target, commit) == commit)
+        if ref in (main, rc):
+            continue
+        require(ref.startswith("refs/tags/"))
+        key = version(ref.removeprefix("refs/tags/"))
+        channel = main if key[3] else rc
+        require(channel in refs and ancestor(oid, refs[channel]))
+        highest[channel] = max(highest.get(channel, ()), (key, oid))
+    for channel, (_, tip) in highest.items():
+        require(refs[channel] == tip, "branch does not match highest tag")
+    require(not refs or main in highest, "missing stable baseline")
+    require(rc not in refs or rc in highest)
+    if branch == rc:
+        stable = highest[main][0]
+        require(ancestor(refs[main], commit) if requested > stable else ancestor(commit, refs[main]))
     updates = []
-    if not refs or refs[main] != commit and ancestor(refs[main], commit):
-        updates.append(commit + ":" + main)
-    else:
-        require(ancestor(commit, refs[main]))
+    if branch not in refs:
+        updates.append(commit + ":" + branch)
+    elif refs[branch] != commit:
+        forward = ancestor(refs[branch], commit)
+        require(forward or ancestor(commit, refs[branch]))
+        if branch in highest:
+            require(forward == (requested > highest[branch][0]), "version order conflict")
+        if forward:
+            updates.append(commit + ":" + branch)
+    elif branch in highest:
+        require(requested == highest[branch][0], "commit already tagged")
     if target not in refs:
         updates.append(commit + ":" + target)
     return updates
@@ -243,6 +274,8 @@ def check_hint(hint, label, tag, commit, refs, root, token):
     if not hint:
         return
     aliases = {tag: target, target: target, "main": main, main: main, "HEAD": main}
+    if not version(tag)[3]:
+        aliases = {tag: target, target: target, "rc": "refs/heads/rc", "refs/heads/rc": "refs/heads/rc"}
     value = hint.lower()
     hex_id = bool(re.fullmatch("[0-9a-fA-F]+", hint))
     prefix = hex_id and commit.startswith(value)
@@ -281,9 +314,14 @@ def parse_response(body, stage):
 
 def write(tag, commit, files, token):
     require(token and re.fullmatch(r"[!-~]+", token))
+    candidate = not version(tag)[3]
     title = "HexScope " + tag
     body = (f"[GitHub 正式发行说明](https://github.com/LeaWron/HexScope/releases/tag/{tag})\n\n"
             f"[CNB 直接下载安装包]({DOWNLOAD}/{tag}/{EXE})")
+
+    if candidate:
+        title += "（预发布测试版）"
+        body = "公开测试候选版，可能存在问题。需要稳定版本请使用正式版。\n\n" + body.replace("正式发行", "预发布")
 
     def get(url):
         return parse_response(request("GET", url, token=token), "release read")
@@ -303,10 +341,17 @@ def write(tag, commit, files, token):
                 hint = field(row, key, str, "release." + key)
                 check_hint(hint, "release." + key, tag, commit, remote, Path(directory), token)
 
+        if candidate or "prerelease" in row:
+            match(row, "prerelease", candidate, "release.prerelease")
+        if "is_latest" in row:
+            latest = field(row, "is_latest", bool, "release.is_latest")
+            require(not latest or (not candidate and remote.get("refs/heads/main") == commit),
+                    "release.is_latest conflict")
+
     def inspect(row):
         identity(row)
         errors = []
-        for key, expected in (("name", title), ("body", body), ("prerelease", False)):
+        for key, expected in (("name", title), ("body", body)):
             try:
                 match(row, key, expected, "release." + key)
             except Validation as exc:
@@ -386,7 +431,7 @@ def write(tag, commit, files, token):
         remote.update(current)
         if selected is None:
             form = dict(tag_name=tag, target_commitish=commit, name=title, body=body,
-                        draft=True, prerelease=False, make_latest="false")
+                        draft=True, prerelease=candidate, make_latest="false")
             selected = parse_response(request("POST", BASE, 201, form, token), "create")
             match(selected, "draft", True, "release.draft")
         inspect(selected)
@@ -398,8 +443,10 @@ def write(tag, commit, files, token):
             match(row, "draft", selected["draft"], "release.draft")
             return inspect(row)
 
+        promote = False
         seen = refresh()
         if selected["draft"]:
+            require(tag != "v0.2.7", "protected release draft")
             for name, data in files.items():
                 if name in seen:
                     continue
@@ -428,11 +475,19 @@ def write(tag, commit, files, token):
             remote.clear()
             remote.update(refs_at(Path(directory), token))
             require(refresh() == seen, "draft assets changed")
-            request("PATCH", endpoint, data=dict(draft=False, make_latest="false"), token=token)
+            require(remote == current, "refs changed during upload")
+            promote = (not candidate and current.get("refs/heads/main") == commit
+                       and version(tag) == max(version(k.removeprefix("refs/tags/"))
+                                               for k in current if k.startswith("refs/tags/")
+                                               and version(k.removeprefix("refs/tags/"))[3]))
+            request("PATCH", endpoint, data=dict(draft=False, prerelease=candidate,
+                    make_latest="true" if promote else "false"), token=token)
         final = get(BASE + "/tags/" + tag)
         match(final, "id", selected["id"], "release.id")
         match(final, "draft", False, "release.draft")
         inspect(final)
+        if promote:
+            match(final, "is_latest", True, "release.is_latest")
 
 
 def main():

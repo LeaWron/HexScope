@@ -11,6 +11,9 @@ pub enum Error {
     Busy,
     Unauthorized,
     Forbidden,
+    Hidden,
+    Unverified,
+    FriendsUnavailable,
     RateLimited,
     Timeout,
     Unavailable,
@@ -38,6 +41,8 @@ pub struct Results {
 }
 #[derive(Default)]
 pub(super) struct Gate {
+    #[cfg(test)]
+    friend_requests: usize,
     busy: bool,
     retry: Option<Instant>,
     last: Option<(Instant, bool)>,
@@ -53,6 +58,7 @@ struct Session {
     serial: u64,
     live: Option<(u64, String, String)>,
     start: Instant,
+    attempt: Instant,
 }
 struct Job<T> {
     session: Session,
@@ -239,11 +245,18 @@ impl<T> Job<T> {
         Some(result)
     }
 }
-fn same_region(v: &Value, r: &str) -> bool {
-    ["platformId", "currentPlatformId"].iter().all(|k| {
-        v.get(*k)
-            .is_none_or(|x| x.as_str().is_some_and(|p| p.eq_ignore_ascii_case(r)))
-    })
+pub(super) fn same_region(v: &Value, r: &str) -> bool {
+    !r.is_empty()
+        && !r.eq_ignore_ascii_case("TENCENT")
+        && ["platformId", "currentPlatformId"].iter().all(|k| {
+            v.get(*k).is_none_or(|x| {
+                x.as_str().is_some_and(|p| {
+                    p.is_empty()
+                        || p.eq_ignore_ascii_case(r)
+                        || (p.eq_ignore_ascii_case("TENCENT") && sgp_base_url(r).is_some())
+                })
+            })
+        })
 }
 fn input(n: &str, t: &str) -> bool {
     (!n.is_empty() || !t.is_empty())
@@ -254,27 +267,63 @@ fn input(n: &str, t: &str) -> bool {
         && t.len() <= 16
         && t.bytes().all(|b| b.is_ascii_alphanumeric())
 }
+fn summoner_name(v: &Value) -> Option<&str> {
+    // Legacy SummonerInfo may carry only displayName. Never infer a tag.
+    match v.get("gameName") {
+        Some(Value::String(n)) if !n.trim().is_empty() => Some(n.trim()),
+        None | Some(Value::String(_)) => v["displayName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty()),
+        _ => None,
+    }
+}
 fn summoner_shape(v: &Value) -> bool {
-    ["puuid", "gameName", "tagLine"]
-        .iter()
-        .all(|k| v[*k].is_string())
+    v["puuid"].as_str().is_some_and(|x| !x.trim().is_empty())
+        && summoner_name(v).is_some()
+        && v.get("tagLine").is_none_or(Value::is_string)
 }
 fn candidate(v: &Value, r: &str, source: Source, n: &str, t: &str) -> Option<Player> {
     let id = v["puuid"].as_str()?;
-    let name = v["gameName"].as_str()?.trim();
-    let tag = v[if source == Source::Friend {
-        "gameTag"
+    let friend = source == Source::Friend;
+    let name = if friend {
+        v.get("gameName")
+            .unwrap_or(&v["game_name"])
+            .as_str()?
+            .trim()
+    } else if !t.is_empty() && !n.is_empty() {
+        v["gameName"].as_str()?.trim()
     } else {
-        "tagLine"
-    }]
-    .as_str()?;
+        summoner_name(v)?
+    };
+    let tag = if friend {
+        v.get("gameTag").unwrap_or(&v["game_tag"]).as_str()?
+    } else {
+        v.get("tagLine").map_or(Some(""), Value::as_str)?
+    }
+    .trim();
     if !same_region(v, r)
-        || (source == Source::Friend && v.get("platformId").is_none())
+        || (friend
+            && !v
+                .get("platformId")
+                .unwrap_or(&v["region"])
+                .as_str()
+                .is_some_and(|x| x.eq_ignore_ascii_case(r)))
         || v["unnamed"] == true
         || !roster::name_visible(v)
         || !public_identity(id, name)
         || !input(name, tag)
-        || tag.is_empty()
+        || (tag.is_empty() && (friend || !t.is_empty()))
+    {
+        return None;
+    }
+    if source != Source::Current
+        && ["platformId", "currentPlatformId"].iter().any(|key| {
+            v[*key]
+                .as_str()
+                .is_some_and(|x| x.eq_ignore_ascii_case("TENCENT"))
+        })
+        && (friend || name.to_lowercase() != n.to_lowercase())
     {
         return None;
     }
@@ -289,7 +338,7 @@ fn candidate(v: &Value, r: &str, source: Source, n: &str, t: &str) -> Option<Pla
     }
     Some(Player {
         puuid: id.into(),
-        riot_name: format!("{name}#{tag}"),
+        riot_name: riot_id(name, tag),
         platform: r.into(),
         source,
     })
@@ -331,6 +380,7 @@ impl BridgeWorker {
             serial: s.search.serial,
             live: Some((s.generation, id.into(), p.riot_name.clone())),
             start: Instant::now(),
+            attempt: Instant::now(),
             queue: self
                 .commands
                 .pages
@@ -366,7 +416,11 @@ fn submit(
     n: &str,
     t: &str,
 ) -> Outcome<Search> {
-    if !input(n, t) || account.is_empty() || platform.is_empty() || platform == "TENCENT" {
+    if !input(n, t)
+        || account.is_empty()
+        || platform.is_empty()
+        || platform.eq_ignore_ascii_case("TENCENT")
+    {
         return Err(Invalid);
     }
     let s = state.lock().unwrap();
@@ -383,6 +437,7 @@ fn submit(
         serial: s.search.serial,
         live: None,
         start: Instant::now(),
+        attempt: Instant::now(),
     };
     drop(s);
     let (n, t) = (n.to_owned(), t.to_owned());
@@ -391,11 +446,13 @@ fn submit(
         let r = &ctx.client.c.platform_id;
         let mut players = vec![];
         let mut warning = None;
+        let mut primary_hit = false;
         let mut add = |v: &Value, source| {
-            if let Some(p) = candidate(v, r, source, &n, &t)
-                && !players.iter().any(|q: &Player| q.puuid == p.puuid)
-            {
-                players.push(p)
+            if let Some(p) = candidate(v, r, source, &n, &t) {
+                primary_hit |= source != Source::Current;
+                if !players.iter().any(|q: &Player| q.puuid == p.puuid) {
+                    players.push(p)
+                }
             }
         };
         add(&me, Source::Current);
@@ -410,7 +467,10 @@ fn submit(
                 Ok(v) if t.is_empty() && summoner_shape(&v) => add(&v, Source::Name),
                 Ok(Value::Array(rows)) => {
                     for v in rows {
-                        if summoner_shape(&v) {
+                        if summoner_shape(&v)
+                            && (t.is_empty()
+                                || v["tagLine"].as_str().is_some_and(|x| !x.is_empty()))
+                        {
                             add(&v, Source::Alias)
                         } else {
                             warning = Some(Malformed)
@@ -418,11 +478,11 @@ fn submit(
                     }
                 }
                 Ok(_) => warning = Some(Malformed),
-                Err(e @ (Unavailable | Malformed)) => warning = Some(e),
+                Err(e @ (Unavailable | Malformed | Timeout)) => warning = Some(e),
                 Err(e) => return Err(e),
             }
         }
-        if n.is_empty() || t.is_empty() || players.is_empty() {
+        if !primary_hit {
             match ctx.read("/lol-chat/v1/friends", None) {
                 Ok(Value::Array(rows)) => {
                     for v in rows {
@@ -433,10 +493,10 @@ fn submit(
                         }
                     }
                 }
-                Err(e @ (Unauthorized | RateLimited)) => return Err(e),
-                Err(NotFound) => warning = Some(Unavailable),
-                Err(e) => warning = Some(e),
-                _ => warning = Some(Malformed),
+                Err(e @ (Unauthorized | Forbidden | RateLimited)) => return Err(e),
+                Err(Stale) => return Err(Stale),
+                _ if !players.is_empty() || warning.is_some() => (),
+                _ => warning = Some(FriendsUnavailable),
             }
         }
         ctx.me()?;
@@ -483,10 +543,21 @@ impl Session {
     fn allowed(&self, id: &str) -> Outcome<()> {
         let s = self.state.lock().unwrap();
         self.check(&s)?;
+        if s.expired.contains(id) {
+            return Err(Unauthorized);
+        }
         if s.denied.contains(id) {
             return Err(Forbidden);
         }
-        Ok(())
+        if s.privacy.revoked_since(id, self.attempt) {
+            return Err(Hidden);
+        }
+        match s.privacy.access(id) {
+            Err(older::Error::Hidden) => Err(Hidden),
+            Err(older::Error::Refused | older::Error::Forbidden) => Err(Forbidden),
+            Err(older::Error::LoginExpired) => Err(Unauthorized),
+            _ => Ok(()),
+        }
     }
     fn matches(&self, p: &Player, start: usize) -> Outcome<Batch> {
         self.me()?;
@@ -504,29 +575,41 @@ impl Session {
                     }
                 }
             })?;
-        // PUUID lookup always returns a Summoner, even for a Chat friend.
-        let mut verified = candidate(&profile, &p.platform, Source::Name, "", "").ok_or(Stale)?;
-        verified.source = p.source;
-        if &verified != p
-            && !(p.source == Source::Current
-                && !p.riot_name.contains('#')
-                && verified.puuid == p.puuid
-                && verified
-                    .riot_name
-                    .split_once('#')
-                    .is_some_and(|v| v.0 == p.riot_name))
-        {
+        if !profile["puuid"].is_string() {
+            return Err(Unverified);
+        }
+        if profile["puuid"] != p.puuid || !same_region(&profile, &p.platform) {
             return Err(Stale);
         }
-        match profile["privacy"].as_str() {
-            Some("PUBLIC") => (),
-            Some("PRIVATE") => {
-                let mut st = self.state.lock().unwrap();
-                self.check(&st)?;
-                st.deny(&p.puuid, 403, 0);
-                return Err(Forbidden);
+        if profile["privacy"] == "PRIVATE"
+            || profile["profilePrivacy"] == "PRIVATE"
+            || profile["isPrivate"] == true
+        {
+            self.me()?;
+            let mut st = self.state.lock().unwrap();
+            self.check(&st)?;
+            st.privacy.hide(&self.client, &p.puuid);
+            st.prune_games();
+            return Err(Hidden);
+        }
+        if profile["unnamed"] == true || !roster::name_visible(&profile) {
+            return Err(Hidden);
+        }
+        if profile["privacy"] != "PUBLIC" || !roster::profile_allowed(&profile) {
+            return Err(Unverified);
+        }
+        // The PUUID endpoint may omit one or both Riot ID fields.
+        let (name, tag) = p.riot_name.split_once('#').unwrap_or((&p.riot_name, ""));
+        for (key, expected) in [("gameName", name), ("tagLine", tag)] {
+            if let Some(value) = profile.get(key) {
+                let actual = value.as_str().ok_or(Malformed)?.trim();
+                if !actual.is_empty()
+                    && !expected.is_empty()
+                    && actual.to_lowercase() != expected.to_lowercase()
+                {
+                    return Err(Stale);
+                }
             }
-            _ => return Err(Unavailable),
         }
         self.me()?;
         self.allowed(&p.puuid)?;
@@ -587,7 +670,7 @@ impl Session {
         let meta: PageMeta =
             serde_json::from_value(data["games"].clone()).map_err(|_| Malformed)?;
         Ok(Batch {
-            rows: parse_matches(&data, &verified)?,
+            rows: parse_matches(&data, p)?,
             ids: raw
                 .iter()
                 .map(|g| g["gameId"].as_i64().unwrap_or_default())
@@ -667,7 +750,10 @@ impl Summary {
 }
 impl History {
     pub fn valid(&self) -> bool {
-        self.job.session.allowed(&self.id).is_ok()
+        self.access().is_ok()
+    }
+    pub fn access(&self) -> Outcome<()> {
+        self.job.session.allowed(&self.id)
     }
     pub fn poll(&mut self) -> Option<Outcome<Vec<MatchRecord>>> {
         let result = self.job.poll()?;
@@ -689,14 +775,20 @@ impl History {
         if self.pending() || self.ended {
             return Err(Busy);
         }
-        self.job.session.allowed(&self.id)?;
+        let mut session = self.job.session.clone();
+        let restart = matches!(session.allowed(&self.id), Err(Hidden));
+        if restart {
+            session.attempt = Instant::now();
+        }
+        session.allowed(&self.id)?;
         let p = self.player.clone();
-        let start = self.offset;
-        self.job = self
-            .job
-            .session
-            .clone()
-            .launch(false, move |s| s.matches(&p, start))?;
+        let start = if restart { 0 } else { self.offset };
+        self.job = session.launch(false, move |s| s.matches(&p, start))?;
+        if restart {
+            self.offset = 0;
+            self.seen.clear();
+            self.batches.clear();
+        }
         Ok(())
     }
 }
@@ -725,10 +817,13 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<Vec<MatchRecord>> {
             continue;
         };
         let player = &identity["player"];
-        if (game.get("platformId").is_none()
-            && player.get("platformId").is_none()
-            && data.get("platformId").is_none())
-            || !same_region(player, &p.platform)
+        if ![game, player, data].iter().any(|v| {
+            ["platformId", "currentPlatformId"].iter().any(|key| {
+                v[*key]
+                    .as_str()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(&p.platform))
+            })
+        }) || !same_region(player, &p.platform)
             || !roster::name_visible(player)
             || player["gameName"]
                 .as_str()
@@ -769,7 +864,7 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<Vec<MatchRecord>> {
         .map_err(|_| Unavailable)?;
         m.source = "lcu".into();
         m.archived_at = 0;
-        let (name, tag) = p.riot_name.split_once('#').ok_or(Invalid)?;
+        let (name, tag) = p.riot_name.split_once('#').unwrap_or((&p.riot_name, ""));
         m.participants[0].riot_name = name.into();
         m.participants[0].riot_tag = tag.into();
         out.push(m)
@@ -820,6 +915,8 @@ mod tests {
         let mut s = history::State::default();
         s.owner = Some(("owner".into(), region.into()));
         s.privacy.bind(&c);
+        let state = Arc::new(std::sync::Mutex::new(s));
+        let counts = state.clone();
         thread::spawn(move || {
             for (path, status, body) in script {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -836,6 +933,9 @@ mod tests {
                     }
                 }
                 let req = String::from_utf8(bytes).unwrap();
+                if req.starts_with(&format!("GET {FRIENDS} ")) {
+                    counts.lock().unwrap().search.friend_requests += 1;
+                }
                 assert!(req.starts_with(&format!(
                     "{} {path} HTTP/",
                     if path == ALIAS { "POST" } else { "GET" }
@@ -847,6 +947,10 @@ mod tests {
                         json!([{"gameName":"New User","tagLine":"00X"}])
                     )
                 }
+                if status == 408 {
+                    thread::sleep(Duration::from_millis(4100));
+                    continue;
+                }
                 let b = body.to_string();
                 write!(
                     socket,
@@ -856,7 +960,7 @@ mod tests {
                 .unwrap();
             }
         });
-        Arc::new(std::sync::Mutex::new(s))
+        state
     }
     fn wait<T>(mut f: impl FnMut() -> Option<Outcome<T>>) -> Outcome<T> {
         let t = Instant::now();
@@ -869,16 +973,245 @@ mod tests {
         }
     }
     #[test]
+    fn name_without_tag_and_optional_chat() {
+        const NAME: &str = "/lol-summoner/v1/summoners?name=%E6%B5%8B%E8%AF%95%EF%BC%81";
+        {
+            let state = regional_server(
+                "HN1",
+                vec![
+                    me(),
+                    (
+                        NAME,
+                        200,
+                        json!({"gameName":"测试！","puuid":"other","platformId":"TENCENT"}),
+                    ),
+                    me(),
+                    me(),
+                    (
+                        PROFILE,
+                        200,
+                        json!({"puuid":"other","privacy":"PUBLIC","tagLine":"00X"}),
+                    ),
+                    me(),
+                    (GAMES, 200, json!({"games":{"games":[]}})),
+                    me(),
+                ],
+            );
+            let mut search = submit(&state, "owner", "HN1", "测试！", "").unwrap();
+            let result = wait(|| search.poll()).unwrap();
+            assert_eq!(state.lock().unwrap().search.friend_requests, 0);
+            assert_eq!(result.warning, None);
+            assert_eq!(result.players[0].riot_name, "测试！");
+            let mut history = search.history(&result.players[0]).unwrap();
+            assert!(wait(|| history.poll()).unwrap().is_empty());
+        }
+        let state = server(vec![
+            me(),
+            (NAME, 503, Value::Null),
+            (FRIENDS, 200, json!([])),
+            me(),
+        ]);
+        let mut search = submit(&state, "owner", "LAB", "测试！", "").unwrap();
+        assert_eq!(wait(|| search.poll()).unwrap().warning, Some(Unavailable));
+    }
+    #[test]
+    fn partial_self_does_not_suppress_exact_friend() {
+        let mut owner = me();
+        owner.2["gameName"] = "晨星！".into();
+        let path = "/lol-summoner/v1/summoners?name=%E6%98%9F%EF%BC%81";
+        for (status, expected) in [
+            (200, vec!["晨星！#001", "星！#007"]),
+            (500, vec!["晨星！#001"]),
+        ] {
+            let state = server(vec![
+                owner.clone(),
+                (path, 404, Value::Null),
+                (
+                    FRIENDS,
+                    status,
+                    json!([{"puuid":"other","gameName":"星！","gameTag":"007","platformId":"LAB"}]),
+                ),
+                owner.clone(),
+            ]);
+            let mut q = submit(&state, "owner", "LAB", "星！", "").unwrap();
+            let rows = wait(|| q.poll()).unwrap().players;
+            assert_eq!(
+                rows.iter()
+                    .map(|p| p.riot_name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(state.lock().unwrap().search.friend_requests, 1);
+        }
+        let state = server(vec![owner.clone(), (path, 200, owner.2.clone()), owner]);
+        let mut q = submit(&state, "owner", "LAB", "星！", "").unwrap();
+        assert_eq!(wait(|| q.poll()).unwrap().players.len(), 1);
+        assert_eq!(state.lock().unwrap().search.friend_requests, 0);
+    }
+    #[test]
+    fn name_timeout_and_empty_scope() {
+        for (status, chat, warning) in [
+            (404, 500, Some(FriendsUnavailable)),
+            (408, 404, Some(Timeout)),
+            (404, 404, Some(FriendsUnavailable)),
+            (404, 200, None),
+        ] {
+            let state = server(vec![
+                me(),
+                (
+                    "/lol-summoner/v1/summoners?name=New+User",
+                    status,
+                    Value::Null,
+                ),
+                (FRIENDS, chat, json!([])),
+                me(),
+            ]);
+            let mut search = submit(&state, "owner", "LAB", "New User", "").unwrap();
+            let result = wait(|| search.poll()).unwrap();
+            assert!(result.players.is_empty());
+            assert_eq!(result.warning, warning);
+            assert_eq!(state.lock().unwrap().search.friend_requests, 1);
+        }
+    }
+    #[test]
+    fn private_revokes_cached_and_pending_access() {
+        for switched in [false, true] {
+            let mut last = me();
+            if switched {
+                last.2["puuid"] = "changed".into();
+            }
+            let (mut worker, _rx) = older::tests::fixture();
+            worker.state = regional_server(
+                "HN1",
+                vec![
+                    me(),
+                    (ALIAS, 200, json!([other()])),
+                    me(),
+                    me(),
+                    (
+                        PROFILE,
+                        200,
+                        json!({"puuid":"other","privacy":"PRIVATE","platformId":"TENCENT"}),
+                    ),
+                    last,
+                ],
+            );
+            let game = parse_sgp_match_json(
+                "HN1",
+                br#"{"gameId":42,"participants":[{"puuid":"other","riotIdGameName":"Player"}]}"#,
+            )
+            .unwrap();
+            {
+                let mut st = worker.state.lock().unwrap();
+                st.privacy.seed_public("other");
+                st.privacy.seed_public("ally");
+                st.scope = Some(scope("owner", &game));
+            }
+            let mut cursor = worker.older_history("owner", "HN1", "other").unwrap();
+            cursor.request(1).unwrap();
+            let mut q = submit(&worker.state, "owner", "HN1", "New User", "00X").unwrap();
+            let p = wait(|| q.poll()).unwrap().players.remove(0);
+            let mut h = q.history(&p).unwrap();
+            assert_eq!(
+                wait(|| h.poll()).err(),
+                Some(if switched { Stale } else { Hidden })
+            );
+            assert_eq!(cursor.valid(), switched);
+            if !switched {
+                assert_eq!(h.access(), Err(Hidden));
+                assert_eq!(h.more(), Err(Hidden));
+                assert_eq!(cursor.poll().unwrap().1.err(), Some(older::Error::Hidden));
+            }
+            let st = worker.state.lock().unwrap();
+            assert_eq!(st.privacy.public("other"), Some(switched));
+            assert_eq!(st.privacy.public("ally"), Some(true));
+            assert!(st.denied.is_empty());
+        }
+    }
+    #[test]
+    fn private_retry_rechecks_identity() {
+        let state = server(vec![
+            me(),
+            (ALIAS, 200, json!([other()])),
+            me(),
+            me(),
+            (PROFILE, 200, json!({"puuid":"other","privacy":"PRIVATE"})),
+            me(),
+            me(),
+            (PROFILE, 200, other()),
+            me(),
+            (GAMES, 200, json!({"games":{"games":[]}})),
+            me(),
+        ]);
+        let mut q = submit(&state, "owner", "LAB", "New User", "00X").unwrap();
+        let p = wait(|| q.poll()).unwrap().players.remove(0);
+        let mut h = q.history(&p).unwrap();
+        assert_eq!(wait(|| h.poll()).err(), Some(Hidden));
+        {
+            let mut st = state.lock().unwrap();
+            st.privacy.seed_public("other");
+            st.search.last = None;
+        }
+        assert_eq!(h.access(), Err(Hidden));
+        h.offset = 20;
+        h.more().unwrap();
+        assert!(wait(|| h.poll()).unwrap().is_empty());
+        assert!(h.valid());
+    }
+    #[test]
+    fn fallback_denials() {
+        for (status, error) in [(401, Unauthorized), (403, Forbidden), (429, RateLimited)] {
+            let state = server(vec![
+                me(),
+                (
+                    "/lol-summoner/v1/summoners?name=New+User",
+                    status,
+                    Value::Null,
+                ),
+            ]);
+            let mut q = submit(&state, "owner", "LAB", "New User", "").unwrap();
+            assert_eq!(wait(|| q.poll()).err(), Some(error));
+            assert_eq!(state.lock().unwrap().search.friend_requests, 0);
+            let state = server(vec![me(), (FRIENDS, status, Value::Null)]);
+            let mut q = submit(&state, "owner", "LAB", "", "00X").unwrap();
+            assert_eq!(wait(|| q.poll()).err(), Some(error));
+            assert_eq!(state.lock().unwrap().search.friend_requests, 1);
+        }
+    }
+    #[test]
+    fn unknown_then_retry_and_deny() {
+        let state = server(vec![
+            me(),
+            (ALIAS, 200, json!([other()])),
+            me(),
+            me(),
+            (PROFILE, 200, json!({"puuid":"other","privacy":"UNKNOWN"})),
+            me(),
+            (PROFILE, 403, Value::Null),
+        ]);
+        let mut search = submit(&state, "owner", "LAB", "New User", "00X").unwrap();
+        let p = wait(|| search.poll()).unwrap().players.remove(0);
+        let mut history = search.history(&p).unwrap();
+        assert_eq!(wait(|| history.poll()).err(), Some(Unverified));
+        state.lock().unwrap().search.last = None;
+        history.more().unwrap();
+        assert_eq!(wait(|| history.poll()).err(), Some(Forbidden));
+        assert_eq!(history.more(), Err(Forbidden));
+    }
+    #[test]
     fn visible_filters() {
         for (name, tag) in [("New User", ""), ("", "00x")] {
             let mut script = vec![me()];
             if !name.is_empty() {
                 script.push(("/lol-summoner/v1/summoners?name=New+User", 200, other()))
             }
-            script.extend([(FRIENDS,200,json!([
+            if name.is_empty() {
+                script.push((FRIENDS,200,json!([
  {"gameName":"New User","gameTag":"00X","platformId":"LAB","puuid":"other"},
  {"gameName":"New User","gameTag":"00X","platformId":"OTHER","puuid":"foreign"},
- {"gameName":"New User","gameTag":"00X","platformId":"LAB","puuid":"hidden-id","isAnonymous":true}])),me()]);
+ {"gameName":"New User","gameTag":"00X","platformId":"LAB","puuid":"hidden-id","isAnonymous":true}])));
+            }
+            script.push(me());
             let s = server(script);
             let mut q = submit(&s, "owner", "LAB", name, tag).unwrap();
             let rows = wait(|| q.poll()).unwrap().players;
@@ -895,6 +1228,17 @@ mod tests {
             assert!(!q.valid());
             assert!(matches!(q.history(&rows[0]), Err(Stale)));
         }
+        let legacy = json!({"puuid":"other","gameName":"","displayName":"测试！"});
+        assert_eq!(
+            candidate(&legacy, "LAB", Source::Name, "测试！", "")
+                .unwrap()
+                .riot_name,
+            "测试！"
+        );
+        assert!(candidate(&legacy, "LAB", Source::Alias, "测试！", "001").is_none());
+        let friend = json!({"puuid":"other","game_name":"测试！","game_tag":"001","region":"LAB"});
+        assert!(candidate(&friend, "LAB", Source::Friend, "", "001").is_some());
+        assert!(candidate(&friend, "OTHER", Source::Friend, "", "001").is_none());
         assert!(!input("匿名", "001"));
         assert!(!input("", ""));
         assert!(candidate(&other(), "LAB", Source::Alias, "New User", "0X").is_none());
@@ -957,8 +1301,10 @@ mod tests {
             profile["privacy"] = "PUBLIC".into();
             let id = profile["puuid"].as_str().unwrap().to_owned();
             let games:Vec<_>=(1..=20).map(|i|json!({"platformId":"LAB","gameId":i,"gameDuration":300,"gameCreation":1000,"participantIdentities":[{"player":{"puuid":id,"platformId":"LAB","currentPlatformId":"LAB","gameName":profile["gameName"],"tagLine":profile["tagLine"]},"participantId":2}],"participants":[{"participantId":1},{"participantId":2,"championId":11,"stats":{"kills":9,"win":true}}]})).collect();
+            if source != Source::Name {
+                script.push((FRIENDS, 200, json!([friend()])));
+            }
             script.extend([
-                (FRIENDS, 200, json!([friend()])),
                 me(),
                 me(),
                 (profile_path, 200, profile),
@@ -1230,10 +1576,37 @@ mod tests {
     }
 
     #[test]
+    fn public_profile_conflicts_block_history() {
+        let mut errors = Vec::new();
+        for (field, value) in [
+            ("isPrivate", json!(true)),
+            ("profilePrivacy", json!("PRIVATE")),
+            ("isHidden", json!(true)),
+            ("profilePrivacy", json!("UNKNOWN")),
+        ] {
+            let mut profile = other();
+            profile[field] = value;
+            let state = server(vec![
+                me(),
+                (ALIAS, 200, json!([other()])),
+                me(),
+                me(),
+                (PROFILE, 200, profile),
+                me(),
+                (GAMES, 403, Value::Null),
+            ]);
+            let mut search = submit(&state, "owner", "LAB", "New User", "00X").unwrap();
+            let player = wait(|| search.poll()).unwrap().players.remove(0);
+            let mut job = search.history(&player).unwrap();
+            errors.push(wait(|| job.poll()).unwrap_err());
+        }
+        assert_eq!(errors, [Hidden, Hidden, Hidden, Unverified]);
+    }
+    #[test]
     fn fail_closed() {
         for (field, value, error) in [
-            ("privacy", "PRIVATE", Forbidden),
-            ("privacy", "UNKNOWN", Unavailable),
+            ("privacy", "PRIVATE", Hidden),
+            ("privacy", "UNKNOWN", Unverified),
             ("platformId", "OTHER", Stale),
             ("puuid", "different", Stale),
             ("gameName", "Different", Stale),
@@ -1241,13 +1614,17 @@ mod tests {
         ] {
             let mut profile = other();
             profile[field] = value.into();
-            let s = server(vec![
+            let mut script = vec![
                 me(),
                 (ALIAS, 200, json!([other()])),
                 me(),
                 me(),
                 (PROFILE, 200, profile),
-            ]);
+            ];
+            if error == Hidden {
+                script.push(me());
+            }
+            let s = server(script);
             let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
             assert!(matches!(
                 submit(&s, "owner", "LAB", "New User", "00X"),

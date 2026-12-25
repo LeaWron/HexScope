@@ -51,7 +51,11 @@ impl Dashboard {
     pub(super) fn prepare_tips(&mut self, ui: &mut Ui) {
         // Live rosters also exist in game. Require a selection-only signal.
         let live = self.live.as_ref().filter(|_| self.automation.history);
-        let snapshot = live.and_then(|m| self.worker.as_ref()?.live_snapshot(&self.account, m));
+        let snapshot = live.and_then(|m| {
+            self.worker
+                .as_ref()?
+                .live_snapshot(&self.account, m, self.live_frame)
+        });
         let current = live
             .filter(|_| self.worker.is_none() || snapshot.is_some())
             .and_then(|m| matches::my_player(m, &self.account))

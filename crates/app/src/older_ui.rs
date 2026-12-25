@@ -5,6 +5,7 @@ struct Paging {
     cursor: Option<Cursor>,
     manual: bool,
     attempted: bool,
+    retry_after: Option<std::time::Instant>,
     forward: Option<usize>,
     follow: u8,
     #[cfg(test)]
@@ -25,12 +26,17 @@ impl Paging {
         self.note = match e {
             End => "已到末页",
             Repeated => "批次重复，已停止",
-            Forbidden => "无权查看该玩家战绩",
+            Forbidden => "身份未获授权，无权加载更多",
+            Hidden => "生涯隐藏，仅显示已有同场记录",
+            Unverified => "暂未确认生涯状态，稍后自动重试",
+            LoginExpired => "登录失效（401），请重新登录客户端",
+            Refused => "服务拒绝访问（403），仅显示已有记录",
+            SessionMissing => "战绩会话不可用，请重新登录后重试",
             CrossRegion => "仅支持当前区服",
             Busy => "正在处理其他请求，请稍后重试",
             RateLimited => "查询频繁，请稍后重试",
             Stale => "会话已变更",
-            Unavailable => "当前不可用",
+            Unavailable => "连接不可用，请检查客户端",
             Storage => "归档失败，请重试",
             Failed | Invalid => "加载失败，请重试",
         }
@@ -284,6 +290,9 @@ impl Dashboard {
         let selected_other = pages.scope.as_ref().is_some_and(|s| s.0 != s.2);
         let auto = selected_other
             && !pages.attempted
+            && pages
+                .retry_after
+                .is_none_or(|t| std::time::Instant::now() >= t)
             && pages.manual
             && !disabled
             && self.players.lookup.history.is_none();
@@ -337,8 +346,11 @@ impl Dashboard {
             if let Err(e) = pages.cursor.as_mut().unwrap().request(req.serial) {
                 pages.pending = None;
                 pages.error(e);
-                if e == PageError::Busy && pages.offset == 0 {
+                if e == PageError::Busy && pages.offset == 0 && req.account != req.player {
                     pages.attempted = false;
+                    pages.retry_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                    pages.note = "请求繁忙，稍后自动重试".into();
                 }
             }
         }
@@ -368,8 +380,9 @@ fn live_with_history_off() -> Result<()> {
     app.apply_events([
         BridgeEvent::Account("owner".into()),
         BridgeEvent::Connected("HN1".into(), "Owner".into()),
-        BridgeEvent::Live(game),
+        BridgeEvent::Live((game, 17)),
     ]);
+    assert_eq!(app.live_frame, 17);
     app.page = 1;
     let mut buf = cpui::Offscreen::new(1280., 900., 1.)?;
     let mut ctx = cpui::Context::new(Theme::light());
@@ -380,7 +393,7 @@ fn live_with_history_off() -> Result<()> {
     for token in [
         "实时阵容",
         "VisibleEnemy",
-        "身份未公开",
+        "资料不完整",
         "自动同步双方公开战绩",
     ] {
         assert!(
@@ -501,6 +514,25 @@ fn member_page_navigation() -> Result<()> {
         );
         std::fs::write(std::path::Path::new(&dir).join("member.ppm"), bytes)?;
     }
+    for (err, label) in [
+        (PageError::Hidden, "生涯隐藏"),
+        (PageError::Unverified, "暂未确认"),
+        (PageError::LoginExpired, "401"),
+        (PageError::Refused, "403"),
+        (PageError::RateLimited, "查询频繁"),
+        (PageError::SessionMissing, "战绩会话不可用"),
+        (PageError::Unavailable, "连接不可用"),
+    ] {
+        app.players.pages.error(err);
+        ctx.frame(&mut buf, &mut app);
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(label))),
+            "{label}"
+        );
+    }
     app.back();
     assert_eq!((app.page, app.index, app.games.len()), (1, 1, 2));
     Ok(())
@@ -586,10 +618,16 @@ impl Dashboard {
                 continue;
             }
             if let Ok(mut job) = w.visible_history(&owner, m, &p.puuid) {
-                if job.request(0).is_ok() {
+                let status = job.request(0);
+                let delay = if status == Err(PageError::RateLimited) {
+                    60
+                } else {
+                    1
+                };
+                cache.next =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
+                if status.is_ok() {
                     cache.jobs.insert(p.puuid.clone(), job);
-                    cache.next =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
                 }
                 break;
             }
