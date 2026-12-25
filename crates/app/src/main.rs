@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod sidebar;
+#[cfg(windows)]
+mod window_icon;
 fn platform_code(raw: &str) -> String {
     let id = raw.trim().to_ascii_uppercase();
     let platform = ["TENCENT_", "TENCENT-", "CN_", "CN-"]
@@ -56,6 +58,7 @@ fn region_labels() {
 mod release;
 mod selection_tips;
 mod settings;
+mod update_ui;
 use analysis::TeamUpGraph;
 use core_model::*;
 use cpui::{App, Options, Ui};
@@ -170,7 +173,18 @@ const MODES: [(Appearance, &str); 3] = [
     (Appearance::Dark, "深色"),
     (Appearance::Light, "浅色"),
 ];
-mod client;
+mod client {
+    include!("client.rs");
+    impl Settings {
+        pub(super) fn pending(&self) -> bool {
+            #[cfg(windows)]
+            if self.picker.is_some() {
+                return true;
+            }
+            self.manual && !self.draft.is_empty()
+        }
+    }
+}
 mod metaui;
 mod network;
 mod sync;
@@ -213,7 +227,7 @@ mod automation;
 struct Dashboard {
     tips: selection_tips::Tips,
     settings_nav: settings::Navigation,
-    release: std::sync::OnceLock<release::Info>,
+    release: release::Info,
     pinned: Option<i64>,
     save_error: Option<String>,
     from_live: bool,
@@ -299,7 +313,7 @@ impl Dashboard {
         let mut app = Self {
             tips: selection_tips::Tips::load(&db)?,
             settings_nav: Default::default(),
-            release: Default::default(),
+            release: release::Info::load(),
             pinned: None,
             save_error: None,
             from_live: false,
@@ -413,6 +427,7 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("history.db");
     let mut app = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
+    app.release.startup();
     app.refresh_old_dictionary();
     app.worker = Some(BridgeWorker::start_with_client_dir(
         path,
@@ -566,6 +581,8 @@ impl Dashboard {
 }
 impl App for Dashboard {
     fn ui(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
+        window_icon::install(ui);
         self.visual.apply(ui);
         let t = ui.theme();
         let before = self.automation.clone();
@@ -726,6 +743,9 @@ impl App for Dashboard {
                     self.profile = None;
                 }
                 self.data_reminder(ui);
+                if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
+                    self.release.banner(ui);
+                }
                 match self.page {
                     0 => self.heroes(ui),
                     3 => self.controls(ui),
@@ -757,6 +777,11 @@ impl App for Dashboard {
         self.asset_dialog(ui);
         self.chart_dialog(ui);
         self.tips_dialog(ui);
+        let safe = !self.client.pending()
+            && !self.network.pending()
+            && self.save_error.is_none()
+            && self.visual_error.is_none();
+        self.release.finish(ui, safe);
     }
 }
 impl Dashboard {
@@ -1237,6 +1262,7 @@ fn region_sidebar() -> Result<()> {
     assert!(tag.x1 <= 174. && tag.x1 - tag.x0 > 32., "{tag:?}");
     assert!(labels.contains(&"● 已连接"));
     assert!(labels.contains(&"联盟二区"));
+    assert!(!labels.iter().any(|label| label.contains("不影响匹配")));
     assert!(labels.iter().any(|s| s.starts_with("长昵称")));
     let mut click = |label: &str| {
         let r = ctx

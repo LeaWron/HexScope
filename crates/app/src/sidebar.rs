@@ -95,15 +95,9 @@ impl Card {
             let changed = ui.key((platform, &self.key), |ui| {
                 ui.select(&mut selected, &options).w(146).changed()
             });
-            ui.text(if self.failed {
-                "偏好读写失败 · 仅本次"
-            } else if self.key.is_none() {
-                "本次自选 · 不影响匹配"
-            } else {
-                "自选显示 · 不影响匹配"
-            })
-            .muted()
-            .text_size(11);
+            if self.failed {
+                ui.text("偏好读写失败 · 仅本次").muted().text_size(11);
+            }
             if changed {
                 let next = selected.to_owned();
                 self.choose(db, &next);

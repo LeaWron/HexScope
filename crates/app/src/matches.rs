@@ -605,11 +605,7 @@ impl Dashboard {
                             "{} · {} · {} · 对局 {} · 席位 {}",
                             number + 1,
                             crate::region_label(&m.platform_id),
-                            if self.mine(m, p) {
-                                format!("【我】{}", name(p))
-                            } else {
-                                name(p)
-                            },
+                            name(p),
                             m.game_id,
                             j + 1
                         );
@@ -772,17 +768,11 @@ impl Dashboard {
                             ui.column().gap(5).children(|ui| {
                                 let date = chrono::DateTime::from_timestamp_millis(m.game_creation)
                                     .map(|d| {
-                                        d.with_timezone(&chrono::Local).format("%m/%d").to_string()
+                                        d.with_timezone(&chrono::Local).format(" · %m/%d").to_string()
                                     })
                                     .unwrap_or_default();
-                                ui.text(format!(
-                                    "{}{} · {date}",if self.mine(m,p){"我 · "}else{""},
-                                    if m.queue_id == 2400 {
-                                        "海克斯大乱斗"
-                                    } else {
-                                        "归档对局"
-                                    }
-                                ))
+                                let mode = if m.queue_id == 2400 { "海克斯大乱斗" } else { "归档对局" };
+                                ui.text(format!("{mode}{date}"))
                                 .text_color(c)
                                 .text_size(12);
                                 ui.row().gap(8).children(|ui| {
@@ -999,7 +989,8 @@ impl Dashboard {
                 if ui
                     .column()
                     .w(col)
-                    .bg(if p.team_id == 100 { t.accent } else { t.danger }.alpha(0.12))
+                    .bg(if p.team_id == 100 { t.accent } else { t.danger }
+                        .alpha(if self.mine(m, p) { 0.24 } else { 0.12 }))
                     .children_with_response(|ui| {
                         ui.row().gap(4).items_center().children(|ui| {
                             self.icon(ui, "champion", p.champion_id, 32);
@@ -1757,16 +1748,8 @@ impl Dashboard {
                                                 .hover(|s| s.bg(color.alpha(0.26)))
                                                 .children_with_response(|ui| {
                                                     self.icon(ui, "champion", q.champion_id, 20);
-                                                    ui.text(format!(
-                                                        "{}{mode} {}",
-                                                        if self.mine(g, q) {
-                                                            "我 · "
-                                                        } else {
-                                                            ""
-                                                        },
-                                                        duration(g)
-                                                    ))
-                                                    .text_size(11);
+                                                    ui.text(format!("{mode} {}", duration(g)))
+                                                        .text_size(11);
                                                     ui.spacer();
                                                     ui.text(records.score(q))
                                                         .text_size(12)
@@ -2616,7 +2599,6 @@ fn versus_alignment() -> Result<()> {
             .filter_map(|(_, n)| {
                 n.label()
                     .or(n.value())?
-                    .trim_start_matches("我 · ")
                     .starts_with(prefix)
                     .then(|| n.bounds().unwrap().y0)
             })

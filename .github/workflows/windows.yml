@@ -20,6 +20,7 @@ jobs:
             /Cargo.toml
             /Cargo.lock
             /crates/*/Cargo.toml
+            /crates/app/build.rs
             /crates/*/src/**/*.rs
             /crates/storage/src/schema.sql
             /crates/meta-data/src/item_translations.json
@@ -27,7 +28,7 @@ jobs:
             /tools/windows-launcher/build.rs
             /tools/windows-launcher/github.rc
             /tools/windows-launcher/launcher.manifest
-            /tools/windows-launcher/src/*.rs
+            /tools/windows-launcher/src/**/*.rs
             /tools/installer/ci/build.ps1
             /tools/installer/release/public-key.hex
             /tools/installer/windows/LolHelper.ico

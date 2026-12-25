@@ -1,40 +1,26 @@
 # 峡谷档案（LolHelper）
 
-面向 Windows 10/11 x64 的英雄联盟对局记录与选人参考工具。在一个窗口内查看个人战绩、客观数据与选人参考，网络不稳时也能查阅本地缓存。
+Windows 10/11 x64 的英雄联盟对局记录与选人参考工具。
 
-**[立即下载最新安装包（Windows 10/11 x64）](https://github.com/LeaWron/LolHelper/releases/latest/download/LolHelper-Setup-x64.exe)**
+**[下载最新安装包（Windows x64）](https://github.com/LeaWron/LolHelper/releases/latest/download/LolHelper-Setup-x64.exe)**
 
-其他版本与更新说明见 [GitHub Releases 最新版本页面](https://github.com/LeaWron/LolHelper/releases/latest)。
+其他版本见 [Releases](https://github.com/LeaWron/LolHelper/releases)。
 
-## 马上能用的功能
+## 主要功能
 
-- **搜 `昵称#编号` 区分重名**：在顶部输入框「搜索昵称#编号或英雄」中填入完整昵称与编号，即可精确查找对应玩家，避免同名干扰。
-- **点「套路」看选人参考**：选人阶段点击「套路」打开「选人套路 · 海克斯大乱斗」侧窗，集中查看「高胜海克斯 · 单项统计」、常用出装与备战席预备英雄对比。默认手动打开，也可在设置里改为自动弹出。
-- **从战绩页点人查多份记录**：对局表会标出本人「我」，展开后显示完整昵称与详细数据。点击对局中的任意玩家即可新开页签，同时保留多份记录来回切换；本地支持按 10、20、50 场翻页，有权限且可见时可点「加载更早战绩」。
-- **设置搜索**：在「搜索设置」中输入关键词即可定位选项，无需逐层翻找。
+- 顶部按 `昵称#编号` 查本地战绩，避免重名干扰。
+- 选人时点「套路」看海克斯统计、常用出装和备战席对比，设置里可改为自动弹出。
+- 点开对局里的任意玩家可新开页签并切换对比，左侧战绩列表简洁展示，详情页保留「我」标记。
+- 设置页支持关键词搜索。
 
-## 安装与更新
+## 安装与升级
 
-1. 点击上方按钮下载 `LolHelper-Setup-x64.exe`。若正在运行旧版助手，请先彻底退出。
-2. 运行安装包并按提示完成安装。程序默认安装至 64 位 `Program Files\LolHelper`，首次安装时也支持在目录页自选 D 盘等本地固定盘（例如 `D:\游戏 工具\LolHelper`），程序会放在自己的独立文件夹里，遇到同名目录时提供同位置可用的新名字。安装与更新时会请求系统管理员权限。
-3. 安装后请从「开始」菜单或新的桌面快捷方式启动；**日常启动不要求管理员权限**。若桌面仍留有旧版快捷方式，旧快捷方式仍指向旧目录，可删除以免误开。
-4. 本地战绩记录与设置存放在 `%LOCALAPPDATA%\LolHelper`，覆盖安装与日常更新均会保留原有数据，请勿手动删除该目录。
+运行 `LolHelper-Setup-x64.exe`，安装时可自选安装目录（如 D 盘）、桌面快捷方式、开始菜单图标和安装后是否启动。
 
-### 如何更新
-
-每次启动新程序时，启动器会自动检查 GitHub 是否有新版本（断网或超时可直接跳过）。发现新版后会弹窗询问是否下载完整安装包；确认下载并完成校验后，程序会自动打开下载目录，退出启动器并在该目录手动运行新的 `LolHelper-Setup-x64.exe` 即可，不影响原有记录。
-
-## 数据可见性与常见问题
-
-**哪些信息可能显示不全？**
-助手只能展示客户端当前允许读取且账号有权限查看的内容，不保证所有席位都一定显示段位；未公开或无权限访问的战绩不会强行补查。网络异常时仍可浏览本地已有缓存。
-
-**为什么运行安装包时会看到系统安全提示？**
-当前安装包未附 Windows 发行者签名，系统可能会弹出安全提示。请仅从本仓库的 [Releases 页面](https://github.com/LeaWron/LolHelper/releases/latest) 下载，并按系统提示自行确认，不要尝试绕过安全警告。
-
----
+v0.2.2 起，可在设置里点「检查更新」一键升级，发现新版后点「立即更新」即可自动下载、校验、覆盖并重启，期间按提示确认管理员权限。数据保存在 `%LOCALAPPDATA%\LolHelper`，升级会保留原有记录和设置。v0.2.1 及更早版本需先退出助手，再运行新版安装包覆盖一次。
 
 ## 致谢与声明
 
-- 项目参考与数据来源：[LeagueAkari v1.5.1](https://github.com/LeagueAkari/LeagueAkari/releases/tag/v1.5.1)、[CommunityDragon](https://www.communitydragon.org/)、[AramHex](https://aramhex.com/)。
-- 本项目为独立社区助手工具，未经 Riot Games 认可或背书。完整第三方声明与许可信息见仓库根目录的 `NOTICE.txt`。
+数据与参考来自 [LeagueAkari v1.5.1](https://github.com/LeagueAkari/LeagueAkari/releases/tag/v1.5.1)、[CommunityDragon](https://www.communitydragon.org/)、[AramHex](https://aramhex.com/)。
+
+本项目为独立社区工具，未经 Riot Games 认可或背书。完整声明与许可信息见 [NOTICE.txt](NOTICE.txt)。

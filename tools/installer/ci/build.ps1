@@ -31,17 +31,20 @@ $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
 Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 Get-Command rc.exe -ErrorAction Stop | Out-Null
+foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.ico','tools/windows-launcher/github.rc','tools/windows-launcher/launcher.manifest') {
+    if (!(Test-Path -LiteralPath $resource -PathType Leaf)) { throw "Missing Windows resource input $resource" }
+}
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.2.1' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.2.2' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target,'--target-dir',"$base/build")
 $launcher = @('--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')
-cargo test @common @launcher github::tests:: | Tee-Object "$out/tests.txt"
+cargo test @common @launcher github:: | Tee-Object "$out/tests.txt"
 if ($LASTEXITCODE -ne 0) { throw 'GitHub tests failed' }
 $results = Get-Content "$out/tests.txt"
-if (!($results -match '^test result: ok\. [1-9][0-9]* passed; 0 failed;')) { throw 'Expected passing GitHub tests' }
-foreach ($required in 'launcher_layout','startup_limits','redirects','package') {
+if (!($results -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) { throw 'Expected passing GitHub tests' }
+foreach ($required in 'launcher_layout','startup_limits','redirects','package','strict_arguments','handoff','consent','signed_transfer') {
     if ($results -cnotcontains "test github::tests::$required ... ok") { throw "Missing passing test $required" }
 }
 cargo build @common @launcher --release

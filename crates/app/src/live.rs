@@ -108,7 +108,7 @@ impl Dashboard {
             "英雄比较 · 海克斯大乱斗 · {}",
             BAND_NAMES[self.band]
         ));
-        ui.text("按当前英雄与备战席中有样本的胜率比较 · 固定仅在助手内生效")
+        ui.text("仅比较有样本的当前和备战席英雄 · 固定仅限助手")
             .muted();
         let mut requested_tip = None;
         let mut pin = self.pinned;
@@ -139,7 +139,7 @@ impl Dashboard {
         if let Some(id) = pin {
             let accent = ui.theme().accent;
             ui.text(format!(
-                "已固定 {} · 仅用于胜率对比，不会锁定游戏英雄",
+                "已固定 {} · 仅比较胜率，不锁英雄",
                 self.names("champion", &[id])
             ))
             .text_color(accent);
@@ -280,7 +280,7 @@ impl Dashboard {
         let cache = std::cell::RefCell::new(summary);
         let records = Records(cache.borrow());
         if count > 0 {
-            ui.text(format!("含临时 {count} 场 · 临时战绩未归档，无法复盘"))
+            ui.text(format!("含临时 {count} 场 · 未归档，无法复盘"))
                 .muted();
         }
         let (wr, k) = records.stats(&h);
@@ -426,7 +426,7 @@ impl Dashboard {
                     self.automation.count
                 ));
                 ui.text(format!(
-                    "按公开席位显示 · 同队共现 ≥ {} 场提示可能开黑，非组队证明",
+                    "公开席位 · 同队 ≥ {} 场仅提示可能开黑",
                     self.min
                 ))
                 .muted();

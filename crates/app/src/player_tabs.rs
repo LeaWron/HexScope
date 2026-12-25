@@ -216,11 +216,7 @@ impl Dashboard {
                             .and_then(|m| {
                                 let p = m.participants.iter().find(|p| Some(&p.puuid) == id)?;
                                 Some((
-                                    format!(
-                                        "{}{}",
-                                        if self.mine(m, p) { "我 · " } else { "" },
-                                        short_name(p)
-                                    ),
+                                    short_name(p),
                                     format!(
                                         "{} · {}",
                                         name(p),
@@ -612,5 +608,93 @@ fn older_page_scope() -> Result<()> {
     app.apply_events([BridgeEvent::Connected("HN2".into(), "测试".into())]);
     assert!(!app.finish_older_page(&pending));
     assert!(app.profile.is_none() && app.players.parked.is_empty());
+    Ok(())
+}
+
+#[test]
+fn review_identity_labels() -> Result<()> {
+    struct Review(Dashboard);
+    impl App for Review {
+        fn ui(&mut self, ui: &mut Ui) {
+            self.0.review(ui)
+        }
+    }
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut game = app.games[0].clone();
+    game.platform_id = "TEST".into();
+    game.queue_id = 2400;
+    for (i, p) in game.participants.iter_mut().enumerate() {
+        p.platform_id = "TEST".into();
+        p.puuid = format!("fixture-{i}");
+        p.riot_name = if i < 2 {
+            "旅人".into()
+        } else {
+            format!("玩家{i}")
+        };
+        p.riot_tag = format!("00{i}");
+    }
+    app.games = (0..6)
+        .map(|i| {
+            let mut m = game.clone();
+            m.game_id = 100 - i;
+            m.game_creation = 1766232000000 - i * 86400000;
+            for p in &mut m.participants {
+                p.win = (p.team_id == 100) == (i % 2 == 0);
+                p.kills = 9 + i;
+                p.assists = 12 + i;
+            }
+            m
+        })
+        .collect();
+    app.apply_events([
+        BridgeEvent::Account("fixture-0".into()),
+        BridgeEvent::Connected("TEST".into(), "旅人".into()),
+    ]);
+    let mut view = Review(app);
+    let mut buf = cpui::Offscreen::new(1440., 1040., 1.)?;
+    for (region, id, expected) in [("TEST", 0, 3), ("TEST", 1, 1), ("OTHER", 1, 0)] {
+        view.0
+            .apply_events([BridgeEvent::Connected(region.into(), "旅人".into())]);
+        view.0.inspect(0, format!("fixture-{id}"));
+        for tab in 0..=3 {
+            view.0.tab = tab;
+            let mut ctx = cpui::Context::new(Theme::light());
+            for _ in 0..3 {
+                ctx.frame(&mut buf, &mut view);
+            }
+            let mut marks = 0;
+            let mut titles = 0;
+            for (_, node) in &ctx.accessibility().nodes {
+                let Some(label) = node.label().or(node.value()) else {
+                    continue;
+                };
+                if label.contains("海克斯大乱斗") && node.bounds().unwrap().x0 < 260. {
+                    assert!(
+                        label.starts_with("海克斯大乱斗 · ") && label.matches('·').count() == 1,
+                        "{label}"
+                    );
+                    titles += 1;
+                }
+                if label == "我" {
+                    marks += 1;
+                }
+            }
+            assert_eq!(titles, 6, "{region} {id} {tab}");
+            assert_eq!(marks, expected, "{region} {id} {tab}");
+            if id == 0
+                && tab == 0
+                && let Some(dir) = std::env::var_os("MATCH_STATS_QA")
+            {
+                let mut bytes = b"P6\n1440 1040\n255\n".to_vec();
+                bytes.extend(
+                    buf.snapshot()
+                        .pixels
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+                );
+                std::fs::write(std::path::Path::new(&dir).join("preview.ppm"), bytes)?;
+            }
+        }
+    }
     Ok(())
 }

@@ -127,7 +127,7 @@ impl Dashboard {
                     ))
                     .muted();
                     if self.meta.patch_version == "演示" {
-                        ui.text("演示数据 · 同步后可查看真实统计");
+                        ui.text("演示数据 · 同步后查看真实统计");
                         return;
                     }
                     let rows = self.band_rows();

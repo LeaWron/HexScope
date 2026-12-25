@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Navigation {
+    about: bool,
     group: usize,
     query: String,
 }
@@ -12,7 +13,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         1,
         "更新",
-        "助手升级 更新渠道 github 获取新版 程序版本 启动器 构建序号 关于 独立产品声明 riot games",
+        "助手升级 github 获取新版 程序版本 检查更新 帮助 许可 关于与致谢 独立产品声明 riot games",
     ),
     (
         2,
@@ -91,12 +92,28 @@ impl Dashboard {
                 for &id in &visible {
                     ui.key(id, |ui| {
                         if id == 1 {
-                            // 更新渠道信息随发布信息展示。
-                            self.release.get_or_init(release::Info::load).show(ui);
+                            self.release.show(ui);
+                            if ui.button("关于与致谢").clicked() {
+                                self.settings_nav.about ^= true;
+                            }
+                            if !self.settings_nav.about {
+                                return;
+                            }
                             ui.card().w_fill().p(14).gap(4).children(|ui| {
                                 ui.text("峡谷档案是独立产品，未获 Riot Games 背书。")
                                     .muted();
+                                ui.text(
+                                    "更新后助手会自动重启。连接异常时，请在「客户端」重新检测。",
+                                )
+                                .w_fill();
                                 ui.text(RIOT_NOTICE).w_fill().text_sm().muted().selectable();
+                                for line in include_str!("../../../NOTICE.txt")
+                                    .lines()
+                                    .skip(3)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    ui.text(line).w_fill().text_sm().muted().selectable();
+                                }
                             });
                             return;
                         }
@@ -241,6 +258,9 @@ fn settings_navigation_offscreen() -> Result<()> {
         }
         click!("更新");
         assert_eq!(app.settings_nav.group, 1);
+        locate!("检查更新");
+        click!("关于与致谢");
+        locate!("MIT License");
         let heading = locate!("峡谷档案是独立产品，未获 Riot Games 背书。");
         let notice = locate!(RIOT_NOTICE);
         assert!(notice.y0 >= heading.y1 && notice.height() >= 30.);

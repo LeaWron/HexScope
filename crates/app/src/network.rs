@@ -82,7 +82,7 @@ impl Dashboard {
         let state = &mut self.network;
         state.poll();
         ui.heading("资料网络");
-        ui.text("仅用于公开资料和图标。测试仅检查 GitHub / AramHex 和 CDragon 入口，不同步数据")
+        ui.text("仅限公开资料和图标。仅测试 GitHub / AramHex 和 CDragon 连接，不同步")
             .muted();
         let changed = ui
             .tabs(

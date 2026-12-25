@@ -66,7 +66,7 @@ impl Dashboard {
                 self.live.is_some() || !self.bench.is_empty() || self.sync_rx.is_some(),
             )
         {
-            ui.text("统计已满 7 天，可在英雄数据页手动同步").muted();
+            ui.text("统计已满 7 天，可到英雄数据页同步").muted();
         }
     }
     pub(super) fn suggestions(&self, ui: &mut Ui, h: &ChampionMeta) {
@@ -75,7 +75,7 @@ impl Dashboard {
             ui.text("排除低样本 · 暂无双强化联合胜率或平衡数值").muted();
             let mut rows = h.recommended_augments().take(3).peekable();
             if rows.peek().is_none() {
-                ui.text("当前分段暂无足量样本").muted();
+                ui.text("当前分段样本不足").muted();
             }
             for a in rows {
                 self.augment_row(ui, h, a);

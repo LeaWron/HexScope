@@ -121,7 +121,7 @@ impl Dashboard {
                     &[(2, "2 场"), (3, "3 场"), (4, "4 场"), (5, "5 场")],
                 );
                 ui.switch(&mut c.archive, "归档本人及全员同步战绩与原始 JSON");
-                ui.text("关闭后停止新增归档，保留旧记录。全员同步仅暂存于当前阶段内存。");
+                ui.text("关闭后保留旧记录，停止归档。全员同步仅本阶段暂存。");
                 if c.history
                     && !c.archive
                     && let (Some(worker), Some(mut live)) = (&self.worker, self.live.clone())

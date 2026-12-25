@@ -13,7 +13,7 @@ struct Manifest {
     sha256: String,
 }
 
-fn canonical(s: &str) -> bool {
+pub(super) fn canonical(s: &str) -> bool {
     s.parse::<u64>().is_ok_and(|n| n.to_string() == s)
 }
 
@@ -74,37 +74,10 @@ fn matched(exe: &Path) -> Option<Manifest> {
     (file.limit() == 1 && hex(hash.finish().as_ref()) == m.sha256).then_some(m)
 }
 
-const UNKNOWN: &str = "启动器未提供更新结果";
-fn status(sequence: u64, raw: &str) -> &'static str {
-    let mut parts = raw.split(':');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("v1"), Some(id), Some(code), None) if id == sequence.to_string() => match code {
-            "unchecked" => "本次未检查",
-            "current" => "已核对，与在线版本一致",
-            "no_update" => "已检查，无适用更新",
-            "skipped" => "已跳过本次更新",
-            "check_failed" => "检查失败或超时",
-            "install_failed" => "更新失败，仍使用原版本",
-            "updated" => "更新成功，已启动新版本",
-            "fallback" => "启动失败，已回退至当前版本",
-            _ => UNKNOWN,
-        },
-        _ => UNKNOWN,
-    }
-}
-const LATEST: &str = "https://github.com/LeaWron/LolHelper/releases/latest";
 #[cfg(windows)]
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn SHGetFolderPathW(hwnd: isize, id: i32, token: isize, flags: u32, path: *mut u16) -> i32;
-    fn ShellExecuteW(
-        hwnd: isize,
-        verb: *const u16,
-        file: *const u16,
-        args: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
 }
 #[cfg(any(test, windows))]
 fn dedicated(name: &str) -> bool {
@@ -347,124 +320,74 @@ fn installed_here() -> bool {
     }
     false
 }
-fn open_latest() -> bool {
+pub(super) fn helper(seq: u64) -> Option<std::path::PathBuf> {
+    if cfg!(test) || !installed_here() {
+        return None;
+    }
+    let p = std::env::current_exe()
+        .ok()?
+        .with_file_name(format!("Update-{seq}.exe"));
+    let meta = fs::symlink_metadata(&p).ok()?;
     #[cfg(windows)]
     {
-        let url = LATEST.encode_utf16().chain([0]).collect::<Vec<_>>();
-        let open = [111u16, 112, 101, 110, 0];
-        return unsafe {
-            ShellExecuteW(
-                0,
-                open.as_ptr(),
-                url.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            ) > 32
-        };
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
     }
-    #[cfg(not(windows))]
-    false
+    meta.is_file().then_some(p)
 }
-
-#[derive(PartialEq)]
-enum Channel {
-    Github,
-    Legacy,
-    Unknown,
-}
+#[derive(Default)]
 pub(super) struct Info {
-    channel: Channel,
-    failed: std::cell::Cell<bool>,
     version: String,
     sequence: Option<u64>,
-    result: &'static str,
+    pub(super) updates: super::update_ui::Updates,
 }
 impl Info {
     pub(super) fn load() -> Self {
-        if let Some(info) = Self::github(
+        Self::github(
             option_env!("LOLHELPER_GH_VERSION"),
             option_env!("LOLHELPER_GH_SEQUENCE"),
-            option_env!("LOLHELPER_GH_VERSION").is_some() && installed_here(),
-            std::env::var("LOLHELPER_GH_VERSION").as_deref().ok(),
-            std::env::var("LOLHELPER_GH_SEQUENCE").as_deref().ok(),
-            &std::env::var("LOLHELPER_UPDATE_STATUS").unwrap_or_default(),
-        ) {
-            return info;
-        }
-        Self::from_manifest(
-            std::env::current_exe().ok().as_deref().and_then(matched),
-            std::env::var("LOLHELPER_UPDATE_STATUS")
-                .as_deref()
-                .unwrap_or_default(),
         )
+        .unwrap_or_else(|| {
+            Self::from_manifest(std::env::current_exe().ok().as_deref().and_then(matched))
+        })
     }
-    fn github(
-        version: Option<&str>,
-        seq: Option<&str>,
-        installed: bool,
-        reported: Option<&str>,
-        number: Option<&str>,
-        raw: &str,
-    ) -> Option<Self> {
+    fn github(version: Option<&str>, seq: Option<&str>) -> Option<Self> {
         let n = seq?;
         if version != Some(env!("CARGO_PKG_VERSION")) || !canonical(n) || n == "0" {
             return None;
         }
-        let sequence = n.parse().ok()?;
         Some(Self {
-            channel: Channel::Github,
-            failed: Default::default(),
             version: version?.into(),
-            sequence: Some(sequence),
-            result: if installed && reported == version && number == seq {
-                status(sequence, raw)
-            } else {
-                UNKNOWN
-            },
+            sequence: Some(n.parse().ok()?),
+            ..Default::default()
         })
     }
-    fn from_manifest(m: Option<Manifest>, raw: &str) -> Self {
-        match m {
-            Some(m) => Self {
-                channel: Channel::Legacy,
-                failed: Default::default(),
-                version: m.version,
-                sequence: Some(m.sequence),
-                result: status(m.sequence, raw),
-            },
-            None => Self {
-                channel: Channel::Unknown,
-                failed: Default::default(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                sequence: None,
-                result: "未获取本次检查结果",
-            },
+    fn from_manifest(m: Option<Manifest>) -> Self {
+        Self {
+            version: m.map_or_else(|| env!("CARGO_PKG_VERSION").into(), |m| m.version),
+            ..Default::default()
         }
     }
-    pub(super) fn show(&self, ui: &mut cpui::Ui) {
-        ui.card().w_fill().p(14).gap(4).children(|ui| {
-            ui.heading(format!("程序版本  v{}", self.version));
-            ui.text(format!(
-                "构建序号  {}",
-                self.sequence
-                    .map_or_else(|| "无法确认".into(), |n| n.to_string())
-            ));
-            ui.text(match self.channel {
-                Channel::Github => "更新渠道  GitHub 正式版",
-                Channel::Legacy => "更新渠道  旧版专用渠道",
-                Channel::Unknown => "更新渠道  未确认",
-            });
-            ui.text(format!("本次启动更新状态  {}", self.result));
-            if self.channel != Channel::Legacy {
-                if ui.button("前往 GitHub 获取新版").clicked() {
-                    self.failed.set(!open_latest());
-                }
-                if self.failed.get() {
-                    ui.text("无法打开浏览器，请手动访问");
-                    ui.text(LATEST);
-                }
-            }
+    pub(super) fn startup(&mut self) {
+        if self.sequence.is_some()
+            && std::env::var_os("LOLHELPER_SKIP_UPDATE_ONCE").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        {
+            self.updates.start(self.sequence, true, false);
+        }
+    }
+    pub(super) fn finish(&mut self, ui: &mut cpui::Ui, safe: bool) {
+        self.updates.finish(ui, safe);
+    }
+    pub(super) fn banner(&mut self, ui: &mut cpui::Ui) {
+        self.updates.draw(ui, self.sequence, true);
+    }
+    pub(super) fn show(&mut self, ui: &mut cpui::Ui) {
+        ui.card().w_fill().p(14).gap(8).children(|ui| {
+            ui.heading(format!("当前版本  v{}", self.version));
+            self.updates.draw(ui, self.sequence, false);
         });
     }
 }
@@ -478,18 +401,11 @@ mod tests {
     fn github_identity() {
         let v = Some(env!("CARGO_PKG_VERSION"));
         let seq = Some("7");
-        let raw = "v1:7:current";
         for bad in [None, Some("0"), Some("07"), Some("-1")] {
-            assert!(Info::github(v, bad, true, v, seq, raw).is_none());
+            assert!(Info::github(v, bad).is_none());
         }
-        assert!(Info::github(None, seq, true, v, seq, raw).is_none());
-        for (ok, r, n) in [(false, v, seq), (true, None, seq), (true, v, Some("8"))] {
-            assert_eq!(Info::github(v, seq, ok, r, n, raw).unwrap().result, UNKNOWN);
-        }
-        assert_eq!(
-            Info::github(v, seq, true, v, seq, raw).unwrap().result,
-            status(7, raw)
-        );
+        assert!(Info::github(None, seq).is_none());
+        assert_eq!(Info::github(v, seq).unwrap().sequence, Some(7));
         let root = std::env::temp_dir().join(format!("gh-layout-{}", std::process::id()));
         let dir = root.join("LolHelper");
         fs::create_dir_all(&dir).unwrap();
@@ -521,10 +437,9 @@ mod tests {
             assert!(matched(&exe).is_none());
             let data = sample(seq);
             fs::write(&path, data.to_string()).unwrap();
-            let info = Info::from_manifest(matched(&exe), "");
+            let info = Info::from_manifest(matched(&exe));
             assert_eq!(info.version, "2.3.4");
-            assert_eq!(info.sequence, Some(seq));
-            assert_eq!(info.result, UNKNOWN);
+            assert_eq!(info.sequence, None);
             for (key, value) in [
                 ("schema", "2"),
                 ("product", r#""other""#),
@@ -543,44 +458,15 @@ mod tests {
             assert!(matched(&exe).is_none());
             fs::write(&path, data.to_string()).unwrap();
             fs::write(&exe, b"abd").unwrap();
-            let info = Info::from_manifest(matched(&exe), &format!("v1:{seq}:current"));
+            let info = Info::from_manifest(matched(&exe));
             assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
             assert_eq!(info.sequence, None);
-            assert_eq!(info.result, "未获取本次检查结果");
         }
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn launcher_results() {
-        for (code, label) in [
-            ("unchecked", "未检查"),
-            ("current", "在线版本一致"),
-            ("no_update", "无适用更新"),
-            ("skipped", "跳过"),
-            ("check_failed", "检查失败"),
-            ("install_failed", "更新失败"),
-            ("updated", "更新成功"),
-            ("fallback", "回退"),
-        ] {
-            assert!(status(7, &format!("v1:7:{code}")).contains(label));
-        }
-        for raw in [
-            "",
-            "v1:7:other",
-            "v2:7:current",
-            "v1:07:current",
-            "v1:8:updated",
-            "v1:7:updated:",
-            "v1:7",
-            "v1:+7:updated",
-            "v1:7:current ",
-        ] {
-            assert_eq!(status(7, raw), UNKNOWN);
-        }
-    }
-    #[test]
     fn settings_preview() -> crate::Result<()> {
-        for (width, raw) in [(1080, "v1:18446744073709551615:updated"), (720, "")] {
+        for width in [1080, 720] {
             for dark in [false, true] {
                 let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
                 app.page = 4;
@@ -589,18 +475,10 @@ mod tests {
                 } else {
                     crate::Appearance::Light
                 };
-                let mut info = Info::from_manifest(
-                    Some(serde_json::from_value(sample(u64::MAX)).unwrap()),
-                    raw,
-                );
-                if width == 720 || dark {
-                    let v = Some(env!("CARGO_PKG_VERSION"));
-                    let seq = Some("18446744073709551615");
-                    info = Info::github(v, seq, true, v, seq, raw).unwrap();
+                app.release = Info::from_manifest(Some(serde_json::from_value(sample(7)).unwrap()));
+                if dark {
+                    app.release.updates.available = Some("2.3.5".into());
                 }
-                info.version.push_str("（测试数据）");
-                let expected = info.result;
-                app.release.get_or_init(|| info);
                 let mut ctx = cpui::Context::new(palette(dark));
                 let mut buf = cpui::Offscreen::new(width as f32, 680., 1.)?;
                 for _ in 0..3 {
@@ -614,27 +492,19 @@ mod tests {
                     .filter_map(|(_, n)| n.label().or(n.value()))
                     .collect::<Vec<_>>()
                     .join(" ");
-                for label in [
-                    "程序版本",
-                    if width == 720 || dark {
-                        "前往 GitHub 获取新版"
-                    } else {
-                        "v2.3.4"
-                    },
-                    "更新渠道",
-                    "18446744073709551615",
-                    expected,
-                    "游戏客户端",
-                    "资料版本",
-                ] {
+                let button = if dark { "立即更新" } else { "检查更新" };
+                for label in ["当前版本", button, "关于与致谢", "v2.3.4"] {
                     assert!(labels.contains(label), "{labels}");
                 }
-                if width == 720 || dark {
+                for hidden in ["更新渠道", "构建序号", "启动更新状态", "Riot Games"] {
+                    assert!(!labels.contains(hidden));
+                }
+                {
                     let r = ctx
                         .accessibility()
                         .nodes
                         .iter()
-                        .find(|(_, n)| n.label().or(n.value()) == Some("前往 GitHub 获取新版"))
+                        .find(|(_, n)| n.label().or(n.value()) == Some(button))
                         .and_then(|(_, n)| n.bounds())
                         .unwrap();
                     assert!(

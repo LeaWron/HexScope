@@ -24,10 +24,16 @@ fn main() {
     }
     if std::env::var("TARGET").unwrap() == "x86_64-pc-windows-gnu" {
         println!("cargo:rerun-if-changed=launcher.manifest");
-        println!("cargo:rerun-if-changed=launcher.rc");
+        let rc = if github {
+            println!("cargo:rerun-if-changed=../installer/windows/LolHelper.ico");
+            "github.rc"
+        } else {
+            "launcher.rc"
+        };
+        println!("cargo:rerun-if-changed={rc}");
         let obj = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("resource.o");
         assert!(std::process::Command::new("x86_64-w64-mingw32-windres")
-            .args(["launcher.rc", "-O", "coff", "-o"])
+            .args([rc, "-O", "coff", "-o"])
             .arg(&obj)
             .status()
             .unwrap()
