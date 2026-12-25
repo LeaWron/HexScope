@@ -307,7 +307,7 @@ if ($Precheck) {
 }
 
 # Only inspect visible controls of the launched installer. WM_GETTEXT works
-# across processes for the directory edit. Post BM_CLICK so modal errors cannot block polling.
+# across processes for the directory edit. Post the button notification so modal errors cannot block polling.
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -374,9 +374,12 @@ public static class InstallerUI {
            SendMessageTimeout(h,0xF0,IntPtr.Zero,(string)null,2,1000,out state)==IntPtr.Zero ||
            state!=IntPtr.Zero)) throw new Exception("Cannot clear "+control);
     }
-    public static void Click(uint id, IntPtr h) {
+    [DllImport("user32")] static extern IntPtr GetParent(IntPtr h);
+    public static void Click(uint id, IntPtr dialog, IntPtr h) {
         if(!Mine(h,id) || Class(h)!="Button" || GetDlgCtrlID(h)!=1 || !IsWindowEnabled(h)
-            || !PostMessage(h,0xF5,IntPtr.Zero,IntPtr.Zero)) throw new Exception("Cannot click wizard button");
+            || !Mine(dialog,id) || GetParent(h)!=dialog || !IsWindowEnabled(dialog)
+            // WM_COMMAND, IDOK and BN_CLICKED. BM_CLICK can fail on an inactive desktop.
+            || !PostMessage(dialog,0x111,(IntPtr)1,h)) throw new Exception("Cannot click wizard button");
     }
 }
 '@
@@ -456,7 +459,7 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup)
                     if (!$wizard.ToInt64() -and $caption -match '确定|OK') { throw 'Installer startup error' }
                     continue
                 }
-                [InstallerUI]::Click($proc.Id,$button)
+                [InstallerUI]::Click($proc.Id,$dialog,$button)
             }
         }
         Assert-Condition ($stage -eq 'exit' -and $proc.ExitCode -eq 0) "Unexpected exit $($proc.ExitCode)"
