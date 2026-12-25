@@ -1,0 +1,6 @@
+[package]
+name="analysis"
+version="0.1.0"
+edition.workspace=true
+[dependencies]
+core-model={path="../core-model"}

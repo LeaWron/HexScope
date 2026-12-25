@@ -1,0 +1,3209 @@
+#[path = "akari.rs"]
+mod akari;
+include!("player_tabs.rs");
+use super::*;
+fn profile_key(platform: &str, id: &str) -> String {
+    format!("region:{}:{platform}:{id}", platform.len())
+}
+fn role_text(value: &str) -> String {
+    let mut words = Vec::new();
+    for token in value.split(['.', '/']).map(str::trim) {
+        let word = match token {
+            "TOP" => "上路",
+            "JUNGLE" => "打野",
+            "MID" | "MIDDLE" => "中路",
+            "BOTTOM" | "BOT" => "下路",
+            "UTILITY" | "SUPPORT" => "辅助",
+            "FILL" => "补位",
+            "PRIMARY" => "主选",
+            "SECONDARY" => "副选",
+            "AUTOFILL" => "系统补位",
+            "FILL_PRIMARY" => "主选补位",
+            "FILL_SECONDARY" => "副选补位",
+            "NONE" | "UNSELECTED" | "" => continue,
+            other => other,
+        };
+        words.push(word);
+    }
+    if words.is_empty() {
+        "—".into()
+    } else {
+        words.join("/")
+    }
+}
+fn metric_matches(group: &str, label: &str, key: &str, q: &str) -> bool {
+    [group, label, key]
+        .iter()
+        .any(|s| s.to_lowercase().contains(q))
+}
+
+use ParticipantRecord as P;
+fn kda(p: &P) -> f64 {
+    (p.kills + p.assists) as f64 / p.deaths.max(1) as f64
+}
+// The archive event clears Dashboard.details. Keep only summary columns across frames.
+struct Records<'a>(std::cell::Ref<'a, Details>);
+fn record_key(platform: &str, game: i64, id: &str) -> String {
+    format!("{}:{platform}:{game}:{id}", platform.len())
+}
+fn participant_key(p: &P) -> String {
+    record_key(&p.platform_id, p.game_id, &p.puuid)
+}
+fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let (sum, count) = values.fold((0., 0), |(s, c), v| (s + v, c + 1));
+    (count > 0).then(|| sum / count as f64)
+}
+impl Records<'_> {
+    fn value(&self, p: &P, key: &str, fallback: i64) -> Option<f64> {
+        match self.0.get(&participant_key(p)) {
+            Some(row) => row.get(key).copied(),
+            None => Some(fallback as f64),
+        }
+    }
+    fn participation(&self, m: &MatchRecord, p: &P) -> String {
+        if let Some(n) = self
+            .0
+            .get(&participant_key(p))
+            .and_then(|r| r.get("killParticipation"))
+        {
+            return format!("{:.0}%", n * 100.);
+        }
+        if self.value(p, "assists", p.assists).is_none()
+            || m.participants
+                .iter()
+                .filter(|q| p.team_id == q.team_id)
+                .any(|q| self.value(q, "kills", q.kills).is_none())
+        {
+            return "—".into();
+        }
+        format!("{}%", percent(m, p)[2])
+    }
+    fn gpm(&self, m: &MatchRecord, p: &P) -> String {
+        let n = match self.0.get(&participant_key(p)) {
+            Some(row) => row.get("goldPerMinute").copied().unwrap_or(f64::NAN),
+            None => p.gold_earned as f64 * 60. / valid_duration(m),
+        };
+        display_value("每分钟金币", n)
+    }
+    fn win(&self, p: &P) -> Option<bool> {
+        match self.value(p, "win", p.win as i64)? {
+            0. => Some(false),
+            1. => Some(true),
+            _ => None,
+        }
+    }
+    fn ratio(&self, p: &P) -> Option<f64> {
+        if let Some(n) = self.0.get(&participant_key(p)).and_then(|r| r.get("kda")) {
+            return Some(*n);
+        }
+        Some(
+            (self.value(p, "kills", p.kills)? + self.value(p, "assists", p.assists)?)
+                / self.value(p, "deaths", p.deaths)?.max(1.),
+        )
+    }
+    fn points(&self, p: &P) -> Option<(f64, u32)> {
+        let row = self.0.get(&participant_key(p))?;
+        let n = *row.get("reviewScore")?;
+        Some((format!("{n:.2}").parse().ok()?, *row.get("reviewMask")? as u32))
+    }
+    fn show_score(&self, ui: &mut Ui, p: &P) {
+        if let Some((n, mask)) = self.points(p) {
+            let label = if mask == 0 { format!("综合 {n:.2}/17") } else { format!("简评 {n:.2}/10") };
+            ui.text(label).text_size(11).muted().tooltip(akari::explanation(mask));
+        } else {
+            ui.text("综合 —").text_size(11).muted();
+        }
+    }
+    fn award(&self, m: &MatchRecord, p: &P) -> Option<&'static str> {
+        let (n, mask) = self.points(p)?;
+        let win = self.win(p)?;
+        if n <= 0. || !matches!(p.team_id, 100 | 200)
+            || !m.participants.iter().any(|q| q.team_id != p.team_id) {
+            return None;
+        }
+        for q in &m.participants {
+            if !matches!(q.team_id, 100 | 200) || self.win(q)? != (win == (q.team_id == p.team_id)) {
+                return None;
+            }
+            if q.team_id == p.team_id {
+                let (other, basis) = self.points(q)?;
+                if basis != mask || other > n { return None; }
+            }
+        }
+        Some(if win { "MVP" } else { "SVP" })
+    }
+    fn rating(&self, p: &P) -> String {
+        self.ratio(p)
+            .map_or_else(|| "KDA —".into(), |v| format!("KDA {v:.2}"))
+    }
+    fn score(&self, p: &P) -> String {
+        [
+            ("kills", p.kills),
+            ("deaths", p.deaths),
+            ("assists", p.assists),
+        ]
+        .map(|(k, v)| self.value(p, k, v).map_or("—".into(), |n| n.to_string()))
+        .join("/")
+    }
+    fn rates(&self, h: &[&P]) -> (Option<f64>, Option<f64>) {
+        (
+            mean(h.iter().filter_map(|p| self.win(p).map(|v| v as u8 as f64))),
+            mean(h.iter().filter_map(|p| self.ratio(p))),
+        )
+    }
+    fn stats(&self, h: &[&P]) -> (String, String) {
+        let (w, k) = self.rates(h);
+        format_rates(w, k)
+    }
+}
+fn format_rates(w: Option<f64>, k: Option<f64>) -> (String, String) {
+    (
+        w.map_or("—".into(), |v| format!("{:.0}%", 100. * v)),
+        k.map_or("—".into(), |v| format!("{v:.2}")),
+    )
+}
+fn duration(m: &MatchRecord) -> String {
+    if m.game_duration <= 0 {
+        return "—".into();
+    }
+    format!("{:02}:{:02}", m.game_duration / 60, m.game_duration % 60)
+}
+fn group(g: &str) -> Color {
+    Color::hex(match g {
+        "蓝1" => 0xa174ef,
+        "蓝2" => 0xec892e,
+        "红1" => 0xec68aa,
+        _ => 0x24baaa,
+    })
+}
+fn tag_row(ui: &mut Ui, tags: impl FnOnce(&mut Ui)) {
+    // Both tag groups fit two chips. Empty rows retain one line plus chip padding.
+    const LINE: i32 = 16;
+    ui.row()
+        .gap(3)
+        .line_height(LINE)
+        .min_h(LINE + 2 * 2)
+        .children(tags);
+}
+
+fn name(p: &P) -> String {
+    core_model::riot_id(&p.riot_name, &p.riot_tag)
+}
+fn detail_layout(m: &MatchRecord) -> (i32, usize) {
+    let longest = m
+        .participants
+        .iter()
+        .map(|p| name(p).chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = longest.clamp(8, 12);
+    (width as i32 * 13 + 8, longest.div_ceil(width))
+}
+fn short_name(p: &P) -> String {
+    let (base, tag) = core_model::riot_id_parts(&p.riot_name, &p.riot_tag);
+    let limit = 9usize
+        .saturating_sub(if tag.is_empty() {
+            0
+        } else {
+            1 + tag.chars().count().div_ceil(2)
+        })
+        .max(1);
+    if base.chars().count() <= limit {
+        return name(p);
+    }
+    let prefix: String = base.chars().take(limit).collect();
+    core_model::riot_id(&format!("{prefix}…"), tag)
+}
+
+type Row = (usize, usize);
+enum Search {
+    Rows(Vec<Row>),
+    Players(Vec<Row>, bool),
+}
+fn percent(m: &MatchRecord, p: &P) -> [i64; 3] {
+    shares(m, p).map(|n| n.round() as i64)
+}
+fn shares(m: &MatchRecord, p: &P) -> [f64; 3] {
+    let share = |n: i64, f: fn(&P) -> i64| {
+        let total = m
+            .participants
+            .iter()
+            .filter(|q| q.team_id == p.team_id)
+            .map(f)
+            .sum::<i64>();
+        if total > 0 {
+            100. * n as f64 / total as f64
+        } else {
+            0.0
+        }
+    };
+    [
+        share(p.total_damage_dealt_to_champions, |q| {
+            q.total_damage_dealt_to_champions
+        }),
+        share(p.total_damage_taken, |q| q.total_damage_taken),
+        share(p.kills + p.assists, |q| q.kills),
+    ]
+}
+// Cumulative endpoints keep the final edge independent of component rounding.
+fn split_edges(total: f64, peak: f64, parts: [Option<f64>; 3]) -> (f32, Option<[f32; 2]>) {
+    let end = if peak > 0. {
+        94. * (total / peak).clamp(0., 1.) as f32
+    } else {
+        0.
+    };
+    if let [Some(a), Some(b), Some(c)] = parts {
+        let sum = a + b + c;
+        if a >= 0. && b >= 0. && c >= 0. && sum > 0. && sum.is_finite() {
+            return (
+                end,
+                Some([end * (a / sum) as f32, end * ((a + b) / sum) as f32]),
+            );
+        }
+    }
+    (end, None)
+}
+
+#[test]
+fn overview_damage_edges() {
+    let partial = [Some(30.), None, Some(20.)];
+    assert_eq!(split_edges(100., 100., partial), (94., None));
+    assert_eq!(split_edges(0., 100., partial), (0., None));
+    assert_eq!(split_edges(100., 200., [Some(0.); 3]), (47., None));
+    assert_eq!(
+        split_edges(100., 200., [Some(30.), Some(10.), Some(20.)]),
+        (47., Some([23.5, 47. * (40. / 60.)]))
+    );
+}
+
+fn split(ui: &mut Ui, parts: [Option<f64>; 3], total: Option<f64>, peak: f64, share: String) {
+    let t = ui.theme();
+    ui.row().items_center().gap(5).children(|ui| {
+        ui.canvas(94, 7).paint(|p| {
+            let Some(total) = total else { return };
+            p.rounded(Rect::new(0., 0., 94., 7.), 2., t.border);
+            let (end, edges) = split_edges(total, peak, parts);
+            if let Some([a, b]) = edges {
+                for (x, right, c) in [(0., a, 0xff855b), (a, b, 0x54bcff), (b, end, 0xffffff)] {
+                    if right > x {
+                        p.rounded(Rect::new(x, 0., right - x, 7.), 0., Color::hex(c));
+                    }
+                }
+            } else if end > 0. {
+                p.rounded(Rect::new(0., 0., end, 7.), 0., t.accent);
+            }
+        });
+        let n = total.map_or("—".into(), |v| v.to_string());
+        ui.text(format!("{n} · {share}")).text_size(12);
+    });
+}
+fn result(ui: &mut Ui, win: bool) {
+    if win {
+        ui.badge("胜利").success();
+    } else {
+        ui.badge("失败").danger();
+    }
+}
+fn track(ui: &mut Ui, n: f64, peak: f64, c: Color) {
+    if !n.is_finite() {
+        return;
+    }
+    ui.canvas(64, 5).paint(|p| {
+        p.rounded(Rect::new(0., 0., 64., 5.), 2., c.alpha(0.16));
+        if n > 0. && peak > 0. {
+            p.rounded(
+                Rect::new(0., 0., 64. * (n / peak).min(1.) as f32, 5.),
+                2.,
+                c,
+            );
+        }
+    });
+}
+fn amount_row(group: &str, key: &str) -> bool {
+    matches!(group, "伤害数据" | "治疗") && key != "totalUnitsHealed"
+        || matches!(key, "totalDamageDealtToChampions" | "totalDamageTaken")
+}
+impl Records<'_> {
+    fn amount(&self, p: &P, key: &str, get: fn(&P) -> i64) -> Option<f64> {
+        self.value(p, key, get(p)).filter(|n| n.is_finite())
+    }
+    fn peak(&self, m: &MatchRecord, key: &str, get: fn(&P) -> i64) -> f64 {
+        m.participants
+            .iter()
+            .filter_map(|p| self.amount(p, key, get))
+            .fold(0., f64::max)
+    }
+}
+type Amount = fn(&P) -> i64;
+struct BarMetric {
+    column: usize,
+    key: &'static str,
+    get: Amount,
+    peak: f64,
+}
+fn bar_metrics(records: &Records, m: &MatchRecord, tab: usize) -> Vec<BarMetric> {
+    let columns: &[(usize, &'static str, Amount)] = match tab {
+        0 => &[
+            (0, "totalDamageDealtToChampions", |p| {
+                p.total_damage_dealt_to_champions
+            }),
+            (1, "totalDamageTaken", |p| p.total_damage_taken),
+        ],
+        1 => &[
+            (0, "physicalDamageDealtToChampions", |q| {
+                q.physical_damage_dealt_to_champions
+            }),
+            (1, "magicDamageDealtToChampions", |q| {
+                q.magic_damage_dealt_to_champions
+            }),
+            (2, "trueDamageDealtToChampions", |q| {
+                q.true_damage_dealt_to_champions
+            }),
+            (3, "totalDamageDealtToChampions", |q| {
+                q.total_damage_dealt_to_champions
+            }),
+            (4, "physicalDamageTaken", |q| q.physical_damage_taken),
+            (5, "magicDamageTaken", |q| q.magic_damage_taken),
+            (6, "trueDamageTaken", |q| q.true_damage_taken),
+            (7, "totalDamageTaken", |q| q.total_damage_taken),
+            (8, "damageSelfMitigated", |q| q.damage_self_mitigated),
+        ],
+        _ => &[
+            (0, "totalHeal", |q| q.total_heal),
+            (1, "totalHealsOnTeammates", |q| q.total_heals_on_teammates),
+            (2, "totalDamageShieldedOnTeammates", |q| {
+                q.total_damage_shielded_on_teammates
+            }),
+            (5, "damageSelfMitigated", |q| q.damage_self_mitigated),
+        ],
+    };
+    columns
+        .iter()
+        .map(|&(column, key, get)| BarMetric {
+            column,
+            key,
+            get,
+            peak: records.peak(m, key, get),
+        })
+        .collect()
+}
+impl Dashboard {
+    pub(super) fn archive_navigation(&self) -> impl FnOnce(&mut Dashboard) + use<> {
+        let key = |i: usize| {
+            self.games
+                .get(i)
+                .map(|m| (m.platform_id.clone(), m.game_id))
+        };
+        let current = key(self.index);
+        let was_ambiguous = self
+            .profile
+            .as_ref()
+            .is_some_and(|x| self.ambiguous_profile(&x.puuid));
+        let origin = self.origin.and_then(key);
+        let previous = self
+            .previous_player
+            .as_ref()
+            .and_then(|(i, id)| key(*i).map(|k| (k, id.clone())));
+        move |app| {
+            let locate = |(platform, game): (String, i64)| {
+                app.games
+                    .iter()
+                    .position(|m| m.game_id == game && m.platform_id == platform)
+            };
+            let found = current.and_then(locate);
+            app.index = found.unwrap_or(0);
+            if found.is_none() {
+                app.selected = None;
+                app.profile = None;
+                app.chart = None;
+                app.previous_player = None;
+                app.origin = None;
+                return;
+            }
+
+            if !app.players.dirty && !was_ambiguous
+                && app
+                    .profile
+                    .as_ref()
+                    .is_some_and(|x| app.ambiguous_profile(&x.puuid))
+            {
+                app.profile = None;
+            }
+            if app.selected.as_ref().is_some_and(|id| {
+                !app.games[app.index]
+                    .participants
+                    .iter()
+                    .any(|p| p.puuid == *id)
+            }) {
+                app.profile = None;
+                app.selected = None;
+                app.chart = None;
+            }
+            app.origin = origin.and_then(locate);
+            app.previous_player = previous.and_then(|(k, id)| {
+                let i = locate(k)?;
+                app.games[i]
+                    .participants
+                    .iter()
+                    .any(|p| p.puuid == id)
+                    .then_some((i, id))
+            });
+        }
+    }
+    fn records<'a>(
+        db: &Storage,
+        games: &[MatchRecord],
+        cache: &'a std::cell::RefCell<Option<(String, i64, Details)>>,
+    ) -> Records<'a> {
+        if cache.borrow().is_none() {
+            let mut summary = Details::new();
+            for g in games.iter().filter(|g| g.platform_id != "DEMO") {
+                let Ok(Some(bytes)) = db.raw(&g.platform_id, g.game_id) else { continue };
+                let aborted = bytes.windows(6).any(|w| w == b"Abort_");
+                let raw = match core_model::details(&bytes) {
+                    Ok(d) if d.is_empty() => continue,
+                    Ok(d) => d,
+                    Err(_) => Details::new(),
+                };
+                for p in &g.participants {
+                    let mut row = raw.get(&p.puuid).cloned().unwrap_or_default();
+                    row.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "kills"
+                                | "deaths"
+                                | "assists"
+                                | "win"
+                                | "kda"
+                                | "goldEarned"
+                                | "goldPerMinute"
+                                | "totalHeal"
+                                | "totalHealsOnTeammates"
+                                | "totalUnitsHealed"
+                                | "timeCCingOthers"
+                                | "totalTimeSpentDead"
+                                | "damageSelfMitigated"
+                                | "physicalDamageDealtToChampions"
+                                | "magicDamageDealtToChampions"
+                                | "trueDamageDealtToChampions"
+                                | "physicalDamageTaken"
+                                | "magicDamageTaken"
+                                | "trueDamageTaken"
+                                | "teamDamagePercentage"
+                                | "damageTakenOnTeamPercentage"
+                                | "soloKills"
+                                | "killParticipation"
+                                | "totalDamageDealtToChampions"
+                                | "totalDamageTaken"
+                                | "totalDamageShieldedOnTeammates"
+                        )
+                    });
+                    if !aborted {
+                        if let Some((score, mask)) = akari::comparable(g, p, &raw) {
+                            row.insert("reviewScore".into(), score);
+                            row.insert("reviewMask".into(), mask as f64);
+                        }
+                    }
+                    if let Some(score)=akari::score(g,p,&raw) {
+                        row.insert("computedAkari".into(),score);
+                    }
+                    summary.insert(participant_key(p), row);
+                }
+            }
+            cache.replace(Some((String::new(), 0, summary)));
+        }
+        Records(std::cell::Ref::map(cache.borrow(), |v| {
+            &v.as_ref().unwrap().2
+        }))
+    }
+    fn history(&self, p: &P) -> Vec<(usize, &P)> {
+        Self::history_at(&self.games, self.index, p)
+    }
+    fn history_at<'a>(games: &'a [MatchRecord], idx: usize, p: &P) -> Vec<(usize, &'a P)> {
+        let Some(m) = games.get(idx) else {
+            return Vec::new();
+        };
+        games
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                g.platform_id == m.platform_id
+                    && (g.game_id == m.game_id
+                        || (g.game_creation > 0 && g.game_creation < m.game_creation))
+            })
+            .filter_map(|(i, g)| {
+                g.participants
+                    .iter()
+                    .find(|q| q.puuid == p.puuid)
+                    .map(|q| (i, q))
+            })
+            .collect()
+    }
+    fn focus(&self, m: &MatchRecord) -> Option<usize> {
+        if let Some(id) = &self.selected {
+            if self.games.get(self.index)?.platform_id != m.platform_id {
+                return None;
+            }
+            return m.participants.iter().position(|p| &p.puuid == id);
+        }
+        (!m.participants.is_empty()).then_some(0)
+    }
+    #[cfg(test)]
+    fn local_search(&self) -> Search {
+        self.resolve_search(&mut None)
+    }
+    fn resolve_search(&self, resolved: &mut Option<String>) -> Search {
+        let q = self.queries[1].trim().to_lowercase();
+        if self.selected.is_some() || q.is_empty() {
+            return Search::Rows(
+                self.games
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| self.focus(m).map(|j| (i, j)))
+                    .collect(),
+            );
+        }
+        let full = q.split_once(['#', '＃']).map(|(n, t)| (n.trim(), t.trim()));
+        if full.is_some_and(|(n, t)| n.is_empty() || t.is_empty() || t.contains(['#', '＃'])) {
+            return Search::Rows(vec![]);
+        }
+        let hero_only = full.is_none() && q.starts_with("英雄：");
+        let term = if hero_only {
+            q.trim_start_matches("英雄：").trim()
+        } else {
+            &q
+        };
+        if term.is_empty() {
+            return Search::Rows(vec![]);
+        }
+        let mut players = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut heroes = Vec::new();
+        // Archive order is newest first. Keep the latest matching name for each identity.
+        for (i, m) in self.games.iter().enumerate() {
+            for (j, p) in m.participants.iter().enumerate() {
+                let (base, tag) = core_model::riot_id_parts(&p.riot_name, &p.riot_tag);
+                let matches = match full {
+                    Some((n, t)) => base.to_lowercase() == n && tag.to_lowercase() == t,
+                    None => !hero_only && base.to_lowercase().contains(&q),
+                };
+                if matches && linkable(m,p) && seen.insert((&m.platform_id, &p.puuid)) {
+                    players.push((i, j));
+                }
+                if full.is_none()
+                    && heroes.last().is_none_or(|&(k, _)| k != i)
+                    && self
+                        .names("champion", &[p.champion_id])
+                        .to_lowercase()
+                        .contains(term)
+                {
+                    heroes.push((i, j));
+                }
+            }
+        }
+        match players.as_slice() {
+            [] => Search::Rows(heroes),
+            &[(i, j)] if heroes.is_empty() => {
+                let game = &self.games[i];
+                let id = &game.participants[j].puuid;
+                *resolved = Some(id.clone());
+                Search::Rows(
+                    self.games
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.platform_id == game.platform_id)
+                        .filter_map(|(k, m)| {
+                            m.participants
+                                .iter()
+                                .position(|p| &p.puuid == id)
+                                .map(|slot| (k, slot))
+                        })
+                        .collect(),
+                )
+            }
+            _ => Search::Players(players, !heroes.is_empty()),
+        }
+    }
+    fn review_body(&mut self, ui: &mut Ui) {
+        let t = ui.theme();
+        let mut resolved = None;
+        let rows = match self.resolve_search(&mut resolved) {
+            Search::Rows(rows) => rows,
+            Search::Players(players, has_heroes) => {
+                self.profile = None;
+                ui.heading(if has_heroes {
+                    "请选择玩家或英雄战绩"
+                } else {
+                    "请选择玩家"
+                });
+                if has_heroes && ui.button("按英雄搜索").clicked() {
+                    self.queries[1] = format!("英雄：{}", self.queries[1].trim());
+                    return;
+                }
+                ui.scroll().both_axes().fill().gap(8).children(|ui| {
+                    for (number, (i, j)) in players.into_iter().enumerate() {
+                        let m = &self.games[i];
+                        let p = &m.participants[j];
+                        let label = format!(
+                            "{} · {} · {} · 对局 {} · 席位 {}",
+                            number + 1,
+                            crate::region_label(&m.platform_id),
+                            if self.mine(m, p) {
+                                format!("【我】{}", name(p))
+                            } else {
+                                name(p)
+                            },
+                            m.game_id,
+                            j + 1
+                        );
+                        if ui.button(label).clicked() {
+                            let id=p.puuid.clone();
+                            if let Some(n)=self.existing(i,&id){self.activate(n); return;}
+                            let query = std::mem::take(&mut self.queries[1]);
+                            self.inspect(i, id);
+                            self.queries[1] = query;
+                            break;
+                        }
+                    }
+                });
+                return;
+            }
+        };
+        // Identity ambiguity has already been resolved. Prefer the current game, then the newest.
+        let Some(pos) = rows.iter().position(|r|r.0==self.index).or_else(||(!rows.is_empty()).then_some(0)) else {
+            self.profile = None;
+            ui.heading("没有匹配的战绩");
+            return;
+        };
+        if self.players.size==0 { self.players.size=20; }
+        let size=self.players.size;
+        let page=pos/size;
+        self.players.number=page;
+        let (idx,j)=rows[pos];
+        if let Some(id) = resolved {
+            if let Some(n) = self.existing(idx, &id) {
+                self.activate(n);
+                return;
+            }
+            self.selected = Some(id);
+        }
+        if idx != self.index {
+            self.profile = None;
+            self.index = idx;
+            self.analyze();
+        }
+        self.older_button(ui);
+        let current = &self.games[idx].participants[j];
+        if self
+            .profile
+            .as_ref()
+            .is_none_or(|v| v.puuid != current.puuid)
+        {
+            self.load_profile(current.clone());
+        }
+        let mut restore = false;
+        let p = &self.games[idx].participants[j];
+        let records = Self::records(&self.db, &self.games, &self.details);
+        let hist: Vec<_> = Self::history_at(&self.games, idx, p)
+            .into_iter()
+            .map(|(_, q)| q)
+            .collect();
+        let (wr, k) = records.stats(&hist);
+        let avg = |key: &str, f: fn(&P) -> i64| {
+            mean(hist.iter().filter_map(|p| records.value(p, key, f(p))))
+                .map_or("—".into(), |v| format!("{v:.0}"))
+        };
+        let is_me = self.mine(&self.games[idx], p);
+        ui.card().w_fill().p(14).children(|ui| {
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                if is_me {
+                    chip(ui, "我", ui.theme().accent);
+                }
+                ui.text(short_name(p)).font_bold().tooltip(name(p));
+                metric(ui, "截至本局", hist.len());
+                metric(ui, "近场胜率", wr);
+                metric(ui, "平均 KDA", k);
+                metric(
+                    ui,
+                    "场均伤害",
+                    avg("totalDamageDealtToChampions", |p| {
+                        p.total_damage_dealt_to_champions
+                    }),
+                );
+                metric(
+                    ui,
+                    "场均承伤",
+                    avg("totalDamageTaken", |p| p.total_damage_taken),
+                );
+                metric(
+                    ui,
+                    "场均护盾",
+                    avg("totalDamageShieldedOnTeammates", |p| {
+                        p.total_damage_shielded_on_teammates
+                    }),
+                );
+            });
+            ui.row().gap(8).items_center().children(|ui| {
+                if !self.players.dirty && self.selected.is_some()
+                    && !self.queries[1].is_empty()
+                    && ui.button("重选玩家").clicked()
+                {
+                    self.selected = None;
+                    self.profile = None;
+                }
+                if self.previous_player.is_some() {
+                    restore = ui.button("返回原玩家").clicked();
+                }
+                if let Some(player) = &mut self.profile {
+                    self.players.dirty |= ui.text_input(&mut player.note).placeholder("备注").w(300).changed();
+                    self.players.dirty |= ui.text_input(&mut player.tag).placeholder("标签").w(160).changed();
+                    if ui.button("保存").clicked() {
+                        let mut stored = player.clone();
+                        stored.puuid = profile_key(&self.games[idx].platform_id, &player.puuid);
+                        self.status = self
+                            .db
+                            .upsert_player(&stored)
+                            .map_or_else(|e| e.to_string(), |_| {self.players.dirty=false;"已保存".into()});
+                    }
+                }
+                ui.text(&self.status);
+            });
+        });
+        if restore && let Some((i, id)) = self.previous_player.take() {
+            drop(records);
+            self.inspect(i, id);
+            return;
+        }
+        let mut player = None;
+        let mut next = idx;
+        let mut action = None;
+        self.replay.poll();
+        let mut filter = std::mem::take(&mut self.filter);
+        let mut chart = None;
+        let mut tab = self.tab;
+        let mut new_size=size;
+        ui.row().fill().gap(12).children(|ui| {
+            ui.column().w(260).h_fill().gap(5).children(|ui|{
+                ui.text(format!("第 {} 页 / 已加载 {} 场",page+1,rows.len())).font_bold();
+                ui.row().gap(4).children(|ui|{
+                    ui.select(&mut new_size,&[(10,"10 项"),(20,"20 项"),(50,"50 项")]).w(84);
+                    if ui.button("上页").disabled(page==0).clicked() && page>0 { next=rows[(page-1)*size].0; }
+                    if ui.button("下页").disabled((page+1)*size>=rows.len()).clicked() && let Some(row)=rows.get((page+1)*size){next=row.0}
+                });
+            ui.scroll().w(260).h_fill().gap(8).children(|ui| {
+                for (i, j) in rows.into_iter().skip(page*size).take(size) {
+                    let m = &self.games[i];
+                    let p = &m.participants[j];
+                    let c = match records.win(p) {
+                        Some(true) => t.success,
+                        Some(false) => t.danger,
+                        None => t.border,
+                    };
+                    if ui
+                        .row()
+                        .w_fill()
+                        .items_center()
+                        .rounded(9)
+                        .p(9)
+                        .gap(7)
+                        .border(1, if idx == i { t.accent } else { t.border })
+                        .bg(if idx == i { t.muted } else { t.surface })
+                        .hover(|s| s.bg(t.muted))
+                        .children_with_response(|ui| {
+                            ui.column().w(4).h(58).rounded(2).bg(c).children(|_| {});
+                            self.icon(ui, "champion", p.champion_id, 36);
+                            ui.column().gap(5).children(|ui| {
+                                let date = chrono::DateTime::from_timestamp_millis(m.game_creation)
+                                    .map(|d| {
+                                        d.with_timezone(&chrono::Local).format("%m/%d").to_string()
+                                    })
+                                    .unwrap_or_default();
+                                ui.text(format!(
+                                    "{}{} · {date}",if self.mine(m,p){"我 · "}else{""},
+                                    if m.queue_id == 2400 {
+                                        "海克斯大乱斗"
+                                    } else {
+                                        "归档对局"
+                                    }
+                                ))
+                                .text_color(c)
+                                .text_size(12);
+                                ui.row().gap(8).children(|ui| {
+                                    ui.text(records.score(p)).font_bold();
+                                    ui.text(format!(
+                                        "参团 {} · {}",
+                                        records.participation(m, p),
+                                        duration(m)
+                                    ))
+                                    .text_size(12)
+                                    .muted();
+                                });
+                            });
+                        })
+                        .1
+                        .clicked()
+                    {
+                        next = i;
+                    }
+                }
+            });
+            });
+            let m = &self.games[idx];
+            ui.scroll().both_axes().fill().children(|ui| {
+                let sheet_width=if tab==3 {156+(detail_layout(m).0+4)*m.participants.len() as i32+12}else{1056};
+                ui.column().w(sheet_width.max(1056)).gap(10).children(|ui| {
+                    ui.card().w_fill().px(14).py(21).gap(12).children(|ui| {
+                        ui.row().items_center().gap(12).children(|ui| {
+                            if self.mine(m,p){chip(ui,"我",t.accent);}
+                            ui.text(match records.win(p) {
+                                Some(true) => "胜利",
+                                Some(false) => "失败",
+                                None => "未知",
+                            })
+                            .font_bold()
+                            .text_size(23)
+                            .line_height(34)
+                            .text_color(match records.win(p) {
+                                Some(true) => t.success,
+                                Some(false) => t.danger,
+                                None => t.border,
+                            });
+                            ui.text(format!(
+                                "海克斯大乱斗 · {} · {} #{}",
+                                duration(m),
+                                crate::region_label(&m.platform_id),
+                                m.game_id
+                            ))
+                            .muted();
+                            ui.spacer();
+                            for id in &p.augments {
+                                self.asset_icon(ui, "augment", *id, 24, Some(p.champion_id));
+                            }
+                        });
+                        ui.row().w_fill().children(|ui| {
+                            metric(ui, "K/D/A", records.score(p));
+                            metric(ui, "KDA 比率", records.stats(&[p]).1);
+                            metric(
+                                ui,
+                                "对英雄伤害",
+                                records
+                                    .value(
+                                        p,
+                                        "totalDamageDealtToChampions",
+                                        p.total_damage_dealt_to_champions,
+                                    )
+                                    .map_or("—".into(), |n| n.to_string()),
+                            );
+                            metric(
+                                ui,
+                                "承受伤害",
+                                records
+                                    .value(p, "totalDamageTaken", p.total_damage_taken)
+                                    .map_or("—".into(), |n| n.to_string()),
+                            );
+                            metric(
+                                ui,
+                                "队友护盾",
+                                records
+                                    .value(
+                                        p,
+                                        "totalDamageShieldedOnTeammates",
+                                        p.total_damage_shielded_on_teammates,
+                                    )
+                                    .map_or("—".into(), |n| n.to_string()),
+                            );
+                            metric(
+                                ui,
+                                "总经济",
+                                records
+                                    .value(p, "goldEarned", p.gold_earned)
+                                    .map_or("—".into(), |n| n.to_string()),
+                            );
+                        });
+                    });
+                    ui.row().items_center().gap(10).children(|ui| {
+                        action = self.replay.controls(ui, m);
+                    });
+                    ui.tabs(
+                        &mut tab,
+                        &[
+                            (0, "总览"),
+                            (3, "详尽表格"),
+                            (1, "伤害与承伤"),
+                            (2, "治疗与护盾"),
+                        ],
+                    )
+                    .line();
+                    ui.text("队内最高正分 · 胜方 MVP / 败方 SVP · 显示同分并列，胜负不明不评").text_size(12);
+                    ui.text("全队优先 Akari，缺项用至少两项共同贡献简评 · 悬停分数看算法").muted().text_size(12);
+                    if tab == 3 {
+                        chart = self.deep_table(&records, ui, m, &mut filter, &mut player);
+                        return;
+                    }
+                    let metrics = bar_metrics(&records, m, tab);
+                    for team in [100, 200] {
+                        self.table(
+                            |ui, kind, id, size, hero| match hero {
+                                Some(_) => self.asset_icon(ui, kind, id, size, hero),
+                                None => self.icon(ui, kind, id, size),
+                            },
+                            &records,
+                            &metrics,
+                            ui,
+                            m,
+                            team,
+                            tab,
+                            &mut player,
+                        );
+                    }
+                });
+            });
+        });
+        drop(records);
+        if next == idx
+            && let Some(action) = action
+        {
+            self.replay.submit(
+                &self.db,
+                &self.games[idx],
+                action,
+                self.worker.as_ref().map(|w| &w.commands),
+            );
+        }
+        self.players.size=new_size;
+        self.filter = filter;
+        if chart.is_some() {
+            self.chart = chart;
+            ui.open_dialog("comparison");
+        }
+        self.tab = tab;
+        if let Some(player)=player && player.puuid!=p.puuid && linkable(&self.games[idx],&player){
+            let existing=self.existing(idx,&player.puuid);
+            let key=self.game_key(idx).unwrap();
+            let target=self.games.iter().find(|g|g.platform_id==key.0
+                && !self.players.pages.temporary.contains(&(g.platform_id.clone(),g.game_id))
+                && g.participants.iter().any(|q|q.puuid==player.puuid && linkable(g,q)))
+                .map(|g|(g.platform_id.clone(),g.game_id));
+            if existing.is_none() && target.is_none(){return;}
+            let old=self.players.active;
+            self.park();
+            if let Some(n)=existing {self.activate(n+usize::from(n>=old));}
+            else {
+                self.index=self.locate_game(&key).or_else(||self.locate_game(&target.unwrap())).unwrap();
+                self.choose(player);
+            }
+            return;
+        }
+        if next != idx {
+            if self.players.dirty && self.selected.is_none(){
+                let query=self.queries[1].clone();
+                self.selected=Some(p.puuid.clone());
+                self.park();
+                self.queries[1]=query;
+                self.players.blank=false;
+                self.players.size=new_size;
+            }
+            if self.games[next].platform_id != self.games[idx].platform_id {
+                self.profile = None;
+            }
+            self.index = next;
+            self.analyze();
+        }
+    }
+    fn verified_player(&self, m: &MatchRecord) -> Option<&str> {
+        let region = platform_code(&self.connected.as_ref()?.region);
+        (self.sidebar_verified
+            && !self.account.trim().is_empty()
+            && !region.is_empty()
+            && region != "DEMO"
+            && region == platform_code(&m.platform_id))
+        .then_some(self.account.as_str())
+    }
+    fn mine(&self, m: &MatchRecord, p: &P) -> bool {
+        self.verified_player(m) == Some(p.puuid.as_str())
+            && (p.platform_id.is_empty()
+                || platform_code(&p.platform_id) == platform_code(&m.platform_id))
+    }
+    fn deep_table(
+        &self,
+        records: &Records,
+        ui: &mut Ui,
+        m: &MatchRecord,
+        filter: &mut String,
+        player: &mut Option<P>,
+    ) -> Option<Comparison> {
+        let t = ui.theme();
+        let mut roster: Vec<_> = m.participants.iter().collect();
+        roster.sort_by_key(|p| p.team_id);
+        let (col, lines) = detail_layout(m);
+        let width = ((col - 8) / 13) as usize;
+        let mut chart = None;
+        ui.row().gap(4).children(|ui| {
+            ui.text_input(filter).placeholder("筛选").clearable().w(156);
+            for (i, p) in roster.iter().enumerate() {
+                if ui
+                    .column()
+                    .w(col)
+                    .bg(if p.team_id == 100 { t.accent } else { t.danger }.alpha(0.12))
+                    .children_with_response(|ui| {
+                        ui.row().gap(4).items_center().children(|ui| {
+                            self.icon(ui, "champion", p.champion_id, 32);
+                            ui.text(format!("#{}", i + 1)).font_bold().tooltip(name(p));
+                            if self.mine(m, p) {
+                                chip(ui, "我", t.accent);
+                            }
+                        });
+                        let full = name(p);
+                        ui.column().h(lines as i32 * 18).gap(0).children(|ui| {
+                            for line in full.chars().collect::<Vec<_>>().chunks(width) {
+                                ui.text(line.iter().collect::<String>())
+                                    .text_size(12)
+                                    .font_semibold()
+                                    .tooltip(full.clone());
+                            }
+                        });
+                        ui.text(records.rating(p)).text_size(12).font_bold();
+                        records.show_score(ui, p);
+                        ui.row().gap(3).children(|ui| {
+                            ui.text(format!("{}级", p.champion_level)).text_size(11);
+                            if let Some(a) = records.award(m, p) {
+                                chip(ui, a, t.warning);
+                            }
+                        });
+                    })
+                    .1
+                    .clicked()
+                {
+                    *player = Some((*p).clone());
+                }
+            }
+        });
+        let mut last = "";
+        let mut all = self.all_metrics.get();
+        ui.tabs(
+            &mut all,
+            &[
+                (false, "当前模式优先"),
+                (true, "全量指标（含峡谷/视野/野怪）"),
+            ],
+        );
+        self.all_metrics.set(all);
+        let (numeric, roles, aborted) = match self.db.raw(&m.platform_id, m.game_id) {
+            Ok(Some(bytes)) => match core_model::match_details(&bytes) {
+                Ok((data, roles)) => (data, roles, bytes.windows(6).any(|w| w == b"Abort_")),
+                Err(_) => {
+                    ui.text("原始指标解析失败");
+                    return None;
+                }
+            },
+            Ok(None) => Default::default(),
+            Err(_) => {
+                ui.text("原始指标读取失败");
+                return None;
+            }
+        };
+
+        let raw = &numeric;
+        ui.text("Akari 原分满分 17，缺项显示 — · 评奖以列头统一口径为准")
+            .muted();
+        let q = filter.trim().to_lowercase();
+        let mut rows: Vec<(&str, &str, &str, usize)> = ordered(m.queue_id, all);
+        let known: std::collections::BTreeSet<_> = rows.iter().map(|r| r.2).collect();
+        let extra: std::collections::BTreeSet<_> = raw
+            .values()
+            .flat_map(|row| row.keys().map(String::as_str))
+            .filter(|k| *k != "akariScore" && !known.contains(k) && !k.ends_with("Id"))
+            .collect();
+        rows.extend(extra.into_iter().map(|k| ("其他原始指标", k, k, 99)));
+        for (group, label, key, index) in rows {
+            if aborted && key == "akariScore" {
+                continue;
+            }
+            if !metric_matches(group, label, key, &q) {
+                continue;
+            }
+            if matches!(
+                key,
+                "positionAssignedByMatchmaking" | "selectedRolePreferences"
+            ) {
+                let cells: Vec<_> = roster
+                    .iter()
+                    .map(|p| {
+                        roles
+                            .get(&p.puuid)
+                            .and_then(|r| r.get(key))
+                            .map(|v| role_text(v))
+                    })
+                    .collect();
+                if cells.iter().all(|v| v.is_none()) {
+                    continue;
+                }
+                if last != group {
+                    ui.heading(group);
+                    last = group;
+                }
+                ui.row().gap(4).children(|ui| {
+                    ui.text(label).w(156);
+                    for v in cells {
+                        ui.text(v.unwrap_or_else(|| "—".into()))
+                            .text_size(11)
+                            .w(col);
+                    }
+                });
+                continue;
+            }
+            let values: Vec<_> = roster
+                .iter()
+                .enumerate()
+                .map(|(i, p)| detail_value(m, p, raw, key, index, i))
+                .collect();
+            if !has_values(&values) {
+                continue;
+            }
+            if last != group {
+                ui.heading(group);
+                last = group;
+            }
+            let peak = values.iter().copied().fold(0., f64::max);
+            if ui
+                .row()
+                .gap(4)
+                .py(3)
+                .hover(|s| s.bg(t.muted))
+                .children_with_response(|ui| {
+                    ui.text(label).w(156);
+                    for &n in &values {
+                        if amount_row(group, key) {
+                            ui.column().w(col).gap(3).children(|ui| {
+                                let c = if n == peak && n > 0. {
+                                    t.warning
+                                } else {
+                                    t.accent
+                                };
+                                ui.text(display_value(label, n)).font_bold().text_color(c);
+                                track(ui, n, peak, c);
+                            });
+                            continue;
+                        }
+                        let cell = ui.text(display_value(label, n)).w(col);
+                        if n == peak && n > 0. {
+                            cell.font_bold().text_color(t.warning);
+                        }
+                    }
+                })
+                .1
+                .clicked()
+            {
+                chart = Some(comparison(
+                    label,
+                    roster
+                        .iter()
+                        .zip(values)
+                        .enumerate()
+                        .map(|(i, (p, n))| {
+                            (
+                                p.team_id,
+                                bar_name(i, &self.names("champion", &[p.champion_id])),
+                                n,
+                            )
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        if last.is_empty() {
+            ui.text("没有匹配的指标");
+        }
+        chart
+    }
+    pub(super) fn chart_dialog(&self, ui: &mut Ui) {
+        let Some(Comparison(label, bars)) = &self.chart else {
+            return;
+        };
+        let t = ui.theme();
+        let peak = bars.iter().map(|b| b.2).fold(0., f64::max);
+        ui.dialog("comparison")
+            .title(label.as_str())
+            .children(|ui| {
+                for (team, name, n) in bars {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.text(name).w(100);
+                        let color = Color::hex(if *team == 100 { 0x398bfa } else { 0xef5264 });
+                        ui.canvas(240, 22).paint(|p| {
+                            p.rounded(Rect::new(0., 0., 240., 22.), 4., color.alpha(0.09));
+                            if *n > 0. {
+                                p.rounded(
+                                    Rect::new(0., 0., (240. * n / peak) as f32, 22.),
+                                    4.,
+                                    color,
+                                );
+                            }
+                        });
+                        ui.text(display_value(label, *n)).font_semibold();
+                    });
+                }
+                if peak > 0. && !boolean_label(label) {
+                    ui.row().gap(8).children(|ui| {
+                        ui.text("").w(100);
+                        ui.column().children(|ui| {
+                            ui.canvas(240, 9).paint(|p| {
+                                p.rounded(Rect::new(0., 0., 240., 1.), 0., t.border);
+                                for i in 0..=4 {
+                                    p.rounded(
+                                        Rect::new(i as f32 * 59.75, 0., 1., 8.),
+                                        0.,
+                                        t.border,
+                                    );
+                                }
+                            });
+                            ui.row().gap(0).children(|ui| {
+                                for i in 0..=4 {
+                                    ui.text(display_value(label, peak * i as f64 / 4.))
+                                        .text_size(11)
+                                        .w(60);
+                                }
+                            });
+                        });
+                    });
+                }
+                if ui.button("关闭").clicked() {
+                    ui.close_dialog("comparison");
+                }
+            });
+    }
+    fn table(
+        &self,
+        icon: impl Fn(&mut Ui, &'static str, i64, i32, Option<i64>),
+        records: &Records<'_>,
+        metrics: &[BarMetric],
+        ui: &mut Ui,
+        m: &MatchRecord,
+        team: i64,
+        tab: usize,
+        player: &mut Option<P>,
+    ) {
+        let t = ui.theme();
+        let blue = team == 100;
+        let side = if blue { t.accent } else { t.danger };
+        let players: Vec<_> = m
+            .participants
+            .iter()
+            .filter(|p| p.team_id == team)
+            .collect();
+
+        let dealt = |p: &P| p.total_damage_dealt_to_champions;
+        let taken = |p: &P| p.total_damage_taken;
+        let shield = |p: &P| p.total_damage_shielded_on_teammates;
+        let cols: &[(&str, i32)] = match tab {
+            0 => &[
+                ("K/D/A · 参团", 142),
+                ("海克斯", 176),
+                ("输出 / 承伤 · 占比", 194),
+                ("经济", 64),
+                ("装备", 180),
+            ],
+            1 => &[
+                ("物伤", 70),
+                ("魔伤", 70),
+                ("真伤", 70),
+                ("总伤", 70),
+                ("承物", 70),
+                ("承魔", 70),
+                ("承真", 70),
+                ("总承伤", 70),
+                ("减免含自盾", 96),
+            ],
+            _ => &[
+                ("总治疗", 118),
+                ("队友治疗", 118),
+                ("队友护盾", 98),
+                ("治疗目标数", 110),
+                ("控制时长", 106),
+                ("自身减免", 98),
+            ],
+        };
+        ui.card().w_fill().p(12).gap(7).children(|ui| {
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                ui.text(if blue { "蓝队" } else { "红队" })
+                    .font_bold()
+                    .text_color(side);
+                if m.winning_team_id != 0 {
+                    result(ui, m.winning_team_id == team);
+                } else {
+                    ui.text("胜负未知");
+                }
+                ui.spacer();
+
+                let total = |key: &str, f: fn(&P) -> i64| {
+                    players
+                        .iter()
+                        .map(|p| records.value(p, key, f(p)))
+                        .sum::<Option<f64>>()
+                        .map_or("—".into(), |v| v.to_string())
+                };
+                ui.text(format!(
+                    "{} / {} / {}    经济 {}    伤害 {}    承伤 {}    队友护盾 {}    治疗 {}",
+                    total("kills", |p| p.kills),
+                    total("deaths", |p| p.deaths),
+                    total("assists", |p| p.assists),
+                    total("goldEarned", |p| p.gold_earned),
+                    total("totalDamageDealtToChampions", dealt),
+                    total("totalDamageTaken", taken),
+                    total("totalDamageShieldedOnTeammates", shield),
+                    total("totalHeal", |p| p.total_heal)
+                ))
+                .text_size(13)
+                .font_semibold();
+                ui.column().w(48).children(|_| {});
+            });
+            ui.row().gap(7).px(6).text_size(12).muted().children(|ui| {
+                ui.text("玩家 / 英雄").w(202);
+                for &(l, w) in cols {
+                    ui.text(l).w(w);
+                }
+            });
+            for p in players {
+                let show = |key: &str, n: i64| {
+                    records
+                        .value(p, key, n)
+                        .map_or("—".into(), |v| v.to_string())
+                };
+                let share = |key: &str, base: &str, index: usize| {
+                    if let Some(n) = records.0.get(&participant_key(p)).and_then(|r| r.get(key)) {
+                        return format!("{:.2}%", n * 100.);
+                    }
+                    if m.participants
+                        .iter()
+                        .filter(|q| q.team_id == p.team_id)
+                        .all(|q| records.value(q, base, 0).is_some())
+                    {
+                        format!("{}%", percent(m, p)[index])
+                    } else {
+                        "—".into()
+                    }
+                };
+                let out = share("teamDamagePercentage", "totalDamageDealtToChampions", 0);
+                let inc = share("damageTakenOnTeamPercentage", "totalDamageTaken", 1);
+                let kp = records.participation(m, p);
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(7)
+                    .p(6)
+                    .rounded(6)
+                    .bg(if self.mine(m, p) {
+                        t.accent.alpha(0.16)
+                    } else {
+                        side.alpha(0.055)
+                    })
+                    .children(|ui| {
+                        if ui
+                            .row()
+                            .items_center()
+                            .gap(4)
+                            .w(202)
+                            .hover(|s| s.bg(t.muted))
+                            .children_with_response(|ui| {
+                                icon(ui, "champion", p.champion_id, 34, None);
+                                ui.column().gap(2).children(|ui| {
+                                    for i in 0..2 {
+                                        icon(
+                                            ui,
+                                            "spell",
+                                            p.spells.get(i).copied().unwrap_or(0),
+                                            16,
+                                            None,
+                                        );
+                                    }
+                                });
+                                ui.column().w(140).gap(1).children(|ui| {
+                                    ui.text(short_name(p))
+                                        .text_size(13)
+                                        .font_semibold()
+                                        .truncate()
+                                        .tooltip(name(p));
+                                    ui.row().gap(4).items_center().children(|ui| {
+                                        if self.mine(m, p) {
+                                            chip(ui, "我", t.accent);
+                                        }
+                                        ui.text(records.rating(p)).text_size(12).font_bold();
+                                    });
+                                    records.show_score(ui, p);
+                                    ui.row().gap(2).items_center().children(|ui| {
+                                        ui.text(format!("{}级", p.champion_level))
+                                            .text_size(11)
+                                            .font_semibold()
+                                            .muted();
+                                        if let Some(g) = &p.premade_group_id {
+                                            chip(ui, g, group(g));
+                                        }
+                                        if let Some(a) = records.award(m, p) {
+                                            chip(ui, a, t.warning);
+                                        }
+                                        if p.largest_multi_kill >= 3 {
+                                            chip(
+                                                ui,
+                                                match p.largest_multi_kill {
+                                                    3 => "三杀",
+                                                    4 => "四杀",
+                                                    _ => "五杀",
+                                                },
+                                                t.danger,
+                                            );
+                                        }
+                                    });
+                                });
+                            })
+                            .1
+                            .clicked()
+                        {
+                            *player = Some(p.clone());
+                        }
+                        let bar = |ui: &mut Ui, index: usize, c: Color| {
+                            let BarMetric {
+                                column: i,
+                                key,
+                                get,
+                                peak,
+                            } = metrics[index];
+                            ui.column().w(cols[i].1).gap(4).children(|ui| {
+                                if let Some(n) = records.amount(p, key, get) {
+                                    ui.text(n.to_string()).font_bold().text_color(c);
+                                    track(ui, n, peak, c);
+                                } else {
+                                    ui.text("—");
+                                }
+                            });
+                        };
+                        match tab {
+                            0 => {
+                                ui.column().w(142).children(|ui| {
+                                    ui.text(format!("{} ({kp})", records.score(p)))
+                                        .font_bold()
+                                        .text_size(14);
+                                    let d = p.total_time_spent_dead;
+                                    ui.text(format!("死亡时间 {}m{:02}s", d / 60, d % 60))
+                                        .text_size(12)
+                                        .muted();
+                                });
+                                ui.row().w(176).gap(4).children(|ui| {
+                                    for &id in p.augments.iter().take(6) {
+                                        icon(ui, "augment", id, 24, Some(p.champion_id));
+                                    }
+                                });
+                                ui.column().w(194).gap(3).children(|ui| {
+                                    split(
+                                        ui,
+                                        [
+                                            records.amount(
+                                                p,
+                                                "physicalDamageDealtToChampions",
+                                                |q| q.physical_damage_dealt_to_champions,
+                                            ),
+                                            records.amount(p, "magicDamageDealtToChampions", |q| {
+                                                q.magic_damage_dealt_to_champions
+                                            }),
+                                            records.amount(p, "trueDamageDealtToChampions", |q| {
+                                                q.true_damage_dealt_to_champions
+                                            }),
+                                        ],
+                                        records.amount(p, metrics[0].key, metrics[0].get),
+                                        metrics[0].peak,
+                                        out,
+                                    );
+                                    split(
+                                        ui,
+                                        [
+                                            records.amount(p, "physicalDamageTaken", |q| {
+                                                q.physical_damage_taken
+                                            }),
+                                            records.amount(p, "magicDamageTaken", |q| {
+                                                q.magic_damage_taken
+                                            }),
+                                            records.amount(p, "trueDamageTaken", |q| {
+                                                q.true_damage_taken
+                                            }),
+                                        ],
+                                        records.amount(p, metrics[1].key, metrics[1].get),
+                                        metrics[1].peak,
+                                        inc,
+                                    );
+                                });
+                                ui.column().w(64).children(|ui| {
+                                    ui.text(
+                                        records
+                                            .value(p, "goldEarned", p.gold_earned)
+                                            .map_or("—".into(), |v| format!("{:.1}k", v / 1000.)),
+                                    )
+                                    .font_bold();
+                                    ui.text(format!("{}/分", records.gpm(m, p)))
+                                        .text_size(12)
+                                        .muted();
+                                });
+                                ui.row().w(180).gap(2).children(|ui| {
+                                    for i in 0..7 {
+                                        icon(
+                                            ui,
+                                            "item",
+                                            p.items.get(i).copied().unwrap_or(0),
+                                            24,
+                                            None,
+                                        );
+                                    }
+                                });
+                            }
+                            1 => {
+                                let colors =
+                                    [t.warning, t.accent, t.muted_foreground, t.foreground];
+                                for i in 0..metrics.len() {
+                                    bar(ui, i, if i == 8 { t.success } else { colors[i % 4] });
+                                }
+                            }
+                            _ => {
+                                bar(ui, 0, t.success);
+                                bar(ui, 1, t.success);
+                                bar(ui, 2, t.success);
+                                ui.text(show("totalUnitsHealed", p.total_units_healed))
+                                    .w(110);
+                                ui.text(format!(
+                                    "{} 秒",
+                                    show("timeCCingOthers", p.time_ccing_others)
+                                ))
+                                .w(106);
+                                bar(ui, 3, t.accent);
+                            }
+                        }
+                    });
+            }
+        });
+    }
+    pub(super) fn versus(&mut self, ui: &mut Ui) {
+        let mut player = None;
+        let records = Self::records(&self.db, &self.games, &self.details);
+        let mut game = None;
+        let t = ui.theme();
+        let m = &self.games[self.index];
+        ui.text(format!(
+            "归档对局 · {} #{} · 近期记录含本局",
+            crate::region_label(&m.platform_id),
+            m.game_id
+        ))
+        .muted();
+        ui.scroll().both_axes().fill().children(|ui| {
+            let account = self.verified_player(m);
+            let past: Vec<_> = self
+                .games
+                .iter()
+                .filter(|g| {
+                    g.platform_id == m.platform_id
+                        && g.game_creation > 0
+                        && g.game_creation < m.game_creation
+                        && g.participants
+                            .iter()
+                            .any(|q| Some(q.puuid.as_str()) == account)
+                })
+                .collect();
+            ui.column().gap(14).children(|ui| {
+                for team in [100, 200] {
+                    let side = if team == 100 { t.accent } else { t.danger };
+                    let roster: Vec<_> = m
+                        .participants
+                        .iter()
+                        .filter(|p| p.team_id == team)
+                        .collect();
+                    let mut groups = std::collections::BTreeMap::new();
+                    let mut rate = vec![];
+                    let mut ratio = vec![];
+                    for p in &roster {
+                        if let Some(g) = &p.premade_group_id {
+                            *groups.entry(g).or_insert(0) += 1;
+                        }
+                        let recent = self.history(p);
+                        let h: Vec<_> = recent.iter().map(|r| r.1).collect();
+                        let (w, k) = records.rates(&h);
+                        rate.extend(w);
+                        ratio.extend(k);
+                    }
+                    let (w, k) = format_rates(mean(rate.into_iter()), mean(ratio.into_iter()));
+                    ui.column().w(1140).gap(10).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .p(12)
+                            .gap(8)
+                            .rounded(10)
+                            .items_center()
+                            .bg(side.alpha(0.12))
+                            .children(|ui| {
+                                ui.heading(if team == 100 { "蓝队" } else { "红队" })
+                                    .text_color(side);
+                                for (i, (_, count)) in groups.iter().enumerate() {
+                                    if *count > 1 {
+                                        chip(
+                                            ui,
+                                            format!("小队 {} · {count}黑", squad(i)),
+                                            squad_color(i),
+                                        );
+                                    }
+                                }
+                                ui.spacer();
+                                ui.text(format!("平均 {w} · {k} KDA")).font_bold();
+                            });
+                        // Reserve optional tag rows only for teams that use them.
+                        let cards: Vec<_> = roster
+                            .into_iter()
+                            .map(|p| {
+                                let party = groups.iter().position(|(key, n)| {
+                                    Some(key.as_str()) == p.premade_group_id.as_deref() && *n > 1
+                                });
+
+                                let seen = past
+                                    .iter()
+                                    .any(|g| g.participants.iter().any(|q| q.puuid == p.puuid));
+                                let last_ally = !self.mine(m, p)
+                                    && past.first().is_some_and(|g| {
+                                        g.participants.iter().any(|q| {
+                                            Some(q.puuid.as_str()) == account
+                                                && g.participants.iter().any(|x| {
+                                                    x.puuid == p.puuid && x.team_id == q.team_id
+                                                })
+                                        })
+                                    });
+
+                                let cross = self
+                                    .cross
+                                    .iter()
+                                    .any(|x| x.blue == p.puuid || x.red == p.puuid);
+                                (p, party, seen, last_ally, cross)
+                            })
+                            .collect();
+                        let identity = cards.iter().any(|&(p, party, seen, _, _)| {
+                            self.mine(m, p) || party.is_some() || seen
+                        });
+                        let relations = cards.iter().any(|&(_, _, _, ally, cross)| ally || cross);
+                        ui.row().items_stretch().gap(10).children(|ui| {
+                            for (p, party, seen, last_ally, cross) in cards {
+                                let recent = self.history(p);
+                                let h: Vec<_> = recent.iter().map(|r| r.1).collect();
+                                let (w, k) = records.stats(&h);
+                                let streak = h
+                                    .iter()
+                                    .take_while(|q| {
+                                        records.win(p).is_some() && records.win(q) == records.win(p)
+                                    })
+                                    .count();
+                                ui.card()
+                                    .w(220)
+                                    .p(8)
+                                    .gap(5)
+                                    .border(
+                                        if party.is_some() { 2 } else { 1 },
+                                        party.map(squad_color).unwrap_or(t.border),
+                                    )
+                                    .children(|ui| {
+                                        if ui
+                                            .row()
+                                            .w_fill()
+                                            .gap(6)
+                                            .items_center()
+                                            .hover(|s| s.bg(t.muted))
+                                            .children_with_response(|ui| {
+                                                self.icon(ui, "champion", p.champion_id, 36);
+                                                ui.column().w(150).children(|ui| {
+                                                    ui.text(short_name(p))
+                                                        .font_bold()
+                                                        .text_size(13)
+                                                        .truncate()
+                                                        .tooltip(name(p));
+                                                    ui.text(format!(
+                                                        "{w} ({}场) · {k} KDA",
+                                                        h.len()
+                                                    ))
+                                                    .text_size(12)
+                                                    .truncate();
+                                                });
+                                            })
+                                            .1
+                                            .clicked()
+                                        {
+                                            player = Some(p.clone());
+                                        }
+                                        if identity {
+                                            tag_row(ui, |ui| {
+                                                if self.mine(m, p) {
+                                                    chip(ui, "我", t.accent)
+                                                } else if seen {
+                                                    chip(ui, "遇到过", t.warning)
+                                                }
+                                                if let Some(i) = party {
+                                                    chip(
+                                                        ui,
+                                                        format!("小队 {}", squad(i)),
+                                                        squad_color(i),
+                                                    )
+                                                }
+                                            });
+                                        }
+                                        if relations {
+                                            tag_row(ui, |ui| {
+                                                if last_ally {
+                                                    chip(ui, "上局队友", t.success)
+                                                }
+                                                if cross {
+                                                    chip(ui, "跨队相遇", t.warning)
+                                                }
+                                            });
+                                        }
+                                        ui.row().gap(3).children(|ui| {
+                                            chip(
+                                                ui,
+                                                format!(
+                                                    "场均单杀 {}",
+                                                    mean(h.iter().filter_map(|q| records.value(
+                                                        q,
+                                                        "soloKills",
+                                                        q.solo_kills
+                                                    )))
+                                                    .map_or("—".into(), |n| format!("{n:.1}"))
+                                                ),
+                                                side,
+                                            );
+                                            if streak >= 2 {
+                                                chip(
+                                                    ui,
+                                                    format!(
+                                                        "{streak}连{}",
+                                                        if p.win { "胜" } else { "败" }
+                                                    ),
+                                                    match records.win(p) {
+                                                        Some(true) => t.success,
+                                                        Some(false) => t.danger,
+                                                        None => t.border,
+                                                    },
+                                                )
+                                            }
+                                        });
+                                        ui.row().gap(5).min_h(22).items_center().children(|ui| {
+                                            ui.text("常用").muted().text_size(12);
+                                            let mut counts = std::collections::BTreeMap::new();
+                                            for q in h {
+                                                *counts.entry(q.champion_id).or_insert(0) += 1;
+                                            }
+                                            let mut common: Vec<_> = counts.into_iter().collect();
+                                            common.sort_by_key(|x| std::cmp::Reverse(x.1));
+                                            for (id, _) in common.into_iter().take(5) {
+                                                self.icon(ui, "champion", id, 22);
+                                            }
+                                        });
+                                        for &(i, q) in recent.iter().take(8) {
+                                            let g = &self.games[i];
+                                            let mode = match g.queue_id {
+                                                2400 => "海克斯".into(),
+                                                450 => "大乱斗".into(),
+                                                id => format!("#{id}"),
+                                            };
+                                            let color = match records.win(q) {
+                                                Some(true) => Color::hex(0x428bff),
+                                                Some(false) => t.danger,
+                                                None => t.border,
+                                            };
+                                            if ui
+                                                .row()
+                                                .w_fill()
+                                                .p(4)
+                                                .rounded(5)
+                                                .items_center()
+                                                .gap(4)
+                                                .bg(color.alpha(0.13))
+                                                .hover(|s| s.bg(color.alpha(0.26)))
+                                                .children_with_response(|ui| {
+                                                    self.icon(ui, "champion", q.champion_id, 20);
+                                                    ui.text(format!(
+                                                        "{}{mode} {}",
+                                                        if self.mine(g, q) {
+                                                            "我 · "
+                                                        } else {
+                                                            ""
+                                                        },
+                                                        duration(g)
+                                                    ))
+                                                    .text_size(11);
+                                                    ui.spacer();
+                                                    ui.text(records.score(q))
+                                                        .text_size(12)
+                                                        .font_bold();
+                                                })
+                                                .1
+                                                .clicked()
+                                            {
+                                                game = Some((i, q.puuid.clone()));
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        drop(records);
+        if let Some(p) = player {
+            self.choose(p);
+        }
+        if let Some((i, id)) = game {
+            self.inspect(i, id);
+        }
+    }
+    fn choose(&mut self, p: P) {
+        self.inspect(self.index, p.puuid);
+    }
+    fn ambiguous_profile(&self, id: &str) -> bool {
+        let Some(m) = self.games.get(self.index) else {
+            return true;
+        };
+        self.games
+            .iter()
+            .any(|g| g.platform_id != m.platform_id && g.participants.iter().any(|q| q.puuid == id))
+    }
+    fn load_profile(&mut self, p: P) {
+        self.status.clear();
+        let platform = &self.games[self.index].platform_id;
+        let ambiguous = self.ambiguous_profile(&p.puuid);
+        let saved = self
+            .db
+            .get_player(&profile_key(platform, &p.puuid))
+            .and_then(|v| {
+                if v.is_none() && !ambiguous {
+                    self.db.get_player(&p.puuid)
+                } else {
+                    Ok(v)
+                }
+            });
+        self.profile = match saved.map(|v| {
+            v.map(|mut x| {
+                x.puuid = p.puuid.clone();
+                x
+            })
+        }) {
+            Ok(v) => Some(v.unwrap_or_else(|| PlayerProfile {
+                puuid: p.puuid,
+                riot_name: p.riot_name,
+                riot_tag: p.riot_tag,
+                ..Default::default()
+            })),
+            Err(e) => {
+                self.status = e.to_string();
+                None
+            }
+        };
+    }
+    fn inspect(&mut self, i: usize, id: String) {
+        if !self
+            .games
+            .get(i)
+            .is_some_and(|g| g.participants.iter().any(|p| p.puuid == id && linkable(g,p)))
+        {
+            return;
+        }
+        if self.page == 1 {
+            let source=self.game_key(self.index);
+            let target=self.game_key(i).unwrap();
+            if let Some(n)=self.existing(i,&id){
+                self.activate(n);
+                self.origin=source.as_ref().and_then(|k| self.locate_game(k));
+                let i=self.locate_game(&target).unwrap();
+                self.page=2;
+                self.index=i;
+                if !self.players.dirty {
+                    let player=self.games[i].participants.iter().find(|p|p.puuid==id).unwrap().clone();
+                    self.load_profile(player);
+                }
+                self.analyze();
+                return;
+            }
+            self.origin = Some(self.index);
+        }
+        self.page = 2;
+        self.index = i;
+        self.profile = None;
+        if let Some(p) = self.games[i]
+            .participants
+            .iter()
+            .find(|p| p.puuid == id)
+            .cloned()
+        {
+            self.load_profile(p);
+        }
+        self.selected = Some(id);
+        self.queries[1].clear();
+        self.tab = 0;
+        self.analyze();
+    }
+    pub(super) fn back(&mut self) {
+        if let Some(i) = self.origin.take().filter(|&i| i < self.games.len()) {
+            let key=self.game_key(i).unwrap();
+            self.leave_players();
+            let i=self.locate_game(&key).unwrap_or(0);
+            self.previous_player = None;
+            self.page = 1;
+            self.index = i;
+            self.profile = None;
+            self.selected = None;
+            self.analyze();
+        }
+    }
+}
+#[test]
+fn drill_down_and_return() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    app.page = 1;
+    let p = app.games[0].participants[2].clone();
+    app.choose(p.clone());
+    assert_eq!(app.page, 2);
+    let mut unrelated = app.games[0].clone();
+    unrelated.participants.retain(|q| q.puuid != p.puuid);
+    assert_eq!(app.focus(&unrelated), None);
+    assert_eq!(app.profile.as_ref().unwrap().puuid, p.puuid);
+    let i = app.history(&p)[1].0;
+    app.inspect(i, p.puuid.clone());
+    assert_eq!((app.page, app.index), (2, i));
+    assert_eq!(app.games[i].participants.len(), 10);
+    assert_eq!(app.profile.as_ref().unwrap().puuid, p.puuid);
+    app.choose(p);
+    assert!(app.profile.is_some());
+    let original = app.games[0].game_id;
+    let selected = app.games[i].game_id;
+    let cutoff = app.games[i].game_creation;
+    assert!(
+        app.history(&app.games[i].participants[0])
+            .iter()
+            .all(|(j, _)| app.games[*j].game_creation <= cutoff)
+    );
+    let restore = app.archive_navigation();
+    app.games.reverse();
+    restore(&mut app);
+    assert_eq!(app.games[app.index].game_id, selected);
+    app.back();
+    assert_eq!((app.page, app.games[app.index].game_id), (1, original));
+    assert!(app.origin.is_none());
+    Ok(())
+}
+pub(super) struct Comparison(String, Vec<(i64, String, f64)>);
+fn has_values(values: &[f64]) -> bool {
+    values.iter().any(|n| n.is_finite())
+}
+fn bar_name(i: usize, hero: &str) -> String {
+    format!("#{} {}", i + 1, hero)
+}
+fn comparison(label: &str, mut bars: Vec<(i64, String, f64)>) -> Comparison {
+    bars.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.2.is_finite().cmp(&a.2.is_finite()))
+            .then_with(|| b.2.total_cmp(&a.2))
+    });
+    Comparison(label.into(), bars)
+}
+fn valid_duration(m: &MatchRecord) -> f64 {
+    if m.game_duration > 0 {
+        m.game_duration as f64
+    } else {
+        f64::NAN
+    }
+}
+fn detail_value(m: &MatchRecord, p: &P, raw: &Details, key: &str, index: usize, i: usize) -> f64 {
+    if key == "akariScore" {
+        return akari::score(m, p, raw).unwrap_or(f64::NAN);
+    }
+    let row = raw.get(&p.puuid);
+    if key == "damageGoldEfficiency"
+        && let Some(r) = row
+    {
+        return match (r.get("totalDamageDealtToChampions"), r.get("goldEarned")) {
+            (Some(&damage), Some(&gold)) if damage >= 0. && gold > 0. => damage / gold * 100.,
+            _ => f64::NAN,
+        };
+    }
+    if let Some(&n) = row.and_then(|r| r.get(key)) {
+        return match key {
+            "teamDamagePercentage"
+            | "damageTakenOnTeamPercentage"
+            | "killParticipation"
+            | "damageGoldEfficiency" => n * 100.,
+            _ => n,
+        };
+    }
+    if !raw.is_empty() {
+        let has = |key: &str| row.is_some_and(|r| r.contains_key(key));
+        let team_has = |key: &str| {
+            m.participants
+                .iter()
+                .filter(|q| q.team_id == p.team_id)
+                .all(|q| raw.get(&q.puuid).is_some_and(|r| r.contains_key(key)))
+        };
+        match key {
+            "kda" if has("kills") && has("assists") && has("deaths") => kda(p),
+            "killParticipation" if team_has("kills") && has("assists") => shares(m, p)[2],
+            "teamDamagePercentage" if team_has("totalDamageDealtToChampions") => shares(m, p)[0],
+            "damageTakenOnTeamPercentage" if team_has("totalDamageTaken") => shares(m, p)[1],
+            _ => f64::NAN,
+        }
+    } else {
+        if let Some(metric) = METRICS.get(index) {
+            return metric.2(m, p);
+        }
+        match key {
+            "champLevel" => p.champion_level as f64,
+            "gameLength" => valid_duration(m),
+            "damageGoldEfficiency" if p.gold_earned > 0 => {
+                100. * p.total_damage_dealt_to_champions as f64 / p.gold_earned as f64
+            }
+            _ if m.platform_id == "DEMO" => demo_metric(key, i, m.game_id),
+            _ => f64::NAN,
+        }
+    }
+}
+fn boolean_label(label: &str) -> bool {
+    matches!(
+        label,
+        "一血"
+            | "一血助攻"
+            | "最高英雄伤害"
+            | "首个防御塔摧毁"
+            | "首个防御塔助攻"
+            | "首个水晶击杀"
+            | "首个水晶助攻"
+            | "主水晶暴露"
+            | "重开投降"
+            | "游戏以客户端内投降结束"
+            | "游戏以投降结束"
+            | "发起客户端内投降结束"
+            | "队伍提前投降"
+            | "队伍客户端内投降"
+            | "与客户端内投降发起者预组队"
+            | "与严重违规者预组队"
+            | "严重违规者"
+            | "队友挂机"
+            | "英雄处于战斗状态"
+            | "win"
+    )
+}
+fn display_value(label: &str, n: f64) -> String {
+    if !n.is_finite() {
+        return "—".into();
+    }
+    if boolean_label(label) {
+        return if n == 0. { "假" } else { "真" }.into();
+    }
+
+    if matches!(
+        label,
+        "首个防御塔时间" | "最早大龙时间" | "最早小龙时间" | "首杀到团灭最短时间" | "游戏总时长"
+    ) {
+        if n == 0. {
+            return "0".into();
+        }
+        let seconds = n as i64;
+        return format!("{:02}:{:02}", seconds / 60, seconds % 60);
+    }
+    if label.ends_with('%') {
+        return format!("{n:.2}%");
+    }
+    if matches!(label, "Akari 评分" | "KDA" | "对线对手视野得分优势")
+        || label.starts_with("每分钟")
+        || n.fract() != 0.
+    {
+        return format!("{n:.2}");
+    }
+    let s = format!("{n:.0}");
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+type Metric = (&'static str, &'static str, fn(&MatchRecord, &P) -> f64);
+include!("catalog.rs");
+fn ordered(queue: i64, all: bool) -> Vec<(&'static str, &'static str, &'static str, usize)> {
+    let mut rows = CATALOG.to_vec();
+    if !all && matches!(queue, 1700 | 1710) {
+        for row in &mut rows {
+            if matches!(
+                row.2,
+                "kills"
+                    | "deaths"
+                    | "assists"
+                    | "totalDamageDealtToChampions"
+                    | "totalDamageTaken"
+                    | "damageGoldEfficiency"
+            ) {
+                row.0 = "竞技场核心"
+            }
+        }
+        rows.sort_by_key(|row| match row.0 {
+            "竞技场核心" => 0,
+            "评分" | "统计" => 1,
+            "目标" | "视野" | "建筑" => 3,
+            _ => 2,
+        });
+    }
+    if !all && matches!(queue, 450 | 2400) {
+        for row in &mut rows {
+            if matches!(
+                row.2,
+                "kills" | "deaths" | "assists" | "totalDamageDealtToChampions"
+            ) {
+                row.0 = "大乱斗核心"
+            } else if row.2 == "snowballsHit" {
+                row.0 = "雪球趣味"
+            }
+        }
+        let priority = [
+            "大乱斗核心",
+            "评分",
+            "统计",
+            "伤害数据",
+            "治疗",
+            "战斗数据",
+            "雪球趣味",
+            "技能",
+            "战斗进阶",
+            "团战",
+            "控制",
+            "生存技巧",
+            "信号",
+            "游戏状态",
+            "其他",
+            "经济",
+            "建筑",
+            "视野",
+            "目标",
+        ];
+        rows.sort_by_key(|r| {
+            priority
+                .iter()
+                .position(|g| *g == r.0)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    rows
+}
+const METRICS: &[Metric] = &[
+    ("综合效率", "KDA", |_, p| kda(p)),
+    ("综合效率", "击杀参与率 %", |m, p| shares(m, p)[2]),
+    ("综合效率", "每分钟伤害", |m, p| {
+        p.total_damage_dealt_to_champions as f64 * 60. / valid_duration(m)
+    }),
+    ("综合效率", "每分钟金币", |m, p| {
+        p.gold_earned as f64 * 60. / valid_duration(m)
+    }),
+    ("综合效率", "团队伤害占比 %", |m, p| {
+        shares(m, p)[0]
+    }),
+    ("综合效率", "团队承伤占比 %", |m, p| {
+        shares(m, p)[1]
+    }),
+    ("战斗与多杀", "击杀", |_, p| p.kills as f64),
+    ("战斗与多杀", "死亡", |_, p| p.deaths as f64),
+    ("战斗与多杀", "助攻", |_, p| p.assists as f64),
+    ("战斗与多杀", "单杀", |_, p| p.solo_kills as f64),
+    ("战斗与多杀", "双杀", |_, p| p.double_kills as f64),
+    ("战斗与多杀", "三杀", |_, p| p.triple_kills as f64),
+    ("战斗与多杀", "四杀", |_, p| p.quadra_kills as f64),
+    ("战斗与多杀", "五杀", |_, p| p.penta_kills as f64),
+    ("战斗与多杀", "最高连杀", |_, p| {
+        p.largest_killing_spree as f64
+    }),
+    ("战斗与多杀", "最高多杀", |_, p| {
+        p.largest_multi_kill as f64
+    }),
+    ("战斗与多杀", "最高暴击", |_, p| {
+        p.largest_critical_strike as f64
+    }),
+    ("战斗与多杀", "敌方塔下击杀", |_, p| {
+        p.kills_near_enemy_turret as f64
+    }),
+    ("战斗与多杀", "己方塔下击杀", |_, p| {
+        p.kills_under_own_turret as f64
+    }),
+    ("伤害细分", "对英雄总伤害", |_, p| {
+        p.total_damage_dealt_to_champions as f64
+    }),
+    ("伤害细分", "物理伤害", |_, p| {
+        p.physical_damage_dealt_to_champions as f64
+    }),
+    ("伤害细分", "魔法伤害", |_, p| {
+        p.magic_damage_dealt_to_champions as f64
+    }),
+    ("伤害细分", "真实伤害", |_, p| {
+        p.true_damage_dealt_to_champions as f64
+    }),
+    ("伤害细分", "防御塔伤害", |_, p| {
+        p.damage_dealt_to_turrets as f64
+    }),
+    ("伤害细分", "摧毁防御塔", |_, p| {
+        p.turret_kills as f64
+    }),
+    ("承受与减免", "承受总伤害", |_, p| {
+        p.total_damage_taken as f64
+    }),
+    ("承受与减免", "物理承伤", |_, p| {
+        p.physical_damage_taken as f64
+    }),
+    ("承受与减免", "魔法承伤", |_, p| {
+        p.magic_damage_taken as f64
+    }),
+    ("承受与减免", "真实承伤", |_, p| {
+        p.true_damage_taken as f64
+    }),
+    ("承受与减免", "自身减免含自盾", |_, p| {
+        p.damage_self_mitigated as f64
+    }),
+    ("治疗与护盾", "总治疗", |_, p| p.total_heal as f64),
+    ("治疗与护盾", "队友治疗", |_, p| {
+        p.total_heals_on_teammates as f64
+    }),
+    ("治疗与护盾", "队友护盾", |_, p| {
+        p.total_damage_shielded_on_teammates as f64
+    }),
+    ("治疗与护盾", "有效治疗与护盾", |_, p| {
+        p.effective_heal_and_shielding as f64
+    }),
+    ("治疗与护盾", "治疗目标数", |_, p| {
+        p.total_units_healed as f64
+    }),
+    ("控制与趣味", "雪球命中", |_, p| {
+        p.snowballs_hit as f64
+    }),
+    ("控制与趣味", "阵亡秒数", |_, p| {
+        p.total_time_spent_dead as f64
+    }),
+    ("控制与趣味", "控制秒数", |_, p| {
+        p.time_ccing_others as f64
+    }),
+    ("控制与趣味", "经济", |_, p| p.gold_earned as f64),
+    ("控制与趣味", "Q 施放", |_, p| p.spell1_casts as f64),
+    ("控制与趣味", "W 施放", |_, p| p.spell2_casts as f64),
+    ("控制与趣味", "E 施放", |_, p| p.spell3_casts as f64),
+    ("控制与趣味", "R 施放", |_, p| p.spell4_casts as f64),
+];
+#[test]
+fn filter_and_compare() {
+    assert_eq!(CATALOG.len(), 233);
+    let keys: std::collections::BTreeSet<_> = CATALOG.iter().map(|r| r.2).collect();
+    assert_eq!(keys.len(), CATALOG.len());
+    let rows = ordered(2400, false);
+    assert_eq!(rows.last().unwrap().0, "目标");
+    assert!(rows.iter().position(|r| r.0 == "雪球趣味") < rows.iter().position(|r| r.0 == "视野"));
+    assert_eq!(ordered(2400, false)[0].0, "大乱斗核心");
+    assert_eq!(ordered(450, true), CATALOG);
+    assert_eq!(ordered(1700, false)[0].0, "竞技场核心");
+    assert_eq!(ordered(420, false), CATALOG);
+    let c = comparison(
+        "击杀",
+        (0..10)
+            .map(|i| (if i % 2 == 0 { 100 } else { 200 }, i.to_string(), i as f64))
+            .collect(),
+    );
+    assert_eq!(
+        c.1.iter().map(|x| x.2 as i32).collect::<Vec<_>>(),
+        [8, 6, 4, 2, 0, 9, 7, 5, 3, 1]
+    );
+    assert_eq!(display_value("击杀参与率 %", 67.16), "67.16%");
+    assert_eq!(display_value("伤害", 43520.), "43,520");
+}
+fn squad(i: usize) -> char {
+    (b'A' + i as u8) as char
+}
+fn squad_color(i: usize) -> Color {
+    Color::hex([0xa174ef, 0xec892e, 0xec68aa, 0x24baaa][i % 4])
+}
+
+fn demo_metric(key: &str, player: usize, game: i64) -> f64 {
+    let seed = key.bytes().fold(game as u64 * 31 + player as u64, |n, b| {
+        n.wrapping_mul(131).wrapping_add(b as u64)
+    });
+    let limit = match key {
+        "firstBloodKill"
+        | "firstBloodAssist"
+        | "highestChampionDamage"
+        | "firstTowerKill"
+        | "firstTowerAssist"
+        | "firstInhibitorKill"
+        | "firstInhibitorAssist"
+        | "hadOpenNexus"
+        | "gameEndedInEarlySurrender"
+        | "gameEndedInIGNBSurrender"
+        | "gameEndedInSurrender"
+        | "causedEarlySurrender"
+        | "causedGameEndFromIGNBSurrender"
+        | "earlySurrenderAccomplice"
+        | "teamEarlySurrendered"
+        | "teamIGNBSurrendered"
+        | "wasPremadeWithIGNBGameEndCauser"
+        | "wasPremadeWithSevereTransgressor"
+        | "wasSevereTransgressor"
+        | "hadAfkTeammate"
+        | "PlayerBehavior_IsHeroInCombat" => 2,
+        "champExperience" => 20000,
+        "goldSpent" => 16000,
+        "totalMinionsKilled" => 150,
+        "longestTimeSpentLiving" => 500,
+        k if k.contains("Damage") => 60000,
+        k if k.ends_with("Casts") => 20,
+        _ => 13,
+    };
+    (seed % limit) as f64
+}
+
+#[test]
+fn archived_metrics() -> Result<()> {
+    let mut db = Storage::open(":memory:")?;
+    for (duration, dpm, gpm) in [
+        ("1200.5", "999.58", "499.79"),
+        ("1200", "1000.00", "500.00"),
+        ("0", "—", "—"),
+        ("-1", "—", "—"),
+        ("null", "—", "—"),
+        ("", "—", "—"),
+    ] {
+        let json=r#"{"json":{"gameId":7,DURATION"participants":[{"puuid":"a","teamId":100,"totalDamageDealtToChampions":20000,"goldEarned":10000,"soloKills":9,"positionAssignedByMatchmaking":"TOP","selectedRolePreferences":["TOP","JUNGLE"],"PlayerBehavior":{"PlayerBehavior_IsHeroInCombat":true},"challenges":{"soloKills":3,"damageGoldEfficiency":99,"damageTakenOnTeamPercentage":0.125,"teamDamagePercentage":0.25,"earliestBaron":125}},{"puuid":"b","teamId":100,"kills":0,"win":false,"challenges":{"snowballsHit":0,"damagePerMinute":123.45,"goldPerMinute":0}}]}}"#.replace("DURATION",&if duration.is_empty(){String::new()}else{format!("\"gameDuration\":{duration},")});
+        let m = league_bridge::parse_sgp_match_json("TEST", json.as_bytes())?;
+        assert_eq!(m.participants[0].solo_kills, 3);
+        db.upsert_match(&m, Some(json.as_bytes()))?;
+        let m = db.get_match_detail("TEST", 7)?.unwrap();
+        let raw = db.details(&m)?;
+        let cache = Default::default();
+        let records = Dashboard::records(&db, std::slice::from_ref(&m), &cache);
+        assert_eq!(
+            records.stats(&[m.participants.iter().find(|p| p.puuid == "a").unwrap()]),
+            ("—".into(), "—".into())
+        );
+        let roles = core_model::match_details(&db.raw("TEST", 7)?.unwrap())?.1;
+        assert_eq!(
+            role_text(&roles["a"]["positionAssignedByMatchmaking"]),
+            "上路"
+        );
+        assert_eq!(
+            role_text(&roles["a"]["selectedRolePreferences"]),
+            "上路/打野"
+        );
+        assert_eq!(roles["a"]["selectedRolePreferences"], "TOP/JUNGLE");
+        for p in &m.participants {
+            assert_eq!(
+                records.gpm(&m, p),
+                if p.puuid == "a" { gpm } else { "0.00" }
+            );
+            assert_eq!(records.win(p), (p.puuid == "b").then_some(false));
+        }
+
+        let show = |id: &str, key: &str| {
+            let p = m.participants.iter().find(|p| p.puuid == id).unwrap();
+            let (_, label, _, index) = CATALOG.iter().find(|r| r.2 == key).unwrap();
+            display_value(label, detail_value(&m, p, &raw, key, *index, 0))
+        };
+        for (key, value) in [
+            ("damagePerMinute", dpm),
+            ("goldPerMinute", gpm),
+            ("damageGoldEfficiency", "200.00%"),
+            ("soloKills", "3"),
+            ("kills", "—"),
+            ("snowballsHit", "—"),
+            ("PlayerBehavior_IsHeroInCombat", "真"),
+            ("teamDamagePercentage", "25.00%"),
+            ("damageTakenOnTeamPercentage", "12.50%"),
+            ("earliestBaron", "02:05"),
+        ] {
+            assert_eq!(show("a", key), value, "{key} {duration}")
+        }
+        assert_eq!(show("b", "damagePerMinute"), "123.45");
+        assert_eq!(show("b", "goldPerMinute"), "0.00");
+        assert_eq!(show("b", "kills"), "0");
+        assert_eq!(show("b", "snowballsHit"), "0");
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_visibility() -> Result<()> {
+    assert!(!has_values(&[f64::NAN, f64::NAN]));
+    assert!(has_values(&[0., f64::NAN]));
+    let fields = CATALOG
+        .iter()
+        .filter(|r| {
+            !matches!(
+                r.2,
+                "positionAssignedByMatchmaking" | "selectedRolePreferences" | "akariScore"
+            )
+        })
+        .map(|r| format!("\"{}\":125", r.2))
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(r#"{{"gameId":1,"participants":[{{"puuid":"u",{fields}}}]}}"#);
+    let m = league_bridge::parse_sgp_match_json("TEST", json.as_bytes())?;
+    let raw = core_model::details(json.as_bytes())?;
+    let mut counts = (0, 0, 0, 0);
+    for &(_, label, key, index) in CATALOG {
+        if matches!(
+            key,
+            "positionAssignedByMatchmaking" | "selectedRolePreferences" | "akariScore"
+        ) {
+            continue;
+        }
+        let value = detail_value(&m, &m.participants[0], &raw, key, index, 0);
+        let shown = display_value(label, value);
+        assert_ne!(shown, "—", "{key}");
+        println!("METRIC\t{key}\t{shown}");
+        if shown == "真" {
+            counts.0 += 1;
+            assert_eq!(display_value(label, 0.), "假");
+        }
+        if shown == "02:05" {
+            assert_eq!(display_value(label, 0.), "0");
+            counts.1 += 1;
+        }
+        if shown == "12500.00%" {
+            counts.2 += 1;
+        }
+        counts.3 += 1;
+    }
+    assert_eq!(counts, (19, 5, 3, 230));
+    Ok(())
+}
+#[test]
+fn regional_navigation() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut game = app.games[0].clone();
+    let region = |m: &mut MatchRecord, key: &str| {
+        m.platform_id = key.into();
+        for p in &mut m.participants {
+            p.platform_id = key.into()
+        }
+    };
+    region(&mut game, "A");
+    game.participants[0].puuid = "fixture-owner".into();
+    let mut other = game.clone();
+    region(&mut other, "B");
+    app.games = vec![game];
+    app.index = 0;
+    app.page = 1;
+    let p = app.games[0].participants[0].clone();
+    let id = p.puuid.clone();
+    app.db.upsert_player(&PlayerProfile {
+        puuid: id.clone(),
+        note: "legacy".into(),
+        ..Default::default()
+    })?;
+    app.choose(p.clone());
+    assert_eq!(app.profile.as_ref().unwrap().note, "legacy");
+    app.previous_player = Some((0, id.clone()));
+    let restore = app.archive_navigation();
+    other.game_creation += 1;
+    app.games.insert(0, other);
+    app.refresh_archive(restore);
+    assert_eq!(app.index, 1);
+    assert!(app.profile.is_none());
+    assert_eq!(app.previous_player, Some((1, id.clone())));
+    assert_eq!(app.focus(&app.games[0]), None);
+    assert_eq!(app.focus(&app.games[1]), Some(0));
+    assert_eq!(app.history(&p).len(), 1);
+    app.back();
+    assert_eq!((app.page, app.index), (1, 1));
+    app.db.upsert_player(&PlayerProfile {
+        puuid: profile_key("A", &id),
+        note: "A only".into(),
+        ..Default::default()
+    })?;
+    app.inspect(1, id.clone());
+    assert_eq!(app.profile.as_ref().unwrap().note, "A only");
+    app.inspect(0, id);
+    assert_eq!(app.profile.as_ref().unwrap().note, "");
+    let restore = app.archive_navigation();
+    app.games.clear();
+    restore(&mut app);
+    assert!(
+        app.history(&p).is_empty()
+            && app.selected.is_none()
+            && app.profile.is_none()
+            && app.origin.is_none()
+    );
+    Ok(())
+}
+#[test]
+fn score_fixture() -> Result<()> {
+    let data=br#"{"json":{"gameId":17,"gameDuration":600,"queueId":420,"participants":[
+ {"puuid":"a","teamId":100,"kills":6,"assists":7,"deaths":4,"win":true,"totalHeal":80,"totalMinionsKilled":70,"neutralMinionsKilled":5,"totalDamageTaken":150,"totalDamageDealtToChampions":150,"goldEarned":125,"visionScore":15,"akariScore":999},
+ {"puuid":"b","teamId":100,"kills":14,"totalDamageTaken":50,"totalDamageDealtToChampions":50,"goldEarned":75,"visionScore":5},
+ {"puuid":"c","teamId":200,"kills":99}]}}"#;
+    let m = league_bridge::parse_sgp_match_json("TEST", data)?;
+    let mut db = Storage::open(":memory:")?;
+    db.upsert_match(&m, Some(data))?;
+    let mut raw = db.details(&m)?;
+    let score =
+        |m: &MatchRecord, d: &Details| detail_value(m, &m.participants[0], d, "akariScore", 99, 0);
+    let cache=std::cell::RefCell::new(None);
+    let records=Dashboard::records(&db,std::slice::from_ref(&m),&cache);
+    assert_eq!(composite(&records,&m.participants[0]),"综合 9.0/17");
+    assert_eq!(composite(&records,&m.participants[1]),"综合 —");
+    let n = score(&m, &raw);
+    // Independently evaluated with v1.5.1 computeSingleSummary + computeSingleAkariScore.
+    assert!((n - 8.979157423749955).abs() < 1e-12);
+    assert_eq!(display_value("Akari 评分", n), "8.98");
+    let mut zero = raw.clone();
+    for key in [
+        "kills",
+        "assists",
+        "win",
+        "totalHeal",
+        "totalMinionsKilled",
+        "neutralMinionsKilled",
+        "totalDamageTaken",
+        "totalDamageDealtToChampions",
+        "goldEarned",
+        "visionScore",
+    ] {
+        zero.get_mut("a").unwrap().insert(key.into(), 0.);
+    }
+    assert_eq!(score(&m, &zero), 0.);
+    assert!(detail_value(&m, &m.participants[0], &zero, "damageGoldEfficiency", 99, 0).is_nan());
+    let mut arena = m.clone();
+    arena.queue_id = 1700;
+    assert!(score(&arena, &raw).is_nan());
+    for (k, r) in &mut raw {
+        r.insert("playerSubteamId".into(), if k == "c" { 2. } else { 1. });
+    }
+    assert_eq!(score(&arena, &raw), n);
+    raw.get_mut("b").unwrap().remove("visionScore");
+    assert!(score(&m, &raw).is_nan());
+    assert!(score(&m, &Details::new()).is_nan());
+    Ok(())
+}
+#[test]
+fn roles_filters_and_chart() {
+    assert_eq!(
+        role_text("TOP.PRIMARY.TOP.JUNGLE.NONE"),
+        "上路/主选/上路/打野"
+    );
+    assert_eq!(role_text("NONE.NONE.NONE.UNSELECTED"), "—");
+    assert_eq!(role_text("TOP/JUNGLE"), "上路/打野");
+    for queue in [420, 450, 2400, 1700, 1710] {
+        let rows = ordered(queue, false);
+        assert_eq!(rows.len(), CATALOG.len());
+        assert_eq!(
+            rows.iter()
+                .filter(|r| metric_matches(r.0, r.1, r.2, "akariscore"))
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|r| metric_matches(r.0, r.1, r.2, "伤转率")));
+    }
+    let c = comparison(
+        "团队伤害占比 %",
+        (0..10)
+            .map(|i| {
+                (
+                    if i < 5 { 100 } else { 200 },
+                    bar_name(i, "同英雄"),
+                    [f64::NAN, 0., 25., 12., 5.][i % 5],
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(c.1.len(), 10);
+    for team in c.1.chunks(5) {
+        assert_eq!(
+            team.iter()
+                .map(|b| display_value(&c.0, b.2))
+                .collect::<Vec<_>>(),
+            ["25.00%", "12.00%", "5.00%", "0.00%", "—"]
+        );
+    }
+    assert_ne!(c.1[0].1, c.1[5].1);
+}
+
+#[test]
+fn versus_alignment() -> Result<()> {
+    struct View(Dashboard);
+    impl App for View {
+        fn ui(&mut self, ui: &mut Ui) {
+            self.0.versus(ui);
+        }
+    }
+    let mut app = View(Dashboard::load(Storage::open(":memory:")?, String::new())?);
+    app.0.apply_events([
+        BridgeEvent::Account("0".into()),
+        BridgeEvent::Connected("TEST".into(), "旅人".into()),
+    ]);
+    app.0.games = (0..3)
+        .map(|i| MatchRecord {
+            platform_id: "TEST".into(),
+            game_id: 3 - i,
+            game_creation: 3000 - i * 1000,
+            queue_id: 450,
+            participants: (0..10)
+                .filter(|n| i == 0 || n % 5 < 2)
+                .map(|n| P {
+                    team_id: if n < 5 { 100 } else { 200 },
+                    puuid: n.to_string(),
+                    riot_name: format!("旅人{n}{}", "长".repeat(if n == 4 { 30 } else { 0 })),
+                    champion_id: n + 1,
+                    premade_group_id: (n % 5 < 2).then(|| "party".into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    app.0.index = 0;
+    app.0.cross.clear();
+    let mut buf = cpui::Offscreen::new(1280., 1000., 1.)?;
+    let mut ctx = cpui::Context::new(Theme::light());
+    for _ in 0..3 {
+        ctx.frame(&mut buf, &mut app);
+    }
+    // Archive history includes the selected game, even with no earlier matches.
+    let team_gap = |ctx: &cpui::Context| {
+        let titles: Vec<_> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                n.label()
+                    .or(n.value())?
+                    .starts_with("旅人")
+                    .then(|| n.bounds().unwrap().y0)
+            })
+            .collect();
+        titles[5] - titles[0]
+    };
+    let mixed_gap = team_gap(&ctx);
+    for prefix in ["旅人", "场均单杀", "常用", "大乱斗"] {
+        let rows: Vec<_> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                n.label()
+                    .or(n.value())?
+                    .trim_start_matches("我 · ")
+                    .starts_with(prefix)
+                    .then(|| n.bounds().unwrap().y0)
+            })
+            .collect();
+        eprintln!("{prefix} {rows:?}");
+        let stride = if prefix == "大乱斗" { 9 } else { 5 };
+        assert_eq!(rows.len(), 2 * stride);
+        for side in rows.chunks(stride) {
+            for i in if stride == 9 {
+                [0, 3, 6, 7, 8]
+            } else {
+                [0, 1, 2, 3, 4]
+            } {
+                assert_eq!(side[i], side[0]);
+            }
+        }
+    }
+    app.0.games.truncate(1);
+    app.0.account.clear();
+    for p in &mut app.0.games[0].participants {
+        p.premade_group_id = None;
+    }
+    for _ in 0..3 {
+        ctx.frame(&mut buf, &mut app);
+    }
+    assert!(team_gap(&ctx) < mixed_gap);
+    Ok(())
+}
+
+#[test]
+fn match_stats_peaks() {
+    let mut m = MatchRecord::default();
+    let mut raw = Details::new();
+    for (i, team_id) in [100, 200, 200].into_iter().enumerate() {
+        let p = P {
+            puuid: i.to_string(),
+            team_id,
+            total_heal: 999,
+            ..Default::default()
+        };
+        let row = raw.entry(participant_key(&p)).or_default();
+        row.insert("magicDamageTaken".into(), [5.25, 2., 1.][i]);
+        row.insert("totalDamageDealtToChampions".into(), [1., 3., 9.75][i]);
+        if i < 2 {
+            row.insert("totalHeal".into(), [0., 80.][i]);
+        }
+        row.insert("totalDamageTaken".into(), [120., 20., 0.][i]);
+        m.participants.push(p);
+    }
+    let data = std::cell::RefCell::new(raw);
+    let r = Records(data.borrow());
+    let damage = bar_metrics(&r, &m, 1);
+    assert_eq!(damage[3].peak, 9.75);
+    assert_eq!(damage[5].peak, 5.25);
+    assert_eq!(damage[7].peak, 120.);
+    let heal = |p: &P| p.total_heal;
+    assert_eq!(r.peak(&m, "totalHeal", heal), 80.);
+    assert_eq!(
+        r.peak(&m, "totalDamageTaken", |p| p.total_damage_taken),
+        120.
+    );
+    assert_eq!(r.amount(&m.participants[0], "totalHeal", heal), Some(0.));
+    assert_eq!(r.amount(&m.participants[2], "totalHeal", heal), None);
+    assert!(amount_row("治疗", "totalHealsOnTeammates"));
+    assert!(!amount_row("治疗", "totalUnitsHealed"));
+    assert!(!amount_row("控制", "timeCCingOthers"));
+}
+
+#[test]
+fn match_stats_render() -> Result<()> {
+    struct View(MatchRecord, usize, Dashboard);
+    impl App for View {
+        fn ui(&mut self, ui: &mut Ui) {
+            let data = std::cell::RefCell::new(Details::new());
+            let records = Records(data.borrow());
+            let metrics = bar_metrics(&records, &self.0, self.1);
+            for team in [100, 200] {
+                self.2.table(
+                    |ui, _, _, size, _| {
+                        ui.canvas(size, size).paint(|p| {
+                            p.rounded(
+                                Rect::new(0., 0., size as f32, size as f32),
+                                1.,
+                                Color::hex(0x445566),
+                            )
+                        });
+                    },
+                    &records,
+                    &metrics,
+                    ui,
+                    &self.0,
+                    team,
+                    self.1,
+                    &mut None,
+                );
+            }
+        }
+    }
+    let mut view = View(
+        MatchRecord {
+            winning_team_id: 100,
+            participants: (1..=4)
+                .map(|i| P {
+                    puuid: i.to_string(),
+                    riot_name: format!("测试玩家{i}"),
+                    team_id: if i < 3 { 100 } else { 200 },
+                    champion_level: 18,
+                    premade_group_id: Some("蓝1".into()),
+                    largest_multi_kill: 3,
+                    win: i < 3,
+                    kills: i,
+                    total_heal: 10000 * i,
+                    total_heals_on_teammates: 1000 * (i - 1),
+                    total_damage_taken: i * 9999,
+                    physical_damage_taken: i * 9999,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        0,
+        Dashboard::load(Storage::open(":memory:")?, String::new())?,
+    );
+    for tab in 0..=2 {
+        view.1 = tab;
+        let w = if tab == 0 { 1080 } else { 960 };
+        let mut buf = cpui::Offscreen::new(w as f32, 500., 1.)?;
+        let mut ctx = cpui::Context::new(Theme::light());
+        for _ in 0..3 {
+            ctx.frame(&mut buf, &mut view);
+        }
+        if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
+            let mut bytes = format!("P6\n{w} 500\n255\n").into_bytes();
+            bytes.extend(
+                buf.snapshot()
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+            );
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("tab-{tab}.ppm")),
+                bytes,
+            )?;
+        }
+        let mut levels = 0;
+        for (_, n) in &ctx.accessibility().nodes {
+            let Some(label) = n.label().or(n.value()) else {
+                continue;
+            };
+            if label == "18级" {
+                levels += 1;
+                assert!(n.bounds().unwrap().x0 > 55.);
+            }
+            if label.contains("队友护盾 ") {
+                assert!(n.bounds().unwrap().x1 <= w as f64 - 20.);
+            }
+        }
+        assert_eq!(levels, 4);
+    }
+    Ok(())
+}
+
+#[test]
+fn match_review_scroll() -> Result<()> {
+    struct Review(Dashboard);
+    impl App for Review {
+        fn ui(&mut self, ui: &mut Ui) {
+            self.0.review(ui);
+        }
+    }
+    let mut view = Review(Dashboard::load(Storage::open(":memory:")?, String::new())?);
+    view.0.games = vec![MatchRecord {
+        platform_id: "TEST".into(),
+        participants: (1..=10)
+            .map(|i| P {
+                puuid: i.to_string(),
+                riot_name: match i {
+                    1 => "蓬渔宴".into(),
+                    10 => "GloriousPlayerLong".into(),
+                    _ => format!("玩家{i}"),
+                },
+                riot_tag: "00123".into(),
+                team_id: if i <= 5 { 100 } else { 200 },
+                win: i <= 5,
+                kills: if i == 2 { 30 } else { i },
+                champion_level: 18,
+                total_heal: 12345,
+                damage_self_mitigated: 90000 + i,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }];
+    let rows: Vec<_> = view.0.games[0].participants.iter().map(|p| serde_json::json!({
+        "puuid":p.puuid,"teamId":p.team_id,"win":p.win,"kills":p.kills,"deaths":0,
+        "assists":0,"totalHeal":12345,"totalDamageTaken":p.puuid.parse::<i64>().unwrap()*100,
+        "damageSelfMitigated":p.damage_self_mitigated
+    })).collect();
+    let bytes = serde_json::to_vec(&serde_json::json!({"participants":rows}))?;
+    view.0.db.upsert_match(&view.0.games[0], Some(&bytes))?;
+    view.0.apply_events([
+        BridgeEvent::Account("10".into()),
+        BridgeEvent::Connected("TEST".into(), "GloriousPlayerLong".into()),
+    ]);
+    view.0.inspect(0, "1".into());
+    for width in [800, 960, 1080] {
+        for tab in 0..=3 {
+            view.0.tab = tab;
+            let scale = if width == 960 { 2 } else { 1 };
+            let mut buf = cpui::Offscreen::new(width as f32, 760., scale as f32)?;
+            let mut ctx = cpui::Context::new(Theme::light());
+            for (x, y) in [(0., 0.), (2000., 0.), (0., 2000.)] {
+                ctx.input.pointer = Some((600., 500.));
+                ctx.input.scroll_x = x;
+                ctx.input.scroll = y;
+                for _ in 0..3 {
+                    ctx.frame(&mut buf, &mut view);
+                }
+                if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
+                    let mut bytes =
+                        format!("P6\n{} {}\n255\n", width * scale, 760 * scale).into_bytes();
+                    bytes.extend(
+                        buf.snapshot()
+                            .pixels
+                            .iter()
+                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+                    );
+                    let position = if y > 0. {
+                        "bottom"
+                    } else if x > 0. {
+                        "right"
+                    } else {
+                        "start"
+                    };
+                    std::fs::write(
+                        std::path::Path::new(&dir)
+                            .join(format!("review-{width}-{tab}-{position}.ppm")),
+                        bytes,
+                    )?;
+                }
+                let bounds = |label: &str| {
+                    ctx.accessibility()
+                        .nodes
+                        .iter()
+                        .find_map(|(_, n)| {
+                            (n.label().or(n.value()) == Some(label)).then(|| n.bounds().unwrap())
+                        })
+                        .unwrap()
+                };
+                if y == 0. {
+                    let last = bounds(["装备", "减免含自盾", "自身减免", "#10"][tab]);
+                    if x == 0. {
+                        assert!(last.x1 > width as f64);
+                    } else {
+                        assert!(last.x0 >= 272. && last.x1 <= width as f64 && last.y1 <= 760.);
+                        if tab == 3 {
+                            let first = bounds("GloriousPlay");
+                            let second = bounds("erLong#00123");
+                            let score = bounds("KDA 10.00");
+                            let value = bounds("10");
+                            assert!(first.x0 >= 272. && second.x1 <= width as f64);
+                            assert!(first.y1 <= second.y0 && second.y1 <= score.y0);
+                            assert!((first.x0 - value.x0).abs() < 1.);
+                            assert!(bounds("我").x0 >= last.x1 && bounds("SVP").x1 <= width as f64);
+                        }
+                        if tab == 2 {
+                            let summary = ctx
+                                .accessibility()
+                                .nodes
+                                .iter()
+                                .find_map(|(_, n)| {
+                                    n.label()
+                                        .or(n.value())
+                                        .filter(|l| l.ends_with("治疗 61725"))
+                                        .and_then(|_| n.bounds())
+                                })
+                                .unwrap();
+                            assert!(summary.x0 >= 272. && summary.x1 <= width as f64);
+                        }
+                    }
+                } else if tab == 2 {
+                    let last = bounds("90010");
+                    assert!(
+                        last.x0 >= 272.
+                            && last.x1 <= width as f64
+                            && last.y0 > 0.
+                            && last.y1 <= 760.
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn local_player_search() -> Result<()> {
+    struct Review(Dashboard);
+    impl App for Review {
+        fn ui(&mut self, ui: &mut Ui) {
+            self.0.review(ui)
+        }
+    }
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    app.page = 2;
+    let game = |region: &str, id: &str, tag: &str, game_id: i64| MatchRecord {
+        platform_id: region.into(),
+        game_id,
+        game_creation: game_id,
+        participants: vec![P {
+            puuid: id.into(),
+            riot_name: "旅人".into(),
+            riot_tag: tag.into(),
+            champion_id: 987654,
+            team_id: 100,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    app.games = vec![
+        game("HN1", "private-a", "001A", 5),
+        game("HN2", "private-a", "001A", 4),
+        game("HN1", "private-b", "001A", 3),
+        game("HN1", "private-c", "01A", 2),
+        game("HN1", "private-a", "001A", 1),
+        game("HN1", "private-d", "", 0),
+    ];
+    for q in [
+        "旅人#",
+        "旅人#001",
+        "旅人#1A",
+        "#001A",
+        "987654#",
+        "旅#001A",
+        "旅人##001A",
+    ] {
+        app.queries[1] = q.into();
+        assert!(
+            matches!(app.local_search(),Search::Rows(r) if r.is_empty()),
+            "{q}"
+        );
+    }
+    app.queries[1] = "旅".into();
+    assert!(matches!(app.local_search(),Search::Players(r,false) if r.len()==5));
+    app.queries[1] = "旅人#01a".into();
+    assert!(matches!(app.local_search(),Search::Rows(r) if r==[(3,0)]));
+    app.queries[1] = "987654".into();
+    assert!(matches!(app.local_search(),Search::Rows(r) if r.len()==6));
+    app.games[0].participants[0].riot_name = "987654".into();
+    assert!(matches!(app.local_search(), Search::Players(_, true)));
+    app.queries[1] = "英雄：987654".into();
+    assert!(matches!(app.local_search(),Search::Rows(r) if r.len()==6));
+    app.games[0].participants[0].riot_name = "旅人".into();
+    app.queries[1] = " 旅人 ＃ 001a ".into();
+    assert!(matches!(app.local_search(),Search::Players(r,false) if r==[(0,0),(1,0),(2,0)]));
+    let mut view = Review(app);
+    let mut buf = cpui::Offscreen::new(1080., 760., 1.)?;
+    let mut ctx = cpui::Context::new(Theme::light());
+    for _ in 0..3 {
+        ctx.frame(&mut buf, &mut view);
+    }
+    if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
+        let mut bytes = b"P6\n1080 760\n255\n".to_vec();
+        bytes.extend(
+            buf.snapshot()
+                .pixels
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+        );
+        std::fs::write(std::path::Path::new(&dir).join("player-search.ppm"), bytes)?;
+    }
+    for token in ["祖安", "重选玩家"] {
+        let r = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                n.label()
+                    .or(n.value())
+                    .filter(|s| s.contains(token))
+                    .and_then(|_| n.bounds())
+            })
+            .expect(token);
+        ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+        ctx.frame(&mut buf, &mut view);
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(&mut buf, &mut view);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        for _ in 0..3 {
+            ctx.frame(&mut buf, &mut view);
+        }
+        if token == "祖安" {
+            assert!(matches!(view.0.local_search(),Search::Rows(r) if r==[(1,0)]));
+        }
+    }
+    assert!(view.0.selected.is_none() && view.0.profile.is_none());
+    view.0.queries[1].clear();
+    assert!(matches!(view.0.local_search(),Search::Rows(r) if r.len()==6));
+    Ok(())
+}
+
+#[test]
+fn identity_and_award_cases() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut m = MatchRecord {
+        platform_id: "TEST".into(),
+        participants: (0..4)
+            .map(|i| P {
+                puuid: i.to_string(),
+                riot_name: "同名".into(),
+                team_id: if i < 2 { 100 } else { 200 },
+                win: i < 2,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let p = &m.participants;
+    app.account = "0".into();
+    assert!(!app.mine(&m, &p[0]));
+    app.apply_events([
+        BridgeEvent::Account("0".into()),
+        BridgeEvent::Connected("TEST".into(), "同名".into()),
+    ]);
+    assert!(app.mine(&m, &p[0]) && !app.mine(&m, &p[1]));
+    m.platform_id = "OTHER".into();
+    assert!(!app.mine(&m, &p[0]));
+    m.platform_id = "DEMO".into();
+    app.apply_events([BridgeEvent::Connected("DEMO".into(), "同名".into())]);
+    assert!(!app.mine(&m, &p[0]));
+    m.platform_id = "TEST".into();
+    app.apply_events([BridgeEvent::Account("1".into())]);
+    assert!(!app.mine(&m, &p[1]));
+    app.apply_events([BridgeEvent::Connected("TEST".into(), "同名".into())]);
+    assert!(app.mine(&m, &p[1]) && !app.mine(&m, &p[0]));
+    let data = std::cell::RefCell::new(Details::new());
+    {
+        let r = Records(data.borrow());
+        assert_eq!(r.rating(&p[0]), "KDA 0.00");
+        assert_eq!(r.award(&m, &p[0]), None);
+        assert_eq!(r.award(&m, &p[1]), None);
+        assert_eq!(r.award(&m, &p[3]), None);
+    }
+    data.borrow_mut().insert(
+        participant_key(&p[0]),
+        [("kda".into(), 0.004), ("win".into(), 1.)].into(),
+    );
+    data.borrow_mut()
+        .insert(participant_key(&p[3]), Default::default());
+    let r = Records(data.borrow());
+    assert_eq!(r.rating(&p[0]), "KDA 0.00");
+    assert_eq!(r.award(&m, &p[0]), None);
+    assert_eq!(r.rating(&p[3]), "KDA —");
+    assert_eq!(r.award(&m, &p[2]), None);
+    Ok(())
+}
+
+#[test]
+fn team_review_scores() -> Result<()> {
+    for partial in [false, true] {
+        let mut rows = Vec::new();
+        for (id, team, kills, taken, heal) in [
+            ("c", 200, 1, 100000, 500),
+            ("d", 200, 1, 99999, 500),
+            ("a", 100, 10, 1, 0),
+            ("b", 100, 1, 500, 500),
+        ] {
+            let mut row = serde_json::json!({
+                "puuid":id,"teamId":team,"win":team==100,"kills":kills,"deaths":1,
+                "assists":0,"totalHeal":heal,"totalDamageTaken":taken,
+                "totalDamageDealtToChampions":100,"totalMinionsKilled":0,
+                "neutralMinionsKilled":0,"goldEarned":100,"visionScore":0
+            });
+            if partial && matches!(id, "a" | "c") {
+                row.as_object_mut().unwrap().remove("totalDamageDealtToChampions");
+            }
+            rows.push(row);
+        }
+        let bytes = serde_json::to_vec(&serde_json::json!({"json":{
+            "gameId":88,"gameDuration":600,"queueId":450,"participants":rows
+        }}))?;
+        let mut m = league_bridge::parse_sgp_match_json("TEST", &bytes)?;
+        let mut db = Storage::open(":memory:")?;
+        db.upsert_match(&m, Some(&bytes))?;
+        let cache = std::cell::RefCell::new(None);
+        let r = Dashboard::records(&db, std::slice::from_ref(&m), &cache);
+        for _ in 0..2 {
+            for p in &m.participants {
+                assert_eq!(r.points(p).unwrap().1, if partial { 6 } else { 0 });
+                assert_eq!(r.award(&m, p), match p.puuid.as_str() {
+                    "a" => None,
+                    "b" => Some("MVP"),
+                    _ => Some("SVP"),
+                });
+            }
+            m.participants.reverse();
+        }
+        let mut raw = db.details(&m)?;
+        if !partial {
+            let mut empty = raw.clone();
+            for row in empty.values_mut() {
+                for (key, n) in row {
+                    if !matches!(key.as_str(), "teamId" | "gameLength" | "win") { *n = 0.; }
+                }
+            }
+            assert!(m.participants.iter().all(|p| akari::comparable(&m, p, &empty).is_none()));
+        }
+        raw.get_mut("a").unwrap().remove("totalHeal");
+        raw.get_mut("a").unwrap().remove("totalDamageDealtToChampions");
+        let b = m.participants.iter().find(|p| p.puuid == "b").unwrap();
+        assert_eq!(akari::comparable(&m, b, &raw), None);
+        drop(r);
+        cache.borrow_mut().as_mut().unwrap().2.get_mut(&participant_key(b)).unwrap().remove("win");
+        let r = Records(std::cell::Ref::map(cache.borrow(), |v| &v.as_ref().unwrap().2));
+        assert!(m.participants.iter().all(|p| r.award(&m, p).is_none()));
+    }
+    Ok(())
+}

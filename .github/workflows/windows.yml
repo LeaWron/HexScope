@@ -1,0 +1,47 @@
+name: Windows installer
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.gitattributes
+            /NOTICE.txt
+            /Cargo.toml
+            /Cargo.lock
+            /crates/*/Cargo.toml
+            /crates/*/src/**/*.rs
+            /crates/storage/src/schema.sql
+            /crates/meta-data/src/item_translations.json
+            /tools/windows-launcher/Cargo.*
+            /tools/windows-launcher/build.rs
+            /tools/windows-launcher/github.rc
+            /tools/windows-launcher/launcher.manifest
+            /tools/windows-launcher/src/*.rs
+            /tools/installer/ci/build.ps1
+            /tools/installer/release/public-key.hex
+            /tools/installer/windows/LolHelper.ico
+            /tools/installer/windows/LolHelper.nsi
+            /tools/installer/windows/verify-install.ps1
+      - name: Build and verify installer
+        shell: pwsh
+        run: |
+          Remove-Item Env:LOL_LOCKFILE -ErrorAction SilentlyContinue
+          ./tools/installer/ci/build.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LolHelper-x64-${{ github.run_number }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: target/ux-next/ci/artifact/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

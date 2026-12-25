@@ -1,0 +1,95 @@
+Remove-Item Env:LOL_LOCKFILE -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or ![Environment]::Is64BitProcess -or $env:RUNNER_OS -ne 'Windows' -or
+    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Hosted Windows dispatch required' }
+Set-Location "$PSScriptRoot/../../.."
+$PSNativeCommandUseErrorActionPreference = $true
+$notice = [IO.File]::ReadAllText((Resolve-Path ./NOTICE.txt).Path).Replace("`r`n","`n")
+$mit = $notice.IndexOf("MIT License`n", [StringComparison]::Ordinal)
+if ($mit -lt 0 -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+    [Text.Encoding]::UTF8.GetBytes($notice.Substring($mit)))) -ne '10fc4e0b3b20c879b62e91ca87dc0a234fc31c323794b4b4729be8c8fd32295b') {
+    throw 'LeagueAkari v1.5.1 license missing or changed'
+}
+$base = Join-Path $PWD 'target/ux-next/ci'
+$payload = "$base/payload"
+$out = "$base/artifact"
+New-Item -ItemType Directory -Path $payload,$out | Out-Null
+
+$key = (Get-Content -Raw tools/installer/release/public-key.hex).TrimEnd("`r","`n")
+if ($key -cnotmatch '\A[0-9a-f]{64}\z' -or $key -match '^0+$') { throw 'Invalid GitHub public key' }
+$env:LOLHELPER_GH_PUBKEY_HEX = $key
+# Preserve workflow identity. Sign only sequences above the last published value.
+$run = [bigint]$env:GITHUB_RUN_NUMBER
+$attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
+if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
+$seq = [uint64]($run * 1000000 + $attempt)
+$env:LOLHELPER_GH_SEQUENCE = "$seq"
+$target = 'x86_64-pc-windows-msvc'
+$env:RUSTUP_TOOLCHAIN = "1.100.0-$target"
+rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+$vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+Get-Command rc.exe -ErrorAction Stop | Out-Null
+$meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+$app = $meta.packages | Where-Object name -eq app
+if ($app.version -ne '0.2.0' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+$version = $env:LOLHELPER_GH_VERSION = $app.version
+$common = @('--locked','--target',$target,'--target-dir',"$base/build")
+$launcher = @('--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')
+cargo test @common @launcher github::tests:: | Tee-Object "$out/tests.txt"
+if ($LASTEXITCODE -ne 0) { throw 'GitHub tests failed' }
+$results = Get-Content "$out/tests.txt"
+if (!($results -match '^test result: ok\. [1-9][0-9]* passed; 0 failed;')) { throw 'Expected passing GitHub tests' }
+foreach ($required in 'launcher_layout','startup_limits','redirects','package') {
+    if ($results -cnotcontains "test github::tests::$required ... ok") { throw "Missing passing test $required" }
+}
+cargo build @common @launcher --release
+cargo build @common --release -p app --bin app
+$release = "$base/build/$target/release"
+Copy-Item "$release/lolhelper-launcher.exe" "$payload/LolHelper.exe"
+Copy-Item "$release/app.exe" $payload
+
+$nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+if (!(Test-Path $nsis)) {
+    choco install nsis --version=3.11 --source=https://community.chocolatey.org/api/v2/ --yes --no-progress
+}
+if ((& $nsis /VERSION) -notmatch '^v3\.') { throw 'NSIS 3 required' }
+$setup = "$out/LolHelper-Setup-x64.exe"
+function New-Installer([string]$Destination, [string]$PackageVersion, [uint64]$Sequence) {
+    & $nsis /V2 /INPUTCHARSET UTF8 "/DOUTPUT_FILE=$Destination" "/DINPUT_DIR=$payload" "/DAPP_VERSION=$PackageVersion" "/DBUILD_SEQ=$Sequence" tools/installer/windows/LolHelper.nsi
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $Destination -PathType Leaf)) {
+        throw 'NSIS compilation failed'
+    }
+}
+New-Installer $setup $version $seq
+$size = (Get-Item $setup).Length
+if ($size -lt 1 -or $size -gt 268435456) { throw 'Installer outside launcher size limit' }
+$hash = (Get-FileHash $setup).Hash.ToLowerInvariant()
+# CI-only metadata fixture. Both wrappers embed the same release binaries.
+$oldSetup = "$base/previous setup.exe"
+$oldSeq = [uint64]([bigint]$seq - 1)
+try {
+    New-Installer $oldSetup '0.1.9' $oldSeq
+    & ./tools/installer/windows/verify-install.ps1 -Setup $oldSetup -InputDir $payload -Version '0.1.9' -Sequence "$oldSeq" `
+        -UpgradeSetup $setup -UpgradeInputDir $payload -UpgradeVersion $version -UpgradeSequence "$seq" |
+        Tee-Object "$out/verification.txt"
+} finally {
+    [IO.File]::Delete($oldSetup)
+}
+if ((Get-FileHash $setup).Hash -ne $hash) { throw 'Installer changed' }
+'PASS installed LolHelper.exe and app.exe match build hashes, AMD64 PE GUI subsystem 2' |
+    Tee-Object "$out/verification.txt" -Append
+[ordered]@{
+    schema=1; product='lolhelper'; target='windows-x86_64'; version=$version
+    sequence=$seq; size=$size; sha256=$hash
+} | ConvertTo-Json -Compress | Set-Content "$out/manifest.json" -Encoding utf8NoBOM -NoNewline
+@(
+    "commit=$env:GITHUB_SHA"
+    "version=$version"
+    "sequence=$seq"
+    "run=$env:GITHUB_RUN_ID attempt=$attempt"
+    foreach ($file in $setup,"$payload/LolHelper.exe","$payload/app.exe") {
+        "$((Get-FileHash $file).Hash.ToLowerInvariant())  $(Split-Path $file -Leaf)"
+    }
+) | Tee-Object "$out/build.txt"

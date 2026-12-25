@@ -1,0 +1,424 @@
+//! Manual pages share the archive queue, never the automation command path.
+use super::*;
+use std::collections::HashSet;
+type Outcome<T> = std::result::Result<T, Error>;
+const SIZE: usize = 20;
+pub(super) fn params(start: usize, count: usize) -> [(&'static str, usize); 2] {
+    [("startIndex", start), ("count", count)]
+}
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Error {
+    Stale,
+    CrossRegion,
+    Forbidden,
+    Unavailable,
+    Busy,
+    End,
+    Invalid,
+    Repeated,
+    Failed,
+    Storage,
+}
+#[derive(Debug)]
+pub struct Page {
+    pub records: Vec<MatchRecord>,
+    pub next_offset: usize,
+    pub end: bool,
+    pub archived: bool,
+}
+pub(super) enum Work {
+    Auto(history::Job),
+    Page(Request),
+}
+#[derive(Clone)]
+struct Target {
+    owner: String,
+    region: String,
+    player: String,
+    generation: u64,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Target {
+    fn check(&self, state: &history::State) -> Outcome<()> {
+        if !self.active.load(Ordering::Acquire) || state.generation != self.generation {
+            return Err(Error::Stale);
+        }
+        let Some((owner, region)) = &state.owner else {
+            return Err(Error::Unavailable);
+        };
+        if owner != &self.owner || owner.is_empty() {
+            return Err(Error::Stale);
+        }
+        if region != &self.region {
+            return Err(Error::CrossRegion);
+        }
+        if sgp_base_url(region).is_none() {
+            return Err(Error::Unavailable);
+        }
+        if state.denied.contains(&self.player)
+            || self.player.is_empty()
+            || (self.player != *owner
+                && !state.scope.as_ref().is_some_and(|(o, r, _, ids)| {
+                    o == owner && r == region && ids.contains(&self.player)
+                }))
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+}
+pub struct Cursor {
+    target: Target,
+    state: history::Shared,
+    queue: std::sync::Weak<mpsc::SyncSender<Work>>,
+    pending: Option<(u64, mpsc::Receiver<Outcome<Page>>)>,
+    offset: usize,
+    end: bool,
+    repeated: bool,
+    seen: HashSet<i64>,
+}
+impl BridgeWorker {
+    pub fn older_history(&self, account: &str, platform: &str, puuid: &str) -> Outcome<Cursor> {
+        let active = self.control.lock().unwrap().active.clone();
+        let state = self.state.lock().unwrap();
+        let target = Target {
+            owner: account.into(),
+            region: platform.into(),
+            player: puuid.into(),
+            generation: state.generation,
+            active,
+        };
+        target.check(&state)?;
+        Ok(Cursor {
+            target,
+            state: self.state.clone(),
+            queue: Arc::downgrade(self.commands.pages.as_ref().ok_or(Error::Unavailable)?),
+            pending: None,
+            offset: 0,
+            end: false,
+            repeated: false,
+            seen: Default::default(),
+        })
+    }
+}
+impl Cursor {
+    pub fn valid(&self) -> bool {
+        self.queue.strong_count() > 0 && self.target.check(&self.state.lock().unwrap()).is_ok()
+    }
+    pub fn request(&mut self, id: u64) -> Outcome<()> {
+        let mut state = self.state.lock().unwrap();
+        self.target.check(&state)?;
+        if self.pending.is_some() || state.paging {
+            return Err(Error::Busy);
+        }
+        if self.repeated {
+            return Err(Error::Repeated);
+        }
+        if self.end {
+            return Err(Error::End);
+        }
+        let (tx, rx) = mpsc::channel();
+        self.queue
+            .upgrade()
+            .ok_or(Error::Unavailable)?
+            .try_send(Work::Page(Request {
+                target: self.target.clone(),
+                offset: self.offset,
+                tx,
+            }))
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => Error::Busy,
+                _ => Error::Unavailable,
+            })?;
+        state.paging = true;
+        self.pending = Some((id, rx));
+        Ok(())
+    }
+    pub fn poll(&mut self) -> Option<(u64, Outcome<Page>)> {
+        let (id, rx) = self.pending.as_ref()?;
+        let id = *id;
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) if self.valid() => return None,
+            _ => Err(Error::Unavailable),
+        };
+        self.pending = None;
+        let check = self.target.check(&self.state.lock().unwrap());
+        Some((
+            id,
+            check.and(result).and_then(|mut page| {
+                page.records.retain(|m| self.seen.insert(m.game_id));
+                if page.records.is_empty() && page.next_offset > self.offset {
+                    self.repeated = true;
+                    return Err(Error::Repeated);
+                }
+                self.offset = page.next_offset;
+                self.end = page.end;
+                Ok(page)
+            }),
+        ))
+    }
+}
+pub(super) fn checked_match(region: &str, player: &str, raw: &[u8]) -> Outcome<MatchRecord> {
+    let v: Value = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
+    for info in [&v, &v["json"], &v["info"], &v["metadata"]] {
+        for field in ["platformId", "platformID", "platform_id"] {
+            if let Some(p) = info.get(field)
+                && !p.as_str().is_some_and(|id| id.eq_ignore_ascii_case(region))
+            {
+                return Err(Error::CrossRegion);
+            }
+        }
+    }
+    let m = parse_sgp_match_json(region, raw).map_err(|_| Error::Invalid)?;
+    if !m.participants.iter().any(|p| p.puuid == player) {
+        return Err(Error::Invalid);
+    }
+    Ok(m)
+}
+type Raw = Box<serde_json::value::RawValue>;
+pub(super) struct Request {
+    target: Target,
+    offset: usize,
+    tx: mpsc::Sender<Outcome<Page>>,
+}
+impl Request {
+    fn session(&self, db: &Storage, state: &history::Shared) -> Outcome<(SessionCache, bool)> {
+        let cfg = AutomationConfig::load(db).map_err(|_| Error::Storage)?;
+        if !cfg.history {
+            return Err(Error::Forbidden);
+        }
+        let s = db
+            .load_valid_session_cache(now())
+            .map_err(|_| Error::Storage)?
+            .ok_or(Error::Unavailable)?;
+        if s.puuid != self.target.owner || s.platform_id != self.target.region {
+            return Err(Error::Stale);
+        }
+        self.target.check(&state.lock().unwrap())?;
+        Ok((s, cfg.archive))
+    }
+    fn decode(&self, games: &[Raw], archived: bool) -> Outcome<Page> {
+        if games.len() > SIZE {
+            return Err(Error::Invalid);
+        }
+        let mut records = Vec::new();
+        for game in games {
+            let raw = game.get().as_bytes();
+            let m = checked_match(&self.target.region, &self.target.player, raw)?;
+            records.push(m);
+        }
+        Ok(Page {
+            records,
+            next_offset: self.offset.checked_add(games.len()).ok_or(Error::Invalid)?,
+            end: games.len() < SIZE,
+            archived,
+        })
+    }
+    fn execute(&self, db: &mut Storage, state: &history::Shared) -> Outcome<Page> {
+        let (s, archive) = self.session(db, state)?;
+        let client = SgpClient::new(s).map_err(|_| Error::Unavailable)?;
+        self.target.check(&state.lock().unwrap())?;
+        let games = client
+            .fetch_range(&self.target.player, self.offset, SIZE)
+            .map_err(|e| {
+                match e
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(|e| e.status())
+                    .map(|s| s.as_u16())
+                {
+                    Some(401 | 403) => {
+                        let mut st = state.lock().unwrap();
+                        if self.target.check(&st).is_ok() {
+                            st.denied.insert(self.target.player.clone());
+                        }
+                        Error::Forbidden
+                    }
+                    _ if e
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_decode()) =>
+                    {
+                        Error::Invalid
+                    }
+                    _ => Error::Failed,
+                }
+            })?;
+        let page = self.decode(&games, archive)?;
+        if self.session(db, state)?.1 != archive {
+            return Err(Error::Stale);
+        }
+        if archive {
+            for (m, raw) in page.records.iter().zip(games) {
+                let _guard = history::COMMIT.lock().unwrap();
+                if !self.session(db, state)?.1 {
+                    return Err(Error::Stale);
+                }
+                let lock = state.lock().unwrap();
+                self.target.check(&lock)?;
+                if db
+                    .raw(&m.platform_id, m.game_id)
+                    .map_err(|_| Error::Storage)?
+                    .is_none()
+                {
+                    db.upsert_match(m, Some(raw.get().as_bytes()))
+                        .map_err(|_| Error::Storage)?;
+                }
+            }
+        }
+        Ok(page)
+    }
+    pub(super) fn run(self, db: &mut Storage, state: &history::Shared) {
+        let result = self.execute(db, state);
+        let mut lock = state.lock().unwrap();
+        lock.paging = false;
+        let _ = self.tx.send(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (BridgeWorker, mpsc::Receiver<Work>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut commands = CommandSender::channel().0;
+        commands.pages = Some(Arc::new(tx));
+        let state = history::Shared::default();
+        state.lock().unwrap().owner = Some(("me".into(), "HN1".into()));
+        state.lock().unwrap().scope = Some((
+            "me".into(),
+            "HN1".into(),
+            1,
+            vec!["p".into(), String::new()],
+        ));
+        (
+            BridgeWorker {
+                commands,
+                state,
+                control: Arc::new(std::sync::Mutex::new(Control::new(None))),
+                events: mpsc::channel().1,
+            },
+            rx,
+        )
+    }
+    fn reply(
+        worker: &BridgeWorker,
+        rx: &mpsc::Receiver<Work>,
+        offset: usize,
+        ids: std::ops::Range<i64>,
+    ) {
+        let Work::Page(req) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            params(req.offset, SIZE),
+            [("startIndex", offset), ("count", 20)]
+        );
+        let rows = ids
+            .map(|id| {
+                serde_json::value::to_raw_value(
+                    &serde_json::json!({"gameId":id,"participants":[{"puuid":"p"}]}),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        worker.state.lock().unwrap().paging = false;
+        req.tx.send(req.decode(&rows, false)).unwrap();
+    }
+    #[test]
+    fn offsets_and_overlap() {
+        let (w, rx) = fixture();
+        let mut c = w.older_history("me", "HN1", "p").unwrap();
+        c.request(10).unwrap();
+        assert_eq!(c.request(11), Err(Error::Busy));
+        assert_eq!(
+            w.older_history("me", "HN1", "me").unwrap().request(12),
+            Err(Error::Busy)
+        );
+        reply(&w, &rx, 0, 1..21);
+        let (id, result) = c.poll().unwrap();
+        assert_eq!(id, 10);
+        assert!(!result.unwrap().end);
+        c.request(11).unwrap();
+        reply(&w, &rx, 20, 20..23);
+        let page = c.poll().unwrap().1.unwrap();
+        assert_eq!(
+            (page.records.len(), page.next_offset, page.end),
+            (2, 23, true)
+        );
+        assert_eq!(c.request(12), Err(Error::End));
+    }
+    #[test]
+    fn rejects_unknown_and_stale() {
+        let (w, rx) = fixture();
+        for (owner, region, p, e) in [
+            ("me", "HN2", "p", Error::CrossRegion),
+            ("me", "HN1", "hidden", Error::Forbidden),
+            ("me", "HN1", "", Error::Forbidden),
+            ("other", "HN1", "p", Error::Stale),
+        ] {
+            assert_eq!(w.older_history(owner, region, p).err(), Some(e));
+        }
+        let mut c = w.older_history("me", "HN1", "p").unwrap();
+        c.request(3).unwrap();
+        reply(&w, &rx, 0, 1..3);
+        w.state.lock().unwrap().owner = Some(("other".into(), "HN1".into()));
+        assert_eq!(c.poll().unwrap().1.err(), Some(Error::Stale));
+        assert!(!c.valid());
+    }
+    #[test]
+    fn repeated_and_empty() {
+        let (w, rx) = fixture();
+        let mut c = w.older_history("me", "HN1", "p").unwrap();
+        for i in 0..2 {
+            c.request(i).unwrap();
+            reply(&w, &rx, i as usize * 20, 1..21);
+            let r = c.poll().unwrap().1;
+            if i == 1 {
+                assert_eq!(r.err(), Some(Error::Repeated))
+            } else {
+                r.unwrap();
+            }
+        }
+        assert_eq!(c.request(3), Err(Error::Repeated));
+        let mut c = w.older_history("me", "HN1", "p").unwrap();
+        c.request(4).unwrap();
+        reply(&w, &rx, 0, 1..1);
+        assert!(c.poll().unwrap().1.unwrap().end);
+        w.state.lock().unwrap().reset();
+        assert_eq!(c.request(5), Err(Error::Stale));
+    }
+
+    #[test]
+    fn permission_and_malformed() -> Result<()> {
+        let (w, rx) = fixture();
+        let mut c = w.older_history("me", "HN1", "p").unwrap();
+        c.request(1).unwrap();
+        let Work::Page(req) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let db = Storage::open(":memory:")?;
+        let mut cfg = AutomationConfig {
+            history: false,
+            ..Default::default()
+        };
+        cfg.save(&db)?;
+        assert_eq!(req.session(&db, &w.state).err(), Some(Error::Forbidden));
+        cfg.history = true;
+        cfg.save(&db)?;
+        assert_eq!(req.session(&db, &w.state).err(), Some(Error::Unavailable));
+        for (row, expected) in [
+            (
+                serde_json::json!({"gameId":2,"participants":[{"puuid":"other"}]}),
+                Error::Invalid,
+            ),
+            (serde_json::json!({"platformId":"HN2"}), Error::CrossRegion),
+        ] {
+            assert_eq!(
+                req.decode(&[serde_json::value::to_raw_value(&row)?], false)
+                    .err(),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
+}

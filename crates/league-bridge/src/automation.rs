@@ -1,0 +1,505 @@
+use super::*;
+#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AutomationConfig {
+    pub auto_accept: bool,
+    pub decline: bool,
+    pub pause: bool,
+    pub accept_delay: i32,
+    pub honor: bool,
+    pub strategy: usize,
+    pub auto_play_again: bool,
+    pub again_delay: i32,
+    pub search: bool,
+    pub leader: bool,
+    pub search_delay: i32,
+    pub bench_quick_swap: bool,
+    pub grab: bool,
+    pub keep: bool,
+    pub pool: Vec<i64>,
+    pub delay: i32,
+    pub spells: bool,
+    pub spell_band: usize,
+    pub spell_strategy: usize,
+    pub history: bool,
+    pub count: usize,
+    pub archive: bool,
+    pub borderless: bool,
+    pub theme: usize,
+    pub size: usize,
+    pub threshold: usize,
+}
+impl AutomationConfig {
+    pub fn load(db: &Storage) -> Result<Self> {
+        Ok(match db.setting("automation")? {
+            Some(v) => serde_json::from_str(&v)?,
+            None => Self {
+                size: 1,
+                count: 20,
+                threshold: 2,
+                keep: true,
+                leader: true,
+                archive: true,
+                ..Default::default()
+            },
+        })
+    }
+    pub fn save(&self, db: &Storage) -> Result<()> {
+        let _guard = history::COMMIT.lock().unwrap();
+        db.save_setting("automation", &serde_json::to_string(self)?)
+    }
+    pub fn enabled(&self) -> usize {
+        [
+            self.auto_accept && !self.pause,
+            self.decline && !self.pause,
+            self.honor,
+            self.auto_play_again,
+            self.search && self.auto_play_again,
+            self.bench_quick_swap,
+            self.grab,
+            self.spells,
+            self.history,
+            self.archive,
+        ]
+        .into_iter()
+        .filter(|b| *b)
+        .count()
+    }
+    fn target(&self, current: i64, bench: &[i64]) -> Option<i64> {
+        let limit = if self.keep {
+            self.pool
+                .iter()
+                .position(|i| *i == current)
+                .unwrap_or(self.pool.len())
+        } else {
+            self.pool.len()
+        };
+        self.pool[..limit]
+            .iter()
+            .copied()
+            .find(|i| *i != current && bench.contains(i))
+    }
+}
+#[test]
+fn pool_and_settings() -> Result<()> {
+    let path =
+        std::env::temp_dir().join(format!("lol-settings-{}-{}.db", std::process::id(), now()));
+    let db = Storage::open(&path)?;
+    let mut c = AutomationConfig::load(&db)?;
+    c.pool = vec![2, 5, 8];
+    c.accept_delay = 7;
+    c.grab = true;
+    c.theme = 2;
+    c.size = 3;
+    c.strategy = 1;
+    c.threshold = 5;
+    c.save(&db)?;
+    drop(db);
+    let db = Storage::open(&path)?;
+    assert!(AutomationConfig::load(&db)? == c);
+    drop(db);
+    std::fs::remove_file(path)?;
+    assert_eq!(c.target(5, &[8]), None);
+    assert_eq!(c.target(8, &[5, 2]), Some(2));
+    Ok(())
+}
+impl LcuClient {
+    pub(super) fn read(&self, path: &str) -> Result<Value> {
+        Ok(self.request(path, false)?.json()?)
+    }
+    fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
+        #[cfg(all(test, not(windows)))]
+        assert!(!worker_tests::active());
+        self.ensure_active()?;
+        self.http
+            .request(method, format!("https://127.0.0.1:{}{path}", self.c.port))
+            .basic_auth("riot", Some(&self.c.password))
+            .json(&body)
+            .send()?
+            .error_for_status()?;
+        Ok(())
+    }
+}
+pub(super) trait Actions {
+    fn read(&self, path: &str) -> Result<Value>;
+    fn post(&self, path: &str) -> Result<()>;
+    fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()>;
+    fn play_again(&self) -> Result<()>;
+    fn accept_ready_check(&self) -> Result<()>;
+    fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()>;
+    fn vote_ally(&self, strategy: usize, party: &[String], me: &str) -> Result<()> {
+        let b = self.read("/lol-honor-v2/v1/ballot/")?;
+        let mut allies: Vec<_> = b["eligibleAllies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["botPlayer"] != true)
+            .filter_map(|p| p["puuid"].as_str())
+            .filter(|id| !id.is_empty() && *id != me)
+            .collect();
+        if allies.is_empty() {
+            return Err("无可点赞队友".into());
+        }
+        match strategy {
+            0 => allies.sort_by_key(|id| !party.iter().any(|p| p == id)),
+            1 => {
+                let stats = self.read("/lol-end-of-game/v1/eog-stats-block")?;
+                let players: Vec<_> = stats["teams"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|t| t["players"].as_array().into_iter().flatten())
+                    .collect();
+                allies.sort_by_cached_key(|id| {
+                    let Some(p) = players.iter().find(|p| p["puuid"] == *id) else {
+                        return 1;
+                    };
+                    let s = &p["stats"];
+                    -(num(s, "CHAMPIONS_KILLED") + num(s, "ASSISTS")) * 1000
+                        / num(s, "NUM_DEATHS").max(1)
+                })
+            }
+            _ => {
+                let i = now() as usize % allies.len();
+                allies.swap(0, i);
+            }
+        }
+        self.write(
+            "/lol-honor/v1/honor",
+            reqwest::Method::POST,
+            serde_json::json!({"honorType":"HEART","recipientPuuid":allies[0]}),
+        )?;
+
+        Ok(())
+    }
+}
+impl Actions for LcuClient {
+    fn read(&self, path: &str) -> Result<Value> {
+        LcuClient::read(self, path)
+    }
+    fn post(&self, path: &str) -> Result<()> {
+        self.request(path, true).map(drop)
+    }
+    fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
+        LcuClient::write(self, path, method, body)
+    }
+    fn play_again(&self) -> Result<()> {
+        LcuClient::play_again(self)
+    }
+    fn accept_ready_check(&self) -> Result<()> {
+        LcuClient::accept_ready_check(self)
+    }
+    fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()> {
+        if self.current_summoner()?["puuid"] != me {
+            return Err("当前账号已变化".into());
+        }
+        LcuClient::swap_bench_champion(self, id)
+    }
+}
+#[derive(Default)]
+pub(super) struct Flow {
+    pub(super) selection: Option<Selection>,
+    pub(super) blocked: bool,
+    start: i64,
+    pending: Option<(i64, i64)>,
+    party: Vec<String>,
+    honored: bool,
+    voted: bool,
+    in_gap: bool,
+    reached_lobby: bool,
+    returned: Option<i64>,
+    manual: bool,
+    previous: Option<i64>,
+    patched: Option<(i64, usize, usize)>,
+    aram: Option<bool>,
+    grabbed: Option<i64>,
+}
+#[derive(Clone, PartialEq)]
+pub(super) struct Selection {
+    game: Value,
+    cell: Value,
+    team: Vec<(i64, i64, String)>,
+}
+impl Selection {
+    fn from_session(s: &Value) -> Self {
+        let mut team: Vec<_> = s["myTeam"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                (
+                    p["cellId"].as_i64().unwrap_or(-1),
+                    p["team"]
+                        .as_i64()
+                        .or_else(|| p["teamId"].as_i64())
+                        .unwrap_or_default(),
+                    string(&p["puuid"]),
+                )
+            })
+            .collect();
+        team.sort();
+        Self {
+            game: s["gameId"].clone(),
+            cell: s["localPlayerCellId"].clone(),
+            team,
+        }
+    }
+}
+impl Flow {
+    pub(super) fn enter(&mut self, phase: &str, time: i64) {
+        if (self.in_gap && time - self.start > 4000) || self.reached_lobby {
+            self.returned = None;
+        }
+        self.in_gap = phase == "None";
+        self.reached_lobby = phase == "Lobby";
+        self.start = time;
+        self.selection = None;
+        self.blocked = false;
+        self.pending = None;
+        self.patched = None;
+        self.grabbed = None;
+        self.manual = false;
+        self.previous = None;
+        self.aram = None;
+        if matches!(phase, "ChampSelect" | "InProgress" | "GameStart") {
+            self.honored = false;
+            self.voted = false;
+        }
+        if !matches!(phase, "Lobby" | "EndOfGame" | "None") {
+            self.returned = None;
+        }
+        if phase == "None" {
+            self.party.clear();
+        }
+    }
+    pub(super) fn tick(
+        &mut self,
+        c: &impl Actions,
+        time: i64,
+        cfg: &AutomationConfig,
+        phase: &str,
+        me: &str,
+        db: &Storage,
+        swap: Option<i64>,
+        next: &mut Vec<i64>,
+        acted: &mut bool,
+    ) -> Result<()> {
+        if !cfg.search
+            || !cfg.auto_play_again
+            || self
+                .returned
+                .is_some_and(|t| !(0..30000).contains(&(time - t)))
+            || (phase == "None" && time - self.start > 4000)
+        {
+            self.returned = None;
+        }
+        let due = |delay: i32| time - self.start >= i64::from(delay) * 1000;
+        match phase {
+            "ReadyCheck"
+                if !*acted
+                    && !cfg.pause
+                    && due(cfg.accept_delay)
+                    && (cfg.decline || cfg.auto_accept) =>
+            {
+                if cfg.decline {
+                    c.post("/lol-matchmaking/v1/ready-check/decline")?;
+                } else {
+                    c.accept_ready_check()?
+                }
+                *acted = true
+            }
+            "PreEndOfGame" | "EndOfGame" => {
+                let mut honor = Ok(());
+                if cfg.honor && !self.honored && time - self.start < 12000 {
+                    if !self.voted {
+                        honor = c.vote_ally(cfg.strategy, &self.party, me);
+                        self.voted = honor.is_ok();
+                    }
+                    if self.voted {
+                        honor = c.post("/lol-honor/v1/ballot");
+                    }
+                    self.honored = honor.is_ok();
+                }
+                if phase == "EndOfGame"
+                    && cfg.auto_play_again
+                    && self.returned.is_none()
+                    && !*acted
+                    && due(cfg.again_delay)
+                {
+                    c.play_again()?;
+                    *acted = true;
+                    self.returned = cfg.search.then_some(time);
+                }
+                honor?;
+            }
+            "Lobby" if cfg.honor || cfg.search => {
+                let lobby = c.read("/lol-lobby/v2/lobby")?;
+                self.party = lobby["members"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p["puuid"].as_str().map(String::from))
+                    .collect();
+                if lobby["localMember"]["isLeader"] != true
+                    || lobby["searchState"]
+                        .as_str()
+                        .is_some_and(|s| s != "Invalid" && s != "None")
+                {
+                    self.returned = None;
+                }
+                if cfg.search
+                    && self.returned.is_some()
+                    && !*acted
+                    && due(cfg.search_delay)
+                    && lobby["canStartActivity"] != false
+                {
+                    self.returned = None;
+                    c.post("/lol-lobby/v2/lobby/matchmaking/search")?;
+                    *acted = true
+                }
+            }
+            "ChampSelect" => {
+                let session = c.read("/lol-champ-select/v1/session").inspect_err(|_| {
+                    self.pending = None;
+                    self.blocked = true;
+                })?;
+                let selection = Selection::from_session(&session);
+                if selection
+                    .team
+                    .iter()
+                    .any(|(cell, _, uid)| selection.cell == *cell && !uid.is_empty() && uid != me)
+                {
+                    self.pending = None;
+                    self.blocked = true;
+                    return Err("选人账号不匹配".into());
+                }
+                let changed = self.selection.as_ref().is_some_and(|old| old != &selection);
+                if changed {
+                    self.enter(phase, time);
+                }
+                self.selection = Some(selection);
+                let swap = swap.filter(|_| !changed && !self.blocked);
+                if swap.is_some() && cfg.bench_quick_swap {
+                    self.manual = true;
+                    self.pending = None;
+                }
+                let disabled = session["benchEnabled"] == false;
+                let blocked = disabled || session["timer"]["phase"] == "FINALIZATION";
+                self.blocked = blocked;
+                *next = session["benchChampions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p["championId"].as_i64())
+                    .collect();
+                if disabled {
+                    next.clear();
+                }
+                if let Some(id) = swap.filter(|_| cfg.bench_quick_swap) {
+                    if blocked {
+                        return Err("当前阶段不可换入".into());
+                    }
+                    if !next.contains(&id) {
+                        return Err("目标已离席".into());
+                    }
+                    self.pending = None;
+                    return c.swap_bench_champion(id, me);
+                }
+                let Some(current) = session["myTeam"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p["cellId"] == session["localPlayerCellId"])
+                    .and_then(|p| p["championId"].as_i64())
+                    .filter(|i| *i > 0)
+                else {
+                    self.pending = None;
+                    return Ok(());
+                };
+                if self
+                    .previous
+                    .replace(current)
+                    .is_some_and(|old| old != current)
+                    && self.grabbed != Some(current)
+                {
+                    self.manual = true;
+                    self.pending = None;
+                }
+                if cfg.grab
+                    && !blocked
+                    && !self.manual
+                    && let Some(id) = cfg.target(current, next)
+                    && (self.grabbed != Some(current)
+                        || cfg.pool.iter().position(|x| *x == id)
+                            < cfg.pool.iter().position(|x| *x == current))
+                {
+                    if self.pending.map(|p| p.0) != Some(id) {
+                        self.pending = Some((id, time))
+                    }
+                    if time - self.pending.unwrap().1 >= cfg.delay as i64 {
+                        self.pending = None;
+                        c.swap_bench_champion(id, me)?;
+                        self.grabbed = Some(id);
+                        self.previous = Some(id);
+                        return Ok(());
+                    }
+                } else {
+                    self.pending = None
+                }
+                let key = (current, cfg.spell_strategy, cfg.spell_band);
+                if !cfg.spells {
+                    self.patched = None;
+                }
+                if cfg.spells && self.patched != Some(key) {
+                    if self.aram.is_none() {
+                        let q = c.read("/lol-gameflow/v1/session")?;
+                        self.aram = Some(matches!(
+                            q["gameData"]["queue"]["id"].as_i64().ok_or("队列未知")?,
+                            450 | 2400
+                        ));
+                    }
+                    if self.aram != Some(true) {
+                        return Ok(());
+                    }
+                    let ids = if cfg.spell_strategy == 1 {
+                        vec![4, 32]
+                    } else {
+                        db.load_latest_meta_snapshot("aramhex")?
+                            .and_then(|mut m| {
+                                let rows = match cfg.spell_band {
+                                    0 => m.champions,
+                                    1 => m.bands.remove("casual")?,
+                                    2 => m.bands.remove("mid")?,
+                                    3 => m.bands.remove("high")?,
+                                    _ => return None,
+                                };
+                                rows.into_iter().find(|h| h.id == current)
+                            })
+                            .and_then(|h| h.spells.into_iter().max_by_key(|r| r.games))
+                            .ok_or("缺少推荐双召")?
+                            .ids
+                    };
+                    if let [a, b] = ids.as_slice()
+                        && a != b
+                        && *a > 0
+                        && *b > 0
+                    {
+                        c.write(
+                            "/lol-champ-select/v1/session/my-selection",
+                            reqwest::Method::PATCH,
+                            serde_json::json!({"spell1Id":a,"spell2Id":b}),
+                        )?;
+                        self.patched = Some(key)
+                    } else {
+                        return Err("双召组合无效".into());
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+#[path = "flow_tests.rs"]
+mod flow_tests;
