@@ -438,7 +438,12 @@ public static class InstallerUI {
            state!=IntPtr.Zero)) throw new Exception("Cannot clear "+control);
     }
     [DllImport("user32")] static extern IntPtr GetParent(IntPtr h);
-    [DllImport("user32", EntryPoint="GetDlgItem")] public static extern IntPtr DialogItem(IntPtr dialog, int id);
+    public static void DismissError(uint id, IntPtr dialog, IntPtr h) {
+        if(!Mine(dialog,id) || !Mine(h,id) || Class(h)!="Button" || GetParent(h)!=dialog ||
+           !IsWindowEnabled(dialog) || !IsWindowEnabled(h) ||
+           !PostMessage(dialog,0x111,(IntPtr)GetDlgCtrlID(h),h))
+            throw new Exception("Cannot dismiss rejection");
+    }
     public static void Click(uint id, IntPtr dialog, IntPtr h) {
         if(!Mine(h,id) || Class(h)!="Button" || GetDlgCtrlID(h)!=1 || !IsWindowEnabled(h)
             || !Mine(dialog,id) || GetParent(h)!=dialog || !IsWindowEnabled(dialog)
@@ -470,6 +475,7 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
             $dialogs = [InstallerUI]::Windows($proc.Id,[IntPtr]::Zero)
             foreach ($dialog in $dialogs) {
                 $button = [IntPtr]::Zero
+                $okButtons = @()
                 $checks = @{}
                 $edit = ''
                 $labels = @([InstallerUI]::Read($proc.Id,$dialog))
@@ -480,6 +486,7 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
                     if ($value) { $labels += $value }
                     if ($kind -eq 'Button') {
                         $id = [InstallerUI]::GetDlgCtrlID($control)
+                        if ($value.Replace('&','') -match '^(OK|确定)$') { $okButtons += $control }
                         if ($id -in 1201,1202,1203) { $checks.Add($id,$control) }
                     }
                     if ($kind -eq 'Edit' -and [InstallerUI]::GetDlgCtrlID($control) -eq 1019) {
@@ -502,11 +509,10 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
                         break
                     }
                     if ($stage -eq 'install' -and $Failure -ne 'none') {
-                        $button = [InstallerUI]::DialogItem($dialog,1)
-                        if (!$button.ToInt64() -or ![InstallerUI]::IsWindowEnabled($button)) {
-                            Write-Host "Waiting for IDOK failure=$Failure details=$details"
-                            continue
-                        }
+                        if (!$okButtons.Count) { continue }
+                        Assert-Condition ($okButtons.Count -eq 1) 'Ambiguous rejection buttons'
+                        $button = $okButtons[0]
+                        Write-Host "Rejection button ID=$([InstallerUI]::GetDlgCtrlID($button))"
                         $pattern = if ($Failure -eq 'owner') { 'Owner.*不匹配' }
                         elseif ($Failure -eq 'missing') { '无法读取安装登记' }
                         elseif ($Failure -eq 'changed') { '登记.*(变化|更改|改变|变更|变动)' } else { '安装未完成|占用|锁定|无法迁移|迁移失败' }
@@ -514,7 +520,7 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
                         Write-Host "GUI rejected $Failure controls=$details"
                         $expectedExit = 1
                         $stage = 'failed'
-                        [InstallerUI]::Click($proc.Id,$dialog,$button)
+                        [InstallerUI]::DismissError($proc.Id,$dialog,$button)
                         break
                     }
                     if ($stage -eq 'failed') { continue }
