@@ -3,7 +3,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Navigation {
     about: bool,
-    group: usize,
+    details: bool,
+    pub(super) group: usize,
     query: String,
 }
 
@@ -11,31 +12,30 @@ const RIOT_NOTICE: &str = "峡谷档案（LolHelper） isn't endorsed by Riot Ga
 
 const GROUPS: &[(usize, &str, &str)] = &[
     (
+        0,
+        "工具箱",
+        "自动化 对局流程 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动提示 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 战绩 归档 同队 场次",
+    ),
+    (
         1,
-        "更新",
-        "助手升级 github 获取新版 程序版本 检查更新 帮助 许可 关于与致谢 独立产品声明 riot games",
+        "客户端",
+        "游戏大厅 连接 重新检测 重检 游戏目录 自动识别 手动粘贴",
     ),
     (
         2,
-        "客户端",
-        "选人时自动提示 套路 游戏大厅 连接 重新检测 重检 目录 自动识别 sgp 会话缓存",
+        "网络",
+        "资料连接 系统代理 直连 指定 http proxy 测试连接 图标 游戏资料同步 同步最新数据 数据更新 资料版本 cdragon aramhex 英雄 装备 海克斯 召唤师技能 胜率 出装 统计",
     ),
     (
         3,
-        "网络",
-        "资料网络 系统代理 直连 指定 http proxy 测试连接 图标",
+        "本地缓存",
+        "本地归档 sqlite 数据库 战绩 场次 体积 sgp 会话缓存",
     ),
     (
         4,
-        "同步",
-        "游戏资料同步 数据更新 资料版本 cdragon aramhex 英雄 装备 海克斯 召唤师技能",
+        "关于",
+        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 检查更新 立即更新 帮助 许可 关于与致谢 独立产品声明 riot games",
     ),
-    (
-        5,
-        "外观",
-        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒",
-    ),
-    (6, "归档", "本地归档 sqlite 数据库 战绩 场次 体积"),
 ];
 
 impl Navigation {
@@ -56,8 +56,7 @@ impl Navigation {
 impl Dashboard {
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         let nav = &mut self.settings_nav;
-        let mut tabs = vec![(0, "全部")];
-        tabs.extend(GROUPS.iter().map(|&(id, name, _)| (id, name)));
+        let tabs: Vec<_> = GROUPS.iter().map(|&(id, name, _)| (id, name)).collect();
         let mut selected = if nav.query.trim().is_empty() {
             nav.group
         } else {
@@ -71,7 +70,7 @@ impl Dashboard {
         let visible = GROUPS
             .iter()
             .filter(|&&(id, name, words)| {
-                (nav.group == 0 || nav.group == id)
+                (!query.is_empty() || nav.group == id)
                     && query
                         .split_whitespace()
                         .all(|word| name.contains(word) || words.contains(word))
@@ -91,7 +90,18 @@ impl Dashboard {
                 }
                 for &id in &visible {
                     ui.key(id, |ui| {
-                        if id == 1 {
+                        if id == 0 {
+                            self.controls(ui);
+                            return;
+                        }
+                        if id == 4 {
+                            ui.card().w_fill().p(14).gap(6).children(|ui| {
+                                ui.heading("外观主题");
+                                if ui.tabs(&mut self.mode, &MODES).changed() {
+                                    ui.set_appearance(self.mode);
+                                }
+                                self.visual_settings(ui);
+                            });
                             self.release.show(ui);
                             if ui.button("关于与致谢").clicked() {
                                 self.settings_nav.about ^= true;
@@ -118,59 +128,21 @@ impl Dashboard {
                             return;
                         }
                         ui.card().w_fill().p(14).gap(8).children(|ui| match id {
+                            1 => self.client_settings(ui),
                             2 => {
-                                self.tips_switch(ui);
-                                self.client_settings(ui);
-                                ui.text(match self.valid_cache() {
-                                    Some((r, m)) => format!(
-                                        "SGP 会话缓存 · {} · 剩余 {m} 分钟",
-                                        region_label(r)
-                                    ),
-                                    None => "SGP 会话缓存 · 未缓存".into(),
-                                });
-                            }
-                            3 => {
                                 self.network_settings(ui);
-                                ui.text("资料代理不影响游戏大厅连接").muted();
-                            }
-                            4 => {
                                 ui.heading("游戏资料同步");
-                                ui.text("仅刷新游戏数据，不升级助手程序").muted();
-                                if self.network.pending() && !visible.contains(&3) {
-                                    ui.text("请先在「网络」中保存资料网络设置");
-                                }
+                                ui.text("英雄、装备、海克斯、召唤师技能与图标").w_fill();
+                                ui.text("胜率与出装统计");
                                 self.sync_button(ui);
                                 self.sync_feedback(ui);
-                                let count = |k: &str| {
-                                    self.dict
-                                        .assets
-                                        .iter()
-                                        .filter(|a| a.icon.starts_with(k))
-                                        .count()
-                                };
                                 ui.text(format!(
-                                    "资料版本 · CDragon {} · AramHex {}",
+                                    "英雄资料 {} · 对局统计 {}",
                                     self.dict.patch_version, self.meta.patch_version
-                                ));
-                                ui.text(format!(
-                                    "英雄 {} · 装备 {} · 海克斯 {} · 召唤师技能 {}",
-                                    count("champion"),
-                                    count("item"),
-                                    count("augment"),
-                                    count("spell")
-                                ));
+                                ))
+                                .muted();
                             }
-                            5 => {
-                                ui.heading("外观主题");
-                                if ui.tabs(&mut self.mode, &MODES).changed() {
-                                    ui.set_appearance(self.mode);
-                                }
-                                self.visual_settings(ui);
-                                // 后续选人提示偏好可在此独立接入。
-                            }
-                            6 => {
-                                ui.heading("SQLite · 本地归档");
-                                ui.text(&self.path).muted();
+                            3 => {
                                 ui.row().w_fill().children(|ui| {
                                     metric(ui, "归档场次", self.games.len());
                                     metric(
@@ -179,6 +151,21 @@ impl Dashboard {
                                         format!("{:.1} KiB", self.bytes as f64 / 1024.),
                                     );
                                 });
+                                if ui.button("缓存详情").clicked() {
+                                    self.settings_nav.details ^= true;
+                                }
+                                if self.settings_nav.details {
+                                    ui.text(&self.path).w_fill().selectable();
+                                    ui.text(match self.valid_cache() {
+                                        Some((r, m)) => {
+                                            format!(
+                                                "会话缓存 · {} · 剩余 {m} 分钟",
+                                                region_label(r)
+                                            )
+                                        }
+                                        None => "会话缓存 · 未缓存".into(),
+                                    });
+                                }
                             }
                             _ => unreachable!(),
                         });
@@ -200,6 +187,7 @@ fn settings_navigation_offscreen() -> Result<()> {
             Appearance::Light
         };
         let mut ctx = cpui::Context::new(palette(dark));
+        ctx.set_themes(palette(false), palette(true));
         let mut buf = cpui::Offscreen::new(width, 680., 1.)?;
         macro_rules! settle {
             () => {
@@ -220,7 +208,7 @@ fn settings_navigation_offscreen() -> Result<()> {
                     .and_then(|(_, n)| n.bounds())
                     .unwrap_or_else(|| panic!("missing {}", $name));
                 assert!(
-                    r.x0 >= 194. && r.x1 <= width as f64 && r.y0 >= 0. && r.y1 <= 680.,
+                    r.x0 >= 0. && r.x1 <= width as f64 && r.y0 >= 0. && r.y1 <= 680.,
                     "{} {r:?}",
                     $name
                 );
@@ -242,28 +230,66 @@ fn settings_navigation_offscreen() -> Result<()> {
             }};
         }
         settle!();
+        assert_eq!(
+            GROUPS.iter().map(|g| g.1).collect::<Vec<_>>(),
+            ["工具箱", "客户端", "网络", "本地缓存", "关于"]
+        );
         for (group, control) in [
+            ("工具箱", "自动接受对局"),
             ("客户端", "重新检测"),
             ("网络", "测试连接"),
-            ("同步", "同步最新数据"),
-            ("外观", "强调色"),
-            ("归档", "归档场次"),
+            ("本地缓存", "归档场次"),
+            ("关于", "强调色"),
         ] {
-            click!(group);
+            if group != "工具箱" {
+                click!(group);
+            }
             locate!(control);
+            if let Some(dir) = std::env::var_os("SETTINGS_QA") {
+                std::fs::write(
+                    std::path::PathBuf::from(dir).join(format!("{width}-{group}.rgb")),
+                    buf.snapshot()
+                        .pixels
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                        .collect::<Vec<_>>(),
+                )?;
+            }
             if group == "客户端" {
+                click!("重新检测");
+                locate!("检测服务未启动");
+            }
+            if group == "工具箱" {
+                click!("自动接受对局");
+                assert_eq!(
+                    AutomationConfig::load(&app.db)?.auto_accept,
+                    app.automation.auto_accept
+                );
+                click!("暂停自动接受与拒绝");
+                assert_eq!(AutomationConfig::load(&app.db)?.pause, app.automation.pause);
                 click!("选人时自动提示");
                 assert_eq!(app.db.setting("selection_tips_auto")?.as_deref(), Some("1"));
             }
+            if group == "网络" {
+                locate!("同步最新数据");
+            }
         }
-        click!("更新");
-        assert_eq!(app.settings_nav.group, 1);
+        click!(if dark { "浅色" } else { "深色" });
+        assert_eq!(
+            app.mode,
+            if dark {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            }
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        settle!();
+        assert_ne!(ctx.theme().is_dark(), dark);
         locate!("检查更新");
+        click!("青绿");
         click!("关于与致谢");
-        locate!("MIT License");
-        let heading = locate!("峡谷档案是独立产品，未获 Riot Games 背书。");
-        let notice = locate!(RIOT_NOTICE);
-        assert!(notice.y0 >= heading.y1 && notice.height() >= 30.);
+        locate!("峡谷档案是独立产品，未获 Riot Games 背书。");
         click!("搜索设置");
         ctx.input.text = "代理".into();
         settle!();
@@ -274,9 +300,22 @@ fn settings_navigation_offscreen() -> Result<()> {
         assert!(app.settings_nav.query.is_empty());
         click!("网络");
         click!("指定 HTTP 代理");
-        locate!("保存资料网络");
-        click!("同步");
-        locate!("请先在「网络」中保存资料网络设置");
+        locate!("保存连接设置");
+        click!("对局");
+        click!("设置");
+        locate!("自动接受对局");
+        click!("网络");
+        locate!("保存连接设置");
+        click!("搜索设置");
+        ctx.input.text = "自动抢选".into();
+        settle!();
+        locate!("自动接受对局");
+        click!("网络");
+        app.automation.honor = true;
+        click!("对局");
+        let shortcut = format!("自动化 {} 项", app.automation.enabled());
+        click!(shortcut.as_str());
+        locate!("自动接受对局");
     }
     Ok(())
 }

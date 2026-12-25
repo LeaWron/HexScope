@@ -81,9 +81,7 @@ impl Dashboard {
     pub(super) fn network_settings(&mut self, ui: &mut Ui) {
         let state = &mut self.network;
         state.poll();
-        ui.heading("资料网络");
-        ui.text("仅限公开资料和图标。仅测试 GitHub / AramHex 和 CDragon 连接，不同步")
-            .muted();
+        ui.heading("连接设置");
         let changed = ui
             .tabs(
                 &mut state.mode,
@@ -101,14 +99,14 @@ impl Dashboard {
             state.report.clear();
         }
         if state.pending() {
-            ui.text("资料网络待保存，请保存后再测试或同步");
+            ui.text("连接设置待保存，请保存后再测试或同步");
             if self.sync_rx.is_some() || state.probe.is_some() {
                 ui.text("请等待当前任务结束后保存").muted();
-            } else if ui.button("保存资料网络").clicked() {
+            } else if ui.button("保存连接设置").clicked() {
                 match state.save(&self.db) {
                     Ok(()) => {
                         self.icons.restart();
-                        state.message = "资料网络已保存".into();
+                        state.message = "连接设置已保存".into();
                     }
                     Err(e) => state.message = e.into(),
                 }
@@ -131,7 +129,7 @@ impl Dashboard {
             ui.text(&state.message);
         }
         if state.probe.is_some() {
-            ui.text("正在测试已保存的资料网络…");
+            ui.text("正在测试连接…");
         } else if !state.pending() && !state.report.is_empty() {
             for line in state.report.split(['；', '\n']) {
                 ui.text(line);
@@ -171,6 +169,7 @@ fn network_roundtrip() -> Result<()> {
 fn network_offscreen() -> Result<()> {
     let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
     app.page = 4;
+    app.settings_nav.group = 2;
     let mut ctx = cpui::Context::new(palette(false));
     let mut buf = cpui::Offscreen::new(1080., 640., 1.)?;
     let mut labels = |app: &mut Dashboard| {
@@ -186,11 +185,7 @@ fn network_offscreen() -> Result<()> {
     };
     let initial = labels(&mut app);
     for label in [
-        "游戏客户端",
-        "重新检测",
-        "恢复自动识别",
-        "SGP 会话缓存",
-        "资料网络",
+        "连接设置",
         "系统代理",
         "直连",
         "指定 HTTP 代理",
@@ -202,7 +197,7 @@ fn network_offscreen() -> Result<()> {
     app.network.mode = 2;
     let pending = labels(&mut app);
     assert!(
-        pending.contains("保存资料网络") && !pending.contains("同步最新数据"),
+        pending.contains("保存连接设置") && !pending.contains("同步最新数据"),
         "{pending}"
     );
     app.network.mode = 0;

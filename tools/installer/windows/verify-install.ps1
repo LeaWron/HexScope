@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.2',
+    [string]$Version = '0.2.3',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
@@ -475,7 +475,8 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup)
 
 function Test-ReleaseLayout {
     try {
-        Assert-Condition ($UpgradeVersion -ceq '0.2.2') "Expected release 0.2.2, got $UpgradeVersion"
+        Assert-Condition ($UpgradeVersion -and $UpgradeVersion -ceq $env:LOLHELPER_GH_VERSION) "Unexpected release version $UpgradeVersion"
+        Assert-Condition ($UpgradeSequence -and $UpgradeSequence -ceq $env:LOLHELPER_GH_SEQUENCE) "Unexpected release sequence $UpgradeSequence"
         Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence
         $seq = (Get-ItemProperty $key).BuildSeq
         $start = [Diagnostics.ProcessStartInfo]::new("$root\Update-$seq.exe",'--check-installation')

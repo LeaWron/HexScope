@@ -9,10 +9,11 @@ pub(super) struct PlayerTabs {
     number: usize,
     blank: bool,
     dirty: bool,
-    initialized: bool,
+    waiting: bool,
     pages: Paging,
 }
 struct PlayerView {
+    waiting: bool,
     pages: Paging,
     extra: Vec<MatchRecord>,
     fallback: Option<GameKey>,
@@ -32,6 +33,62 @@ struct PlayerView {
     status: String,
 }
 impl Dashboard {
+    pub(super) fn confirm_login(&mut self) {
+        let Some(card) = &self.connected else { return };
+        let region = platform_code(&card.region);
+        let id = self.account.to_ascii_lowercase();
+        if !self.sidebar_verified
+            || region == "DEMO"
+            || !league_bridge::public_identity(&self.account, &self.account)
+            || ["demo", "temp", "temporary"].iter().any(|prefix| {
+                id == *prefix
+                    || id.starts_with(&format!("{prefix}-"))
+                    || id.starts_with(&format!("{prefix}_"))
+            })
+        {
+            return;
+        }
+        let key = (region, self.account.clone());
+        if self.login.as_ref() == Some(&key) {
+            return;
+        }
+        self.login = Some(key);
+        self.reset_players();
+        self.page = 2;
+        self.players.waiting = true;
+        self.resolve_landing();
+    }
+
+    fn waiting_for_self(&self) -> bool {
+        self.players.waiting && self.selected.is_none() && self.queries[1].is_empty()
+    }
+
+    pub(super) fn resolve_landing(&mut self) {
+        if !self.players.waiting || self.page != 2 {
+            return;
+        }
+        if !self.waiting_for_self() {
+            self.players.waiting = false;
+            return;
+        }
+        if let Some((i, _)) = self
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.participants
+                    .iter()
+                    .any(|p| self.mine(m, p) && linkable(m, p))
+            })
+            .max_by_key(|(_, m)| m.game_creation)
+        {
+            self.players.waiting = false;
+            self.index = i;
+            self.selected = Some(self.account.clone());
+            self.analyze();
+        }
+    }
+
     fn game_key(&self, i: usize) -> Option<GameKey> {
         self.games
             .get(i)
@@ -46,6 +103,7 @@ impl Dashboard {
         let game = self.game_key(self.index);
         let extra = self.detach();
         let view = PlayerView {
+            waiting: self.waiting_for_self(),
             game,
             extra,
             fallback: self.game_key(self.index),
@@ -69,6 +127,7 @@ impl Dashboard {
         self.clear_view();
     }
     fn clear_view(&mut self) {
+        self.players.waiting = false;
         self.detach();
         self.players.pages = Paging::default();
         self.profile = None;
@@ -100,6 +159,7 @@ impl Dashboard {
         let v = self.players.parked.remove(n);
         self.clear_view();
         self.players.active = n;
+        self.players.waiting = v.waiting;
         if !v
             .pages
             .invalid(self.automation.history, self.automation.archive)
@@ -149,6 +209,7 @@ impl Dashboard {
             self.status = v.status;
         }
         self.analyze();
+        self.resolve_landing();
     }
     pub(super) fn leave_players(&mut self) {
         self.players.resume = self.players.active;
@@ -168,6 +229,7 @@ impl Dashboard {
         self.detach();
         self.players.pages = Paging::default();
         self.players.blank = true;
+        self.players.waiting = false;
         self.index = 0;
         self.selected = None;
         self.profile = None;
@@ -211,6 +273,11 @@ impl Dashboard {
                                     v.dirty,
                                 )
                             };
+                        let waiting = if active {
+                            self.players.waiting
+                        } else {
+                            self.players.parked[n - usize::from(n > self.players.active)].waiting
+                        };
                         let (label, tip) = i
                             .and_then(|i| self.games.get(i))
                             .and_then(|m| {
@@ -226,7 +293,12 @@ impl Dashboard {
                             })
                             .unwrap_or_else(|| {
                                 (
-                                    if q.is_empty() {
+                                    if waiting {
+                                        self.connected
+                                            .as_ref()
+                                            .map(|c| c.name.clone())
+                                            .unwrap_or_default()
+                                    } else if q.is_empty() {
                                         "查询玩家".into()
                                     } else {
                                         q.chars().take(16).collect()
@@ -276,21 +348,13 @@ impl Dashboard {
         }
     }
     pub(super) fn review(&mut self, ui: &mut Ui) {
-        if !self.players.initialized {
-            self.players.initialized = true;
-            if self.selected.is_none()
-                && self.queries[1].is_empty()
-                && (!self.players.blank || self.connected.is_some())
-                && let Some(i) = self
-                    .games
-                    .iter()
-                    .position(|m| m.participants.iter().any(|p| self.mine(m, p)))
-            {
-                self.index = i;
-                self.selected = Some(self.account.clone());
-            }
-        }
+        self.players.waiting = self.waiting_for_self();
         self.strip(ui);
+        if self.waiting_for_self() {
+            self.older_button(ui);
+            ui.heading("本人暂无战绩");
+            return;
+        }
         if self.players.blank && self.selected.is_none() && self.queries[1].trim().is_empty() {
             ui.heading("输入昵称#编号或英雄查询战绩");
             return;
@@ -558,20 +622,29 @@ impl Dashboard {
         if self.page != 2 || self.players.pages.pending.is_some() {
             return None;
         }
-        let selected = self.selected.as_ref().filter(|s| !s.is_empty())?;
-        let m = self.games.get(self.index)?;
-        let account = self.verified_player(m)?;
+        let (account, platform, player, _) = if self.waiting_for_self() {
+            self.page_scope()?
+        } else {
+            let selected = self.selected.as_ref().filter(|s| !s.is_empty())?;
+            let m = self.games.get(self.index)?;
+            (
+                self.verified_player(m)?.to_owned(),
+                m.platform_id.clone(),
+                selected.clone(),
+                self.automation.archive,
+            )
+        };
         let oldest = self.games.iter().rev().find(|g| {
-            g.platform_id == m.platform_id && g.participants.iter().any(|p| p.puuid == *selected)
-        })?;
+            g.platform_id == platform && g.participants.iter().any(|p| p.puuid == player)
+        });
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let page = OlderPage {
             serial: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            account: account.into(),
-            platform: m.platform_id.clone(),
-            player: selected.clone(),
-            oldest_game: oldest.game_id,
-            before_ms: oldest.game_creation,
+            account,
+            platform,
+            player,
+            oldest_game: oldest.map_or(0, |m| m.game_id),
+            before_ms: oldest.map_or(0, |m| m.game_creation),
             limit: self.players.size.max(10),
         };
         self.players.pages.pending = Some(page.clone());
@@ -696,5 +769,159 @@ fn review_identity_labels() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn login_landing() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let template = app.games[0].clone();
+    let game = |region: &str, n: i64, id: &str| {
+        let mut g = template.clone();
+        g.game_creation = n * 1000;
+        g.game_id = n;
+        g.platform_id = region.into();
+        for (i, p) in g.participants.iter_mut().enumerate() {
+            p.platform_id = region.into();
+            p.puuid = if i == 6 {
+                id.into()
+            } else {
+                format!("peer-{i}")
+            };
+            p.riot_name = "旅人".into();
+            p.riot_tag = format!("{i:03}");
+        }
+        g
+    };
+    let account = |id: &str| BridgeEvent::Account(id.into());
+    let connected = |r: &str| BridgeEvent::Connected(r.into(), "旅人#006".into());
+    let mut buf = cpui::Offscreen::new(1280., 900., 1.)?;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut draw = |app: &mut Dashboard, label: &str, file: Option<&str>| -> Result<()> {
+        for _ in 0..3 {
+            ctx.frame(&mut buf, app);
+        }
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label().or(n.value()) == Some(label)),
+            "{label}"
+        );
+        if let (Some(dir), Some(file)) = (std::env::var_os("LANDING_PREVIEW"), file) {
+            let mut bytes = b"P6\n1280 900\n255\n".to_vec();
+            bytes.extend(
+                buf.snapshot()
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+            );
+            std::fs::write(std::path::PathBuf::from(dir).join(file), bytes)?;
+        }
+        Ok(())
+    };
+    app.page = 4;
+    for (id, region) in [
+        ("demo-user", "HN1"),
+        ("temp-user", "HN1"),
+        ("owner", "DEMO"),
+        ("owner", "TENCENT"),
+    ] {
+        app.apply_events([account(id), connected(region)]);
+        assert_eq!(app.page, 4);
+    }
+    app.games = vec![
+        game("HN1", 8, "other"),
+        game("HN2", 7, "owner"),
+        game("HN1", 6, "owner"),
+        game("HN1", 5, "owner"),
+    ];
+    app.inspect(0, "other".into());
+    app.filter = "old".into();
+    app.queries[1] = "旅人#000".into();
+    app.page = 4;
+    app.apply_events([account("owner"), connected("UNKNOWN")]);
+    assert_eq!(app.page, 4);
+    app.apply_events([connected("HN1")]);
+    assert_eq!((app.page, app.index), (2, 2));
+    assert!(app.filter.is_empty() && app.queries[1].is_empty());
+    draw(&mut app, "截至本局", Some("self.ppm"))?;
+    assert_eq!(app.profile.as_ref().unwrap().puuid, "owner");
+    assert_eq!(app.team_order(&app.games[2]), [200, 100]);
+    app.inspect(2, "peer-0".into());
+    assert_eq!(app.team_order(&app.games[2]), [100, 200]);
+    app.apply_events([
+        account(""),
+        connected(""),
+        account("owner"),
+        connected("HN1"),
+        BridgeEvent::Archived(game("HN1", 9, "owner")),
+    ]);
+    assert_eq!(app.selected.as_deref(), Some("peer-0"));
+    app.page = 4;
+    app.apply_events([connected("HN1")]);
+    assert_eq!(app.page, 4);
+    app.apply_events([connected("HN2")]);
+    assert_eq!(app.games[app.index].game_id, 7);
+    app.apply_events([BridgeEvent::Mode(AppMode::Offline)]);
+    assert!(!app.mine(&app.games[2], &app.games[2].participants[6]));
+    app.apply_events([connected("HN1")]);
+    assert_eq!(app.games[app.index].game_id, 9);
+    app.apply_events([account("new"), connected("HN1")]);
+    draw(&mut app, "本人暂无战绩", Some("empty.ppm"))?;
+    assert!(app.profile.is_none() && app.selected.is_none());
+    app.queries[1] = "旅人#000".into();
+    app.edit_search(String::new());
+    assert!(!app.players.waiting);
+    app.apply_events([BridgeEvent::Archived(game("HN1", 10, "new"))]);
+    assert_eq!(app.queries[1], "旅人#000");
+    app.games.clear();
+    app.apply_events([BridgeEvent::Offline, account("fresh"), connected("HN1")]);
+    draw(&mut app, "本人暂无战绩", None)?;
+    app.automation.history = true;
+    app.automation.archive = false;
+    app.players.pages.simulated = true;
+    app.players.pages.scope = app.page_scope();
+    let req = app.begin_older_page().unwrap();
+    assert_eq!(req.player, "fresh");
+    app.complete_batch(
+        req.serial,
+        Ok(Batch {
+            records: vec![game("HN1", 11, "fresh")],
+            next_offset: 1,
+            end: false,
+            archived: false,
+        }),
+    );
+    assert_eq!(app.selected.as_deref(), Some("fresh"));
+    assert_eq!(app.games[app.index].game_id, 11);
+    draw(&mut app, "截至本局", Some("first.ppm"))?;
+    assert_eq!(app.profile.as_ref().unwrap().puuid, "fresh");
+    let late = app.begin_older_page().unwrap();
+    app.apply_events([account("another"), connected("HN1")]);
+    app.complete_batch(late.serial, Err(PageError::Repeated));
+    assert!(app.games.is_empty() && app.players.waiting && !app.players.pages.stopped);
+    app.games.push(template.clone());
+    app.apply_events([BridgeEvent::Archived(game("HN2", 13, "another"))]);
+    assert!(app.players.waiting && app.selected.is_none());
+    app.automation.history = true;
+    app.players.pages.simulated = true;
+    app.players.pages.scope = app.page_scope();
+    let req = app.begin_older_page().unwrap();
+    app.complete_batch(
+        req.serial,
+        Ok(Batch {
+            records: vec![game("HN1", 11, "another")],
+            next_offset: 1,
+            end: false,
+            archived: false,
+        }),
+    );
+    assert_eq!(app.games[app.index].platform_id, "HN1");
+    app.automation.history = false;
+    app.poll_pages();
+    assert!(app.players.waiting && app.selected.is_none());
+    app.apply_events([BridgeEvent::Archived(game("HN1", 12, "another"))]);
+    assert_eq!(app.selected.as_deref(), Some("another"));
     Ok(())
 }

@@ -51,7 +51,43 @@ fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
     let (sum, count) = values.fold((0., 0), |(s, c), v| (s + v, c + 1));
     (count > 0).then(|| sum / count as f64)
 }
+fn interrupted(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else { return false };
+    if !["ABORT", "Abort", "abort", "REMAKE", "Remake", "remake"].iter().any(|k| text.contains(k)) {
+        return false;
+    }
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(text) else { return false };
+    let game = root.get("json").or_else(|| root.get("info")).unwrap_or(&root);
+    game["endOfGameResult"].as_str().is_some_and(|v| v.to_ascii_uppercase().contains("ABORT") || v.to_ascii_uppercase().contains("REMAKE"))
+}
+fn standard_sides(m: &MatchRecord) -> bool {
+    [100, 200].iter().all(|&id| m.participants.iter().any(|p| p.team_id == id))
+        && m.participants.iter().all(|p| matches!(p.team_id, 100 | 200))
+}
+fn outcome_bg(t: &Theme, win: Option<bool>, mine: bool) -> Color {
+    match win {
+        Some(true) => t.success,
+        Some(false) => t.danger,
+        None => t.muted,
+    }.alpha(if mine { 0.22 } else { 0.12 })
+}
 impl Records<'_> {
+    fn outcome(&self, m: &MatchRecord, team: i64) -> Option<bool> {
+        if !standard_sides(m) || !matches!(m.winning_team_id, 100 | 200)
+            || m.participants.iter().any(|p| {
+                self.0.get(&participant_key(p)).is_some_and(|row| {
+                    row.get("gameEndedInEarlySurrender") == Some(&1.)
+                        || row.contains_key("interrupted")
+                        || row.get("win").is_some_and(|&w| {
+                            w != if p.team_id == m.winning_team_id { 1. } else { 0. }
+                        })
+                })
+            })
+        {
+            return None;
+        }
+        Some(team == m.winning_team_id)
+    }
     fn value(&self, p: &P, key: &str, fallback: i64) -> Option<f64> {
         match self.0.get(&participant_key(p)) {
             Some(row) => row.get(key).copied(),
@@ -151,6 +187,84 @@ fn tag_row(ui: &mut Ui, tags: impl FnOnce(&mut Ui)) {
         .line_height(LINE)
         .min_h(LINE + 2 * 2)
         .children(tags);
+}
+
+// Frame-local, keyed by identity so team sorting and account changes cannot move labels.
+#[derive(Default)]
+struct PrivacyBadges<'a>(std::collections::HashMap<&'a str, &'static str>);
+
+#[derive(Clone, Copy)]
+enum BadgeView<'a> {
+    Profile(&'a P),
+    Teams,
+    All,
+    Live,
+}
+
+impl<'a> PrivacyBadges<'a> {
+    fn collect(
+        m: &'a MatchRecord,
+        account: Option<&str>,
+        view: BadgeView<'_>,
+        signals: impl Fn(&str, &P) -> (bool, bool),
+    ) -> Self {
+        let Some(account) = account else {
+            return Self::default();
+        };
+        Self(
+            m.participants
+                .iter()
+                .filter(|p| {
+                    (match view {
+                        BadgeView::Profile(selected) => std::ptr::eq(*p, selected),
+                        BadgeView::Teams => matches!(p.team_id, 100 | 200),
+                        BadgeView::All | BadgeView::Live => true,
+                    }) && disclosed(m, p)
+                        && league_bridge::public_identity(
+                            &p.puuid,
+                            core_model::riot_id_parts(&p.riot_name, "").0,
+                        )
+                })
+                .filter_map(|p| {
+                    let label = match signals(account, p) {
+                        (true, _) => "生涯隐藏",
+                        (false, true) => "战绩受限",
+                        _ => return None,
+                    };
+                    Some((p.puuid.as_str(), label))
+                })
+                .collect(),
+        )
+    }
+
+    fn draw(&self, ui: &mut Ui, p: &P) {
+        if let Some(label) = self.0.get(p.puuid.as_str()) {
+            chip(ui, label, ui.theme().foreground);
+        }
+    }
+}
+
+impl Dashboard {
+    fn privacy_badges<'a>(&self, m: &'a MatchRecord, view: BadgeView<'_>) -> PrivacyBadges<'a> {
+        let live = matches!(view, BadgeView::Live);
+        let Some(worker) = &self.worker else {
+            return PrivacyBadges::default();
+        };
+        if m.source.eq_ignore_ascii_case("demo") || (!live && (m.source != "sgp" || m.game_id <= 0))
+        {
+            return PrivacyBadges::default();
+        }
+        PrivacyBadges::collect(m, self.verified_player(m), view, |account, p| {
+            let hidden = if live {
+                worker.profile_hidden(account, &m.platform_id, &p.puuid, &p.riot_name)
+            } else {
+                worker.archived_profile_hidden(account, m, &p.puuid, &p.riot_name)
+            };
+            let restricted = !hidden
+                && worker.history_restricted(account, &m.platform_id, &p.puuid, &p.riot_name);
+            (hidden, restricted)
+        })
+    }
 }
 
 fn name(p: &P) -> String {
@@ -426,8 +540,9 @@ impl Dashboard {
             let mut summary = Details::new();
             for g in games.iter().filter(|g| g.platform_id != "DEMO") {
                 let Ok(Some(bytes)) = db.raw(&g.platform_id, g.game_id) else { continue };
+                let stopped = interrupted(&bytes);
                 let raw = match core_model::details(&bytes) {
-                    Ok(d) if d.is_empty() => continue,
+                    Ok(d) if d.is_empty() && !stopped => continue,
                     Ok(d) => d,
                     Err(_) => Details::new(),
                 };
@@ -440,6 +555,7 @@ impl Dashboard {
                                 | "deaths"
                                 | "assists"
                                 | "win"
+                                | "gameEndedInEarlySurrender"
                                 | "kda"
                                 | "goldEarned"
                                 | "goldPerMinute"
@@ -464,6 +580,9 @@ impl Dashboard {
                                 | "totalDamageShieldedOnTeammates"
                         )
                     });
+                    if stopped {
+                        row.insert("interrupted".into(), 1.);
+                    }
                     summary.insert(participant_key(p), row);
                 }
             }
@@ -503,7 +622,8 @@ impl Dashboard {
             }
             return m.participants.iter().position(|p| &p.puuid == id);
         }
-        (!m.participants.is_empty()).then_some(0)
+        m.participants.iter().position(|p| self.mine(m, p))
+            .or_else(|| (!m.participants.is_empty()).then_some(0))
     }
     #[cfg(test)]
     fn local_search(&self) -> Search {
@@ -666,13 +786,17 @@ impl Dashboard {
             mean(hist.iter().filter_map(|p| records.value(p, key, f(p))))
                 .map_or("—".into(), |v| format!("{v:.0}"))
         };
+        let badges = self.privacy_badges(&self.games[idx], BadgeView::Profile(p));
         let is_me = self.mine(&self.games[idx], p);
         ui.card().w_fill().p(14).children(|ui| {
             ui.row().w_fill().items_center().gap(10).children(|ui| {
                 if is_me {
                     chip(ui, "我", ui.theme().accent);
                 }
-                ui.text(short_name(p)).font_bold().tooltip(name(p));
+                ui.column().gap(1).children(|ui| {
+                    ui.text(short_name(p)).font_bold().tooltip(name(p));
+                    badges.draw(ui, p);
+                });
                 metric(ui, "截至本局", hist.len());
                 metric(ui, "近场胜率", wr);
                 metric(ui, "平均 KDA", k);
@@ -747,7 +871,7 @@ impl Dashboard {
                 for (i, j) in rows.into_iter().skip(page*size).take(size) {
                     let m = &self.games[i];
                     let p = &m.participants[j];
-                    let c = match records.win(p) {
+                    let c = match records.outcome(m, p.team_id) {
                         Some(true) => t.success,
                         Some(false) => t.danger,
                         None => t.border,
@@ -802,7 +926,7 @@ impl Dashboard {
                     ui.card().w_fill().px(14).py(21).gap(12).children(|ui| {
                         ui.row().items_center().gap(12).children(|ui| {
                             if self.mine(m,p){chip(ui,"我",t.accent);}
-                            ui.text(match records.win(p) {
+                            ui.text(match records.outcome(m, p.team_id) {
                                 Some(true) => "胜利",
                                 Some(false) => "失败",
                                 None => "未知",
@@ -810,7 +934,7 @@ impl Dashboard {
                             .font_bold()
                             .text_size(23)
                             .line_height(34)
-                            .text_color(match records.win(p) {
+                            .text_color(match records.outcome(m, p.team_id) {
                                 Some(true) => t.success,
                                 Some(false) => t.danger,
                                 None => t.border,
@@ -881,13 +1005,20 @@ impl Dashboard {
                         ],
                     )
                     .line();
+                    let view = if tab == 3 {
+                        BadgeView::All
+                    } else {
+                        BadgeView::Teams
+                    };
+                    let badges = self.privacy_badges(m, view);
                     if tab == 3 {
-                        chart = self.deep_table(&records, ui, m, &mut filter, &mut player);
+                        chart = self.deep_table(&badges, &records, ui, m, &mut filter, &mut player);
                         return;
                     }
                     let metrics = bar_metrics(&records, m, tab);
-                    for team in [100, 200] {
+                    for team in self.team_order(m) {
                         self.table(
+                            &badges,
                             |ui, kind, id, size, hero| match hero {
                                 Some(_) => self.asset_icon(ui, kind, id, size, hero),
                                 None => self.icon(ui, kind, id, size),
@@ -969,8 +1100,23 @@ impl Dashboard {
             && (p.platform_id.is_empty()
                 || platform_code(&p.platform_id) == platform_code(&m.platform_id))
     }
+    fn team_order(&self, m: &MatchRecord) -> [i64; 2] {
+        let viewed = match &self.selected {
+            Some(id) if !id.trim().is_empty() => self.focus(m)
+                .and_then(|i| m.participants.get(i))
+                .filter(|p| p.platform_id.is_empty()
+                    || platform_code(&p.platform_id) == platform_code(&m.platform_id)),
+            _ => m.participants.iter().find(|p| self.mine(m, p)),
+        };
+        if standard_sides(m) && viewed.is_some_and(|p| p.team_id == 200) {
+            [200, 100]
+        } else {
+            [100, 200]
+        }
+    }
     fn deep_table(
         &self,
+        badges: &PrivacyBadges,
         records: &Records,
         ui: &mut Ui,
         m: &MatchRecord,
@@ -980,17 +1126,22 @@ impl Dashboard {
         let t = ui.theme();
         let mut roster: Vec<_> = m.participants.iter().collect();
         roster.sort_by_key(|p| p.team_id);
+        // Keep the original blue-first numbers for charts and demo metrics.
+        let mut roster: Vec<_> = roster.into_iter().enumerate().collect();
+        if self.team_order(m)[0] == 200 {
+            roster.sort_by_key(|(_, p)| p.team_id != 200);
+        }
         let (col, lines) = detail_layout(m);
         let width = ((col - 8) / 13) as usize;
         let mut chart = None;
         ui.row().gap(4).children(|ui| {
             ui.text_input(filter).placeholder("筛选").clearable().w(156);
-            for (i, p) in roster.iter().enumerate() {
+            for &(i, p) in &roster {
+                let win = records.outcome(m, p.team_id);
                 if ui
                     .column()
                     .w(col)
-                    .bg(if p.team_id == 100 { t.accent } else { t.danger }
-                        .alpha(if self.mine(m, p) { 0.24 } else { 0.12 }))
+                    .bg(outcome_bg(&t, win, self.mine(m, p)))
                     .children_with_response(|ui| {
                         ui.row().gap(4).items_center().children(|ui| {
                             self.icon(ui, "champion", p.champion_id, 32);
@@ -999,6 +1150,17 @@ impl Dashboard {
                                 chip(ui, "我", t.accent);
                             }
                         });
+                        if standard_sides(m) {
+                            ui.row().gap(5).items_center().children(|ui| {
+                                let blue = p.team_id == 100;
+                                ui.text(if blue { "蓝队" } else { "红队" })
+                                    .text_color(if blue { t.accent } else { t.danger });
+                                if let Some(w) = win { result(ui, w); } else { ui.text("胜负未知"); }
+                            });
+                        }
+                        if !badges.0.is_empty() {
+                            ui.column().h(21).children(|ui| badges.draw(ui, p));
+                        }
                         let full = name(p);
                         ui.column().h(lines as i32 * 18).gap(0).children(|ui| {
                             for line in full.chars().collect::<Vec<_>>().chunks(width) {
@@ -1063,7 +1225,7 @@ impl Dashboard {
             ) {
                 let cells: Vec<_> = roster
                     .iter()
-                    .map(|p| {
+                    .map(|(_, p)| {
                         roles
                             .get(&p.puuid)
                             .and_then(|r| r.get(key))
@@ -1089,8 +1251,7 @@ impl Dashboard {
             }
             let values: Vec<_> = roster
                 .iter()
-                .enumerate()
-                .map(|(i, p)| detail_value(m, p, raw, key, index, i))
+                .map(|&(i, p)| detail_value(m, p, raw, key, index, i))
                 .collect();
             if !has_values(&values) {
                 continue;
@@ -1134,8 +1295,7 @@ impl Dashboard {
                     roster
                         .iter()
                         .zip(values)
-                        .enumerate()
-                        .map(|(i, (p, n))| {
+                        .map(|(&(i, p), n)| {
                             (
                                 p.team_id,
                                 bar_name(i, &self.names("champion", &[p.champion_id])),
@@ -1208,6 +1368,7 @@ impl Dashboard {
     }
     fn table(
         &self,
+        badges: &PrivacyBadges,
         icon: impl Fn(&mut Ui, &'static str, i64, i32, Option<i64>),
         records: &Records<'_>,
         metrics: &[BarMetric],
@@ -1218,6 +1379,7 @@ impl Dashboard {
         player: &mut Option<P>,
     ) {
         let t = ui.theme();
+        let win = records.outcome(m, team);
         let blue = team == 100;
         let side = if blue { t.accent } else { t.danger };
         let players: Vec<_> = m
@@ -1262,8 +1424,8 @@ impl Dashboard {
                 ui.text(if blue { "蓝队" } else { "红队" })
                     .font_bold()
                     .text_color(side);
-                if m.winning_team_id != 0 {
-                    result(ui, m.winning_team_id == team);
+                if let Some(w) = win {
+                    result(ui, w);
                 } else {
                     ui.text("胜负未知");
                 }
@@ -1326,11 +1488,7 @@ impl Dashboard {
                     .gap(7)
                     .p(6)
                     .rounded(6)
-                    .bg(if self.mine(m, p) {
-                        t.accent.alpha(0.16)
-                    } else {
-                        side.alpha(0.055)
-                    })
+                    .bg(outcome_bg(&t, win, self.mine(m, p)))
                     .children(|ui| {
                         if ui
                             .row()
@@ -1357,6 +1515,7 @@ impl Dashboard {
                                         .font_semibold()
                                         .truncate()
                                         .tooltip(name(p));
+                                    badges.draw(ui, p);
                                     ui.row().gap(4).items_center().children(|ui| {
                                         if self.mine(m, p) {
                                             chip(ui, "我", t.accent);
@@ -1514,6 +1673,7 @@ impl Dashboard {
         let mut game = None;
         let t = ui.theme();
         let m = &self.games[self.index];
+        let badges = self.privacy_badges(m, BadgeView::Teams);
         ui.text(format!(
             "归档对局 · {} #{} · 近期记录含本局",
             crate::region_label(&m.platform_id),
@@ -1645,6 +1805,7 @@ impl Dashboard {
                                                         .text_size(13)
                                                         .truncate()
                                                         .tooltip(name(p));
+                                                    badges.draw(ui, p);
                                                     ui.text(format!(
                                                         "{w} ({}场) · {k} KDA",
                                                         h.len()
@@ -2668,6 +2829,54 @@ fn match_stats_peaks() {
 }
 
 #[test]
+fn privacy_tracks_verified_identity() {
+    let mut m = MatchRecord {
+        platform_id: "TEST".into(),
+        participants: ["a", "b", "c", "d", "e", "f", "g", "g"]
+            .into_iter()
+            .map(|id| P {
+                puuid: id.into(),
+                riot_name: if id == "e" { "匿名" } else { "同名" }.into(),
+                platform_id: if id == "f" { "OTHER" } else { "TEST" }.into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let selected = &m.participants[1];
+    let profile = PrivacyBadges::collect(&m, Some("a"), BadgeView::Profile(selected), |_, p| {
+        assert_eq!(p.puuid, "b");
+        (true, false)
+    });
+    assert_eq!(profile.0.len(), 1);
+    let signals = |owner: &str, p: &P| match (owner, p.puuid.as_str()) {
+        ("a", "a") => (true, true),
+        ("a", "b") => (false, true),
+        ("a", "c") => (true, false),
+        (_, "a" | "b" | "c" | "d") => (false, false),
+        _ => panic!("unverified participant"),
+    };
+    for _ in 0..2 {
+        let badges = PrivacyBadges::collect(&m, Some("a"), BadgeView::All, signals);
+        assert_eq!(badges.0.len(), 3);
+        assert_eq!(badges.0["a"], "生涯隐藏");
+        assert_eq!(badges.0["b"], "战绩受限");
+        assert_eq!(badges.0["c"], "生涯隐藏");
+        assert!(
+            PrivacyBadges::collect(&m, None, BadgeView::All, |_, _| unreachable!())
+                .0
+                .is_empty()
+        );
+        assert!(
+            PrivacyBadges::collect(&m, Some("b"), BadgeView::All, signals)
+                .0
+                .is_empty()
+        );
+        m.participants.reverse();
+    }
+}
+
+#[test]
 fn match_stats_render() -> Result<()> {
     struct View(MatchRecord, usize, Dashboard);
     impl App for View {
@@ -2675,8 +2884,20 @@ fn match_stats_render() -> Result<()> {
             let data = std::cell::RefCell::new(Details::new());
             let records = Records(data.borrow());
             let metrics = bar_metrics(&records, &self.0, self.1);
+            let badges = PrivacyBadges::collect(
+                &self.0,
+                self.2.verified_player(&self.0),
+                BadgeView::All,
+                |_, p| match p.puuid.as_str() {
+                    "1" => (true, true),
+                    "2" => (false, true),
+                    "4" => (true, false),
+                    _ => (false, false),
+                },
+            );
             for team in [100, 200] {
                 self.2.table(
+                    &badges,
                     |ui, _, _, size, _| {
                         ui.canvas(size, size).paint(|p| {
                             p.rounded(
@@ -2699,6 +2920,7 @@ fn match_stats_render() -> Result<()> {
     }
     let mut view = View(
         MatchRecord {
+            platform_id: "TEST".into(),
             winning_team_id: 100,
             participants: (1..=4)
                 .map(|i| P {
@@ -2722,11 +2944,19 @@ fn match_stats_render() -> Result<()> {
         0,
         Dashboard::load(Storage::open(":memory:")?, String::new())?,
     );
+    view.2.apply_events([
+        BridgeEvent::Account("1".into()),
+        BridgeEvent::Connected("TEST".into(), "测试玩家1".into()),
+    ]);
     for tab in 0..=2 {
         view.1 = tab;
         let w = if tab == 0 { 1080 } else { 960 };
         let mut buf = cpui::Offscreen::new(w as f32, 500., 1.)?;
-        let mut ctx = cpui::Context::new(Theme::light());
+        let mut ctx = cpui::Context::new(if tab == 1 {
+            Theme::dark()
+        } else {
+            Theme::light()
+        });
         for _ in 0..3 {
             ctx.frame(&mut buf, &mut view);
         }
@@ -2743,6 +2973,26 @@ fn match_stats_render() -> Result<()> {
                 bytes,
             )?;
         }
+        let tree = ctx.accessibility();
+        let labels: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()))
+            .filter(|v| matches!(*v, "生涯隐藏" | "战绩受限" | "我") || v.starts_with("测试玩家"))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "测试玩家1",
+                "生涯隐藏",
+                "我",
+                "测试玩家2",
+                "战绩受限",
+                "测试玩家3",
+                "测试玩家4",
+                "生涯隐藏"
+            ]
+        );
         let mut levels = 0;
         for (_, n) in &ctx.accessibility().nodes {
             let Some(label) = n.label().or(n.value()) else {
@@ -2912,6 +3162,91 @@ fn match_review_scroll() -> Result<()> {
             }
         }
     }
+    view.0.selected = None;
+    assert_eq!(view.0.team_order(&view.0.games[0]), [200, 100]);
+    assert_eq!(view.0.focus(&view.0.games[0]), Some(9));
+    let mut foreign = view.0.games[0].clone();
+    foreign.platform_id = "OTHER".into();
+    assert_eq!(view.0.team_order(&foreign), [100, 200]);
+    view.0.sidebar_verified = false;
+    assert_eq!(view.0.team_order(&view.0.games[0]), [100, 200]);
+    view.0.sidebar_verified = true;
+    for winner in [100, 200] {
+        let m = &mut view.0.games[0];
+        m.winning_team_id = winner;
+        let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
+        for (i, p) in m.participants.iter_mut().enumerate() {
+            p.win = p.team_id == winner;
+            data["participants"][i]["win"] = p.win.into();
+        }
+        view.0.db.upsert_match(m, Some(&serde_json::to_vec(&data)?))?;
+        view.0.details.replace(None);
+        for account in ["1", "10"] {
+            view.0.account = account.into();
+            for (id, first) in [("1", 100), ("10", 200), ("6", 200)] {
+                view.0.inspect(0, id.into());
+                let m = &view.0.games[0];
+                assert_eq!(view.0.team_order(m)[0], first);
+                assert_eq!(view.0.mine(m, &m.participants[view.0.focus(m).unwrap()]), id == account);
+            }
+        }
+        for tab in [0, 1, 2, 3] {
+            view.0.tab = tab;
+            let dark = winner == 200;
+            let w = if tab == 3 { 2300 } else { 1440 };
+            let mut buf = cpui::Offscreen::new(w as f32, 1550., 1.)?;
+            let mut ctx = cpui::Context::new(crate::palette(dark));
+            for _ in 0..3 {
+                ctx.frame(&mut buf, &mut view);
+            }
+            let bounds = |label: &str| {
+                ctx.accessibility().nodes.iter().find_map(|(_, n)| {
+                    (n.label().or(n.value()) == Some(label)).then(|| n.bounds().unwrap())
+                }).unwrap_or_else(|| panic!("missing {label}"))
+            };
+            if tab == 3 {
+                assert!(bounds("#6").x0 < bounds("#1").x0);
+                assert!((bounds("GloriousPlay").x0 - bounds("10").x0).abs() < 1.);
+            } else {
+                assert!(bounds("红队").y0 < bounds("蓝队").y0);
+            }
+            if let Some(dir) = std::env::var_os("TEAM_QA") {
+                let mut ppm = format!("P6\n{w} 1550\n255\n").into_bytes();
+                ppm.extend(buf.snapshot().pixels.iter().flat_map(|p|
+                    [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                let case = if dark { "red-win-dark" } else { "red-loss-light" };
+                std::fs::write(std::path::Path::new(&dir).join(format!("{case}-{tab}.ppm")), ppm)?;
+            }
+            if tab == 3 {
+                let target = bounds("#1");
+                ctx.input.pointer = Some((target.x0 as f32 + 5., target.y0 as f32 + 5.));
+                ctx.input.down = true;
+                ctx.input.pressed = true;
+                ctx.frame(&mut buf, &mut view);
+                ctx.input.down = false;
+                ctx.input.released = true;
+                ctx.frame(&mut buf, &mut view);
+                assert_eq!(view.0.selected.as_deref(), Some("1"));
+            }
+        }
+    }
+    assert!(interrupted(br#"{"json":{"endOfGameResult":"ABORT_ANTICHEAT"}}"#));
+    assert!(!interrupted(br#"{"endOfGameResult":"GameComplete"}"#));
+    let mut m = view.0.games[0].clone();
+    let mut data = Details::new();
+    data.entry(participant_key(&m.participants[0])).or_default()
+        .insert("gameEndedInEarlySurrender".into(), 1.);
+    let data = std::cell::RefCell::new(data);
+    assert_eq!(Records(data.borrow()).outcome(&m, 100), None);
+    data.borrow_mut().clear();
+    let records = Records(data.borrow());
+    assert_eq!(records.outcome(&m, 100), Some(false));
+    assert_eq!(records.outcome(&m, 200), Some(true));
+    m.winning_team_id = 0;
+    assert_eq!(records.outcome(&m, 100), None);
+    m.winning_team_id = 100;
+    m.participants[0].team_id = 300;
+    assert_eq!(records.outcome(&m, 100), None);
     Ok(())
 }
 

@@ -164,8 +164,6 @@ impl Dashboard {
     pub(super) fn client_settings(&mut self, ui: &mut Ui) {
         ui.heading("游戏客户端");
         ui.text(self.client_hint().1);
-        ui.text("此设置仅用于助手连接游戏大厅。未连接也不影响公开资料同步。")
-            .muted();
         #[cfg(windows)]
         let disconnected = self.connected.is_none();
         let worker = self.worker.as_ref();
@@ -176,8 +174,6 @@ impl Dashboard {
             "自动识别 · 默认"
         })
         .muted();
-        ui.text("请选择英雄联盟安装目录或其中的 LeagueClient 文件夹。")
-            .muted();
         ui.row().gap(8).children(|ui| {
             #[cfg(windows)]
             if state.picker.is_some() {
@@ -208,6 +204,8 @@ impl Dashboard {
                 state.draft.clear();
                 state.message = "";
             }
+        });
+        ui.row().gap(8).children(|ui| {
             if ui.button("恢复自动识别").clicked() {
                 state.save(None, &self.db, worker);
             }

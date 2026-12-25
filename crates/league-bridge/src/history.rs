@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
 pub(super) struct State {
+    pub privacy: privacy::Cache,
     pub connection: u64,
     pub denied: std::collections::HashSet<String>,
+    restricted_until: std::collections::HashMap<String, i64>,
     pub rank_denied: std::collections::HashSet<String>,
     pub paging: bool,
     pub generation: u64,
@@ -25,18 +27,71 @@ impl State {
             self.denied.clear();
             self.rank_denied.clear();
         }
+        self.privacy.invalidate();
+        self.restricted_until.clear();
         self.generation += 1;
         self.games = Default::default();
         self.scope = None;
         self.locked = false;
         self.disabled = false;
     }
+    // The connection-level stop list outlives the short-lived UI indication.
+    pub(super) fn deny(&mut self, player: &str, status: u16, expires: i64) {
+        self.denied.insert(player.to_owned());
+        let t = now();
+        if status == 403
+            && expires > t
+            && self
+                .scope
+                .as_ref()
+                .is_some_and(|(_, _, _, ids)| ids.iter().any(|id| id == player))
+        {
+            self.restricted_until
+                .insert(player.to_owned(), expires.min(t + 60_000));
+        }
+    }
     pub fn warn(&mut self, msg: &'static str) {
         self.error = Some((msg, now()));
     }
 }
+impl BridgeWorker {
+    /// A recent SUMMARY request was forbidden in this live scope. This says
+    /// nothing about the player's privacy settings. False means unknown.
+    pub fn history_restricted(
+        &self,
+        account: &str,
+        platform: &str,
+        puuid: &str,
+        name: &str,
+    ) -> bool {
+        if account.is_empty() || platform.is_empty() || !public_identity(puuid, name) {
+            return false;
+        }
+        let Ok(st) = self.state.try_lock() else {
+            return false;
+        };
+        st.owner
+            .as_ref()
+            .is_some_and(|(a, r)| a == account && r == platform)
+            && st.scope.as_ref().is_some_and(|(a, r, _, ids)| {
+                a == account && r == platform && ids.iter().any(|id| id == puuid)
+            })
+            && st.privacy.live_current(platform, puuid, name)
+            && st
+                .restricted_until
+                .get(puuid)
+                .is_some_and(|until| now() < *until)
+    }
+}
 pub(super) fn denied_status(code: Option<u16>) -> bool {
     matches!(code, Some(401 | 403))
+}
+pub(super) fn denial(error: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    error
+        .downcast_ref::<reqwest::Error>()?
+        .status()
+        .map(|s| s.as_u16())
+        .filter(|s| denied_status(Some(*s)))
 }
 pub(super) struct Job {
     pub connection: u64,
@@ -122,14 +177,14 @@ impl Job {
         let games = SgpClient::new(self.session.clone())
             .and_then(|c| c.fetch_match_history(&self.player, self.count))
             .map_err(|e| {
-                if denied_status(
-                    e.downcast_ref::<reqwest::Error>()
-                        .and_then(|e| e.status())
-                        .map(|s| s.as_u16()),
-                ) {
+                if let Some(status) = denial(e.as_ref()) {
                     let mut st = state.lock().unwrap();
-                    if st.connection == self.connection && self.active.load(Ordering::Acquire) {
-                        st.denied.insert(self.player.clone());
+                    if self.connection == st.connection && self.active.load(Ordering::Acquire) {
+                        if self.live == Some(st.generation) && self.allowed(&st, &cfg) {
+                            st.deny(&self.player, status, self.session.expires_at);
+                        } else {
+                            st.denied.insert(self.player.clone());
+                        }
                     }
                     "无权读取战绩"
                 } else {

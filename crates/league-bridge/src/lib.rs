@@ -515,6 +515,7 @@ impl SgpClient {
 mod automation;
 mod history;
 pub mod older;
+mod privacy;
 mod ranks;
 mod roster;
 pub use ranks::SoloRank;
@@ -798,6 +799,7 @@ impl BridgeWorker {
             }
         });
         commands.pages = Some(Arc::new(jobs.clone()));
+        privacy::start(&state);
         let shared = state.clone();
         let _worker_thread = thread::spawn(move || {
             #[cfg(all(test, not(windows)))]
@@ -972,6 +974,7 @@ impl BridgeWorker {
                         last = phase.clone();
                     }
 
+                    shared.lock().unwrap().privacy.bind(c);
                     if flow
                         .tick(
                             &*c,
@@ -1013,6 +1016,8 @@ impl BridgeWorker {
                                 retry_at.clear();
                                 state.scope = Some(key);
                             }
+                            state.privacy.bind(c);
+                            state.privacy.roster(&live);
                             state.locked = select && game["timer"]["phase"] == "FINALIZATION";
                             state.disabled = select && game["benchEnabled"] == false;
                             if state.disabled {

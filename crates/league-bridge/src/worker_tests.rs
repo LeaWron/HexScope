@@ -10,6 +10,9 @@ const PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
 const ME: &str = "/lol-summoner/v1/current-summoner";
 const REGION: &str = "/riotclient/region-locale";
 const TOKEN: &str = "/lol-league-session/v1/league-session-token";
+// Privacy requests run on a separate thread without the polling driver's PORT.
+const PROFILE: &str = "/lol-summoner/v2/summoners/puuid/p";
+static PROFILE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 thread_local! { static PORT: Cell<Option<u16>> = const { Cell::new(None) }; }
 
 pub(super) fn active() -> bool {
@@ -17,6 +20,11 @@ pub(super) fn active() -> bool {
 }
 
 pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
+    if path == PROFILE {
+        assert!(!post && port != 0 && PORT.get().is_none());
+        assert_eq!(port, PROFILE_PORT.load(Ordering::Acquire));
+        return format!("http://127.0.0.1:{port}{path}");
+    }
     let bound = PORT.get().expect("unbound test request");
     assert_eq!(port, bound);
     assert!(!post && matches!(path, PHASE | ME | REGION | TOKEN));
@@ -67,6 +75,23 @@ impl Drop for Lab {
     }
 }
 
+fn assert_get(stream: &mut std::net::TcpStream, path: &str, deadline: std::time::Instant) {
+    let mut header = Vec::new();
+    let until = deadline.min(std::time::Instant::now() + Duration::from_secs(2));
+    while !header.ends_with(b"\r\n\r\n") {
+        assert!(header.len() < 8192);
+        let left = until
+            .checked_duration_since(std::time::Instant::now())
+            .unwrap();
+        stream.set_read_timeout(Some(left)).unwrap();
+        let mut chunk = [0; 512];
+        let n = stream.read(&mut chunk).unwrap();
+        assert!(n > 0 && header.len() + n <= 8192);
+        header.extend_from_slice(&chunk[..n]);
+    }
+    assert!(header.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+}
+
 impl Lab {
     // Serve on the test thread until the worker acknowledges this exact poll.
     fn poll(
@@ -86,20 +111,7 @@ impl Lab {
                     assert!(peer.ip().is_loopback());
                     stream.set_nonblocking(false).unwrap();
                     let &(path, body) = expected.next().expect("unexpected request");
-                    let mut header = Vec::new();
-                    let until = deadline.min(std::time::Instant::now() + Duration::from_secs(2));
-                    while !header.ends_with(b"\r\n\r\n") {
-                        assert!(header.len() < 8192);
-                        let left = until
-                            .checked_duration_since(std::time::Instant::now())
-                            .unwrap();
-                        stream.set_read_timeout(Some(left)).unwrap();
-                        let mut chunk = [0; 512];
-                        let n = stream.read(&mut chunk).unwrap();
-                        assert!(n > 0 && header.len() + n <= 8192);
-                        header.extend_from_slice(&chunk[..n]);
-                    }
-                    assert!(header.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+                    assert_get(&mut stream, path, deadline);
                     stream
                         .set_write_timeout(Some(Duration::from_secs(1)))
                         .unwrap();
@@ -229,5 +241,79 @@ fn worker_loopback_lifecycle() -> Result<()> {
     ready("B", Reset);
     assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), fast);
     assert!(current_command(old, epoch(), Command::Swap(1)).is_none());
+    Ok(())
+}
+
+#[test]
+fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    struct Registration;
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            PROFILE_PORT.store(0, Ordering::Release);
+        }
+    }
+    PROFILE_PORT.store(port, Ordering::Release);
+    let _registration = Registration;
+    let worker = BridgeWorker {
+        commands: CommandSender::channel().0,
+        state: Default::default(),
+        control: Arc::new(std::sync::Mutex::new(Control::new(None))),
+        events: mpsc::channel().1,
+    };
+    let client = LcuClient::new(config(&port.to_string(), "synthetic", "HN1").unwrap())?;
+    let game = parse_sgp_match_json(
+        "HN1",
+        br#"{"gameId":42,"participants":[{"puuid":"p","riotIdGameName":"Player"}]}"#,
+    )?;
+    let hidden = || worker.profile_hidden("me", "HN1", "p", "Player");
+    let restricted = || worker.history_restricted("me", "HN1", "p", "Player");
+    {
+        let mut st = worker.state.lock().unwrap();
+        st.owner = Some(("me".into(), "HN1".into()));
+        st.scope = Some(scope("me", &game));
+        st.privacy.bind(&client);
+        st.privacy.roster(&game);
+        st.deny("p", 403, now() + 30000);
+        assert!(!restricted());
+    }
+    assert!(restricted());
+    assert!(!worker.profile_hidden("me", "HN1", "p", "匿名"));
+    assert!(!hidden());
+    privacy::start(&worker.state);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        assert!(std::time::Instant::now() < deadline);
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                assert!(peer.ip().is_loopback());
+                break stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    assert_get(&mut stream, PROFILE, deadline);
+    assert!(!hidden());
+    let body = r#"{"puuid":"p","privacy":"PRIVATE"}"#;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
+    while !hidden() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!worker.profile_hidden("me", "HN1", "p", "匿名"));
+    assert!(!worker.profile_hidden("other", "HN1", "p", "Player"));
+    assert!(!worker.history_restricted("me", "HN1", "p", "Other"));
+    client.active.store(false, Ordering::Release);
+    assert!(!hidden() && !restricted());
     Ok(())
 }

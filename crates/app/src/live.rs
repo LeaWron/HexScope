@@ -227,6 +227,7 @@ impl Dashboard {
         &self,
         ui: &mut Ui,
         live: &MatchRecord,
+        badges: &PrivacyBadges,
         p: &P,
         snapshot: &league_bridge::LiveSnapshot,
         archive: &Records<'_>,
@@ -250,6 +251,7 @@ impl Dashboard {
             return;
         }
         ui.text(name(p)).font_bold();
+        badges.draw(ui, p);
         ui.text(format!(
             "单/双排 · {}",
             rank_text(snapshot.solo_rank(&p.puuid))
@@ -336,6 +338,7 @@ impl Dashboard {
                 }
             }
             if ally + vs > 0 {
+                badges.draw(ui, other);
                 ui.text(format!(
                     "与 {} · 同队 {ally} / 对手 {vs} {}",
                     name(other),
@@ -432,6 +435,7 @@ impl Dashboard {
                 .muted();
                 let records = Self::records(&self.db, &self.games, &self.details);
                 let games = merged_games(&live, &self.games, snapshot);
+                let badges = self.privacy_badges(&live, BadgeView::Live);
                 let mut teams = live
                     .participants
                     .iter()
@@ -497,7 +501,7 @@ impl Dashboard {
                                 for p in roster {
                                     ui.card().w_fill().p(12).gap(6).children(|ui| {
                                         self.live_card(
-                                            ui, &live, p, snapshot, &records, &games, &mut jump,
+                                            ui, &live, &badges, p, snapshot, &records, &games, &mut jump,
                                         );
                                     });
                                 }

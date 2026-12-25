@@ -466,7 +466,7 @@ mod tests {
     }
     #[test]
     fn settings_preview() -> crate::Result<()> {
-        for width in [1080, 720] {
+        for (width, scale) in [(1080, 1.), (720, 1.), (720, 1.5)] {
             for dark in [false, true] {
                 let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
                 app.page = 4;
@@ -475,16 +475,69 @@ mod tests {
                 } else {
                     crate::Appearance::Light
                 };
-                app.release = Info::from_manifest(Some(serde_json::from_value(sample(7)).unwrap()));
+                app.release =
+                    Info::github(Some(env!("CARGO_PKG_VERSION")), Some("987654321")).unwrap();
                 if dark {
-                    app.release.updates.available = Some("2.3.5".into());
+                    app.release.updates.available = Some("0.2.4".into());
                 }
                 let mut ctx = cpui::Context::new(palette(dark));
-                let mut buf = cpui::Offscreen::new(width as f32, 680., 1.)?;
-                for _ in 0..3 {
-                    ctx.frame(&mut buf, &mut app);
+                let mut buf = cpui::Offscreen::new(width as f32, 680., scale)?;
+                macro_rules! settle {
+                    () => {
+                        for _ in 0..3 {
+                            ctx.frame(&mut buf, &mut app);
+                        }
+                    };
                 }
-                assert_eq!(ctx.theme().is_dark(), dark);
+                macro_rules! locate {
+                    ($name:expr) => {{
+                        let r = ctx
+                            .accessibility()
+                            .nodes
+                            .iter()
+                            .find(|(_, n)| {
+                                n.label().or(n.value()) == Some($name)
+                                    || n.placeholder() == Some($name)
+                            })
+                            .and_then(|(_, n)| n.bounds())
+                            .unwrap_or_else(|| panic!("missing {}", $name));
+                        assert!(
+                            r.x0 >= 0. && r.x1 <= width as f64 && r.y0 >= 0. && r.y1 <= 680.,
+                            "{} {r:?}",
+                            $name
+                        );
+                        r
+                    }};
+                }
+                macro_rules! click {
+                    ($name:expr) => {{
+                        let r = locate!($name);
+                        ctx.input.pointer =
+                            Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+                        ctx.frame(&mut buf, &mut app);
+                        ctx.input.down = true;
+                        ctx.input.pressed = true;
+                        ctx.frame(&mut buf, &mut app);
+                        ctx.input.down = false;
+                        ctx.input.released = true;
+                        settle!();
+                    }};
+                }
+
+                settle!();
+                locate!("工具箱");
+                locate!("自动接受对局");
+                assert_eq!(app.settings_nav.group, 0);
+                click!("关于");
+                assert_eq!(app.settings_nav.group, 4);
+                for delta in [120., -120.] {
+                    ctx.input.pointer = Some((width as f32 - 100., 350.));
+                    ctx.input.scroll_x = delta;
+                    settle!();
+                    for name in ["外观主题", "浅色", "深色", "关于与致谢"] {
+                        locate!(name);
+                    }
+                }
                 let labels = ctx
                     .accessibility()
                     .nodes
@@ -493,41 +546,58 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let button = if dark { "立即更新" } else { "检查更新" };
-                for label in ["当前版本", button, "关于与致谢", "v2.3.4"] {
+                let version = concat!("当前版本  v", env!("CARGO_PKG_VERSION"));
+                locate!(version);
+                if dark {
+                    locate!("发现新版 v0.2.4");
+                }
+                for label in [version, button, "关于与致谢"] {
                     assert!(labels.contains(label), "{labels}");
                 }
-                for hidden in ["更新渠道", "构建序号", "启动更新状态", "Riot Games"] {
+                for hidden in [
+                    "987654321",
+                    "更新渠道",
+                    "构建序号",
+                    "启动更新状态",
+                    "Riot Games",
+                ] {
                     assert!(!labels.contains(hidden));
                 }
-                {
-                    let r = ctx
-                        .accessibility()
+                let r = locate!(button);
+                assert!(r.x1 > r.x0 && r.y1 > r.y0);
+                if scale == 1. {
+                    if let Some(dir) = std::env::var_os("VERSION_INFO_CAPTURE") {
+                        // Advance the tab indicator animation before capturing.
+                        for _ in 0..25 {
+                            std::thread::sleep(std::time::Duration::from_millis(16));
+                            ctx.frame(&mut buf, &mut app);
+                        }
+                        let theme = if dark { "dark" } else { "light" };
+                        fs::write(
+                            Path::new(&dir).join(format!("{width}-{theme}.rgb")),
+                            buf.snapshot()
+                                .pixels
+                                .iter()
+                                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                                .collect::<Vec<_>>(),
+                        )?;
+                    }
+                }
+                click!("工具箱");
+                click!("搜索设置");
+                ctx.input.text = button.into();
+                settle!();
+                locate!(button);
+                click!("对局");
+                click!("设置");
+                locate!("自动接受对局");
+                assert_eq!(app.settings_nav.group, 0);
+                assert!(
+                    !ctx.accessibility()
                         .nodes
                         .iter()
-                        .find(|(_, n)| n.label().or(n.value()) == Some(button))
-                        .and_then(|(_, n)| n.bounds())
-                        .unwrap();
-                    assert!(
-                        r.x0 >= 0.
-                            && r.x1 <= width as f64
-                            && r.y0 >= 0.
-                            && r.y1 <= 680.
-                            && r.x1 > r.x0
-                            && r.y1 > r.y0,
-                        "{r:?}"
-                    );
-                }
-                if let Some(dir) = std::env::var_os("VERSION_INFO_CAPTURE") {
-                    let theme = if dark { "dark" } else { "light" };
-                    fs::write(
-                        Path::new(&dir).join(format!("{width}-{theme}.rgb")),
-                        buf.snapshot()
-                            .pixels
-                            .iter()
-                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
-                            .collect::<Vec<_>>(),
-                    )?;
-                }
+                        .any(|(_, n)| n.label().or(n.value()) == Some(button))
+                );
             }
         }
         Ok(())

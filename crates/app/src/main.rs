@@ -239,6 +239,7 @@ struct Dashboard {
     automation: AutomationConfig,
     connected: Option<sidebar::Card>,
     sidebar_verified: bool,
+    login: Option<(String, String)>,
     cache: Option<(String, i64)>,
     bench: Vec<i64>,
     sync_rx: Option<std::sync::mpsc::Receiver<sync::Event>>,
@@ -325,6 +326,7 @@ impl Dashboard {
             automation: cfg.clone(),
             connected: None,
             sidebar_verified: false,
+            login: None,
             bench: vec![],
             cache: session
                 .as_ref()
@@ -376,7 +378,7 @@ impl Dashboard {
         let leaving_demo = self.games.iter().any(|g| g.platform_id == "DEMO")
             && self.games.iter().any(|g| g.platform_id != "DEMO");
         visible_games(&mut self.games);
-        if leaving_demo {
+        if leaving_demo && self.login.is_none() {
             self.reset_players();
             self.index = 0;
             self.selected = None;
@@ -390,6 +392,7 @@ impl Dashboard {
         self.games
             .sort_by_key(|g| std::cmp::Reverse(g.game_creation));
         restore(self);
+        self.resolve_landing();
         self.bytes = self.db.db_stats().map_or(self.bytes, |s| s.1);
         self.analyze();
     }
@@ -496,6 +499,12 @@ impl Dashboard {
         for event in events {
             match event {
                 BridgeEvent::Account(id) => {
+                    if id.trim().is_empty() {
+                        continue;
+                    }
+                    if !self.sidebar_verified || id != self.account {
+                        self.login = None;
+                    }
                     if !self.sidebar_verified {
                         self.connected = None;
                     }
@@ -508,11 +517,30 @@ impl Dashboard {
                         self.pinned = None;
                         self.bench.clear();
                     }
-                    self.sidebar_verified = !id.trim().is_empty();
+                    self.sidebar_verified = true;
                     self.account = id;
                 }
                 BridgeEvent::Connected(region, name) => {
-                    if self.connected.as_ref().is_some_and(|c| c.region != region) {
+                    let code = platform_code(&region);
+                    if matches!(
+                        code.as_str(),
+                        "" | "UNKNOWN"
+                            | "TENCENT"
+                            | "未知"
+                            | "0"
+                            | "NULL"
+                            | "NONE"
+                            | "UNDEFINED"
+                            | "-"
+                    ) {
+                        continue;
+                    }
+                    if self
+                        .connected
+                        .as_ref()
+                        .is_some_and(|c| platform_code(&c.region) != code)
+                    {
+                        self.login = None;
                         self.reset_tips();
                         self.reset_players();
                         self.live = None;
@@ -536,24 +564,23 @@ impl Dashboard {
                         ));
                     }
                 }
-                BridgeEvent::Mode(AppMode::Offline) => {
+                BridgeEvent::Mode(AppMode::Offline) | BridgeEvent::Offline => {
+                    // With a valid cache the worker only sends Mode. Reconnecting
+                    // the same account may then send Connected without Account.
+                    self.login = None;
+                    if matches!(event, BridgeEvent::Offline) {
+                        self.cache = None;
+                    }
+                    if self.connected.is_none() && self.live.is_none() {
+                        continue;
+                    }
                     self.reset_tips();
                     self.reset_players();
                     self.replay.connect("");
                     self.connected = None;
                     self.live = None;
-                    self.pinned = None;
-                    self.bench.clear();
-                }
-                BridgeEvent::Offline => {
-                    self.reset_tips();
-                    self.reset_players();
-                    self.replay.connect("");
-                    self.connected = None;
-                    self.live = None;
                     self.bench.clear();
                     self.pinned = None;
-                    self.cache = None;
                 }
                 BridgeEvent::Cached(region, exp) => self.cache = Some((region, exp)),
                 BridgeEvent::Bench(ids) => self.bench = ids,
@@ -577,12 +604,14 @@ impl Dashboard {
         if let Some(f) = restore {
             self.refresh_archive(f);
         }
+        self.confirm_login();
     }
 }
 impl App for Dashboard {
     fn ui(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
         window_icon::install(ui);
+        let privacy_frame = std::time::Instant::now();
         self.visual.apply(ui);
         let t = ui.theme();
         let before = self.automation.clone();
@@ -609,7 +638,12 @@ impl App for Dashboard {
             self.icons
                 .poll(ui, &self.dict.patch_version, self.network.saved.clone());
         }
-        let pages = ["英雄数据", "对局", "战绩", "自动化", "设置"];
+        let pages = [
+            (0, I::Award, "英雄数据"),
+            (1, I::Users, "对局"),
+            (2, I::Archive, "战绩"),
+            (4, I::Settings, "设置"),
+        ];
         ui.row().fill().bg(t.background).children(|ui| {
             ui.column()
                 .w(194)
@@ -626,25 +660,10 @@ impl App for Dashboard {
                         });
                     });
                     let previous = self.page;
-                    for (i, icon) in [I::Award, I::Users, I::Archive, I::Shield, I::Settings]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        ui.sidebar_item(&mut self.page, i, pages[i]).icon(icon);
+                    for (i, icon, title) in pages {
+                        ui.sidebar_item(&mut self.page, i, title).icon(icon);
                     }
-                    if previous != self.page {
-                        if previous == 2 {
-                            self.leave_players();
-                        }
-                        self.from_live = false;
-                        self.profile = None;
-                        self.origin = None;
-                        self.previous_player = None;
-                        self.selected = None;
-                    }
-                    if previous != 2 && self.page == 2 {
-                        self.resume_players();
-                    }
+                    self.on_page_change(previous);
                     ui.spacer();
                     ui.card().w_fill().p(10).gap(8).children(|ui| {
                         ui.text(format!("● {state}"))
@@ -657,9 +676,6 @@ impl App for Dashboard {
                             card.show(ui, &self.db);
                         } else {
                             ui.text(detail).muted();
-                        }
-                        if ui.select(&mut self.mode, &MODES).changed() {
-                            ui.set_appearance(self.mode);
                         }
                     });
                 });
@@ -682,12 +698,17 @@ impl App for Dashboard {
                             self.from_live = false;
                             self.back();
                         }
-                        ui.heading(pages[self.page]);
-                        chip(
-                            ui,
-                            format!("自动化 {}", self.automation.enabled()),
-                            t.accent,
-                        );
+                        ui.heading(pages.iter().find(|p| p.0 == self.page).unwrap().2);
+                        if self.page != 4
+                            && self.automation.enabled() > 0
+                            && ui
+                                .button(format!("自动化 {} 项", self.automation.enabled()))
+                                .clicked()
+                        {
+                            let previous = self.page;
+                            self.page = 4;
+                            self.on_page_change(previous);
+                        }
                         ui.spacer();
                         if self.page == 4 {
                             self.settings_nav.search(ui);
@@ -748,7 +769,6 @@ impl App for Dashboard {
                 }
                 match self.page {
                     0 => self.heroes(ui),
-                    3 => self.controls(ui),
                     4 => self.settings(ui),
                     1 if self.automation.history && self.live.is_some()
                         || !self.bench.is_empty() =>
@@ -763,6 +783,9 @@ impl App for Dashboard {
                 }
             });
         });
+        if let Some(worker) = &self.worker {
+            worker.finish_privacy_frame(privacy_frame);
+        }
         self.automation.theme = MODES
             .iter()
             .position(|a| a.0 == self.mode)
@@ -785,6 +808,24 @@ impl App for Dashboard {
     }
 }
 impl Dashboard {
+    fn on_page_change(&mut self, previous: usize) {
+        if previous != self.page {
+            if self.page == 4 {
+                self.settings_nav = settings::Navigation::default();
+            }
+            if previous == 2 {
+                self.leave_players();
+            }
+            self.from_live = false;
+            self.profile = None;
+            self.origin = None;
+            self.previous_player = None;
+            self.selected = None;
+        }
+        if previous != 2 && self.page == 2 {
+            self.resume_players();
+        }
+    }
     fn finish_settings(
         &mut self,
         before: AutomationConfig,
@@ -1289,8 +1330,8 @@ fn region_sidebar() -> Result<()> {
             .any(|(_, n)| n.label().or(n.value()) == Some("暗影岛"));
         (app.page, open)
     };
-    assert_eq!(click("联盟二区"), (1, true));
-    assert_eq!(click("卡拉曼达"), (1, false));
+    assert_eq!(click("联盟二区"), (2, true));
+    assert_eq!(click("卡拉曼达"), (2, false));
     assert_eq!(click("设置"), (4, false));
     assert_eq!(click("对局"), (1, false));
     assert!(

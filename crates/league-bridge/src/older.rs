@@ -39,6 +39,12 @@ struct Target {
     active: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Target {
+    fn deny(&self, state: &history::Shared, status: u16, expires: i64) {
+        let mut st = state.lock().unwrap();
+        if self.check(&st).is_ok() {
+            st.deny(&self.player, status, expires);
+        }
+    }
     fn check(&self, state: &history::State) -> Outcome<()> {
         if !self.active.load(Ordering::Acquire) || state.generation != self.generation {
             return Err(Error::Stale);
@@ -217,31 +223,23 @@ impl Request {
     }
     fn execute(&self, db: &mut Storage, state: &history::Shared) -> Outcome<Page> {
         let (s, archive) = self.session(db, state)?;
+        let expires = s.expires_at;
         let client = SgpClient::new(s).map_err(|_| Error::Unavailable)?;
         self.target.check(&state.lock().unwrap())?;
         let games = client
             .fetch_range(&self.target.player, self.offset, SIZE)
-            .map_err(|e| {
-                match e
-                    .downcast_ref::<reqwest::Error>()
-                    .and_then(|e| e.status())
-                    .map(|s| s.as_u16())
-                {
-                    Some(401 | 403) => {
-                        let mut st = state.lock().unwrap();
-                        if self.target.check(&st).is_ok() {
-                            st.denied.insert(self.target.player.clone());
-                        }
-                        Error::Forbidden
-                    }
-                    _ if e
-                        .downcast_ref::<reqwest::Error>()
-                        .is_some_and(|e| e.is_decode()) =>
-                    {
-                        Error::Invalid
-                    }
-                    _ => Error::Failed,
+            .map_err(|e| match history::denial(e.as_ref()) {
+                Some(status) => {
+                    self.target.deny(state, status, expires);
+                    Error::Forbidden
                 }
+                _ if e
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_decode()) =>
+                {
+                    Error::Invalid
+                }
+                _ => Error::Failed,
             })?;
         let page = self.decode(&games, archive)?;
         if self.session(db, state)?.1 != archive {
@@ -278,6 +276,16 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn bind_live(st: &mut history::State) {
+        let client = LcuClient::new(config("1", "synthetic", "HN1").unwrap()).unwrap();
+        let game = parse_sgp_match_json(
+            "HN1",
+            br#"{"gameId":1,"participants":[{"puuid":"p","riotIdGameName":"Player"}]}"#,
+        )
+        .unwrap();
+        st.privacy.bind(&client);
+        st.privacy.roster(&game);
+    }
     fn fixture() -> (BridgeWorker, mpsc::Receiver<Work>) {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut commands = CommandSender::channel().0;
@@ -299,6 +307,86 @@ mod tests {
             },
             rx,
         )
+    }
+    #[test]
+    fn history_access_is_scoped_and_temporary() {
+        for (code, expiry, expected) in [
+            (401, now() + 30000, false),
+            (403, now() - 1, false),
+            (403, now() + 30000, true),
+        ] {
+            let (w, _rx) = fixture();
+            bind_live(&mut w.state.lock().unwrap());
+            let cursor = w.older_history("me", "HN1", "p").unwrap();
+            let badge = || w.history_restricted("me", "HN1", "p", "Player");
+            assert!(!badge());
+            cursor.target.deny(&w.state, code, expiry);
+            assert_eq!(badge(), expected);
+            assert!(matches!(
+                w.older_history("me", "HN1", "p"),
+                Err(Error::Forbidden)
+            ));
+            for (a, r, p, n) in [
+                ("other", "HN1", "p", "Player"),
+                ("me", "HN2", "p", "Player"),
+                ("me", "HN1", "q", "Player"),
+                ("me", "HN1", "", "Player"),
+                ("me", "HN1", "p", "匿名"),
+            ] {
+                assert!(!w.history_restricted(a, r, p, n));
+            }
+            {
+                let mut st = w.state.lock().unwrap();
+                let scope = st.scope.clone();
+                let owner = st.owner.take();
+                st.reset();
+                st.owner = owner;
+                st.scope = scope;
+                bind_live(&mut st);
+            }
+            cursor.target.deny(&w.state, 403, now() + 30000);
+            assert!(!badge());
+            assert!(w.older_history("me", "HN1", "p").is_ok());
+        }
+    }
+    #[test]
+    fn summary_http_failures() -> Result<()> {
+        use std::io::{Read, Write};
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        for code in [401, 403, 404, 429, 503] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let url = format!("http://{}/SUMMARY", listener.local_addr()?);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                assert!(stream.read(&mut buf).unwrap() > 0);
+                write!(
+                    stream,
+                    "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            let err = client.get(url).send()?.error_for_status().unwrap_err();
+            server.join().unwrap();
+            let (w, _rx) = fixture();
+            bind_live(&mut w.state.lock().unwrap());
+            let cursor = w.older_history("me", "HN1", "p").unwrap();
+            if let Some(status) = history::denial(&err) {
+                cursor.target.deny(&w.state, status, now() + 30000);
+            }
+            assert_eq!(
+                w.history_restricted("me", "HN1", "p", "Player"),
+                code == 403
+            );
+            assert_eq!(
+                w.state.lock().unwrap().denied.contains("p"),
+                matches!(code, 401 | 403)
+            );
+        }
+        Ok(())
     }
     fn reply(
         worker: &BridgeWorker,

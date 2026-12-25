@@ -93,6 +93,21 @@ impl Dashboard {
             .remove(&(m.platform_id.clone(), m.game_id));
     }
     fn page_scope(&self) -> Option<(String, String, String, bool)> {
+        if self.waiting_for_self() && self.page == 2 && self.sidebar_verified {
+            let (region, owner) = self.login.as_ref()?;
+            let card = self.connected.as_ref()?;
+            return (owner == &self.account
+                && platform_code(&card.region) == *region
+                && league_bridge::public_identity(owner, &card.name))
+            .then(|| {
+                (
+                    owner.clone(),
+                    card.region.clone(),
+                    owner.clone(),
+                    self.automation.archive,
+                )
+            });
+        }
         let m = self.games.get(self.index)?;
         let id = self.selected.as_ref()?;
         let p = m.participants.iter().find(|p| p.puuid == *id)?;
@@ -118,8 +133,24 @@ impl Dashboard {
         if self.players.pages.invalid(cfg.history, cfg.archive)
             || (self.players.pages.scope.is_some() && self.players.pages.scope != self.page_scope())
         {
+            let was_owner = self.selected.as_ref() == Some(&self.account)
+                && self
+                    .games
+                    .get(self.index)
+                    .is_some_and(|m| self.verified_player(m).is_some());
             self.detach();
             self.players.pages = Paging::default();
+            if was_owner
+                && !self
+                    .games
+                    .get(self.index)
+                    .is_some_and(|m| m.participants.iter().any(|p| self.mine(m, p)))
+            {
+                self.selected = None;
+                self.profile = None;
+                self.players.waiting = true;
+                self.resolve_landing();
+            }
             return;
         }
         if let Some((id, result)) = self.players.pages.cursor.as_mut().and_then(Cursor::poll) {
@@ -185,7 +216,7 @@ impl Dashboard {
         );
     }
     fn older_button(&mut self, ui: &mut Ui) {
-        if self.selected.is_none() {
+        if self.selected.is_none() && !self.waiting_for_self() {
             return;
         }
         let scope = self.page_scope();

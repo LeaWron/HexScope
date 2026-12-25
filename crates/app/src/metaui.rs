@@ -39,7 +39,7 @@ impl Dashboard {
         let mut next = self.visual;
         ui.text("强调色");
         ui.tabs(&mut next.tone, &[(0, "蓝色"), (1, "青绿"), (2, "紫色")]);
-        ui.text("统计同步满 7 天后提醒 · 检测到对局或选人时静默");
+        ui.text("统计同步提醒（每 7 天）");
         ui.tabs(&mut next.silent, &[(false, "开启提醒"), (true, "关闭提醒")]);
         if next != self.visual {
             self.finish_visual(next, next.save(&self.db));
