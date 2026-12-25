@@ -297,7 +297,13 @@ function Invoke-CheckedUninstall {
     # Run a copy synchronously so the installed uninstaller can be removed.
     $copy = Join-Path $env:TEMP ("uninstall-" + [guid]::NewGuid().ToString('N') + '.exe')
     [IO.File]::Copy($uninstaller,$copy,$false)
-    try { Invoke-Setup $copy "/S _?=$root" 0 uninstall } finally { [IO.File]::Delete($copy) }
+    try { Invoke-Setup $copy "/S _?=$root" 0 uninstall } catch {
+        Write-Host "Uninstall failure mask=$linkMask registered=$(Test-Path $key) stage=$(Test-Path -LiteralPath "$root\.lh-stage")"
+        foreach ($path in @($launcher,$app,$uninstaller,$notice)) {
+            Write-Host "$(Split-Path $path -Leaf) present=$(Test-Path -LiteralPath $path)"
+        }
+        throw
+    } finally { [IO.File]::Delete($copy) }
     foreach ($item in (@($key,$notice,$launcher,$app,$uninstaller,"$root\LolHelper.ico","$root\.lh-stage") + $links)) {
         Assert-Condition (!(Test-Path $item)) "Uninstall residue $item"
     }
@@ -444,6 +450,14 @@ public static class InstallerUI {
            !PostMessage(dialog,0x111,(IntPtr)GetDlgCtrlID(h),h))
             throw new Exception("Cannot dismiss rejection");
     }
+    public static void CloseAbort(uint id, IntPtr dialog, IntPtr next, IntPtr cancel) {
+        if(!Mine(dialog,id) || !Mine(next,id) || !Mine(cancel,id) ||
+           GetParent(next)!=dialog || GetParent(cancel)!=dialog ||
+           Class(next)!="Button" || Class(cancel)!="Button" ||
+           GetDlgCtrlID(next)!=1 || GetDlgCtrlID(cancel)!=2 ||
+           !IsWindowEnabled(dialog) || IsWindowEnabled(next) || !IsWindowEnabled(cancel) ||
+           !PostMessage(dialog,0x111,(IntPtr)2,cancel)) throw new Exception("Cannot close Abort page");
+    }
     public static void Click(uint id, IntPtr dialog, IntPtr h) {
         if(!Mine(h,id) || Class(h)!="Button" || GetDlgCtrlID(h)!=1 || !IsWindowEnabled(h)
             || !Mine(dialog,id) || GetParent(h)!=dialog || !IsWindowEnabled(dialog)
@@ -476,6 +490,7 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
             foreach ($dialog in $dialogs) {
                 $button = [IntPtr]::Zero
                 $okButtons = @()
+                $cancel = [IntPtr]::Zero
                 $checks = @{}
                 $edit = ''
                 $labels = @([InstallerUI]::Read($proc.Id,$dialog))
@@ -487,6 +502,7 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
                     if ($kind -eq 'Button') {
                         $id = [InstallerUI]::GetDlgCtrlID($control)
                         if ($value.Replace('&','') -match '^(OK|确定)$') { $okButtons += $control }
+                        if ($id -eq 2) { $cancel = $control }
                         if ($id -in 1201,1202,1203) { $checks.Add($id,$control) }
                     }
                     if ($kind -eq 'Edit' -and [InstallerUI]::GetDlgCtrlID($control) -eq 1019) {
@@ -509,6 +525,8 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
                         break
                     }
                     if ($stage -eq 'install' -and $Failure -ne 'none') {
+                        Assert-Condition ($dialogs.Length -eq 2 -and $dialogs -contains $wizard -and
+                            $dialog -ne $wizard -and ![InstallerUI]::IsWindowEnabled($wizard)) 'Unexpected rejection windows'
                         if (!$okButtons.Count) { continue }
                         Assert-Condition ($okButtons.Count -eq 1) 'Ambiguous rejection buttons'
                         $button = $okButtons[0]
@@ -519,12 +537,22 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
                         Assert-Condition ($details -match $pattern -and $details -notmatch '更改或无法读取') "Wrong failure for $Failure"
                         Write-Host "GUI rejected $Failure controls=$details"
                         $expectedExit = 1
+                        $rejection = $dialog
                         $stage = 'failed'
                         [InstallerUI]::DismissError($proc.Id,$dialog,$button)
                         break
                     }
-                    if ($stage -eq 'failed') { continue }
+                    if ($stage -eq 'failed' -and $dialog -eq $rejection) { continue }
                     throw "Unexpected installer dialog failure=$Failure button=$button"
+                }
+                if ($stage -eq 'failed') {
+                    if ($dialog -ne $wizard -or $dialogs.Length -ne 1 -or $dialog -eq $rejection -or
+                        !$button.ToInt64() -or !$cancel.ToInt64() -or ![InstallerUI]::IsWindowEnabled($wizard) -or
+                        [InstallerUI]::IsWindowEnabled($button) -or ![InstallerUI]::IsWindowEnabled($cancel)) { continue }
+                    [InstallerUI]::CloseAbort($proc.Id,$wizard,$button,$cancel)
+                    Write-Host "Abort page ID2 posted wizard=$wizard controls=$details"
+                    $stage = 'exit'
+                    break
                 }
                 if (!$button.ToInt64() -or ![InstallerUI]::IsWindowEnabled($dialog) -or
                     ![InstallerUI]::IsWindowEnabled($button)) { continue }
@@ -583,9 +611,6 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
                         $altered = $true
                     }
                     $stage = 'install'
-                } elseif ($stage -eq 'failed' -and $caption -match '关闭|完成|Close') {
-                    $stage = 'exit'
-                    Write-Output 'GUI clicking Install'
                 } elseif ($stage -eq 'install' -and $caption -match '^完成') {
                     if (!$checks[1203]) { continue }
                     [InstallerUI]::Choose($proc.Id,$checks[1203],1203,$false,$true)
