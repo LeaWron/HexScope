@@ -802,7 +802,12 @@ Var updatePlaced
 ; Both REG_SZ values are absent on legacy installs. Never infer ownership
 ; from BuildSeq alone. RRF_SUBKEY_WOW6464KEY | RRF_RT_REG_SZ.
 !macro readUpdate name dest code
-  System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "${name}",i 0x10002,p 0,p 0,*i .r1) i.r0'
+  ; Query stored bytes exactly. RegGetValueW can reserve an extra terminator.
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000002,w "${KEY}",i 0,i 0x101,*p .r3) i.r0'
+  StrCmp $0 0 0 failed
+  System::Call 'advapi32::RegQueryValueExW(p r3,w "${name}",p 0,*i .r2,p 0,*i .r1) i.r0'
+  System::Call 'advapi32::RegCloseKey(p r3)'
+  StrCmp $2 1 0 failed
 !ifdef CI_DIAGNOSTIC
   IntOp $ciStep $0 + ${code}000
 !endif
@@ -890,7 +895,7 @@ Var updatePlaced
     IntCmp $comparison 0 +1 +1 failed
     ${If} $pendingUpdate != ""
       !insertmacro step 94
-    StrCpy $installedPart $pendingUpdate
+      StrCpy $installedPart $pendingUpdate
       StrCpy $incomingPart $currentUpdate
       Call ${prefix}ComparePart
       StrCmp $comparison -1 0 failed
