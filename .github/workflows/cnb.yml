@@ -1,0 +1,58 @@
+name: Mirror official releases to CNB
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Official release tag (vX.Y.Z)
+        required: true
+        type: string
+      write:
+        description: Publish to CNB
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    if: >-
+      github.repository == 'LeaWron/HexScope' && github.repository_id == '1510948945' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && !github.event.release.draft &&
+        !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')))
+    environment: cnb-mirror
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: hexscope-cnb-mirror
+      # Default single pending slot drops releases. Replay overflow (>100) via dispatch.
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release preparation
+        run: env -i PATH="$PATH" python3 -I -B .github/scripts/test_cnb_prepare.py
+      - name: Test CNB publisher
+        run: env -i PATH="$PATH" python3 -I -B .github/scripts/test_cnb_publish.py
+      - name: Verify public release and signed assets
+        env:
+          REQUEST_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: python3 -I .github/scripts/cnb_prepare.py
+      - name: Validate publisher inputs offline
+        run: python3 -I .github/scripts/cnb_publish.py --tag "$VERIFIED_TAG" --commit "$VERIFIED_SHA" --assets "$RUNNER_TEMP/hexscope-assets"
+      - name: Publish verified release
+        if: github.event_name == 'release' || inputs.write == true
+        env:
+          CNB_MIRROR_TOKEN: ${{ secrets.CNB_MIRROR_TOKEN }}
+        run: python3 -I .github/scripts/cnb_publish.py --tag "$VERIFIED_TAG" --commit "$VERIFIED_SHA" --assets "$RUNNER_TEMP/hexscope-assets" --write
+      - name: Verify anonymous CNB downloads
+        if: github.event_name == 'release' || inputs.write == true
+        run: python3 -I .github/scripts/cnb_publish.py --tag "$VERIFIED_TAG" --commit "$VERIFIED_SHA" --assets "$RUNNER_TEMP/hexscope-assets" --verify-remote
