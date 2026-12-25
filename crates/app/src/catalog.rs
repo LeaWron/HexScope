@@ -18,7 +18,6 @@ const CATALOG: &[(&str, &str, &str, usize)] = &[
     ("战斗数据", "超神次数", "legendaryCount", 99),
     ("战斗数据", "最高英雄伤害", "highestChampionDamage", 99),
     ("战斗数据", "伤转率 %", "damageGoldEfficiency", 99),
-    ("评分", "Akari 评分", "akariScore", 99),
     (
         "伤害数据",
         "对英雄总伤害",

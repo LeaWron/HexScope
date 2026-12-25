@@ -302,16 +302,6 @@ impl Dashboard {
         self.review_body(ui);
     }
 }
-#[cfg(test)]
-fn composite(records: &Records, p: &P) -> String {
-    records
-        .0
-        .get(&participant_key(p))
-        .and_then(|row| row.get("computedAkari"))
-        .filter(|n| n.is_finite())
-        .map_or_else(|| "综合 —".into(), |n| format!("综合 {n:.1}/17"))
-}
-
 #[test]
 fn player_paging_clicks() -> Result<()> {
     struct Review(Dashboard);

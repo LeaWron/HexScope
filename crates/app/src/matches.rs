@@ -1,5 +1,3 @@
-#[path = "akari.rs"]
-mod akari;
 include!("player_tabs.rs");
 use super::*;
 fn profile_key(platform: &str, id: &str) -> String {
@@ -101,38 +99,7 @@ impl Records<'_> {
                 / self.value(p, "deaths", p.deaths)?.max(1.),
         )
     }
-    fn points(&self, p: &P) -> Option<(f64, u32)> {
-        let row = self.0.get(&participant_key(p))?;
-        let n = *row.get("reviewScore")?;
-        Some((format!("{n:.2}").parse().ok()?, *row.get("reviewMask")? as u32))
-    }
-    fn show_score(&self, ui: &mut Ui, p: &P) {
-        if let Some((n, mask)) = self.points(p) {
-            let label = if mask == 0 { format!("综合 {n:.2}/17") } else { format!("简评 {n:.2}/10") };
-            ui.text(label).text_size(11).muted().tooltip(akari::explanation(mask));
-        } else {
-            ui.text("综合 —").text_size(11).muted();
-        }
-    }
-    fn award(&self, m: &MatchRecord, p: &P) -> Option<&'static str> {
-        let (n, mask) = self.points(p)?;
-        let win = self.win(p)?;
-        if n <= 0. || !matches!(p.team_id, 100 | 200)
-            || !m.participants.iter().any(|q| q.team_id != p.team_id) {
-            return None;
-        }
-        for q in &m.participants {
-            if !matches!(q.team_id, 100 | 200) || self.win(q)? != (win == (q.team_id == p.team_id)) {
-                return None;
-            }
-            if q.team_id == p.team_id {
-                let (other, basis) = self.points(q)?;
-                if basis != mask || other > n { return None; }
-            }
-        }
-        Some(if win { "MVP" } else { "SVP" })
-    }
-    fn rating(&self, p: &P) -> String {
+    fn kda_label(&self, p: &P) -> String {
         self.ratio(p)
             .map_or_else(|| "KDA —".into(), |v| format!("KDA {v:.2}"))
     }
@@ -459,7 +426,6 @@ impl Dashboard {
             let mut summary = Details::new();
             for g in games.iter().filter(|g| g.platform_id != "DEMO") {
                 let Ok(Some(bytes)) = db.raw(&g.platform_id, g.game_id) else { continue };
-                let aborted = bytes.windows(6).any(|w| w == b"Abort_");
                 let raw = match core_model::details(&bytes) {
                     Ok(d) if d.is_empty() => continue,
                     Ok(d) => d,
@@ -498,15 +464,6 @@ impl Dashboard {
                                 | "totalDamageShieldedOnTeammates"
                         )
                     });
-                    if !aborted {
-                        if let Some((score, mask)) = akari::comparable(g, p, &raw) {
-                            row.insert("reviewScore".into(), score);
-                            row.insert("reviewMask".into(), mask as f64);
-                        }
-                    }
-                    if let Some(score)=akari::score(g,p,&raw) {
-                        row.insert("computedAkari".into(),score);
-                    }
                     summary.insert(participant_key(p), row);
                 }
             }
@@ -934,8 +891,6 @@ impl Dashboard {
                         ],
                     )
                     .line();
-                    ui.text("队内最高正分 · 胜方 MVP / 败方 SVP · 显示同分并列，胜负不明不评").text_size(12);
-                    ui.text("全队优先 Akari，缺项用至少两项共同贡献简评 · 悬停分数看算法").muted().text_size(12);
                     if tab == 3 {
                         chart = self.deep_table(&records, ui, m, &mut filter, &mut player);
                         return;
@@ -1062,14 +1017,8 @@ impl Dashboard {
                                     .tooltip(full.clone());
                             }
                         });
-                        ui.text(records.rating(p)).text_size(12).font_bold();
-                        records.show_score(ui, p);
-                        ui.row().gap(3).children(|ui| {
-                            ui.text(format!("{}级", p.champion_level)).text_size(11);
-                            if let Some(a) = records.award(m, p) {
-                                chip(ui, a, t.warning);
-                            }
-                        });
+                        ui.text(records.kda_label(p)).text_size(12).font_bold();
+                        ui.text(format!("{}级", p.champion_level)).text_size(11);
                     })
                     .1
                     .clicked()
@@ -1088,9 +1037,9 @@ impl Dashboard {
             ],
         );
         self.all_metrics.set(all);
-        let (numeric, roles, aborted) = match self.db.raw(&m.platform_id, m.game_id) {
+        let (numeric, roles) = match self.db.raw(&m.platform_id, m.game_id) {
             Ok(Some(bytes)) => match core_model::match_details(&bytes) {
-                Ok((data, roles)) => (data, roles, bytes.windows(6).any(|w| w == b"Abort_")),
+                Ok((data, roles)) => (data, roles),
                 Err(_) => {
                     ui.text("原始指标解析失败");
                     return None;
@@ -1104,21 +1053,16 @@ impl Dashboard {
         };
 
         let raw = &numeric;
-        ui.text("Akari 原分满分 17，缺项显示 — · 评奖以列头统一口径为准")
-            .muted();
         let q = filter.trim().to_lowercase();
         let mut rows: Vec<(&str, &str, &str, usize)> = ordered(m.queue_id, all);
         let known: std::collections::BTreeSet<_> = rows.iter().map(|r| r.2).collect();
         let extra: std::collections::BTreeSet<_> = raw
             .values()
             .flat_map(|row| row.keys().map(String::as_str))
-            .filter(|k| *k != "akariScore" && !known.contains(k) && !k.ends_with("Id"))
+            .filter(|k| !is_player_rating(k) && !known.contains(k) && !k.ends_with("Id"))
             .collect();
         rows.extend(extra.into_iter().map(|k| ("其他原始指标", k, k, 99)));
         for (group, label, key, index) in rows {
-            if aborted && key == "akariScore" {
-                continue;
-            }
             if !metric_matches(group, label, key, &q) {
                 continue;
             }
@@ -1342,7 +1286,7 @@ impl Dashboard {
                         .map_or("—".into(), |v| v.to_string())
                 };
                 ui.text(format!(
-                    "{} / {} / {}    经济 {}    伤害 {}    承伤 {}    队友护盾 {}    治疗 {}",
+                    "{} / {} / {}  经济 {}  伤害 {}  承伤 {}  队友护盾 {}  治疗 {}",
                     total("kills", |p| p.kills),
                     total("deaths", |p| p.deaths),
                     total("assists", |p| p.assists),
@@ -1426,9 +1370,8 @@ impl Dashboard {
                                         if self.mine(m, p) {
                                             chip(ui, "我", t.accent);
                                         }
-                                        ui.text(records.rating(p)).text_size(12).font_bold();
+                                        ui.text(records.kda_label(p)).text_size(12).font_bold();
                                     });
-                                    records.show_score(ui, p);
                                     ui.row().gap(2).items_center().children(|ui| {
                                         ui.text(format!("{}级", p.champion_level))
                                             .text_size(11)
@@ -1436,9 +1379,6 @@ impl Dashboard {
                                             .muted();
                                         if let Some(g) = &p.premade_group_id {
                                             chip(ui, g, group(g));
-                                        }
-                                        if let Some(a) = records.award(m, p) {
-                                            chip(ui, a, t.warning);
                                         }
                                         if p.largest_multi_kill >= 3 {
                                             chip(
@@ -2009,10 +1949,22 @@ fn valid_duration(m: &MatchRecord) -> f64 {
         f64::NAN
     }
 }
+fn is_player_rating(key: &str) -> bool {
+    matches!(
+        key.replace(['_', '-'], "").to_ascii_lowercase().as_str(),
+        "akariscore"
+            | "computedakari"
+            | "reviewscore"
+            | "reviewmask"
+            | "mvpscore"
+            | "svpscore"
+            | "playerscore"
+            | "playerrating"
+            | "mvp"
+            | "svp"
+    )
+}
 fn detail_value(m: &MatchRecord, p: &P, raw: &Details, key: &str, index: usize, i: usize) -> f64 {
-    if key == "akariScore" {
-        return akari::score(m, p, raw).unwrap_or(f64::NAN);
-    }
     let row = raw.get(&p.puuid);
     if key == "damageGoldEfficiency"
         && let Some(r) = row
@@ -2107,7 +2059,7 @@ fn display_value(label: &str, n: f64) -> String {
     if label.ends_with('%') {
         return format!("{n:.2}%");
     }
-    if matches!(label, "Akari 评分" | "KDA" | "对线对手视野得分优势")
+    if matches!(label, "KDA" | "对线对手视野得分优势")
         || label.starts_with("每分钟")
         || n.fract() != 0.
     {
@@ -2143,7 +2095,7 @@ fn ordered(queue: i64, all: bool) -> Vec<(&'static str, &'static str, &'static s
         }
         rows.sort_by_key(|row| match row.0 {
             "竞技场核心" => 0,
-            "评分" | "统计" => 1,
+            "统计" => 1,
             "目标" | "视野" | "建筑" => 3,
             _ => 2,
         });
@@ -2161,7 +2113,6 @@ fn ordered(queue: i64, all: bool) -> Vec<(&'static str, &'static str, &'static s
         }
         let priority = [
             "大乱斗核心",
-            "评分",
             "统计",
             "伤害数据",
             "治疗",
@@ -2290,7 +2241,7 @@ const METRICS: &[Metric] = &[
 ];
 #[test]
 fn filter_and_compare() {
-    assert_eq!(CATALOG.len(), 233);
+    assert_eq!(CATALOG.len(), 232);
     let keys: std::collections::BTreeSet<_> = CATALOG.iter().map(|r| r.2).collect();
     assert_eq!(keys.len(), CATALOG.len());
     let rows = ordered(2400, false);
@@ -2434,7 +2385,7 @@ fn catalog_visibility() -> Result<()> {
         .filter(|r| {
             !matches!(
                 r.2,
-                "positionAssignedByMatchmaking" | "selectedRolePreferences" | "akariScore"
+                "positionAssignedByMatchmaking" | "selectedRolePreferences"
             )
         })
         .map(|r| format!("\"{}\":125", r.2))
@@ -2447,7 +2398,7 @@ fn catalog_visibility() -> Result<()> {
     for &(_, label, key, index) in CATALOG {
         if matches!(
             key,
-            "positionAssignedByMatchmaking" | "selectedRolePreferences" | "akariScore"
+            "positionAssignedByMatchmaking" | "selectedRolePreferences"
         ) {
             continue;
         }
@@ -2531,7 +2482,7 @@ fn regional_navigation() -> Result<()> {
     Ok(())
 }
 #[test]
-fn score_fixture() -> Result<()> {
+fn zero_gold_efficiency() -> Result<()> {
     let data=br#"{"json":{"gameId":17,"gameDuration":600,"queueId":420,"participants":[
  {"puuid":"a","teamId":100,"kills":6,"assists":7,"deaths":4,"win":true,"totalHeal":80,"totalMinionsKilled":70,"neutralMinionsKilled":5,"totalDamageTaken":150,"totalDamageDealtToChampions":150,"goldEarned":125,"visionScore":15,"akariScore":999},
  {"puuid":"b","teamId":100,"kills":14,"totalDamageTaken":50,"totalDamageDealtToChampions":50,"goldEarned":75,"visionScore":5},
@@ -2539,18 +2490,7 @@ fn score_fixture() -> Result<()> {
     let m = league_bridge::parse_sgp_match_json("TEST", data)?;
     let mut db = Storage::open(":memory:")?;
     db.upsert_match(&m, Some(data))?;
-    let mut raw = db.details(&m)?;
-    let score =
-        |m: &MatchRecord, d: &Details| detail_value(m, &m.participants[0], d, "akariScore", 99, 0);
-    let cache=std::cell::RefCell::new(None);
-    let records=Dashboard::records(&db,std::slice::from_ref(&m),&cache);
-    assert_eq!(composite(&records,&m.participants[0]),"综合 9.0/17");
-    assert_eq!(composite(&records,&m.participants[1]),"综合 —");
-    let n = score(&m, &raw);
-    // Independently evaluated with v1.5.1 computeSingleSummary + computeSingleAkariScore.
-    assert!((n - 8.979157423749955).abs() < 1e-12);
-    assert_eq!(display_value("Akari 评分", n), "8.98");
-    let mut zero = raw.clone();
+    let mut zero = db.details(&m)?;
     for key in [
         "kills",
         "assists",
@@ -2565,18 +2505,7 @@ fn score_fixture() -> Result<()> {
     ] {
         zero.get_mut("a").unwrap().insert(key.into(), 0.);
     }
-    assert_eq!(score(&m, &zero), 0.);
     assert!(detail_value(&m, &m.participants[0], &zero, "damageGoldEfficiency", 99, 0).is_nan());
-    let mut arena = m.clone();
-    arena.queue_id = 1700;
-    assert!(score(&arena, &raw).is_nan());
-    for (k, r) in &mut raw {
-        r.insert("playerSubteamId".into(), if k == "c" { 2. } else { 1. });
-    }
-    assert_eq!(score(&arena, &raw), n);
-    raw.get_mut("b").unwrap().remove("visionScore");
-    assert!(score(&m, &raw).is_nan());
-    assert!(score(&m, &Details::new()).is_nan());
     Ok(())
 }
 #[test]
@@ -2588,15 +2517,16 @@ fn roles_filters_and_chart() {
     assert_eq!(role_text("NONE.NONE.NONE.UNSELECTED"), "—");
     assert_eq!(role_text("TOP/JUNGLE"), "上路/打野");
     for queue in [420, 450, 2400, 1700, 1710] {
-        let rows = ordered(queue, false);
-        assert_eq!(rows.len(), CATALOG.len());
-        assert_eq!(
-            rows.iter()
-                .filter(|r| metric_matches(r.0, r.1, r.2, "akariscore"))
-                .count(),
-            1
-        );
-        assert!(rows.iter().any(|r| metric_matches(r.0, r.1, r.2, "伤转率")));
+        for all in [false, true] {
+            let rows = ordered(queue, all);
+            assert_eq!(rows.len(), CATALOG.len());
+            assert!(
+                rows.iter()
+                    .all(|r| !is_player_rating(r.2) && !metric_matches(r.0, r.1, r.2, "评分"))
+            );
+            assert!(rows.iter().any(|r| metric_matches(r.0, r.1, r.2, "伤转率")));
+        }
+        assert!(!is_player_rating("visionScore"));
     }
     let c = comparison(
         "团队伤害占比 %",
@@ -2860,6 +2790,9 @@ fn match_review_scroll() -> Result<()> {
     let mut view = Review(Dashboard::load(Storage::open(":memory:")?, String::new())?);
     view.0.games = vec![MatchRecord {
         platform_id: "TEST".into(),
+        queue_id: 450,
+        winning_team_id: 100,
+        game_duration: 600,
         participants: (1..=10)
             .map(|i| P {
                 puuid: i.to_string(),
@@ -2873,6 +2806,7 @@ fn match_review_scroll() -> Result<()> {
                 win: i <= 5,
                 kills: if i == 2 { 30 } else { i },
                 champion_level: 18,
+                largest_multi_kill: if i == 10 { 3 } else { 0 },
                 total_heal: 12345,
                 damage_self_mitigated: 90000 + i,
                 ..Default::default()
@@ -2883,9 +2817,11 @@ fn match_review_scroll() -> Result<()> {
     let rows: Vec<_> = view.0.games[0].participants.iter().map(|p| serde_json::json!({
         "puuid":p.puuid,"teamId":p.team_id,"win":p.win,"kills":p.kills,"deaths":0,
         "assists":0,"totalHeal":12345,"totalDamageTaken":p.puuid.parse::<i64>().unwrap()*100,
-        "damageSelfMitigated":p.damage_self_mitigated
+        "damageSelfMitigated":p.damage_self_mitigated,
+        "totalDamageDealtToChampions":15000,"totalMinionsKilled":70,"neutralMinionsKilled":0,
+        "goldEarned":12000,"visionScore":15,"akariScore":999,"computedAkari":998,"reviewScore":997,"reviewMask":6
     })).collect();
-    let bytes = serde_json::to_vec(&serde_json::json!({"participants":rows}))?;
+    let bytes = serde_json::to_vec(&serde_json::json!({"gameDuration":600,"participants":rows}))?;
     view.0.db.upsert_match(&view.0.games[0], Some(&bytes))?;
     view.0.apply_events([
         BridgeEvent::Account("10".into()),
@@ -2927,6 +2863,17 @@ fn match_review_scroll() -> Result<()> {
                         bytes,
                     )?;
                 }
+                for (_, node) in &ctx.accessibility().nodes {
+                    for label in [node.label(), node.value()].into_iter().flatten() {
+                        assert!(
+                            !is_player_rating(label)
+                                && !["MVP", "SVP", "综合 ", "简评", "评分", "评奖"]
+                                    .iter()
+                                    .any(|s| label.contains(s)),
+                            "{label}"
+                        );
+                    }
+                }
                 let bounds = |label: &str| {
                     ctx.accessibility()
                         .nodes
@@ -2937,6 +2884,10 @@ fn match_review_scroll() -> Result<()> {
                         .unwrap()
                 };
                 if y == 0. {
+                    if tab == 0 {
+                        bounds("三杀");
+                        bounds("我");
+                    }
                     let last = bounds(["装备", "减免含自盾", "自身减免", "#10"][tab]);
                     if x == 0. {
                         assert!(last.x1 > width as f64);
@@ -2950,7 +2901,7 @@ fn match_review_scroll() -> Result<()> {
                             assert!(first.x0 >= 272. && second.x1 <= width as f64);
                             assert!(first.y1 <= second.y0 && second.y1 <= score.y0);
                             assert!((first.x0 - value.x0).abs() < 1.);
-                            assert!(bounds("我").x0 >= last.x1 && bounds("SVP").x1 <= width as f64);
+                            assert!(bounds("我").x0 >= last.x1 && bounds("我").x1 <= width as f64);
                         }
                         if tab == 2 {
                             let summary = ctx
@@ -3091,7 +3042,7 @@ fn local_player_search() -> Result<()> {
 }
 
 #[test]
-fn identity_and_award_cases() -> Result<()> {
+fn identity_and_kda_cases() -> Result<()> {
     let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
     let mut m = MatchRecord {
         platform_id: "TEST".into(),
@@ -3127,10 +3078,7 @@ fn identity_and_award_cases() -> Result<()> {
     let data = std::cell::RefCell::new(Details::new());
     {
         let r = Records(data.borrow());
-        assert_eq!(r.rating(&p[0]), "KDA 0.00");
-        assert_eq!(r.award(&m, &p[0]), None);
-        assert_eq!(r.award(&m, &p[1]), None);
-        assert_eq!(r.award(&m, &p[3]), None);
+        assert_eq!(r.kda_label(&p[0]), "KDA 0.00");
     }
     data.borrow_mut().insert(
         participant_key(&p[0]),
@@ -3139,71 +3087,7 @@ fn identity_and_award_cases() -> Result<()> {
     data.borrow_mut()
         .insert(participant_key(&p[3]), Default::default());
     let r = Records(data.borrow());
-    assert_eq!(r.rating(&p[0]), "KDA 0.00");
-    assert_eq!(r.award(&m, &p[0]), None);
-    assert_eq!(r.rating(&p[3]), "KDA —");
-    assert_eq!(r.award(&m, &p[2]), None);
-    Ok(())
-}
-
-#[test]
-fn team_review_scores() -> Result<()> {
-    for partial in [false, true] {
-        let mut rows = Vec::new();
-        for (id, team, kills, taken, heal) in [
-            ("c", 200, 1, 100000, 500),
-            ("d", 200, 1, 99999, 500),
-            ("a", 100, 10, 1, 0),
-            ("b", 100, 1, 500, 500),
-        ] {
-            let mut row = serde_json::json!({
-                "puuid":id,"teamId":team,"win":team==100,"kills":kills,"deaths":1,
-                "assists":0,"totalHeal":heal,"totalDamageTaken":taken,
-                "totalDamageDealtToChampions":100,"totalMinionsKilled":0,
-                "neutralMinionsKilled":0,"goldEarned":100,"visionScore":0
-            });
-            if partial && matches!(id, "a" | "c") {
-                row.as_object_mut().unwrap().remove("totalDamageDealtToChampions");
-            }
-            rows.push(row);
-        }
-        let bytes = serde_json::to_vec(&serde_json::json!({"json":{
-            "gameId":88,"gameDuration":600,"queueId":450,"participants":rows
-        }}))?;
-        let mut m = league_bridge::parse_sgp_match_json("TEST", &bytes)?;
-        let mut db = Storage::open(":memory:")?;
-        db.upsert_match(&m, Some(&bytes))?;
-        let cache = std::cell::RefCell::new(None);
-        let r = Dashboard::records(&db, std::slice::from_ref(&m), &cache);
-        for _ in 0..2 {
-            for p in &m.participants {
-                assert_eq!(r.points(p).unwrap().1, if partial { 6 } else { 0 });
-                assert_eq!(r.award(&m, p), match p.puuid.as_str() {
-                    "a" => None,
-                    "b" => Some("MVP"),
-                    _ => Some("SVP"),
-                });
-            }
-            m.participants.reverse();
-        }
-        let mut raw = db.details(&m)?;
-        if !partial {
-            let mut empty = raw.clone();
-            for row in empty.values_mut() {
-                for (key, n) in row {
-                    if !matches!(key.as_str(), "teamId" | "gameLength" | "win") { *n = 0.; }
-                }
-            }
-            assert!(m.participants.iter().all(|p| akari::comparable(&m, p, &empty).is_none()));
-        }
-        raw.get_mut("a").unwrap().remove("totalHeal");
-        raw.get_mut("a").unwrap().remove("totalDamageDealtToChampions");
-        let b = m.participants.iter().find(|p| p.puuid == "b").unwrap();
-        assert_eq!(akari::comparable(&m, b, &raw), None);
-        drop(r);
-        cache.borrow_mut().as_mut().unwrap().2.get_mut(&participant_key(b)).unwrap().remove("win");
-        let r = Records(std::cell::Ref::map(cache.borrow(), |v| &v.as_ref().unwrap().2));
-        assert!(m.participants.iter().all(|p| r.award(&m, p).is_none()));
-    }
+    assert_eq!(r.kda_label(&p[0]), "KDA 0.00");
+    assert_eq!(r.kda_label(&p[3]), "KDA —");
     Ok(())
 }
