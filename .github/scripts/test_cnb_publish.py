@@ -16,6 +16,18 @@ STORE = "https://storage.cnb.cool/object"
 
 
 class Tests(unittest.TestCase):
+    def test_confirmation(self):
+        prefix = c.BASE + "/123/asset-upload-confirmation/"
+        url = prefix + "abc%2Bdef=/file.zip?x=a%2Fb+c==&ttl=0"
+        c.validate_confirmation(url, "123")
+        for bad in (url.replace("https:", "http:"), url.replace("api.", "user@api."),
+                    url.replace("cool/", "cool:444/"), url.replace("HexScope", "other"),
+                    url.replace("123", "124"), url + "#", url + "%0a", url + "\r",
+                    *(prefix + tail for tail in ("a/", "/b", "a/b?", "a/b/c", "a/..",
+                                                  "%2e./b", "a/%252e", "a/%2f", "a/%xx"))):
+            with self.assertRaises(c.Validation):
+                c.validate_confirmation(bad, "123")
+
     @patch.object(c, "git")
     def test_commit_hints(self, git):
         refs = {REF: OLD, MAIN: OLD}
@@ -166,12 +178,12 @@ class Tests(unittest.TestCase):
                 self.assertIs(data["overwrite"], False)
                 self.name = data["asset_name"]
                 return json.dumps(dict(expires_in_sec=5, upload_url=STORE,
-                    verify_url=endpoint + "/asset-upload-confirmation/test/" + self.name))
+                    verify_url=endpoint + "/asset-upload-confirmation/test/" + self.name + "?x=a%2Fb+c==&ttl=0"))
             if method == "PATCH":
                 self.assertEqual(len(row["assets"]), 4)
                 row.update(data)
                 return
-            self.assertEqual(url, endpoint + "/asset-upload-confirmation/test/" + self.name)
+            self.assertEqual(url, endpoint + "/asset-upload-confirmation/test/" + self.name + "?x=a%2Fb+c==&ttl=0")
             if row["assets"] is None:
                 row["assets"] = []
             row["assets"].append(dict(name=self.name, size=len(FILES[self.name]),
@@ -187,6 +199,10 @@ class Tests(unittest.TestCase):
             writes.clear()
             c.write(*args)
             self.assertFalse(writes)
+            row["draft"] = True
+            c.write(*args)
+            self.assertEqual(writes, ["PATCH"])
+            writes.clear()
             row["assets"].pop()
             self.assertRaises(ValueError, c.write, *args)
             self.assertFalse(writes)

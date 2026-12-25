@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 
 REPO = "leawron/HexScope"
 REMOTE = "https://cnb.cool/" + REPO + ".git"
@@ -106,13 +106,33 @@ def request(method, url, status=200, data=None, token=None, limit=2**20, hops=0,
             return request("GET", dest, limit=limit, hops=hops - 1)
         if missing_ok and response.status == 404:
             return None
-        require(response.status == status, f"HTTP {method} status={response.status:d}")
+        require(response.status == status or (method == "PUT" and response.status in (201, 204)), f"HTTP {method} status={response.status:d}")
         length = response.getheader("Content-Length")
         body = response.read(limit + 1)
         require(len(body) <= limit and (length is None or int(length) == len(body)))
         return body
     finally:
         conn.close()
+
+
+def validate_confirmation(url, rid):
+    # Match the raw path before decoding. Never serialize the signed URL again.
+    prefix = f"{BASE}/{rid}/asset-upload-confirmation/"
+    require(url.startswith(prefix) and len(url) <= 16384, "confirmation endpoint")
+    path, sep, query = url[len(prefix):].partition("?")
+    parts = path.split("/")
+    require(len(parts) == 2 and all(parts) and (not sep or query), "confirmation structure")
+    require(re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@%-]+", parts[0])
+            and re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@%-]+", parts[1])
+            and re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*", query)
+            and not re.search(r"%(?![0-9a-fA-F]{2})", url), "confirmation encoding")
+    for value in (*parts, query):
+        raw = unquote_to_bytes(value)
+        require(not re.search(rb"[\x00-\x1f\x7f\\]", raw), "confirmation control")
+    for part in parts:
+        raw = unquote_to_bytes(part)
+        require(raw not in (b".", b"..") and b"/" not in raw and b"%" not in raw,
+                "confirmation path")
 
 
 def verify(tag, files):
@@ -364,19 +384,18 @@ def write(tag, commit, files, token):
                 confirm = field(ticket, "verify_url", str, "confirmation")
                 field(ticket, "upload_url", str, "upload")
                 require(field(ticket, "expires_in_sec", int, "expiry") > 0, "expiry invalid")
-                require(re.fullmatch(
-                    re.escape(endpoint + "/asset-upload-confirmation/") +
-                    r"[\w-][\w.~-]*/[\w-][\w.~-]*(?:\?ttl=0)?", confirm, re.ASCII), "confirmation format "
-                    f"endpoint={confirm.startswith(endpoint + '/asset-upload-confirmation/')} "
-                    f"segments={urlsplit(confirm).path.count('/')} query={'?' in confirm}")
+                validate_confirmation(confirm, selected["id"])
                 try:
                     require(urlsplit(ticket["upload_url"]).hostname != "api.cnb.cool", "API host")
                     request("PUT", ticket["upload_url"], data=data)
                 except Validation as exc:
                     raise Validation(f"upload {name} {exc}") from None
+                print(f"PUT completed {name}", flush=True)
                 request("POST", confirm, token=token)
-                seen = refresh()
-                require(name in seen, "confirmed asset missing")
+                print(f"confirmation accepted {name}", flush=True)
+                updated = refresh()
+                require(updated == seen | {name}, "draft assets changed after confirmation")
+                seen = updated
             require(seen == set(files), "draft assets incomplete")
             remote.clear()
             remote.update(refs_at(Path(directory), token))
