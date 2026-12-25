@@ -3,6 +3,7 @@ include!("older_ui.rs");
 type GameKey = (String, i64);
 #[derive(Default)]
 pub(super) struct PlayerTabs {
+    recent: Recent,
     lookup: Lookup,
     parked: Vec<PlayerView>,
     active: usize,
@@ -366,6 +367,11 @@ impl Dashboard {
             ui.heading("本人暂无战绩");
             return;
         }
+        if self.games.is_empty() && !self.players.blank && self.queries[1].trim().is_empty() {
+            self.timeline.take();
+            ui.heading("暂无本地战绩");
+            return;
+        }
         if self.players.blank && self.selected.is_none() && self.queries[1].trim().is_empty() {
             self.timeline.take();
             ui.heading("输入玩家名字或编号");
@@ -386,9 +392,10 @@ fn player_paging_clicks() -> Result<()> {
             self.0.review(ui)
         }
     }
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     app.page = 2;
     let mut fixture = app.games[0].clone();
+    fixture.game_version = "16.24".into();
     for (i, p) in fixture.participants.iter_mut().enumerate() {
         p.riot_name = if i < 2 {
             "旅人".into()
@@ -610,6 +617,29 @@ fn player_paging_clicks() -> Result<()> {
         &view.0.games[0],
         &view.0.games[0].participants[1]
     ));
+    // A local first page must support remote navigation with auto sync off.
+    view.0.automation.history = false;
+    let older = view.0.games[20..40].to_vec();
+    view.0.games.truncate(20);
+    view.0.index = 0;
+    view.0.players.size = 20;
+    view.0.players.pages = Paging {
+        manual: true,
+        simulated: true,
+        scope: view.0.page_scope(),
+        ..Default::default()
+    };
+    view.0.poll_pages();
+    draw!();
+    click!("下页");
+    let first = view.0.players.pages.pending.as_ref().unwrap().serial;
+    view.0.complete_batch(first, batch(view.0.games.clone(), 20));
+    draw!();
+    let second = view.0.players.pages.pending.as_ref().unwrap().serial;
+    view.0.complete_batch(second, batch(older, 40));
+    draw!();
+    assert_eq!((view.0.index, view.0.games.len()), (20, 40));
+    assert!(!view.0.automation.history);
     let pending = view.0.begin_older_page().unwrap();
     view.0.apply_events([BridgeEvent::Account("other".into())]);
     assert!(!view.0.finish_older_page(&pending));
@@ -678,7 +708,7 @@ impl Dashboard {
 
 #[test]
 fn older_page_scope() -> Result<()> {
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     app.page = 2;
     let mut game = app.games[0].clone();
     game.platform_id = "HN1".into();
@@ -709,7 +739,7 @@ fn review_identity_labels() -> Result<()> {
             self.0.review(ui)
         }
     }
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     let mut game = app.games[0].clone();
     game.platform_id = "TEST".into();
     game.queue_id = 2400;
@@ -791,7 +821,7 @@ fn review_identity_labels() -> Result<()> {
 
 #[test]
 fn login_landing() -> Result<()> {
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     let template = app.games[0].clone();
     let game = |region: &str, n: i64, id: &str| {
         let mut g = template.clone();

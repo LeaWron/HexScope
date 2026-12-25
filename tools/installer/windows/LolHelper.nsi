@@ -593,6 +593,7 @@ FunctionEnd
 Function ${prefix}CreatePrivate
   StrCpy $2 ""
 !if "${prefix}" == ""
+  StrCmp $R3 "$INSTDIR\.lh-stage\fixed" adminOwner
   StrCmp $R3 $INSTDIR adminOwner
   StrCmp $R3 "$INSTDIR\.lh-stage" 0 descriptor
 adminOwner:
@@ -987,6 +988,13 @@ Var keepUpdate
 Var currentSaved
 Var pendingSaved
 Var updatePlaced
+Var fixedPlaced
+Var fixedCreated
+Var fixedSeq
+Var fixedPending
+Var fixedSaved
+Var pendingDirSaved
+Var keepFixed
 
 ; Both REG_SZ values are absent on legacy installs. Never infer ownership
 ; from BuildSeq alone. RRF_SUBKEY_WOW6464KEY | RRF_RT_REG_SZ.
@@ -1016,16 +1024,52 @@ Var updatePlaced
   IntCmp $2 $1 +1 failed failed
 !macroend
 
-!macro saveUpdate prefix seq saved
+!macro saveUpdate prefix seq saved fixed
+!if ${fixed}
+  ; Only registered, private, single-payload directories may be moved.
+  StrCpy $R3 "$previous\Update-${seq}"
+  StrCpy $securityKind 16
+  StrCpy $repairOwner 0
+  Call ${prefix}SecureObject
+  IfErrors failed
+  ClearErrors
+  FindFirst $4 $5 "$R3\*"
+  IfErrors failed
+  ${Do}
+    ${If} $5 != "."
+    ${AndIf} $5 != ".."
+    ${AndIf} $5 != "Update.exe"
+      FindClose $4
+      Goto failed
+    ${EndIf}
+    FindNext $4 $5
+  ${LoopUntil} ${Errors}
+  FindClose $4
+  ClearErrors
+  StrCpy $7 "$R3\Update.exe"
+!else
   StrCpy $7 "$previous\Update-${seq}.exe"
+!endif
   System::Call 'kernel32::GetFileAttributesW(w r7) i.r0 ?e'
   Pop $1
   ${If} $0 == -1
     StrCmp $1 2 0 failed
+!if ${fixed}
+    !insertmacro move "$previous\Update-${seq}" "$INSTDIR\.lh-stage\fixed-${seq}" failed
+    StrCpy ${saved} 1
+!endif
   ${Else}
     IntOp $0 $0 & 0x411
     StrCmp $0 0 0 failed
-!if "${prefix}" == ""
+!if ${fixed}
+    ; Verify the original ACL even when the running image is read-locked.
+    StrCpy $R3 "$7"
+    StrCpy $securityKind 0
+    StrCpy $repairOwner 4
+    Call ${prefix}SecureObject
+    IfErrors failed
+    StrCpy $7 "$R3"
+!else if "${prefix}" == ""
     ${If} $migrate == 1
       !insertmacro secure "$7" 0 0 failed
       StrCpy $7 "$R3"
@@ -1056,24 +1100,59 @@ Var updatePlaced
       StrCmp $1 32 +2
       StrCmp $1 5 0 failed
       StrCmpS ${seq} "${BUILD_SEQ}" failed
-      StrCmp $keepUpdate "" 0 failed
+      ${If} $keepUpdate != ""
+        StrCmp $keepUpdate ${seq} 0 failed
+      ${EndIf}
+!if ${fixed}
+      StrCpy $keepFixed ${seq}
+!endif
       StrCpy $keepUpdate ${seq}
 !else
       Goto failed
 !endif
     ${Else}
       System::Call 'kernel32::CloseHandle(p r8)'
-      !insertmacro move "$7" "$INSTDIR\.lh-stage\Update-${seq}.old" failed
+!if ${fixed}
+      !insertmacro move "$previous\Update-${seq}" "$INSTDIR\.lh-stage\fixed-${seq}" failed
       StrCpy ${saved} 1
+!else
+      ${If} $keepFixed != ${seq}
+        !insertmacro move "$7" "$INSTDIR\.lh-stage\Update-${seq}.old" failed
+        StrCpy ${saved} 1
+      ${EndIf}
+!endif
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro saveFixed prefix seq saved
+  ${If} ${seq} != ""
+    System::Call 'kernel32::GetFileAttributesW(w "$previous\Update-${seq}") i.r0 ?e'
+    Pop $1
+    ${If} $0 == -1
+      ; Repair a missing directory, but never follow a redirect.
+      StrCmp $1 2 0 failed
+    ${Else}
+      !insertmacro saveUpdate "${prefix}" ${seq} ${saved} 1
     ${EndIf}
   ${EndIf}
 !macroend
 
 !macro prepareUpdates prefix
   !insertmacro step 37
+  System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "FixedUpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
+  ${If} $0 != 2
+    !insertmacro readUpdate FixedUpdateSeq $fixedSeq 7
+    StrCmp $fixedSeq "" failed
+    !insertmacro readUpdate PendingFixedSeq $fixedPending 8
+  ${Else}
+    System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "PendingFixedSeq",i 0x10002,p 0,p 0,p 0) i.r0'
+    StrCmp $0 2 0 failed
+  ${EndIf}
   System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "UpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
   ${If} $0 == 2
     System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "PendingUpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
+    StrCmp $fixedSeq "" 0 failed
     !insertmacro step 90
     StrCmp $0 2 0 failed
   ${Else}
@@ -1084,6 +1163,12 @@ Var updatePlaced
     IfErrors failed
     !insertmacro step 92
     StrCmpS $currentUpdate $incomingPart 0 failed
+    ${If} $fixedSeq != ""
+      StrCmpS $fixedSeq $currentUpdate 0 failed
+      ${If} $fixedPending != ""
+        StrCmpS $fixedPending $pendingUpdate 0 failed
+      ${EndIf}
+    ${EndIf}
     !insertmacro step 93
     StrCpy $installedPart $currentUpdate
     StrCpy $incomingPart "18446744073709551615"
@@ -1096,14 +1181,28 @@ Var updatePlaced
       Call ${prefix}ComparePart
       StrCmp $comparison -1 0 failed
       !insertmacro step 38
-      !insertmacro saveUpdate "${prefix}" $pendingUpdate $pendingSaved
+      !insertmacro saveFixed "${prefix}" $fixedPending $pendingDirSaved
+      !insertmacro saveUpdate "${prefix}" $pendingUpdate $pendingSaved 0
     ${EndIf}
     !insertmacro step 39
-    !insertmacro saveUpdate "${prefix}" $currentUpdate $currentSaved
+    !insertmacro saveFixed "${prefix}" $fixedSeq $fixedSaved
+    !insertmacro saveUpdate "${prefix}" $currentUpdate $currentSaved 0
   ${EndIf}
 !macroend
 
+!macro finishFixed seq saved rollback
+  ${If} ${saved} == 1
+!if ${rollback}
+    !insertmacro restore "$INSTDIR\.lh-stage\fixed-${seq}" "$previous\Update-${seq}"
+!else
+    Delete "$INSTDIR\.lh-stage\fixed-${seq}\Update.exe"
+    RMDir "$INSTDIR\.lh-stage\fixed-${seq}"
+!endif
+  ${EndIf}
+!macroend
 !macro finishUpdates rollback
+  !insertmacro finishFixed $currentUpdate $fixedSaved ${rollback}
+  !insertmacro finishFixed $pendingUpdate $pendingDirSaved ${rollback}
   !insertmacro finishUpdate $currentUpdate $currentSaved ${rollback}
   !insertmacro finishUpdate $pendingUpdate $pendingSaved ${rollback}
 !macroend
@@ -1141,12 +1240,14 @@ Var securityOK
   StrCmp $0 1 0 releaseSD
 !macroend
 
-Function SecureObject
+!macro objectCheck prefix
+Function ${prefix}SecureObject
   StrCpy $securityOK 0
   ; READ_CONTROL | FILE_READ_ATTRIBUTES, plus WRITE_OWNER for repairs.
   StrCpy $0 0x20080
   StrCpy $1 3
-  StrCmp $securityKind 16 +2
+  StrCmp $securityKind 16 +3
+  StrCmp $repairOwner 4 +2
   StrCpy $1 0
   ; Probe exclusive write access on the same no-follow handle.
   ${If} $migrate == 1
@@ -1226,6 +1327,10 @@ closeObject:
 denied:
   SetErrors
 FunctionEnd
+
+!macroend
+!insertmacro objectCheck ""
+!insertmacro objectCheck "un."
 
 !macro secure path kind repair failure
   StrCpy $R3 "${path}"
@@ -1325,6 +1430,16 @@ accepted:
   !insertmacro secure "$INSTDIR\.lh-stage\LolHelper.exe" 0 1 failed
   !insertmacro step 31
   !insertmacro secure "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe" 0 1 failed
+  StrCpy $R3 "$INSTDIR\.lh-stage\fixed"
+  Call CreatePrivate
+  StrCmp $0 1 0 failed
+  StrCpy $fixedCreated 1
+  !insertmacro secure "$INSTDIR\.lh-stage\fixed" 16 0 failed
+  SetOutPath "$INSTDIR\.lh-stage\fixed"
+  IfErrors failed
+  File /oname=Update.exe "${INPUT_DIR}\LolHelper.exe"
+  IfErrors failed
+  !insertmacro secure "$INSTDIR\.lh-stage\fixed\Update.exe" 0 1 failed
   !insertmacro step 32
   SetOutPath "$INSTDIR"
   IfErrors failed
@@ -1340,6 +1455,8 @@ accepted:
   !insertmacro step 50
   !insertmacro move "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe" "$INSTDIR\Update-${BUILD_SEQ}.exe" failed
   StrCpy $updatePlaced 1
+  !insertmacro move "$INSTDIR\.lh-stage\fixed" "$INSTDIR\Update-${BUILD_SEQ}" failed
+  StrCpy $fixedPlaced 1
   !insertmacro files place
   ; The sibling is now populated. Keep every original in protected
   ; staging until both links and all registration writes commit.
@@ -1381,6 +1498,8 @@ accepted:
   IfErrors regFailed
   WriteRegStr HKLM "${KEY}" "UpdateSeq" "${BUILD_SEQ}"
   WriteRegStr HKLM "${KEY}" "PendingUpdateSeq" "$keepUpdate"
+  WriteRegStr HKLM "${KEY}" "FixedUpdateSeq" "${BUILD_SEQ}"
+  WriteRegStr HKLM "${KEY}" "PendingFixedSeq" "$keepFixed"
   IfErrors regFailed
   WriteRegStr HKLM "${KEY}" "NoticeOwned" "1"
   IfErrors regFailed
@@ -1416,6 +1535,13 @@ regFailed:
     WriteRegStr HKLM "${KEY}" "MenuStamp" "$MenuOld"
     WriteRegStr HKLM "${KEY}" "DisplayVersion" "$oldVersion"
     WriteRegStr HKLM "${KEY}" "BuildSeq" "$oldSeq"
+    ${If} $fixedSeq == ""
+      DeleteRegValue HKLM "${KEY}" "FixedUpdateSeq"
+      DeleteRegValue HKLM "${KEY}" "PendingFixedSeq"
+    ${Else}
+      WriteRegStr HKLM "${KEY}" "FixedUpdateSeq" "$fixedSeq"
+      WriteRegStr HKLM "${KEY}" "PendingFixedSeq" "$fixedPending"
+    ${EndIf}
     ${If} $currentUpdate == ""
       DeleteRegValue HKLM "${KEY}" "UpdateSeq"
       DeleteRegValue HKLM "${KEY}" "PendingUpdateSeq"
@@ -1430,6 +1556,16 @@ failed:
   !insertmacro finishLink Desktop "$DESKTOP" 1
   !insertmacro finishLink Menu "$SMPROGRAMS" 1
   SetOutPath "$root64"
+  ${If} $fixedPlaced == 1
+    ClearErrors
+    Delete "$INSTDIR\Update-${BUILD_SEQ}\Update.exe"
+    RMDir "$INSTDIR\Update-${BUILD_SEQ}"
+    IfErrors 0 +2
+    StrCpy $restoreFailed 1
+  ${ElseIf} $fixedCreated == 1
+    Delete "$INSTDIR\.lh-stage\fixed\Update.exe"
+    RMDir "$INSTDIR\.lh-stage\fixed"
+  ${EndIf}
   ${If} $updatePlaced == 1
     ClearErrors
     Delete "$INSTDIR\Update-${BUILD_SEQ}.exe"

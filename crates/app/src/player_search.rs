@@ -87,12 +87,16 @@ impl Lookup {
             match reply {
                 Err(e) => self.history_error(e),
                 Ok(games) => {
-                    self.message = if games.is_empty() {
+                    let first = self.records.len();
+                    self.message = if games.is_empty() && first == 0 {
                         "暂无可见战绩"
                     } else {
                         ""
                     };
-                    self.records = games;
+                    if !games.is_empty() {
+                        self.offset = first / 5 * 5;
+                    }
+                    self.records.extend(games);
                 }
             }
         }
@@ -121,9 +125,11 @@ impl Lookup {
             return;
         }
 
-        self.records.clear();
-        self.expanded = None;
-        self.history = None;
+        if matches!(e, lookup::Error::Forbidden | lookup::Error::Unauthorized) {
+            self.records.clear();
+            self.expanded = None;
+            self.history = None;
+        }
         self.message = lookup_error(e);
     }
 }
@@ -245,6 +251,36 @@ impl Dashboard {
             l.note = "客户端未连接 · 仅搜索本地玩家"
         }
     }
+    fn open_live_history(&mut self, game: &MatchRecord, p: &P) {
+        let Some(w) = self.worker.as_ref() else {
+            return;
+        };
+        let label = name(p);
+        let mut lookup = Lookup {
+            chosen: Some(Hit {
+                label: label.clone(),
+                region: game.platform_id.clone(),
+                id: p.puuid.clone(),
+                source: "当前阵容",
+                online: None,
+            }),
+            name: p.riot_name.clone(),
+            tag: p.riot_tag.clone(),
+            ..Default::default()
+        };
+        match w.live_history(&self.account, game, &p.puuid) {
+            Ok(job) => {
+                lookup.history = Some(job);
+                lookup.message = "正在加载可见战绩…";
+            }
+            Err(e) => lookup.message = lookup_error(e),
+        }
+        self.clear_view();
+        self.page = 2;
+        self.from_live = true;
+        self.queries[1] = label;
+        self.players.lookup = lookup;
+    }
     fn open_hit(&mut self, h: Hit) {
         let local = self.games.iter().position(|m| {
             platform_code(&m.platform_id) == platform_code(&h.region)
@@ -252,6 +288,17 @@ impl Dashboard {
                     .iter()
                     .any(|p| p.puuid == h.id && linkable(m, p))
         });
+        if local.is_none()
+            && h.online.is_none()
+            && let Some(game) = self.live.clone()
+            && let Some(p) = game
+                .participants
+                .iter()
+                .find(|p| p.puuid == h.id && linkable(&game, p))
+        {
+            self.open_live_history(&game, p);
+            return;
+        }
         if let Some(i) = local {
             if let Some(n) = self.existing(i, &h.id) {
                 let lookup = std::mem::take(&mut self.players.lookup);
@@ -303,14 +350,35 @@ impl Dashboard {
         if let Some(h) = l.chosen.clone() {
             let mut back = false;
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if !self.players.dirty {
+                if self.from_live && self.selected.is_none() {
+                    if ui.button("返回对局").clicked() {
+                        self.page = 1;
+                        self.from_live = false;
+                        *l = Lookup::default();
+                        self.queries[1].clear();
+                        return;
+                    }
+                } else if !self.players.dirty {
                     back = ui.button("重选玩家").clicked();
                 }
                 ui.text(format!("{} · {}", h.label, crate::region_label(&h.region)));
+                if let Some(job) = &mut l.history {
+                    if job.ended() {
+                        ui.text("已到末页").muted();
+                    } else if !job.pending() && ui.button("加载更早战绩").clicked() {
+                        l.message = match job.more() {
+                            Ok(()) => "正在加载可见战绩…",
+                            Err(e) => lookup_error(e),
+                        };
+                    }
+                }
                 if !l.message.is_empty() {
                     ui.text(l.message).muted();
                 }
             });
+            if self.page != 2 {
+                return true;
+            }
             if back {
                 if let Some(job) = l.history.take() {
                     l.saved
@@ -351,9 +419,7 @@ impl Dashboard {
                     .take(5)
                 {
                     if let Some(p) = m.participants.iter().find(|p| p.puuid == h.id) {
-                        let date = chrono::DateTime::from_timestamp_millis(m.game_creation)
-                            .map(|d| d.format("%m-%d").to_string())
-                            .unwrap_or_default();
+                        let date = start_label(m.game_creation, true);
                         let hero = self.names("champion", &[p.champion_id]);
                         let hero = if hero == p.champion_id.to_string() {
                             "未知英雄"
@@ -376,6 +442,10 @@ impl Dashboard {
                             expanded = (expanded != Some(i)).then_some(i);
                         }
                         if expanded == Some(i) {
+                            let start = start_label(m.game_creation, false);
+                            if !start.is_empty() {
+                                ui.text(start).muted();
+                            }
                             let value = |n: i64| if n > 0 { n.to_string() } else { "—".into() };
                             ui.text(format!(
                                 "等级 {}    金币 {}    英雄伤害 {}",

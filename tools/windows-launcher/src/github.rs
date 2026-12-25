@@ -227,7 +227,7 @@ fn registered(actual: &str, owner: &str, location: &str, fixed: bool) -> bool {
 }
 
 #[cfg(windows)]
-fn custom_install(dir: &Path) -> Option<(String, u64)> {
+fn custom_install(dir: &Path, require_fixed: bool) -> Option<(String, u64)> {
     use std::ffi::c_void;
     type Key = *mut c_void;
     #[link(name = "advapi32")]
@@ -292,6 +292,7 @@ fn custom_install(dir: &Path) -> Option<(String, u64)> {
     }
     let v = read(key, "DisplayVersion");
     let seq = read(key, "BuildSeq");
+    let managed = !require_fixed || read(key, "FixedUpdateSeq") == seq;
     let owner = read(key, "Owner");
     let location = read(key, "InstallLocation");
     unsafe {
@@ -300,7 +301,7 @@ fn custom_install(dir: &Path) -> Option<(String, u64)> {
     let location = location?;
     let raw_seq = seq?;
     let seq = raw_seq.parse::<u64>().ok()?;
-    if seq == 0 || seq.to_string() != raw_seq {
+    if !managed || seq == 0 || seq.to_string() != raw_seq {
         return None;
     }
     if !registered(actual, &owner?, &location, fixed) {
@@ -317,7 +318,7 @@ fn installed(exe: &Path, root: &Path) -> bool {
     #[cfg(test)]
     let custom = |_: &Path| false;
     #[cfg(all(windows, not(test)))]
-    let custom = |dir: &Path| custom_install(dir).is_some();
+    let custom = |dir: &Path| custom_install(dir, false).is_some();
     layout(exe, root, custom)
 }
 
@@ -665,6 +666,16 @@ mod update {
         }
         Ok(pins)
     }
+    fn single_link(file: &fs::File) -> bool {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(file: H, info: *mut u32) -> i32;
+        }
+        // BY_HANDLE_FILE_INFORMATION.nNumberOfLinks at byte offset 40.
+        let mut info = [0u32; 13];
+        (unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) != 0 })
+            && info[10] == 1
+    }
     fn files(dir: &Path, updater: Option<u64>) -> Outcome<()> {
         let update = updater.map(|seq| format!("Update-{seq}.exe"));
         for name in ["LolHelper.exe", "app.exe"]
@@ -678,6 +689,7 @@ mod update {
                 .open(&path)
                 .map_err(|_| "unsupported")?;
             if f.metadata().map_err(|_| "unsupported")?.file_attributes() & 0x410 != 0
+                || !single_link(&f)
                 || !protected(&f)
             {
                 return Err("unsupported");
@@ -686,16 +698,24 @@ mod update {
         Ok(())
     }
     fn identity(dir: &Path) -> Outcome<(String, u64)> {
-        let pair = custom_install(dir).ok_or("unsupported")?;
+        let pair = custom_install(dir, true).ok_or("unsupported")?;
         files(dir, Some(pair.1))?;
-        Ok(pair)
-    }
-    fn current(dir: &Path, seq: u64) -> Outcome<()> {
-        if identity(dir)? != (V.to_owned(), seq) {
-            return Err("changed");
-        }
+        let seq = pair.1;
+        let folder = dir.join(format!("Update-{seq}"));
+        let _pins = pin(&folder)?;
+        let fixed = format!(r"Update-{seq}\Update.exe");
         let hash = |name: &str| -> Outcome<_> {
-            let mut f = fs::File::open(dir.join(name)).map_err(|_| "unsupported")?;
+            let mut f = fs::File::options()
+                .read(true)
+                .custom_flags(0x00200000)
+                .open(dir.join(name))
+                .map_err(|_| "unsupported")?;
+            if f.metadata().map_err(|_| "unsupported")?.file_attributes() & 0x410 != 0
+                || !single_link(&f)
+                || !protected(&f)
+            {
+                return Err("unsupported");
+            }
             let mut ctx = digest::Context::new(&digest::SHA256);
             let mut buf = [0; 16384];
             loop {
@@ -707,7 +727,16 @@ mod update {
             }
             Ok(ctx.finish())
         };
-        if hash("LolHelper.exe")?.as_ref() != hash(&format!("Update-{seq}.exe"))?.as_ref() {
+        let launcher = hash("LolHelper.exe")?;
+        if launcher.as_ref() != hash(&format!("Update-{seq}.exe"))?.as_ref()
+            || launcher.as_ref() != hash(&fixed)?.as_ref()
+        {
+            return Err("changed");
+        }
+        Ok(pair)
+    }
+    fn current(dir: &Path, seq: u64) -> Outcome<()> {
+        if identity(dir)? != (V.to_owned(), seq) {
             return Err("changed");
         }
         Ok(())
@@ -821,7 +850,8 @@ mod update {
     fn elevate(dir: &Path, id: &str, size: usize, wanted: &str) -> Outcome<()> {
         let verb = wide("runas");
         let path = wide(
-            dir.join(format!("Update-{SEQ}.exe"))
+            dir.join(format!("Update-{SEQ}"))
+                .join("Update.exe")
                 .to_str()
                 .ok_or("unsupported")?,
         );
@@ -1017,17 +1047,25 @@ mod update {
     }
     fn dispatch(args: &[String]) -> Outcome<()> {
         let exe = std::env::current_exe().map_err(|_| "unsupported")?;
-        let dir = Path::new(
-            drive_dir(exe.parent().and_then(Path::to_str).ok_or("unsupported")?)
-                .ok_or("unsupported")?,
-        );
-        let _pins = pin(dir)?;
         let seq = SEQ.parse::<u64>().map_err(|_| "unsupported")?;
         let name = exe.file_name().ok_or("unsupported")?;
+        let parent = exe.parent().ok_or("unsupported")?;
+        let fixed = name.eq_ignore_ascii_case("Update.exe");
+        let root = if fixed {
+            if parent.file_name() != Some(std::ffi::OsStr::new(&format!("Update-{seq}"))) {
+                return Err("unsupported");
+            }
+            parent.parent().ok_or("unsupported")?
+        } else {
+            parent
+        };
+        let dir = Path::new(drive_dir(root.to_str().ok_or("unsupported")?).ok_or("unsupported")?);
+        let _pins = pin(dir)?;
+        let _helper_pins = fixed.then(|| pin(parent)).transpose()?;
         if args.is_empty() && name.eq_ignore_ascii_case("LolHelper.exe") {
             // Startup still authenticates the installation and both product executables.
             files(dir, None)?;
-            if custom_install(dir).ok_or("unsupported")? != (V.to_owned(), seq) {
+            if custom_install(dir, false).ok_or("unsupported")? != (V.to_owned(), seq) {
                 return Err("changed");
             }
             command(dir, dir, seq, Status::Unchecked)
@@ -1037,10 +1075,7 @@ mod update {
                 .map_err(|_| "install")?;
             return Ok(());
         }
-        if !name.eq_ignore_ascii_case(std::ffi::OsStr::new(&format!("Update-{seq}.exe")))
-            || seq == 0
-            || version(V).is_none()
-        {
+        if !fixed || seq == 0 || version(V).is_none() {
             return Err("unsupported");
         }
         current(dir, seq)?;

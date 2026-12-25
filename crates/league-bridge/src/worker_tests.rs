@@ -12,6 +12,7 @@ const REGION: &str = "/riotclient/region-locale";
 const TOKEN: &str = "/lol-league-session/v1/league-session-token";
 // Privacy requests run on a separate thread without the polling driver's PORT.
 const PROFILE: &str = "/lol-summoner/v2/summoners/puuid/p";
+const CONTROL_PROFILE: &str = "/lol-summoner/v2/summoners/puuid/q";
 static PROFILE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 thread_local! { static PORT: Cell<Option<u16>> = const { Cell::new(None) }; }
 
@@ -20,7 +21,7 @@ pub(super) fn active() -> bool {
 }
 
 pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
-    if path == PROFILE {
+    if matches!(path, PROFILE | CONTROL_PROFILE) {
         assert!(!post && port != 0 && PORT.get().is_none());
         assert_eq!(port, PROFILE_PORT.load(Ordering::Acquire));
         return format!("http://127.0.0.1:{port}{path}");
@@ -246,6 +247,24 @@ fn worker_loopback_lifecycle() -> Result<()> {
 
 #[test]
 fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
+    use ProfileCase::*;
+    for case in [DeniedBefore, Allowed, Reset, Disconnect, DeniedDuring] {
+        check_live_profile(case)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProfileCase {
+    DeniedBefore,
+    Allowed,
+    Reset,
+    Disconnect,
+    DeniedDuring,
+}
+
+fn check_live_profile(case: ProfileCase) -> Result<()> {
+    use ProfileCase::*;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -266,7 +285,7 @@ fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
     let client = LcuClient::new(config(&port.to_string(), "synthetic", "HN1").unwrap())?;
     let game = parse_sgp_match_json(
         "HN1",
-        br#"{"gameId":42,"participants":[{"puuid":"p","riotIdGameName":"Player"}]}"#,
+        br#"{"gameId":42,"participants":[{"puuid":"p","riotIdGameName":"Player"},{"puuid":"q","riotIdGameName":"Control"}]}"#,
     )?;
     let hidden = || worker.profile_hidden("me", "HN1", "p", "Player");
     let restricted = || worker.history_restricted("me", "HN1", "p", "Player");
@@ -276,12 +295,21 @@ fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
         st.scope = Some(scope("me", &game));
         st.privacy.bind(&client);
         st.privacy.roster(&game);
-        st.deny("p", 403, now() + 30000);
-        assert!(!restricted());
+        if matches!(case, DeniedBefore) {
+            st.deny("p", 403, now() + 30000);
+            assert!(!restricted());
+        }
     }
-    assert!(restricted());
+    assert_eq!(restricted(), matches!(case, DeniedBefore));
     assert!(!worker.profile_hidden("me", "HN1", "p", "匿名"));
     assert!(!hidden());
+    // FIFO: if denied p was queued, its GET would precede the control GET.
+    let (path, id) = if matches!(case, DeniedBefore) {
+        assert!(!worker.profile_hidden("me", "HN1", "q", "Control"));
+        (CONTROL_PROFILE, "q")
+    } else {
+        (PROFILE, "p")
+    };
     privacy::start(&worker.state);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut stream = loop {
@@ -298,17 +326,37 @@ fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
         }
     };
     stream.set_nonblocking(false)?;
-    assert_get(&mut stream, PROFILE, deadline);
+    assert_get(&mut stream, path, deadline);
     assert!(!hidden());
-    let body = r#"{"puuid":"p","privacy":"PRIVATE"}"#;
+    match case {
+        Reset => {
+            let mut st = worker.state.lock().unwrap();
+            st.reset();
+            st.privacy.bind(&client);
+            st.privacy.roster(&game);
+        }
+        Disconnect => client.active.store(false, Ordering::Release),
+        DeniedDuring => worker.state.lock().unwrap().deny("p", 403, now() + 30000),
+        Allowed | DeniedBefore => {}
+    }
+    let body = format!(r#"{{"puuid":"{id}","privacy":"PRIVATE"}}"#);
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )?;
-    while !hidden() {
+    // start holds the only other strong state reference from dequeue through finish.
+    while Arc::strong_count(&worker.state) > 1 {
         assert!(std::time::Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(hidden(), matches!(case, Allowed), "{case:?}");
+    assert_eq!(restricted(), matches!(case, DeniedBefore | DeniedDuring));
+    if matches!(case, DeniedBefore) {
+        assert!(worker.profile_hidden("me", "HN1", "q", "Control"));
+    }
+    if matches!(case, Reset) {
+        assert_eq!(worker.state.lock().unwrap().privacy.public("p"), None);
     }
     assert!(!worker.profile_hidden("me", "HN1", "p", "匿名"));
     assert!(!worker.profile_hidden("other", "HN1", "p", "Player"));

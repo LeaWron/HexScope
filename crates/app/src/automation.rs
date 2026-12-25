@@ -77,7 +77,10 @@ impl Dashboard {
         });
         ui.card().w_fill().p(20).gap(10).children(|ui| {
             ui.heading("客户端与数据联动");
-            ui.switch(&mut c.history, "选人和开局同步全员 SGP 战绩并分析开黑");
+            ui.switch(
+                &mut c.history,
+                "自动补充当前对局双方近况及选人和开局全员同步",
+            );
             ui.tabs(
                 &mut c.count,
                 &[(10, "近 10 场"), (20, "近 20 场"), (30, "近 30 场")],
@@ -87,7 +90,7 @@ impl Dashboard {
                 &mut self.min,
                 &[(2, "2 场"), (3, "3 场"), (4, "4 场"), (5, "5 场")],
             );
-            ui.switch(&mut c.archive, "归档本人及全员同步战绩与原始 JSON");
+            ui.switch(&mut c.archive, "归档本人战绩与原始 JSON（他人查询仅暂存）");
             ui.text("关闭后保留旧记录，停止归档。全员同步仅本阶段暂存。");
             if c.history
                 && !c.archive

@@ -11,8 +11,9 @@ const LEASE: Duration = Duration::from_secs(15);
 pub(super) struct Cache {
     client: Option<(Arc<LcuClient>, Instant)>,
     live: Option<(HashMap<String, String>, Instant)>,
+    visible_live: HashMap<String, Instant>,
     queue: VecDeque<(String, Instant)>,
-    results: HashMap<String, (bool, Instant)>,
+    results: HashMap<String, (bool, Instant, bool)>,
     retry: Option<Instant>,
 }
 
@@ -64,10 +65,24 @@ impl Cache {
                 t.elapsed() < LEASE && rows.get(id).is_some_and(|n| n == name)
             })
     }
+    pub(super) fn public(&self, id: &str) -> Option<bool> {
+        self.current()?;
+        self.results
+            .get(id)
+            .filter(|v| v.1 > Instant::now())
+            .map(|v| v.2)
+    }
+    pub(super) fn visible_public(&self, id: &str) -> bool {
+        self.visible_live
+            .get(id)
+            .is_some_and(|t| t.elapsed() < VISIBLE)
+            && self.public(id) == Some(true)
+    }
     fn demand(&mut self, id: &str) -> bool {
         let now = Instant::now();
-        if let Some(&(hidden, end)) = self.results.get(id)
+        if let Some(&(hidden, end, public)) = self.results.get(id)
             && now < end
+            && (!public || end > now + Duration::from_secs(10))
         {
             return hidden;
         }
@@ -97,6 +112,7 @@ impl Cache {
         }
         self.queue.retain(|(p, _)| p != &id);
         let now = Instant::now();
+        let public = result == Outcome::Known(false);
         let (hidden, ttl) = match result {
             Outcome::Denied => {
                 self.results.clear();
@@ -111,14 +127,14 @@ impl Cache {
             }
             Outcome::Known(v) => (v, 60),
         };
-        self.results.retain(|_, (_, end)| *end > now);
+        self.results.retain(|_, (_, end, _)| *end > now);
         if self.results.len() >= 128
             && let Some(key) = self.results.keys().next().cloned()
         {
             self.results.remove(&key);
         }
         self.results
-            .insert(id, (hidden, now + Duration::from_secs(ttl)));
+            .insert(id, (hidden, now + Duration::from_secs(ttl), public));
     }
 }
 
@@ -126,6 +142,7 @@ impl BridgeWorker {
     /// Each visible row renews its timestamp in place. Keep FIFO order across frames.
     pub fn finish_privacy_frame(&self, started: Instant) {
         if let Ok(mut st) = self.state.try_lock() {
+            st.privacy.visible_live.retain(|_, t| *t >= started);
             st.privacy.queue.retain(|(_, seen)| *seen >= started);
         }
     }
@@ -189,7 +206,10 @@ impl BridgeWorker {
             }
             None => st.privacy.live_current(platform, id, name),
         };
-        visible && st.privacy.demand(id)
+        if visible && game.is_none() {
+            st.privacy.visible_live.insert(id.into(), Instant::now());
+        }
+        visible && !st.denied.contains(id) && st.privacy.demand(id)
     }
 }
 
@@ -201,7 +221,9 @@ enum Outcome {
 }
 fn parse(id: &str, v: &Value) -> Outcome {
     match (v["puuid"].as_str(), v["privacy"].as_str()) {
-        (Some(p), Some("PRIVATE" | "PUBLIC")) if p == id => {
+        (Some(p), Some("PRIVATE" | "PUBLIC"))
+            if p == id && roster::name_visible(v) && v["unnamed"] != true =>
+        {
             Outcome::Known(v["privacy"] == "PRIVATE")
         }
         _ => Outcome::Unknown,
@@ -219,7 +241,17 @@ fn fetch(c: &LcuClient, id: &str) -> Outcome {
         return Outcome::Unknown;
     }
     serde_json::from_slice(&data)
-        .map(|v| parse(id, &v))
+        .map(|v: Value| {
+            if ["platformId", "currentPlatformId"].iter().any(|k| {
+                v.get(*k).is_some_and(|r| {
+                    !r.as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&c.c.platform_id))
+                })
+            }) {
+                return Outcome::Unknown;
+            }
+            parse(id, &v)
+        })
         .unwrap_or(Outcome::Unknown)
 }
 
@@ -232,7 +264,16 @@ pub(super) fn start(state: &history::Shared) {
             let job = state.lock().unwrap().privacy.next();
             if let Some((client, id)) = job {
                 let result = fetch(&client, &id);
-                state.lock().unwrap().privacy.finish(&client, id, result);
+                let mut st = state.lock().unwrap();
+                if result == Outcome::Denied
+                    && st
+                        .privacy
+                        .current()
+                        .is_some_and(|c| Arc::ptr_eq(c, &client))
+                {
+                    st.deny(&id, 403, 0);
+                }
+                st.privacy.finish(&client, id, result);
             }
         }
     });
@@ -257,6 +298,170 @@ mod tests {
         )
         .unwrap();
         (w, c, m)
+    }
+    #[test]
+    fn automatic_both_teams_visible_only() -> Result<()> {
+        use std::io::Write;
+        let (w, _rx) = older::tests::fixture();
+        let (_, client, _) = fixture();
+        let game = parse_sgp_match_json(
+            "HN1",
+            br#"{"gameId":42,"participants":[
+            {"puuid":"ally","riotIdGameName":"Ally","teamId":100},
+            {"puuid":"enemy","riotIdGameName":"Enemy","teamId":200},
+            {"puuid":"private","riotIdGameName":"Private","teamId":200},
+            {"puuid":"unknown","teamId":200}]}"#,
+        )?;
+        let mut db = Storage::open(":memory:")?;
+        let mut cfg = AutomationConfig::load(&db)?;
+        assert!(!cfg.history);
+        cfg.save(&db)?;
+        let session = SessionCache {
+            puuid: "me".into(),
+            platform_id: "HN1".into(),
+            sgp_token: "synthetic".into(),
+            expires_at: now() + 60000,
+            updated_at: now(),
+        };
+        let active = Arc::new(true.into());
+        let jobs =
+            |cfg: &AutomationConfig| live_jobs(&w.state, cfg, &session, &game, &active, 0, 0);
+        {
+            let mut st = w.state.lock().unwrap();
+            st.scope = Some(scope("me", &game));
+            st.privacy.bind(&client);
+            st.privacy.roster(&game);
+            let c = st.privacy.current().unwrap().clone();
+            for p in &game.participants {
+                st.privacy
+                    .finish(&c, p.puuid.clone(), Outcome::Known(p.puuid == "private"));
+            }
+        }
+        for p in &game.participants {
+            w.profile_hidden("me", "HN1", &p.puuid, &p.riot_name);
+        }
+        assert!(jobs(&AutomationConfig::load(&db)?).is_empty());
+        cfg.history = true;
+        cfg.save(&db)?;
+        let pending = jobs(&cfg);
+        assert_eq!(pending.len(), 2);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        SUMMARY_PORT.set(listener.local_addr()?.port());
+        let server = thread::spawn(move || {
+            for (n, id) in [(1, "ally"), (2, "enemy")] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0; 2048];
+                let len = socket.read(&mut buf).unwrap();
+                assert!(
+                    std::str::from_utf8(&buf[..len])
+                        .unwrap()
+                        .contains(&format!("/{id}/SUMMARY?startIndex=0&count=20"))
+                );
+                let body = json!({"games":[{"gameId":n,"participants":[{"puuid":id,"riotIdGameName":id}]}]}).to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let tx = mpsc::channel().0;
+        for job in &pending {
+            job.run(&mut db, &w.state, &tx).unwrap();
+        }
+        server.join().unwrap();
+        SUMMARY_PORT.set(0);
+        assert_eq!(w.temporary_matches().len(), 2);
+        assert!(db.list_matches()?.is_empty());
+        w.finish_privacy_frame(Instant::now());
+        assert!(jobs(&cfg).is_empty());
+        cfg.history = false;
+        cfg.save(&db)?;
+        assert!(!AutomationConfig::load(&db)?.history);
+        pending[0].run(&mut db, &w.state, &tx).unwrap();
+        w.state.lock().unwrap().reset();
+        assert!(w.temporary_matches().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn summary_public_enemy_and_archived_only() -> Result<()> {
+        use std::io::Write;
+        for live in [true, false] {
+            let (w, rx) = older::tests::fixture();
+            let (_, client, game) = fixture();
+            {
+                let mut st = w.state.lock().unwrap();
+                if !live {
+                    st.scope = None;
+                }
+                st.privacy.bind(&client);
+                let c = st.privacy.current().unwrap().clone();
+                for outcome in [
+                    Outcome::Unknown,
+                    Outcome::Known(true),
+                    Outcome::Known(false),
+                ] {
+                    st.privacy.finish(&c, "p".into(), outcome);
+                    if st.privacy.public("p") != Some(true) {
+                        drop(st);
+                        assert!(w.visible_history("me", &game, "p").is_err());
+                        st = w.state.lock().unwrap();
+                    }
+                }
+            }
+            let mut cursor = w.visible_history("me", &game, "p").unwrap();
+            let mut db = Storage::open(":memory:")?;
+            AutomationConfig {
+                history: false,
+                archive: true,
+                ..Default::default()
+            }
+            .save(&db)?;
+            db.save_session_cache(&SessionCache {
+                platform_id: "HN1".into(),
+                puuid: "me".into(),
+                sgp_token: "synthetic".into(),
+                expires_at: now() + 60000,
+                updated_at: now(),
+            })?;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            SUMMARY_PORT.set(listener.local_addr()?.port());
+            let server = thread::spawn(move || {
+                for (offset, ids) in [(0, 1..21), (20, 20..40), (40, 40..41), (41, 41..43)] {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut buf = [0; 2048];
+                    let n = socket.read(&mut buf).unwrap();
+                    assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with(&format!("GET /match-history-query/v1/products/lol/player/p/SUMMARY?startIndex={offset}&count=20 ")));
+                    let games:Vec<_>=ids.map(|id|json!({"json":{"gameId":id,"platformId":"HN1","participants":[{"puuid":"p","riotIdGameName":"Player","teamId":200}]}})).collect();
+                    let body = json!({"totalCount":43,"games":games}).to_string();
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            });
+            for count in [20, 19, 1, 2] {
+                cursor.request(1).unwrap();
+                let older::Work::Page(req) = rx.recv().unwrap() else {
+                    panic!()
+                };
+                req.run(&mut db, &w.state);
+                let page = cursor.poll().unwrap().1.unwrap();
+                assert_eq!(page.records.len(), count);
+                assert_eq!(page.end, count == 2);
+                assert!(!page.archived);
+            }
+            server.join().unwrap();
+            SUMMARY_PORT.set(0);
+            assert!(db.list_matches()?.is_empty());
+            w.state.lock().unwrap().reset();
+            assert!(!cursor.valid());
+        }
+        Ok(())
     }
     #[test]
     fn live_requires_both_leases() {

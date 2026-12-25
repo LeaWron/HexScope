@@ -219,9 +219,61 @@ impl Storage {
         Ok(())
     }
     pub fn load_latest_meta_snapshot(&self, source: &str) -> Result<Option<MetaSnapshot>> {
-        let b:Option<Vec<u8>>=self.0.query_row("select payload_zstd from meta_snapshots where source=? order by updated_at desc limit 1",[source],|r|r.get(0)).optional()?;
-        b.map(|v| Ok(serde_json::from_reader(zstd::Decoder::new(&v[..])?)?))
-            .transpose()
+        self.read_snapshot(source, None)
+    }
+
+    pub fn read_snapshot(&self, source: &str, patch: Option<&str>) -> Result<Option<MetaSnapshot>> {
+        // A broken newer payload must not hide an older usable release.
+        let mut stmt = self.0.prepare(
+            "SELECT patch_version, payload_zstd FROM meta_snapshots
+             WHERE source=?1 AND (?2 IS NULL OR patch_version=?2)
+             ORDER BY patch_version='演示', trim(patch_version)='', updated_at DESC, rowid DESC",
+        )?;
+        let mut rows = stmt.query(params![source, patch])?;
+        let mut fallback = None;
+        while let Some(row) = rows.next()? {
+            let (Ok(version), Ok(blob)) = (row.get::<_, String>(0), row.get_ref(1)?.as_blob())
+            else {
+                continue;
+            };
+            let Ok(decoder) = zstd::Decoder::new(blob) else {
+                continue;
+            };
+            let Ok(m) =
+                serde_json::from_reader::<_, MetaSnapshot>(std::io::BufReader::new(decoder))
+            else {
+                continue;
+            };
+            if m.source == source
+                && m.patch_version == version
+                && match source {
+                    "aramhex" => !m.champions.is_empty(),
+                    "cdragon" => !m.assets.is_empty(),
+                    _ => true,
+                }
+            {
+                // Never trade a real legacy snapshot for a demo or blank patch.
+                if version == "演示" || version.trim().is_empty() {
+                    return Ok(fallback.or(Some(m)));
+                }
+                // Exact reads also protect same-patch refreshes. For latest,
+                // prefer structural coverage without requiring optional fields.
+                let complete = match source {
+                    "aramhex" => ["casual", "mid", "high"]
+                        .iter()
+                        .all(|&band| m.bands.get(band).is_some_and(|rows| !rows.is_empty())),
+                    "cdragon" => ["champion/", "spell/", "item/", "augment/"]
+                        .iter()
+                        .all(|kind| m.assets.iter().any(|a| a.icon.starts_with(kind))),
+                    _ => true,
+                };
+                if patch.is_some() || complete {
+                    return Ok(Some(m));
+                }
+                fallback.get_or_insert(m);
+            }
+        }
+        Ok(fallback)
     }
     pub fn load_valid_session_cache(&self, now_ms: i64) -> Result<Option<SessionCache>> {
         Ok(self
@@ -375,5 +427,25 @@ fn ten_player_details() -> Result<()> {
         assert_eq!(row["kills"], i as f64);
         assert_eq!(row["snowballsHit"], (i + 1) as f64);
     }
+    Ok(())
+}
+
+#[test]
+fn recover_older_snapshot_without_deleting_rows() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let old = MetaSnapshot {
+        source: "fixture".into(),
+        patch_version: "1".into(),
+        ..Default::default()
+    };
+    db.save_meta_snapshot(&old)?;
+    db.0.execute_batch("INSERT INTO meta_snapshots VALUES ('2','fixture',X'00',10);
+        INSERT INTO meta_snapshots SELECT '3',source,payload_zstd,11 FROM meta_snapshots WHERE patch_version='1'")?;
+    assert_eq!(db.load_latest_meta_snapshot("fixture")?, Some(old));
+    assert_eq!(
+        db.0.query_row("SELECT count(*) FROM meta_snapshots", [], |r| r
+            .get::<_, i64>(0))?,
+        3
+    );
     Ok(())
 }

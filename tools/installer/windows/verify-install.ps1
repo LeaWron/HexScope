@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.6',
+    [string]$Version = '0.2.7',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
@@ -171,7 +171,7 @@ function Test-ProductIcons {
     }
 }
 $linkMask = 3
-function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = '') {
+function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = '', [string]$PendingHash = '') {
     $entry = Get-ItemProperty $key
     Assert-Condition ($entry.BuildSeq -cmatch '^[0-9]+$' -and (!$ExpectedSeq -or $entry.BuildSeq -ceq $ExpectedSeq)) 'Unexpected sequence'
     Assert-Condition ([IO.File]::ReadAllText($sentinel) -ceq 'keep') 'Existing data changed'
@@ -184,6 +184,21 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
         Assert-Condition ((Get-Item $key).GetValueKind($field) -eq 'String') "Expected REG_SZ $field"
     }
     Assert-Condition ($entry.UpdateSeq -ceq $entry.BuildSeq -and $entry.PendingUpdateSeq -ceq $Pending) 'Unexpected helper registration'
+    Assert-Condition ($entry.FixedUpdateSeq -ceq $entry.BuildSeq -and
+        (!$entry.PendingFixedSeq -or ($Pending -and $entry.PendingFixedSeq -ceq $Pending))) 'Unexpected fixed helper registration'
+    $dirs = @("Update-$($entry.BuildSeq)")
+    if ($entry.PendingFixedSeq) { $dirs += "Update-$Pending" }
+    Assert-Condition ([IO.Directory]::GetDirectories($root,'Update-*').Length -eq $dirs.Count) 'Unexpected fixed helper inventory'
+    foreach ($dir in $dirs) {
+        $folder = Join-Path $root $dir
+        $path = Join-Path $folder 'Update.exe'
+        $reference = if ($dir -ceq $dirs[0]) { $launcher } else { Join-Path $InputDir 'LolHelper.exe' }
+        Assert-Condition (([int][IO.File]::GetAttributes($folder) -band 0x410) -eq 16 -and
+            (Get-Acl -LiteralPath $folder).AreAccessRulesProtected -and
+            [IO.Directory]::GetFileSystemEntries($folder).Length -eq 1 -and
+            ([int][IO.File]::GetAttributes($path) -band 0x410) -eq 0 -and
+            (Get-FileHash -LiteralPath $path).Hash -eq (Get-FileHash -LiteralPath $reference).Hash) "Invalid fixed helper $path"
+    }
     $helpers = @("Update-$($entry.BuildSeq).exe")
     if ($Pending) { $helpers += "Update-$Pending.exe" }
     $files = [IO.Directory]::GetFileSystemEntries($root,'Update-*.exe')
@@ -191,8 +206,11 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
     foreach ($helper in $helpers) {
         $path = Join-Path $root $helper
         $reference = if ($helper -ceq $helpers[0]) { $launcher } else { Join-Path $InputDir 'LolHelper.exe' }
+        $expectedHash = if ($PendingHash -and $helper -ceq "Update-$Pending.exe") {
+            $PendingHash
+        } else { (Get-FileHash -LiteralPath $reference).Hash }
         Assert-Condition ($files -ccontains $path -and ([int][IO.File]::GetAttributes($path) -band 0x410) -eq 0 -and
-            (Get-FileHash -LiteralPath $path).Hash -eq (Get-FileHash -LiteralPath $reference).Hash) "Invalid helper $path"
+            (Get-FileHash -LiteralPath $path).Hash -eq $expectedHash) "Invalid helper $path"
     }
     for ($i=0; $i -lt 2; $i++) {
         $link = $links[$i]
@@ -253,6 +271,30 @@ Invoke-Setup $Setup $arguments 0 first-install
 [IO.File]::WriteAllText($sentinel,'keep')
 Test-Installation $InputDir $Version $Sequence
 $Sequence = (Get-ItemProperty $key).BuildSeq
+$fixed = "$root\Update-$Sequence"
+$refusal = if ($Precheck) { 39 } else { 1 }
+[IO.File]::WriteAllText("$fixed\foreign.txt",'keep')
+Invoke-Setup $Setup $arguments $refusal foreign-helper-content
+Assert-Condition ([IO.File]::ReadAllText("$fixed\foreign.txt") -ceq 'keep') 'Unmanaged helper content changed'
+[IO.File]::Delete("$fixed\foreign.txt")
+$parked = "$root\parked-helper"
+Assert-Absent $parked
+[IO.Directory]::Move($fixed,$parked)
+New-Item -ItemType Junction -Path $fixed -Target $parked | Out-Null
+Invoke-Setup $Setup $arguments $refusal helper-junction
+Assert-Condition ((Get-Item -LiteralPath $fixed -Force).LinkType -eq 'Junction' -and
+    (Get-FileHash "$parked\Update.exe").Hash -eq (Get-FileHash $launcher).Hash) 'Helper junction followed'
+[IO.Directory]::Delete($fixed,$false)
+[IO.Directory]::Move($parked,$fixed)
+$aliasFile = "$root\extra-link.exe"
+Assert-Absent $aliasFile
+New-Item -ItemType HardLink -Path $aliasFile -Target "$fixed\Update.exe" | Out-Null
+Invoke-Setup $Setup $arguments $refusal helper-hardlink
+[IO.File]::Delete($aliasFile)
+$held = [IO.File]::Open("$fixed\Update.exe",'Open','Read','Read')
+try { Invoke-Setup $Setup $arguments $refusal locked-fixed-repair } finally { $held.Dispose() }
+Test-Installation $InputDir $Version $Sequence
+[IO.File]::WriteAllText("$fixed\Update.exe",'damaged')
 # Prove that a same-build repair actually replaces a damaged file.
 [IO.File]::WriteAllText($notice,'damaged')
 [IO.File]::WriteAllText($launcher,'damaged')
@@ -268,6 +310,14 @@ $lock = [IO.File]::Open($notice,'Open','Read','None')
 try { Invoke-Setup $UpgradeSetup $arguments $(if ($Precheck) { 45 } else { 1 }) locked-notice } finally { $lock.Dispose() }
 Test-Installation $InputDir $Version $Sequence
 if ($UpgradeSequence -and [uint64]$UpgradeSequence -gt [uint64]$Sequence) {
+    # Reproduce the v0.2.6 layout. A same-name unregistered directory
+    # must block repair even when its payload matches the launcher.
+    Remove-ItemProperty -LiteralPath $key -Name 'FixedUpdateSeq','PendingFixedSeq'
+    Invoke-Setup $Setup $arguments $(if ($Precheck) { 50 } else { 1 }) unregistered-fixed
+    Assert-Condition ((Get-FileHash "$fixed\Update.exe").Hash -eq (Get-FileHash $launcher).Hash -and
+        !(Get-ItemProperty $key).FixedUpdateSeq) 'Adopted unregistered helper'
+    [IO.File]::Delete("$fixed\Update.exe")
+    [IO.Directory]::Delete($fixed,$false)
     $lock = [IO.File]::Open("$root\Update-$Sequence.exe",'Open','Read','Read')
     try {
         Invoke-Setup $UpgradeSetup $arguments 0 locked-old-helper
@@ -309,6 +359,7 @@ function Invoke-CheckedUninstall {
     }
     Assert-Condition ([IO.File]::ReadAllText($sentinel) -ceq 'keep') 'Uninstall changed sentinel'
     Assert-Condition ([IO.Directory]::GetFileSystemEntries($root,'Update-*.exe').Length -eq 0) 'Uninstall left helper'
+    Assert-Condition ([IO.Directory]::GetDirectories($root,'Update-*').Length -eq 0) 'Uninstall left fixed helper'
     [IO.File]::Delete($sentinel)
     [IO.Directory]::Delete($root,$false)
 }
@@ -659,7 +710,7 @@ function Test-ReleaseLayout {
         Assert-Condition ($UpgradeSequence -and $UpgradeSequence -ceq $env:LOLHELPER_GH_SEQUENCE) "Unexpected release sequence $UpgradeSequence"
         Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence
         $seq = (Get-ItemProperty $key).BuildSeq
-        $start = [Diagnostics.ProcessStartInfo]::new("$root\Update-$seq.exe",'--check-installation')
+        $start = [Diagnostics.ProcessStartInfo]::new("$root\Update-$seq\Update.exe",'--check-installation')
         $start.WorkingDirectory = $root
         $start.UseShellExecute = $false
         $start.RedirectStandardOutput = $true
@@ -685,6 +736,80 @@ function Test-ReleaseLayout {
     }
 }
 
+function Invoke-ReleaseCloseDialog($proc, $hwnd, $timer) {
+    # Use inbox Windows PowerShell for the .NET Framework UIAutomation assemblies.
+    # Bound even a hung provider by the original shared deadline.
+    $driver = {
+        param([int]$ownerId, [long]$handle)
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+        $target = [Diagnostics.Process]::GetProcessById($ownerId)
+        $handlePtr = [IntPtr]$handle
+        $scope = [Windows.Automation.TreeScope]::Descendants
+        function Match-Control($kind, $label) {
+            [Windows.Automation.AndCondition]::new(
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,$kind),
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$label))
+        }
+        function Assert-Main {
+            $target.Refresh()
+            if ($target.HasExited -or $target.MainWindowHandle -ne $handlePtr -or
+                $target.MainWindowTitle -cne 'HexScope · 海克斯大乱斗') { throw 'Lost release window' }
+        }
+        function Assert-Visible($element) {
+            $state = $element.Current
+            if ($state.ProcessId -ne $ownerId -or !$state.IsEnabled -or $state.IsOffscreen -or
+                $state.BoundingRectangle.IsEmpty -or $state.BoundingRectangle.Width -le 0 -or
+                $state.BoundingRectangle.Height -le 0) { throw 'Unexpected UIA owner or visibility' }
+        }
+        # cpui exposes a virtual Window and Buttons, with literal Chinese names on all locales.
+        $dialog = Match-Control ([Windows.Automation.ControlType]::Window) '关闭 HexScope'
+        foreach ($action in '取消','reopen','退出应用') {
+            do {
+                Start-Sleep -Milliseconds 100
+                Assert-Main
+                $main = [Windows.Automation.AutomationElement]::FromHandle($handlePtr)
+                # AccessKit sets bounds on controls but leaves the root rectangle empty.
+                if ($main.Current.ProcessId -ne $ownerId) { throw 'Unexpected UIA root owner' }
+                $matchesFound = $main.FindAll($scope,$dialog)
+                if ($matchesFound.Count -gt 1) { throw 'Ambiguous close dialog' }
+            } until ($matchesFound.Count -eq [int]($action -cne 'reopen'))
+            if ($action -ceq 'reopen') {
+                Assert-Main
+                if (!$target.CloseMainWindow()) { throw 'Second WM_CLOSE failed' }
+                continue
+            }
+            $panel = $matchesFound[0]
+            Assert-Visible $panel
+            $buttons = @{}
+            foreach ($name in '最小化到托盘','退出应用','取消') {
+                $condition = Match-Control ([Windows.Automation.ControlType]::Button) $name
+                $items = $panel.FindAll($scope,$condition)
+                if ($items.Count -ne 1) { throw "Unexpected close button count for $name" }
+                Assert-Visible $items[0]
+                $buttons[$name] = $items[0]
+            }
+            $invoke = $buttons[$action].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+            Assert-Main
+            Assert-Visible $buttons[$action]
+            $invoke.Invoke()
+        }
+    }
+    $command = "& {$driver} $($proc.Id) $($hwnd.ToInt64())"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $info = [Diagnostics.ProcessStartInfo]::new("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe")
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.Arguments = "-NoProfile -NonInteractive -EncodedCommand $encoded"
+    $helper = [Diagnostics.Process]::Start($info)
+    try {
+        if (!$helper.WaitForExit([Math]::Max(0L,45000L-$timer.ElapsedMilliseconds))) {
+            $helper.Kill() # Only the UIA client, never the product.
+            throw 'Close dialog UIA timeout'
+        }
+        Assert-Condition ($helper.ExitCode -eq 0) "Close dialog UIA failed exit=$($helper.ExitCode)"
+    } finally { $helper.Dispose() }
+}
 function Test-ReleaseWindow {
     # dirs uses Windows known folders even when the child overrides its environment.
     foreach ($folder in 'LocalApplicationData','ApplicationData') {
@@ -718,6 +843,7 @@ function Test-ReleaseWindow {
         } finally {
             if (!$proc.HasExited -and [ProductIcons]::Owned($hwnd,$proc.Id)) {
                 Assert-Condition ($proc.MainWindowHandle -eq $hwnd -and $proc.CloseMainWindow()) 'WM_CLOSE failed'
+                Invoke-ReleaseCloseDialog $proc $hwnd $timer
                 Assert-Condition ($proc.WaitForExit([Math]::Max(0L,45000L-$timer.ElapsedMilliseconds))) 'WM_CLOSE timeout'
             }
         }
@@ -779,13 +905,26 @@ foreach ($scenario in 'default','empty',3,2,1,0) {
             Assert-PlainDirectory $root
             Assert-Condition ((Get-ItemProperty $key).Owner -ceq 'LolHelper.Archive.1') 'Unexpected owner'
             [IO.File]::Delete("$root\Update-$Sequence.exe")
-            Remove-ItemProperty -LiteralPath $key -Name 'UpdateSeq','PendingUpdateSeq'
+            [IO.File]::Delete("$root\Update-$Sequence\Update.exe")
+            [IO.Directory]::Delete("$root\Update-$Sequence",$false)
+            Remove-ItemProperty -LiteralPath $key -Name 'UpdateSeq','PendingUpdateSeq','FixedUpdateSeq','PendingFixedSeq'
         }
         if ($linkMask -eq 1 -and [uint64]$Sequence -lt [uint64]$UpgradeSequence) {
             # Leave a pending previous helper for uninstall instead of repair.
             $pendingSeq = $Sequence
-            $lock = [IO.File]::Open("$root\Update-$Sequence.exe",'Open','Read','Read')
-            try { Invoke-Setup $UpgradeSetup '/S' 0 "locked-upgrade-mask-$linkMask" } finally { $lock.Dispose() }
+            $lock = [IO.File]::Open("$root\Update-$Sequence\Update.exe",'Open','Read','Read')
+            try {
+                Invoke-Setup $UpgradeSetup '/S' 0 "locked-upgrade-mask-$linkMask"
+                Assert-Condition ((Get-ItemProperty $key).PendingFixedSeq -ceq $Sequence -and
+                    (Get-FileHash "$root\Update-$Sequence\Update.exe").Hash -eq
+                    (Get-FileHash "$InputDir\LolHelper.exe").Hash) 'Running helper was replaced'
+            } finally { $lock.Dispose() }
+            # Pending files have been staged when the active image blocks repair.
+            $lock = [IO.File]::Open("$root\Update-$UpgradeSequence\Update.exe",'Open','Read','Read')
+            try { Invoke-Setup $UpgradeSetup '/S' 1 locked-fixed-rollback } finally { $lock.Dispose() }
+            Assert-Condition ((Get-ItemProperty $key).PendingFixedSeq -ceq $Sequence -and
+                (Get-FileHash "$root\Update-$Sequence\Update.exe").Hash -eq
+                (Get-FileHash "$InputDir\LolHelper.exe").Hash) 'Rollback lost pending helper'
         } else {
             Invoke-Setup $UpgradeSetup '/S' 0 "upgrade-mask-$linkMask"
         }
@@ -1164,6 +1303,61 @@ Assert-OldSentinel $old
 [IO.File]::Delete("$old\unrelated.txt")
 [IO.Directory]::Delete($old,$false)
 Write-Output "PASS official v0.2.4 seq=12000001 sha256=$pin -> GUI $UpgradeVersion seq=$UpgradeSequence migration and uninstall"
+
+Assert-Condition ([uint64]$UpgradeSequence -gt 18000001) 'Expected newer sequence than v0.2.6'
+Assert-Clean
+Assert-Absent $new
+$tempDir = [IO.Directory]::CreateTempSubdirectory('HexScope-v026-').FullName
+$fixture = Join-Path $tempDir 'setup.exe'
+try {
+    Assert-PlainDirectory $tempDir
+    Assert-Absent $fixture
+    $url = 'https://github.com/LeaWron/HexScope/releases/download/v0.2.6/HexScope-Setup-x64.exe'
+    $client = [Net.Http.HttpClient]::new()
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds(60)
+        $bytes = $client.GetByteArrayAsync($url).GetAwaiter().GetResult()
+        [IO.File]::WriteAllBytes($fixture,$bytes)
+    } finally { $client.Dispose() }
+    $pin = '680f40d48bbbaa1b72e222a3f1ea84a34b80915d0342156914d07a6a2ae3510f'
+    $guard = [IO.File]::Open($fixture,'Open','Read','Read')
+    try {
+        Assert-Condition ($guard.Length -eq 8733648 -and
+            (Get-FileHash -InputStream $guard -Algorithm SHA256).Hash -eq $pin) 'Invalid v0.2.6 installer'
+        Invoke-Setup $fixture "/S /D=$new" 0 official-v026
+    } finally { $guard.Dispose() }
+} finally {
+    [IO.File]::Delete($fixture)
+    [IO.Directory]::Delete($tempDir,$false)
+}
+Set-FixtureRoot $new
+$entry026 = Get-ItemProperty -LiteralPath $key
+Assert-Condition ($entry026.Owner -ceq 'LolHelper.Archive.1' -and $entry026.InstallLocation -ceq $new -and
+    $entry026.DisplayVersion -ceq '0.2.6' -and $entry026.DisplayName -ceq 'HexScope' -and
+    $entry026.UninstallString -ceq ('"' + $uninstaller + '"') -and $entry026.BuildSeq -ceq '18000001' -and
+    $entry026.UpdateSeq -ceq '18000001' -and $entry026.PendingUpdateSeq -ceq '' -and
+    !$entry026.FixedUpdateSeq) 'Unexpected original v0.2.6 registration'
+$legacyHelper = Join-Path $root 'Update-18000001.exe'
+Assert-Absent "$root\Update-18000001"
+$legacyHash = (Get-FileHash -LiteralPath $launcher).Hash
+Assert-Condition ((Get-FileHash -LiteralPath $legacyHelper).Hash -eq $legacyHash) 'Invalid v0.2.6 helper'
+# Synthetic cache sentinel only in the newly installed disposable directory.
+$sentinel = Join-Path $root 'history.db'
+Assert-Absent $sentinel
+[IO.File]::WriteAllText($sentinel,'keep')
+$lock = [IO.File]::Open($legacyHelper,'Open','Read','Read')
+try {
+    Invoke-Setup $UpgradeSetup '/S' 0 locked-v026-upgrade
+    Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence '18000001' $legacyHash
+    Assert-Condition (!(Get-ItemProperty $key).PendingFixedSeq) 'Unexpected pending fixed helper'
+} finally { $lock.Dispose() }
+Invoke-Setup $UpgradeSetup '/S' 0 v026-repair
+Assert-Absent $legacyHelper
+Test-ReleaseLayout
+Invoke-CheckedUninstall
+Assert-Clean
+Assert-Absent $new
+Write-Output 'PASS official v0.2.6 locked Update-18000001.exe upgrade, cache sentinel, repair and uninstall'
 
 [IO.Directory]::Delete($migrationParent,$false)
 [IO.Directory]::Delete($migrationBase,$false)

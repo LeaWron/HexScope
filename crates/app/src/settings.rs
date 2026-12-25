@@ -20,7 +20,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         1,
         "客户端",
-        "游戏大厅 连接 重新检测 重检 游戏目录 自动识别 手动粘贴",
+        "游戏大厅 连接 重新检测 重检 游戏目录 自动识别 手动粘贴 主窗口关闭策略 最小化到托盘 退出应用 每次询问",
     ),
     (
         2,
@@ -35,7 +35,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         4,
         "关于",
-        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 检查更新 立即更新 帮助 许可 关于与致谢 独立产品声明 riot games",
+        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 立即更新 帮助 许可 关于与致谢 独立产品声明 riot games",
     ),
 ];
 
@@ -103,7 +103,7 @@ impl Dashboard {
                                 }
                                 self.visual_settings(ui);
                             });
-                            self.release.show(ui);
+                            self.release.show(ui, &self.db);
                             if ui.button("关于与致谢").clicked() {
                                 self.settings_nav.about ^= true;
                             }
@@ -257,7 +257,29 @@ fn settings_navigation_offscreen() -> Result<()> {
                         .collect::<Vec<_>>(),
                 )?;
             }
+            if group == "关于" {
+                for value in ["0", "1"] {
+                    click!("自动检查更新");
+                    assert_eq!(
+                        app.db.setting("auto_check_updates")?.as_deref(),
+                        Some(value)
+                    );
+                    if value == "0" {
+                        click!("检查更新");
+                        settle!();
+                        locate!("请使用正式版安装包升级");
+                    }
+                }
+            }
             if group == "客户端" {
+                for (label, value) in [
+                    ("最小化到托盘", "tray"),
+                    ("退出应用", "exit"),
+                    ("每次询问", "ask"),
+                ] {
+                    click!(label);
+                    assert_eq!(app.db.setting("main_close_policy")?.as_deref(), Some(value));
+                }
                 click!("重新检测");
                 locate!("检测服务未启动");
             }

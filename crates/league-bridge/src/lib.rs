@@ -459,6 +459,8 @@ pub fn parse_sgp_match_json(platform_id: &str, raw: &[u8]) -> Result<MatchRecord
         participants,
     })
 }
+#[cfg(test)]
+thread_local! {static SUMMARY_PORT: std::cell::Cell<u16> = const {std::cell::Cell::new(0)};}
 pub struct SgpClient {
     session: SessionCache,
     http: Client,
@@ -478,14 +480,14 @@ impl SgpClient {
         puuid: &str,
         count: usize,
     ) -> Result<Vec<Box<serde_json::value::RawValue>>> {
-        self.fetch_range(puuid, 0, count)
+        self.fetch_range(puuid, 0, count).map(|page| page.0)
     }
     fn fetch_range(
         &self,
         puuid: &str,
         start: usize,
         count: usize,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>> {
+    ) -> Result<(Vec<Box<serde_json::value::RawValue>>, bool)> {
         let s = &self.session;
         if now() >= s.expires_at
             || puuid.is_empty()
@@ -495,9 +497,20 @@ impl SgpClient {
         {
             return Err("invalid session or puuid".into());
         }
+        #[cfg(not(test))]
         let base = sgp_base_url(&s.platform_id).ok_or("unsupported platform")?;
+        #[cfg(test)]
+        let base = {
+            let port = SUMMARY_PORT.get();
+            if port == 0 {
+                return Err("no loopback summary server".into());
+            }
+            format!("http://127.0.0.1:{port}")
+        };
         #[derive(serde::Deserialize)]
         struct History {
+            #[serde(flatten)]
+            meta: PageMeta,
             games: Vec<Box<serde_json::value::RawValue>>,
         }
         let url = format!("{base}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY");
@@ -509,7 +522,8 @@ impl SgpClient {
             .send()?
             .error_for_status()?
             .json::<History>()?;
-        Ok(history.games)
+        let end = history.meta.ended(start, history.games.len());
+        Ok((history.games, end))
     }
 }
 mod timeline;
@@ -578,6 +592,75 @@ fn scope(account: &str, m: &MatchRecord) -> (String, String, i64, Vec<String>) {
     ids.sort_unstable();
     (account.into(), m.platform_id.clone(), m.game_id, ids)
 }
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PageMeta {
+    has_more: Option<bool>,
+    #[serde(alias = "total", alias = "totalGames")]
+    total_count: Option<usize>,
+}
+impl PageMeta {
+    fn ended(&self, start: usize, count: usize) -> bool {
+        count == 0
+            || self.has_more == Some(false)
+            || self
+                .total_count
+                .is_some_and(|n| start.saturating_add(count) >= n)
+    }
+}
+fn live_jobs(
+    shared: &history::Shared,
+    cfg: &AutomationConfig,
+    session: &SessionCache,
+    live: &MatchRecord,
+    active: &Arc<std::sync::atomic::AtomicBool>,
+    generation: u64,
+    connection: u64,
+) -> Vec<history::Job> {
+    if !cfg.history || !active.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let st = shared.lock().unwrap();
+    if st.generation != generation
+        || st.connection != connection
+        || st.scope.as_ref() != Some(&scope(&session.puuid, live))
+        || live.platform_id != session.platform_id
+        || !st
+            .owner
+            .as_ref()
+            .is_some_and(|(o, r)| o == &session.puuid && r == &session.platform_id)
+    {
+        return Vec::new();
+    }
+    live.participants
+        .iter()
+        .filter_map(|p| {
+            let uid = &p.puuid;
+            let own = uid == &session.puuid;
+            if !public_identity(uid, &p.riot_name)
+                || st.denied.contains(uid)
+                || (!p.platform_id.is_empty() && p.platform_id != live.platform_id)
+                || live.participants.iter().filter(|q| &q.puuid == uid).count() != 1
+                || !st
+                    .privacy
+                    .live_current(&live.platform_id, uid, &p.riot_name)
+                || (!own && !st.privacy.visible_public(uid))
+            {
+                return None;
+            }
+            Some(history::Job {
+                active: active.clone(),
+                session: session.clone(),
+                player: uid.clone(),
+                count: cfg.count.clamp(1, 30),
+                connection,
+                live: Some(generation),
+                persist: cfg.archive && own,
+            })
+        })
+        .collect()
+}
+
 pub use automation::AutomationConfig;
 pub mod replay;
 pub enum Command {
@@ -778,6 +861,10 @@ impl BridgeWorker {
             for work in queue {
                 let job = match work {
                     older::Work::Auto(job) => job,
+                    older::Work::Lookup(request) => {
+                        request.run(&archive);
+                        continue;
+                    }
                     older::Work::Timeline(request) => {
                         request.run(&archive);
                         continue;
@@ -1001,8 +1088,7 @@ impl BridgeWorker {
                             .unwrap()
                             .warn("自动化请求失败或推荐数据不可用");
                     }
-                    if cfg.history
-                        && matches!(phase.as_str(), "ChampSelect" | "InProgress")
+                    if matches!(phase.as_str(), "ChampSelect" | "InProgress")
                         && let Ok(Some(s)) = db.load_valid_session_cache(now())
                         && s.puuid == id
                         && s.platform_id == region
@@ -1032,34 +1118,22 @@ impl BridgeWorker {
                             }
                             (state.generation, state.connection)
                         };
-                        ranks.tick(c, &shared, generation, &live);
-                        for p in &live.participants {
-                            let uid = p.puuid.clone();
-                            if !public_identity(&uid, &p.riot_name)
-                                || shared.lock().unwrap().denied.contains(&uid)
-                            {
-                                continue;
-                            }
+                        if cfg.history {
+                            ranks.tick(c, &shared, generation, &live);
+                        }
+                        for job in
+                            live_jobs(&shared, &cfg, &s, &live, &active, generation, connection)
+                        {
+                            let uid = job.player.clone();
                             if !seen.contains(&uid)
                                 && retry_at.get(&uid).is_none_or(|t| now() >= *t)
-                                && jobs
-                                    .try_send(older::Work::Auto(history::Job {
-                                        active: active.clone(),
-                                        session: s.clone(),
-                                        player: uid.clone(),
-                                        count: cfg.count.clamp(1, 30),
-                                        connection,
-                                        live: Some(generation),
-                                        persist: cfg.archive,
-                                    }))
-                                    .is_ok()
+                                && jobs.try_send(older::Work::Auto(job)).is_ok()
                             {
-                                seen.insert(uid.clone());
+                                seen.insert(uid);
                             }
                         }
                         emit(BridgeEvent::Live(live));
-                    } else if cfg.history && matches!(phase.as_str(), "ChampSelect" | "InProgress")
-                    {
+                    } else if matches!(phase.as_str(), "ChampSelect" | "InProgress") {
                         shared.lock().unwrap().reset();
                         seen.clear();
                         retry_at.clear();

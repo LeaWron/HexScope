@@ -13,6 +13,7 @@ pub enum Error {
     Forbidden,
     Unavailable,
     Busy,
+    RateLimited,
     End,
     Invalid,
     Repeated,
@@ -28,11 +29,14 @@ pub struct Page {
 }
 pub(super) enum Work {
     Auto(history::Job),
+    Lookup(player_search::Summary),
     Page(Request),
     Timeline(timeline::Request),
 }
 #[derive(Clone)]
 struct Target {
+    selected: Arc<std::sync::atomic::AtomicBool>,
+    visible: bool,
     owner: String,
     region: String,
     player: String,
@@ -42,12 +46,21 @@ struct Target {
 impl Target {
     fn deny(&self, state: &history::Shared, status: u16, expires: i64) {
         let mut st = state.lock().unwrap();
-        if self.check(&st).is_ok() {
+        if self.generation == st.generation
+            && self.active.load(Ordering::Acquire)
+            && st
+                .owner
+                .as_ref()
+                .is_some_and(|(o, r)| o == &self.owner && r == &self.region)
+        {
             st.deny(&self.player, status, expires);
         }
     }
     fn check(&self, state: &history::State) -> Outcome<()> {
-        if !self.active.load(Ordering::Acquire) || state.generation != self.generation {
+        if !self.selected.load(Ordering::Acquire)
+            || !self.active.load(Ordering::Acquire)
+            || state.generation != self.generation
+        {
             return Err(Error::Stale);
         }
         let Some((owner, region)) = &state.owner else {
@@ -64,7 +77,9 @@ impl Target {
         }
         if state.denied.contains(&self.player)
             || self.player.is_empty()
-            || (self.player != *owner
+            || (self.visible && state.privacy.public(&self.player) != Some(true))
+            || (!self.visible
+                && self.player != *owner
                 && !state.scope.as_ref().is_some_and(|(o, r, _, ids)| {
                     o == owner && r == region && ids.contains(&self.player)
                 }))
@@ -83,12 +98,38 @@ pub struct Cursor {
     end: bool,
     repeated: bool,
     seen: HashSet<i64>,
+    batches: HashSet<Vec<i64>>,
 }
 impl BridgeWorker {
     pub fn older_history(&self, account: &str, platform: &str, puuid: &str) -> Outcome<Cursor> {
+        self.cursor(account, platform, puuid, false)
+    }
+    pub fn visible_history(&self, account: &str, m: &MatchRecord, id: &str) -> Outcome<Cursor> {
+        let mut rows = m.participants.iter().filter(|p| p.puuid == id);
+        let p = rows.next().ok_or(Error::Forbidden)?;
+        if rows.next().is_some()
+            || m.source != "sgp"
+            || m.game_id <= 0
+            || !public_identity(id, &p.riot_name)
+            || (!p.platform_id.is_empty() && !p.platform_id.eq_ignore_ascii_case(&m.platform_id))
+        {
+            return Err(Error::Forbidden);
+        }
+        if self.state.lock().unwrap().denied.contains(id) {
+            return Err(Error::Forbidden);
+        }
+        self.archived_profile_hidden(account, m, id, &p.riot_name);
+        if self.state.lock().unwrap().privacy.public(id).is_none() {
+            return Err(Error::Busy);
+        }
+        self.cursor(account, &m.platform_id, id, true)
+    }
+    fn cursor(&self, account: &str, platform: &str, puuid: &str, visible: bool) -> Outcome<Cursor> {
         let active = self.control.lock().unwrap().active.clone();
         let state = self.state.lock().unwrap();
         let target = Target {
+            selected: Arc::new(true.into()),
+            visible,
             owner: account.into(),
             region: platform.into(),
             player: puuid.into(),
@@ -104,17 +145,29 @@ impl BridgeWorker {
             offset: 0,
             end: false,
             repeated: false,
+            batches: Default::default(),
             seen: Default::default(),
         })
     }
 }
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        self.target.selected.store(false, Ordering::Release);
+    }
+}
 impl Cursor {
+    pub fn retryable(&self) -> bool {
+        self.pending.is_none() && self.offset == 0 && !self.end && !self.repeated
+    }
     pub fn valid(&self) -> bool {
         self.queue.strong_count() > 0 && self.target.check(&self.state.lock().unwrap()).is_ok()
     }
     pub fn request(&mut self, id: u64) -> Outcome<()> {
         let mut state = self.state.lock().unwrap();
         self.target.check(&state)?;
+        if state.cooling_down() {
+            return Err(Error::RateLimited);
+        }
         if self.pending.is_some() || state.paging {
             return Err(Error::Busy);
         }
@@ -154,8 +207,9 @@ impl Cursor {
         Some((
             id,
             check.and(result).and_then(|mut page| {
+                let ids: Vec<_> = page.records.iter().map(|m| m.game_id).collect();
                 page.records.retain(|m| self.seen.insert(m.game_id));
-                if page.records.is_empty() && page.next_offset > self.offset {
+                if !ids.is_empty() && !self.batches.insert(ids) {
                     self.repeated = true;
                     return Err(Error::Repeated);
                 }
@@ -192,7 +246,7 @@ pub(super) struct Request {
 impl Request {
     fn session(&self, db: &Storage, state: &history::Shared) -> Outcome<(SessionCache, bool)> {
         let cfg = AutomationConfig::load(db).map_err(|_| Error::Storage)?;
-        if !cfg.history {
+        if !cfg.history && !self.target.visible && self.target.owner != self.target.player {
             return Err(Error::Forbidden);
         }
         let s = db
@@ -203,9 +257,9 @@ impl Request {
             return Err(Error::Stale);
         }
         self.target.check(&state.lock().unwrap())?;
-        Ok((s, cfg.archive))
+        Ok((s, cfg.archive && self.target.owner == self.target.player))
     }
-    fn decode(&self, games: &[Raw], archived: bool) -> Outcome<Page> {
+    fn decode(&self, games: &[Raw], archived: bool, end: bool) -> Outcome<Page> {
         if games.len() > SIZE {
             return Err(Error::Invalid);
         }
@@ -213,12 +267,25 @@ impl Request {
         for game in games {
             let raw = game.get().as_bytes();
             let m = checked_match(&self.target.region, &self.target.player, raw)?;
+            if self.target.visible {
+                let mut rows = m
+                    .participants
+                    .iter()
+                    .filter(|p| p.puuid == self.target.player);
+                if !rows
+                    .next()
+                    .is_some_and(|p| public_identity(&p.puuid, &p.riot_name))
+                    || rows.next().is_some()
+                {
+                    return Err(Error::Invalid);
+                }
+            }
             records.push(m);
         }
         Ok(Page {
             records,
             next_offset: self.offset.checked_add(games.len()).ok_or(Error::Invalid)?,
-            end: games.len() < SIZE,
+            end,
             archived,
         })
     }
@@ -227,13 +294,17 @@ impl Request {
         let expires = s.expires_at;
         let client = SgpClient::new(s).map_err(|_| Error::Unavailable)?;
         self.target.check(&state.lock().unwrap())?;
-        let games = client
+        if state.lock().unwrap().cooling_down() {
+            return Err(Error::RateLimited);
+        }
+        let (games, end) = client
             .fetch_range(&self.target.player, self.offset, SIZE)
             .map_err(|e| match history::denial(e.as_ref()) {
                 Some(status) => {
                     self.target.deny(state, status, expires);
                     Error::Forbidden
                 }
+                _ if state.lock().unwrap().throttle(e.as_ref()) => Error::RateLimited,
                 _ if e
                     .downcast_ref::<reqwest::Error>()
                     .is_some_and(|e| e.is_decode()) =>
@@ -242,7 +313,7 @@ impl Request {
                 }
                 _ => Error::Failed,
             })?;
-        let page = self.decode(&games, archive)?;
+        let page = self.decode(&games, archive, end)?;
         if self.session(db, state)?.1 != archive {
             return Err(Error::Stale);
         }
@@ -381,6 +452,11 @@ pub(crate) mod tests {
             let (w, _rx) = fixture();
             bind_live(&mut w.state.lock().unwrap());
             let cursor = w.older_history("me", "HN1", "p").unwrap();
+            assert_eq!(w.state.lock().unwrap().throttle(&err), code == 429);
+            if code == 429 {
+                let mut owner = w.older_history("me", "HN1", "me").unwrap();
+                assert_eq!(owner.request(1), Err(Error::RateLimited));
+            }
             if let Some(status) = history::denial(&err) {
                 cursor.target.deny(&w.state, status, now() + 30000);
             }
@@ -400,6 +476,7 @@ pub(crate) mod tests {
         rx: &mpsc::Receiver<Work>,
         offset: usize,
         ids: std::ops::Range<i64>,
+        total_count: Option<usize>,
     ) {
         let Work::Page(req) = rx.try_recv().unwrap() else {
             panic!()
@@ -417,7 +494,19 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>();
         worker.state.lock().unwrap().paging = false;
-        req.tx.send(req.decode(&rows, false)).unwrap();
+        req.tx
+            .send(
+                req.decode(
+                    &rows,
+                    false,
+                    PageMeta {
+                        total_count,
+                        ..Default::default()
+                    }
+                    .ended(offset, rows.len()),
+                ),
+            )
+            .unwrap();
     }
     #[test]
     fn offsets_and_overlap() {
@@ -429,12 +518,12 @@ pub(crate) mod tests {
             w.older_history("me", "HN1", "me").unwrap().request(12),
             Err(Error::Busy)
         );
-        reply(&w, &rx, 0, 1..21);
+        reply(&w, &rx, 0, 1..21, None);
         let (id, result) = c.poll().unwrap();
         assert_eq!(id, 10);
         assert!(!result.unwrap().end);
         c.request(11).unwrap();
-        reply(&w, &rx, 20, 20..23);
+        reply(&w, &rx, 20, 20..23, Some(23));
         let page = c.poll().unwrap().1.unwrap();
         assert_eq!(
             (page.records.len(), page.next_offset, page.end),
@@ -455,7 +544,7 @@ pub(crate) mod tests {
         }
         let mut c = w.older_history("me", "HN1", "p").unwrap();
         c.request(3).unwrap();
-        reply(&w, &rx, 0, 1..3);
+        reply(&w, &rx, 0, 1..3, None);
         w.state.lock().unwrap().owner = Some(("other".into(), "HN1".into()));
         assert_eq!(c.poll().unwrap().1.err(), Some(Error::Stale));
         assert!(!c.valid());
@@ -466,7 +555,7 @@ pub(crate) mod tests {
         let mut c = w.older_history("me", "HN1", "p").unwrap();
         for i in 0..2 {
             c.request(i).unwrap();
-            reply(&w, &rx, i as usize * 20, 1..21);
+            reply(&w, &rx, i as usize * 20, 1..21, None);
             let r = c.poll().unwrap().1;
             if i == 1 {
                 assert_eq!(r.err(), Some(Error::Repeated))
@@ -477,7 +566,7 @@ pub(crate) mod tests {
         assert_eq!(c.request(3), Err(Error::Repeated));
         let mut c = w.older_history("me", "HN1", "p").unwrap();
         c.request(4).unwrap();
-        reply(&w, &rx, 0, 1..1);
+        reply(&w, &rx, 0, 1..1, None);
         assert!(c.poll().unwrap().1.unwrap().end);
         w.state.lock().unwrap().reset();
         assert_eq!(c.request(5), Err(Error::Stale));
@@ -509,7 +598,7 @@ pub(crate) mod tests {
             (serde_json::json!({"platformId":"HN2"}), Error::CrossRegion),
         ] {
             assert_eq!(
-                req.decode(&[serde_json::value::to_raw_value(&row)?], false)
+                req.decode(&[serde_json::value::to_raw_value(&row)?], false, false)
                     .err(),
                 Some(expected)
             );

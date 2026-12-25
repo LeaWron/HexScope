@@ -264,7 +264,7 @@ fn match_build_review() -> Result<()> {
             self.0.asset_dialog(ui);
         }
     }
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     let id = app.games[0].participants[2].puuid.clone();
     app.inspect(0, id.clone());
     let mut view = Review(app);

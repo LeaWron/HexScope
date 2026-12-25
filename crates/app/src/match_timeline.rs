@@ -196,7 +196,7 @@ impl MatchTimeline {
 
 #[test]
 fn match_build_archive_scope() -> Result<()> {
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     let mut m = app.games[0].clone();
     m.platform_id = "TEST".into();
     m.game_id = 42;
@@ -230,7 +230,7 @@ fn manual_details_click_offscreen() -> Result<()> {
             self.2.status(ui, &self.0, &self.1);
         }
     }
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     assert!(!app.automation.history && app.automation.archive);
     app.account = "fixture".into();
     app.sidebar_verified = true;

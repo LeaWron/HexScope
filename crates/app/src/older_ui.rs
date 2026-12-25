@@ -3,6 +3,10 @@ use league_bridge::older::{Cursor, Error as PageError, Page as Batch};
 #[derive(Default)]
 struct Paging {
     cursor: Option<Cursor>,
+    manual: bool,
+    attempted: bool,
+    forward: Option<usize>,
+    follow: u8,
     #[cfg(test)]
     simulated: bool,
     pending: Option<OlderPage>,
@@ -14,6 +18,8 @@ struct Paging {
 }
 impl Paging {
     fn error(&mut self, e: PageError) {
+        self.follow = 0;
+        self.forward = None;
         use PageError::*;
         self.stopped = matches!(e, End | Repeated);
         self.note = match e {
@@ -22,6 +28,7 @@ impl Paging {
             Forbidden => "无权查看该玩家战绩",
             CrossRegion => "仅支持当前区服",
             Busy => "正在处理其他请求，请稍后重试",
+            RateLimited => "查询频繁，请稍后重试",
             Stale => "会话已变更",
             Unavailable => "当前不可用",
             Storage => "归档失败，请重试",
@@ -39,7 +46,7 @@ impl Paging {
     fn invalid(&self, history: bool, archive: bool) -> bool {
         self.scope
             .as_ref()
-            .is_some_and(|s| !history || archive != s.3 || !self.available())
+            .is_some_and(|s| (!history && !self.manual) || archive != s.3 || !self.available())
     }
 }
 fn linkable(m: &MatchRecord, p: &P) -> bool {
@@ -123,6 +130,9 @@ impl Dashboard {
         ))
     }
     pub(super) fn poll_pages(&mut self) {
+        if self.page != 1 || !self.automation.history || self.live.is_some() {
+            self.players.recent = Default::default();
+        }
         let cfg = &self.automation;
         for v in &mut self.players.parked {
             if v.pages.invalid(cfg.history, cfg.archive) {
@@ -175,7 +185,9 @@ impl Dashboard {
                 return;
             }
         };
-        if page.archived != self.automation.archive
+        if page.archived
+            != (self.automation.archive
+                && (!self.players.pages.manual || req.player == req.account))
             || page.records.iter().any(|m| {
                 m.platform_id != req.platform
                     || !m.participants.iter().any(|p| p.puuid == req.player)
@@ -206,6 +218,25 @@ impl Dashboard {
         self.details.take();
         self.refresh_archive(restore);
         self.players.pages.stopped = page.end;
+        if let Some(position) = self.players.pages.forward
+            && let Some((i, _)) = self
+                .games
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| self.focus(m).is_some())
+                .nth(position)
+        {
+            self.index = i;
+            self.timeline.take();
+            self.analyze();
+            self.players.pages.forward = None;
+        }
+        if page.end || (added > 0 && self.players.pages.forward.is_none()) {
+            self.players.pages.follow = 0;
+        }
+        if self.players.pages.follow == 0 {
+            self.players.pages.forward = None;
+        }
         self.players.pages.note = format!(
             "核对 {checked} 场 · 新增 {added} 场{}",
             if page.end {
@@ -222,21 +253,26 @@ impl Dashboard {
         let scope = self.page_scope();
         let pages = &mut self.players.pages;
         let mut reason = None;
-        if !self.automation.history {
-            reason = Some("战绩查询已关闭")
-        } else if let Some((owner, region, player, _)) = &scope {
+        if let Some((owner, region, player, _)) = &scope {
             if pages.scope.is_none() && !pages.available() {
                 match self
                     .worker
                     .as_ref()
                     .ok_or(PageError::Unavailable)
-                    .and_then(|w| w.older_history(owner, region, player))
-                {
+                    .and_then(|w| {
+                        if owner == player {
+                            w.older_history(owner, region, player)
+                        } else {
+                            w.visible_history(owner, &self.games[self.index], player)
+                        }
+                    }) {
                     Ok(c) => {
+                        pages.manual = true;
                         pages.cursor = Some(c);
                         pages.scope = scope;
                         pages.note.clear();
                     }
+                    Err(PageError::Busy) => reason = Some("正在核验公开资料"),
                     Err(e) => pages.error(e),
                 }
             }
@@ -245,6 +281,12 @@ impl Dashboard {
         }
         let loading = pages.pending.is_some();
         let disabled = reason.is_some() || loading || pages.stopped || !pages.available();
+        let selected_other = pages.scope.as_ref().is_some_and(|s| s.0 != s.2);
+        let auto = selected_other
+            && !pages.attempted
+            && pages.manual
+            && !disabled
+            && self.players.lookup.history.is_none();
         let mut request = false;
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             request = ui
@@ -256,13 +298,37 @@ impl Dashboard {
                 .disabled(disabled)
                 .clicked()
                 && !disabled;
-            if !self.automation.archive {
+            if !self.automation.archive || selected_other {
                 ui.text("仅本页签").muted();
             }
             ui.text(reason.unwrap_or(&pages.note)).muted().text_size(12);
         });
-        if request && let Some(req) = self.begin_older_page() {
+        if request || auto || (pages.follow > 0 && !disabled) {
+            if request {
+                pages.follow = u8::from(
+                    pages.offset == 0
+                        && pages.scope.as_ref().is_some_and(|(_, region, id, _)| {
+                            self.games
+                                .iter()
+                                .filter(|m| {
+                                    &m.platform_id == region
+                                        && m.participants.iter().any(|p| &p.puuid == id)
+                                })
+                                .take(21)
+                                .count()
+                                == 20
+                        }),
+                );
+            } else if !auto {
+                pages.follow -= 1;
+            }
+            self.request_page();
+        }
+    }
+    fn request_page(&mut self) {
+        if let Some(req) = self.begin_older_page() {
             let pages = &mut self.players.pages;
+            pages.attempted = true;
             pages.note.clear();
             #[cfg(test)]
             if pages.simulated {
@@ -271,14 +337,89 @@ impl Dashboard {
             if let Err(e) = pages.cursor.as_mut().unwrap().request(req.serial) {
                 pages.pending = None;
                 pages.error(e);
+                if e == PageError::Busy && pages.offset == 0 {
+                    pages.attempted = false;
+                }
             }
         }
     }
 }
 
 #[test]
+fn live_with_history_off() -> Result<()> {
+    let mut app = Dashboard::demo_fixture()?;
+    app.automation.history = false;
+    let game = MatchRecord {
+        platform_id: "HN1".into(),
+        participants: vec![
+            P {
+                puuid: "enemy".into(),
+                riot_name: "VisibleEnemy".into(),
+                team_id: 200,
+                ..Default::default()
+            },
+            P {
+                team_id: 100,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    app.apply_events([
+        BridgeEvent::Account("owner".into()),
+        BridgeEvent::Connected("HN1".into(), "Owner".into()),
+        BridgeEvent::Live(game),
+    ]);
+    app.page = 1;
+    let mut buf = cpui::Offscreen::new(1280., 900., 1.)?;
+    let mut ctx = cpui::Context::new(Theme::light());
+    for _ in 0..3 {
+        ctx.frame(&mut buf, &mut app);
+    }
+    let tree = ctx.accessibility();
+    for token in [
+        "实时阵容",
+        "VisibleEnemy",
+        "身份未公开",
+        "自动同步双方公开战绩",
+    ] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| { n.label().or(n.value()).is_some_and(|t| t.contains(token)) }),
+            "{token}"
+        );
+    }
+    assert!(!app.automation.history);
+    app.apply_events([BridgeEvent::Live(Default::default())]);
+    assert!(app.live.is_none());
+    Ok(())
+}
+
+#[test]
+fn recent_cutoff() -> Result<()> {
+    let mut app = Dashboard::demo_fixture()?;
+    app.games.truncate(1);
+    app.index = 0;
+    app.games[0].game_creation = 100;
+    app.games[0].game_id = 1;
+    for (id, time) in [(2, 99), (3, 100), (4, 101), (5, 0), (6, 90)] {
+        let mut game = app.games[0].clone();
+        game.game_id = id;
+        game.game_creation = time;
+        if id == 6 {
+            game.platform_id = "OTHER".into();
+        }
+        app.players.recent.games.push(game);
+    }
+    let rows = app.combined_recent(&app.games[0].participants[0]);
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [0, 1]);
+    Ok(())
+}
+
+#[test]
 fn member_page_navigation() -> Result<()> {
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     app.games.truncate(1);
     let g = &mut app.games[0];
     g.platform_id = "HN1".into();
@@ -363,4 +504,122 @@ fn member_page_navigation() -> Result<()> {
     app.back();
     assert_eq!((app.page, app.index, app.games.len()), (1, 1, 2));
     Ok(())
+}
+
+#[derive(Default)]
+struct Recent {
+    key: Option<(String, GameKey)>,
+    next: Option<std::time::Instant>,
+    jobs: std::collections::HashMap<String, Cursor>,
+    games: Vec<MatchRecord>,
+    failed: bool,
+}
+
+impl Dashboard {
+    fn update_recent(&mut self, ui: &mut Ui) {
+        let Some(m) = self.games.get(self.index) else {
+            return;
+        };
+        let Some(owner) = self.verified_player(m).map(str::to_owned) else {
+            self.players.recent = Default::default();
+            return;
+        };
+        if m.source != "sgp" {
+            self.players.recent = Default::default();
+            return;
+        }
+        if !self.automation.history {
+            self.players.recent = Default::default();
+            return;
+        }
+        let Some(w) = &self.worker else {
+            self.players.recent = Default::default();
+            return;
+        };
+        let key = Some((owner.clone(), (m.platform_id.clone(), m.game_id)));
+        let cache = &mut self.players.recent;
+        if cache.key != key {
+            *cache = Recent {
+                key,
+                next: cache.next,
+                ..Default::default()
+            };
+        }
+        cache.jobs.retain(|id, job| {
+            if job.valid() {
+                return true;
+            }
+            cache
+                .games
+                .retain(|g| !g.participants.iter().any(|p| &p.puuid == id));
+            false
+        });
+        for (id, job) in &mut cache.jobs {
+            if let Some((_, result)) = job.poll() {
+                match result {
+                    Ok(page) => {
+                        for mut g in page.records {
+                            if g.game_id == m.game_id
+                                || g.platform_id != m.platform_id
+                                || g.game_creation <= 0
+                            {
+                                continue;
+                            }
+                            g.participants.retain(|q| &q.puuid == id);
+                            cache.games.push(g);
+                        }
+                    }
+                    Err(_) => cache.failed = true,
+                }
+            }
+        }
+        if cache.failed && ui.button("部分近况加载失败，重试").clicked() {
+            cache.failed = false;
+            cache.jobs.retain(|_, job| !job.retryable());
+            return;
+        }
+        if cache.next.is_some_and(|t| t > std::time::Instant::now()) {
+            return;
+        }
+        for p in &m.participants {
+            if p.puuid == owner || !linkable(m, p) || cache.jobs.contains_key(&p.puuid) {
+                continue;
+            }
+            if let Ok(mut job) = w.visible_history(&owner, m, &p.puuid) {
+                if job.request(0).is_ok() {
+                    cache.jobs.insert(p.puuid.clone(), job);
+                    cache.next =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                }
+                break;
+            }
+        }
+    }
+    fn combined_recent(&self, p: &P) -> Vec<(usize, &P)> {
+        let Some(selected) = self.games.get(self.index) else {
+            return Vec::new();
+        };
+        let mut rows = self.history(p);
+        let mut seen: std::collections::HashSet<_> =
+            rows.iter().map(|r| self.games[r.0].game_id).collect();
+        for (i, g) in self.players.recent.games.iter().enumerate() {
+            if g.platform_id == selected.platform_id
+                && (g.game_id == selected.game_id
+                    || (g.game_creation > 0 && g.game_creation < selected.game_creation))
+                && let Some(q) = g.participants.iter().find(|q| q.puuid == p.puuid)
+                && seen.insert(g.game_id)
+            {
+                rows.push((self.games.len() + i, q));
+            }
+        }
+        rows.sort_by_key(|&(i, _)| {
+            std::cmp::Reverse(
+                self.games
+                    .get(i)
+                    .unwrap_or_else(|| &self.players.recent.games[i - self.games.len()])
+                    .game_creation,
+            )
+        });
+        rows
+    }
 }

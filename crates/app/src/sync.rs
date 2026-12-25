@@ -138,7 +138,7 @@ fn refresh_dictionary(
 ) -> Result<MetaSnapshot> {
     let mut dict = fetch()?;
     if dict.source != "cdragon"
-        || dict.patch_version.is_empty()
+        || dict.patch_version.trim().is_empty()
         || dict.patch_version == "演示"
         || ["champion/", "spell/", "item/", "augment/"]
             .iter()
@@ -153,9 +153,7 @@ fn refresh_dictionary(
         return Err("中文字典数据不完整".into());
     }
     // A truncated response can still contain all four categories.
-    if let Some(previous) = db.load_latest_meta_snapshot("cdragon")?
-        && previous.patch_version == dict.patch_version
-    {
+    if let Some(previous) = db.read_snapshot("cdragon", Some(&dict.patch_version))? {
         // Several Smite variants share the same spell ID.
         let mut index = std::collections::HashMap::new();
         for a in &dict.assets {
@@ -192,9 +190,13 @@ fn refresh_dictionary(
 }
 
 fn save_statistics(db: &Storage, meta: &MetaSnapshot) -> Result<()> {
-    let previous = db
-        .load_latest_meta_snapshot("aramhex")?
-        .filter(|old| old.patch_version == meta.patch_version);
+    if meta.source != "aramhex"
+        || meta.patch_version.trim().is_empty()
+        || meta.patch_version == "演示"
+    {
+        return Err("AramHex 统计版本无效".into());
+    }
+    let previous = db.read_snapshot("aramhex", Some(&meta.patch_version))?;
     let check = |rows: &[ChampionMeta], old: Option<&Vec<ChampionMeta>>| {
         rows.iter().any(|h| !h.spells.is_empty())
             && rows.iter().any(|h| !h.augments.is_empty())
@@ -232,7 +234,7 @@ fn save_statistics(db: &Storage, meta: &MetaSnapshot) -> Result<()> {
 
 pub(super) enum Event {
     DictionaryFailed,
-    Dictionary(MetaSnapshot),
+    Dictionary(MetaSnapshot, bool),
     Finished(
         Option<String>,
         std::result::Result<Option<MetaSnapshot>, String>,
@@ -240,9 +242,42 @@ pub(super) enum Event {
 }
 impl Dashboard {
     pub(super) fn refresh_old_dictionary(&mut self) {
-        if stale(&self.dict) && self.sync_rx.is_none() {
+        if !stale(&self.dict) || self.sync_rx.is_some() || self.network.saved.is_none() {
+            return;
+        }
+        if self.reserve_upgrade().unwrap_or(false) {
             self.start_sync(false);
         }
+    }
+
+    fn reserve_upgrade(&self) -> Result<bool> {
+        self.reserve_upgrade_at(chrono::Utc::now().timestamp())
+    }
+
+    fn reserve_upgrade_at(&self, now: i64) -> Result<bool> {
+        if !stale(&self.dict) {
+            return Ok(false);
+        }
+        // Startup only. Reserve before spawning so crashes also back off.
+        // Old patch:revision markers have no deadline and expire immediately.
+        let key = "cdragon_upgrade_attempt";
+        let prefix = format!("{}:{DICTIONARY_REVISION}:", self.dict.patch_version);
+        let mut delay = 300;
+        if let Some(marker) = self.db.setting(key)?
+            && let Some((start, seconds)) =
+                marker.strip_prefix(&prefix).and_then(|s| s.split_once(':'))
+            && let (Ok(start), Ok(seconds)) = (start.parse::<i64>(), seconds.parse::<i64>())
+            && (300..=86400).contains(&seconds)
+            && start <= now
+        {
+            if now.saturating_sub(start) < seconds {
+                return Ok(false);
+            }
+            delay = (seconds * 2).min(86400);
+        }
+        self.db
+            .save_setting(key, &format!("{prefix}{now}:{delay}"))?;
+        Ok(true)
     }
 
     fn start_sync(&mut self, full: bool) {
@@ -268,7 +303,7 @@ impl Dashboard {
                 })
                 .map_err(|e| format!("字典 · {e}"));
                 match dict {
-                    Ok(dict) => tx.send(Event::Dictionary(dict))?,
+                    Ok(dict) => tx.send(Event::Dictionary(dict, full))?,
                     Err(e) if full => {
                         dictionary_error = Some(if e.contains("://") || e.contains('@') {
                             "字典更新失败".into()
@@ -323,11 +358,16 @@ impl Dashboard {
                 Ok(Event::DictionaryFailed) => {
                     self.sync_status = "字典更新失败，正在同步统计…".into();
                 }
-                Ok(Event::Dictionary(dict)) => {
+                Ok(Event::Dictionary(dict, full)) => {
+                    let status = if full {
+                        "中文字典已更新，正在同步 AramHex 统计…"
+                    } else {
+                        "中文字典已更新"
+                    };
                     self.dict = dict;
                     self.icons = Default::default();
                     self.details.take();
-                    self.sync_status = "中文字典已更新，正在同步 AramHex 统计…".into();
+                    self.sync_status = status.into();
                 }
                 Ok(Event::Finished(dictionary_error, result)) => {
                     self.sync_rx = None;
@@ -517,7 +557,7 @@ fn check_refresh(revision: Option<u32>) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     app.sync_rx = Some(rx);
     app.refresh_old_dictionary(); // Must not replace an active receiver.
-    tx.send(Event::Dictionary(dict.clone()))?;
+    tx.send(Event::Dictionary(dict.clone(), true))?;
     tx.send(Event::Finished(None, Err("AramHex offline".into())))?;
     app.poll_sync();
     assert_eq!(app.detail.get(), Some(("item", id, None)));
@@ -806,7 +846,7 @@ fn statistics_failure_offscreen() -> Result<()> {
     let old = app.meta.clone();
     let (tx, rx) = mpsc::channel();
     app.sync_rx = Some(rx);
-    tx.send(Event::Dictionary(meta_data::dictionary()))?;
+    tx.send(Event::Dictionary(meta_data::dictionary(), true))?;
     tx.send(Event::Finished(
         None,
         Err("AramHex hero_spells.json 双召为空".into()),
@@ -819,6 +859,140 @@ fn statistics_failure_offscreen() -> Result<()> {
     let mut view = Feedback(app);
     for _ in 0..3 {
         ctx.frame(&mut buf, &mut view);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated public fixture"]
+fn offline_public_restart() -> Result<()> {
+    let path = std::env::var("HEXSCOPE_PUBLIC_COPY")?;
+    for first in [true, false] {
+        let mut app = Dashboard::load(Storage::open(&path)?, path.clone())?;
+        if first {
+            app.db.save_setting("fixture_setting", "kept")?;
+            if stale(&app.dict) {
+                assert!(app.reserve_upgrade()?);
+            }
+            assert!(refresh_dictionary(&app.db, || Err("offline".into())).is_err());
+            let mut partial = app.meta.clone();
+            partial.bands.remove("high");
+            assert!(save_statistics(&app.db, &partial).is_err());
+        } else {
+            assert_eq!(app.db.setting("fixture_setting")?.as_deref(), Some("kept"));
+            if stale(&app.dict) {
+                assert!(!app.reserve_upgrade()?);
+            }
+            app.refresh_old_dictionary();
+        }
+        println!(
+            "{} {:?} {} / {} {} {} {}",
+            app.dict.patch_version,
+            app.dict.dictionary_revision,
+            app.dict.assets.len(),
+            app.meta.patch_version,
+            app.meta.champions.len(),
+            app.meta.bands.len(),
+            app.meta.equipment.len()
+        );
+        assert_ne!(app.meta.patch_version, "演示");
+        assert_ne!(app.dict.patch_version, "演示");
+        assert_eq!(app.meta.bands.len(), 3);
+        assert!(!app.meta.equipment.is_empty());
+        assert!(app.sync_rx.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn placeholder_cannot_shadow_cache() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let mut stats = meta_data::sample();
+    stats.patch_version = "16.24".into();
+    db.save_meta_snapshot(&stats)?;
+    let mut demo = meta_data::sample();
+    demo.updated_at = 100;
+    db.save_meta_snapshot(&demo)?;
+    assert_eq!(
+        Dashboard::load(db, String::new())?.meta.patch_version,
+        "16.24"
+    );
+    Ok(())
+}
+
+#[test]
+fn dictionary_only_feedback_and_memory_fallback() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    for source in ["aramhex", "cdragon"] {
+        assert!(app.db.load_latest_meta_snapshot(source)?.is_none());
+    }
+    let (tx, rx) = mpsc::channel();
+    app.sync_rx = Some(rx);
+    tx.send(Event::Dictionary(app.dict.clone(), false))?;
+    app.poll_sync();
+    assert_eq!(app.sync_status, "中文字典已更新");
+    Ok(())
+}
+
+#[test]
+fn upgrade_retry_schedule() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    app.dict.patch_version = "1".into();
+    app.dict.dictionary_revision = None;
+    app.db.save_setting(
+        "cdragon_upgrade_attempt",
+        &format!("1:{DICTIONARY_REVISION}"),
+    )?;
+    let mut now = 1000;
+    for delay in [
+        300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 76800, 86400, 86400,
+    ] {
+        assert!(app.reserve_upgrade_at(now)?);
+        now += delay;
+        assert!(!app.reserve_upgrade_at(now - 1)?);
+    }
+    assert!(app.reserve_upgrade_at(now)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated public fixture"]
+fn public_cache_recovery() -> Result<()> {
+    let path = std::env::var("HEXSCOPE_PUBLIC_COPY")?;
+    let open = || Dashboard::load(Storage::open(&path)?, path.clone());
+    let app = open()?;
+    assert!(stale(&app.dict));
+    assert!(app.reserve_upgrade_at(1000)?);
+    assert!(refresh_dictionary(&app.db, || Err("offline".into())).is_err());
+    let old = app.dict.clone();
+    drop(app);
+    let app = open()?;
+    assert_eq!(app.dict, old);
+    assert!(!app.reserve_upgrade_at(1299)?);
+    assert!(app.reserve_upgrade_at(1300)?);
+    let upgraded = refresh_dictionary(&app.db, || Ok(old))?;
+    drop(app);
+    let app = open()?;
+    assert_eq!(app.dict, upgraded);
+    assert!(!app.reserve_upgrade_at(100000)?);
+    for original in [&app.dict, &app.meta] {
+        let latest = || app.db.load_latest_meta_snapshot(&original.source);
+        let mut next = original.clone();
+        next.patch_version = "next".into();
+        next.updated_at += 1;
+        let mut partial = next.clone();
+        partial.bands.clear();
+        partial.champions.truncate(1);
+        partial.assets.truncate(1);
+        app.db.save_meta_snapshot(&partial)?;
+        assert_eq!(latest()?.as_ref(), Some(original));
+        assert_eq!(
+            app.db.read_snapshot(&original.source, Some("next"))?,
+            Some(partial)
+        );
+        next.equipment.clear();
+        app.db.save_meta_snapshot(&next)?;
+        assert_eq!(latest()?, Some(next));
     }
     Ok(())
 }

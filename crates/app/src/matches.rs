@@ -169,11 +169,94 @@ fn format_rates(w: Option<f64>, k: Option<f64>) -> (String, String) {
         k.map_or("—".into(), |v| format!("{v:.2}")),
     )
 }
+fn start_ms(raw: i64) -> Option<i64> {
+    // Match records expose gameCreation. Reject placeholders and implausible units.
+    Some(match raw {
+        1_230_768_000..=4_102_444_799 => raw * 1000,
+        1_230_768_000_000..=4_102_444_799_999 => raw,
+        _ => return None,
+    })
+}
+
+fn archived_start(bytes: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.contains("gameStartTimestamp") {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let game = root.get("json").unwrap_or(&root);
+    [game.get("info"), Some(game), root.get("info"), Some(&root)]
+        .into_iter()
+        .flatten()
+        .find_map(|v| {
+            let t = &v["gameStartTimestamp"];
+            start_ms(t.as_i64().or_else(|| t.as_str()?.parse().ok())?)
+        })
+}
+
+impl Records<'_> {
+    fn start(&self, m: &MatchRecord) -> i64 {
+        self.0
+            .get(&format!(
+                "start:{}",
+                record_key(&m.platform_id, m.game_id, "")
+            ))
+            .and_then(|row| row.get("ms"))
+            .map_or(m.game_creation, |&v| v as i64)
+    }
+}
+
+fn start_label(raw: i64, compact: bool) -> String {
+    start_ms(raw)
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format(if compact {
+                    "%m/%d %H:%M"
+                } else {
+                    "%Y-%m-%d %H:%M"
+                })
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn match_mode(m: &MatchRecord) -> String {
+    match m.queue_id {
+        2400 => "海克斯大乱斗".into(),
+        450 => "极地大乱斗".into(),
+        420 => "单双排".into(),
+        440 => "灵活排位".into(),
+        400 | 430 | 490 => "匹配".into(),
+        id if id > 0 => format!("模式 #{id}"),
+        _ => "对局".into(),
+    }
+}
+
+fn match_identity(m: &MatchRecord) -> String {
+    format!(
+        "{} · {} #{}",
+        match_mode(m),
+        crate::region_label(&m.platform_id),
+        m.game_id
+    )
+}
+
+fn match_time(records: &Records<'_>, m: &MatchRecord) -> String {
+    let date = start_label(records.start(m), false);
+    if date.is_empty() {
+        duration(m)
+    } else if m.game_duration <= 0 {
+        date
+    } else {
+        format!("{date} · {}", duration(m))
+    }
+}
 fn duration(m: &MatchRecord) -> String {
     if m.game_duration <= 0 {
         return "—".into();
     }
-    format!("{:02}:{:02}", m.game_duration / 60, m.game_duration % 60)
+    format!("时长 {:02}:{:02}", m.game_duration / 60, m.game_duration % 60)
 }
 fn group(g: &str) -> Color {
     Color::hex(match g {
@@ -539,6 +622,12 @@ impl Dashboard {
             let mut summary = Details::new();
             for g in games.iter().filter(|g| g.platform_id != "DEMO") {
                 let Ok(Some(bytes)) = db.raw(&g.platform_id, g.game_id) else { continue };
+                if let Some(ms) = archived_start(&bytes) {
+                    summary
+                        .entry(format!("start:{}", record_key(&g.platform_id, g.game_id, "")))
+                        .or_default()
+                        .insert("ms".into(), ms as f64);
+                }
                 cache_objectives(&mut summary, g, &bytes);
                 let stopped = interrupted(&bytes);
                 let raw = match core_model::details(&bytes) {
@@ -699,12 +788,13 @@ impl Dashboard {
                     }),
                 );
             });
+            let note_width = (ui.available_width() - if self.previous_player.is_some() { 350. } else { 250. }).clamp(80., 300.);
             ui.row().gap(8).items_center().children(|ui| {
                 if self.previous_player.is_some() {
                     restore = ui.button("返回原玩家").clicked();
                 }
                 if let Some(player) = &mut self.profile {
-                    self.players.dirty |= ui.text_input(&mut player.note).placeholder("备注").w(300).changed();
+                    self.players.dirty |= ui.text_input(&mut player.note).placeholder("备注").w(note_width).changed();
                     self.players.dirty |= ui.text_input(&mut player.tag).placeholder("标签").w(160).changed();
                     if ui.button("保存").clicked() {
                         let mut stored = player.clone();
@@ -731,13 +821,23 @@ impl Dashboard {
         let mut chart = None;
         let mut tab = self.tab;
         let mut new_size=size;
+        let mut forward = None;
         ui.row().fill().gap(12).children(|ui| {
             ui.column().w(260).h_fill().gap(5).children(|ui|{
                 ui.text(format!("第 {} 页 / 已加载 {} 场",page+1,rows.len())).font_bold();
                 ui.row().gap(4).children(|ui|{
                     ui.select(&mut new_size,&[(10,"10 项"),(20,"20 项"),(50,"50 项")]).w(84);
                     if ui.button("上页").disabled(page==0).clicked() && page>0 { next=rows[(page-1)*size].0; }
-                    if ui.button("下页").disabled((page+1)*size>=rows.len()).clicked() && let Some(row)=rows.get((page+1)*size){next=row.0}
+                    let target = (page + 1) * size;
+                    let pages = &self.players.pages;
+                    let remote = pages.available() && !pages.stopped && pages.pending.is_none();
+                    if ui.button("下页").disabled(target >= rows.len() && !remote).clicked() {
+                        if let Some(row) = rows.get(target) {
+                            next = row.0;
+                        } else if remote {
+                            forward = Some(target);
+                        }
+                    }
                 });
             ui.scroll().w(260).h_fill().gap(8).children(|ui| {
                 for (i, j) in rows.into_iter().skip(page*size).take(size) {
@@ -762,13 +862,9 @@ impl Dashboard {
                             ui.column().w(4).h(58).rounded(2).bg(c).children(|_| {});
                             self.icon(ui, "champion", p.champion_id, 36);
                             ui.column().gap(2).children(|ui| {
-                                let date = chrono::DateTime::from_timestamp_millis(m.game_creation)
-                                    .map(|d| {
-                                        d.with_timezone(&chrono::Local).format(" · %m/%d").to_string()
-                                    })
-                                    .unwrap_or_default();
-                                let mode = if m.queue_id == 2400 { "海克斯大乱斗" } else { "归档对局" };
-                                ui.text(format!("{mode}{date}"))
+                                let mode = match_mode(m);
+                                let date = start_label(records.start(m), true);
+                                ui.text(if date.is_empty() { mode } else { format!("{mode} · {date}") })
                                 .text_color(c)
                                 .text_size(12);
                                 ui.row().gap(8).children(|ui| {
@@ -816,13 +912,14 @@ impl Dashboard {
                                 Some(false) => t.danger,
                                 None => t.border,
                             });
-                            ui.text(format!(
-                                "海克斯大乱斗 · {} · {} #{}",
-                                duration(m),
-                                crate::region_label(&m.platform_id),
-                                m.game_id
-                            ))
-                            .muted();
+                            ui.column().gap(3).children(|ui| {
+                                ui.text(match_identity(m)).muted();
+                                let date = start_label(records.start(m), false);
+                                if !date.is_empty() {
+                                    ui.text(date).muted();
+                                }
+                                ui.text(duration(m)).muted();
+                            });
                             ui.spacer();
                             for id in &p.augments {
                                 self.asset_icon(ui, "augment", *id, 24, Some(p.champion_id));
@@ -937,6 +1034,13 @@ impl Dashboard {
                 action,
                 self.worker.as_ref().map(|w| &w.commands),
             );
+        }
+        if let Some(target) = forward {
+            self.filter = filter;
+            self.players.pages.forward = Some(target);
+            self.players.pages.follow = 2;
+            self.request_page();
+            return;
         }
         self.players.size=new_size;
         self.filter = filter;
@@ -1556,6 +1660,7 @@ impl Dashboard {
         });
     }
     pub(super) fn versus(&mut self, ui: &mut Ui) {
+        self.update_recent(ui);
         self.versus_cards(ui, |app, m| app.privacy_badges(m, BadgeView::Teams));
     }
 
@@ -1570,12 +1675,8 @@ impl Dashboard {
         let t = ui.theme();
         let m = &self.games[self.index];
         let badges = labels(self, m);
-        ui.text(format!(
-            "归档对局 · {} #{} · 近期记录含本局",
-            crate::region_label(&m.platform_id),
-            m.game_id
-        ))
-        .muted();
+        ui.text(match_identity(m)).muted();
+        ui.text(match_time(&records, m)).muted();
         ui.scroll().both_axes().fill().children(|ui| {
             let account = self.verified_player(m);
             let past: Vec<_> = self
@@ -1605,7 +1706,7 @@ impl Dashboard {
                         if let Some(g) = &p.premade_group_id {
                             *groups.entry(g).or_insert(0) += 1;
                         }
-                        let recent = self.history(p);
+                        let recent = self.combined_recent(p);
                         let h: Vec<_> = recent.iter().map(|r| r.1).collect();
                         let (w, k) = records.rates(&h);
                         rate.extend(w);
@@ -1684,7 +1785,7 @@ impl Dashboard {
                         let lines = cards.iter().map(|c| c.2.len()).max().unwrap_or(0).div_ceil(3);
                         ui.row().items_stretch().gap(10).children(|ui| {
                             for (p, party, tags) in cards {
-                                let recent = self.history(p);
+                                let recent = self.combined_recent(p);
                                 let h: Vec<_> = recent.iter().map(|r| r.1).collect();
                                 let (w, k) = records.stats(&h);
                                 let streak = h
@@ -1778,7 +1879,7 @@ impl Dashboard {
                                             }
                                         });
                                         for &(i, q) in recent.iter().take(8) {
-                                            let g = &self.games[i];
+                                            let g = self.games.get(i).unwrap_or_else(|| &self.players.recent.games[i - self.games.len()]);
                                             let mode = match g.queue_id {
                                                 2400 => "海克斯".into(),
                                                 450 => "大乱斗".into(),
@@ -1801,6 +1902,10 @@ impl Dashboard {
                                                 .children_with_response(|ui| {
                                                     self.icon(ui, "champion", q.champion_id, 20);
                                                     ui.column().gap(0).children(|ui| {
+                                                        let date = start_label(records.start(g), true);
+                                                        if !date.is_empty() {
+                                                            ui.text(date).text_size(11);
+                                                        }
                                                         ui.text(mode).text_size(11);
                                                         ui.text(duration(g)).text_size(11).muted();
                                                     });
@@ -1813,7 +1918,7 @@ impl Dashboard {
                                                 .1
                                                 .clicked()
                                             {
-                                                game = Some((i, q.puuid.clone()));
+                                                game = Some((if i < self.games.len() { i } else { self.index }, q.puuid.clone()));
                                             }
                                         }
                                     });
@@ -1932,7 +2037,7 @@ impl Dashboard {
 }
 #[test]
 fn drill_down_and_return() -> Result<()> {
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     app.page = 1;
     let p = app.games[0].participants[2].clone();
     app.choose(p.clone());
@@ -2459,7 +2564,7 @@ fn catalog_visibility() -> Result<()> {
 }
 #[test]
 fn regional_navigation() -> Result<()> {
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     let mut game = app.games[0].clone();
     let region = |m: &mut MatchRecord, key: &str| {
         m.platform_id = key.into();
@@ -2599,7 +2704,7 @@ fn versus_alignment() -> Result<()> {
             });
         }
     }
-    let mut app = View(Dashboard::load(Storage::open(":memory:")?, String::new())?);
+    let mut app = View(Dashboard::demo_fixture()?);
     app.0.apply_events([
         BridgeEvent::Account("0".into()),
         BridgeEvent::Connected("TEST".into(), "旅人".into()),
@@ -2682,10 +2787,13 @@ fn versus_alignment() -> Result<()> {
                 .nodes
                 .iter()
                 .filter_map(|(_, n)| {
-                    n.label()
-                        .or(n.value())?
-                        .contains(prefix)
-                        .then(|| n.bounds().unwrap().y0)
+                    let label = n.label().or(n.value())?;
+                    let matched = if prefix == "大乱斗" {
+                        label == prefix
+                    } else {
+                        label.contains(prefix)
+                    };
+                    matched.then(|| n.bounds().unwrap().y0)
                 })
                 .collect();
             eprintln!("{prefix} {rows:?}");
@@ -2905,7 +3013,7 @@ fn match_stats_render() -> Result<()> {
             ..Default::default()
         },
         0,
-        Dashboard::load(Storage::open(":memory:")?, String::new())?,
+        Dashboard::demo_fixture()?,
     );
     view.2.apply_events([
         BridgeEvent::Account("1".into()),
@@ -2982,7 +3090,7 @@ fn match_review_scroll() -> Result<()> {
             self.0.review(ui);
         }
     }
-    let mut view = Review(Dashboard::load(Storage::open(":memory:")?, String::new())?);
+    let mut view = Review(Dashboard::demo_fixture()?);
     view.0.games = vec![MatchRecord {
         platform_id: "TEST".into(),
         queue_id: 450,
@@ -3215,7 +3323,7 @@ fn local_player_search() -> Result<()> {
             self.0.review(ui)
         }
     }
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     app.page = 2;
     let game = |region: &str, id: &str, tag: &str, game_id: i64| MatchRecord {
         platform_id: region.into(),
@@ -3291,7 +3399,7 @@ fn local_player_search() -> Result<()> {
 
 #[test]
 fn identity_and_kda_cases() -> Result<()> {
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     let mut m = MatchRecord {
         platform_id: "TEST".into(),
         participants: (0..4)
@@ -3338,4 +3446,101 @@ fn identity_and_kda_cases() -> Result<()> {
     assert_eq!(r.kda_label(&p[0]), "KDA 0.00");
     assert_eq!(r.kda_label(&p[3]), "KDA —");
     Ok(())
+}
+
+#[test]
+fn ui_preview() -> Result<()> {
+    for (width, scale) in [(720, 1.), (960, 1.25), (1440, 1.)] {
+        for dark in [false, true] {
+            let mut app = Dashboard::demo_fixture()?;
+            app.mode = if dark {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+            app.apply_events([
+                BridgeEvent::Account("fixture".into()),
+                BridgeEvent::Connected("GZ100".into(), "测试玩家#1234".into()),
+            ]);
+            let mut ctx = cpui::Context::new(palette(dark));
+            ctx.set_themes(palette(false), palette(true));
+            let mut buf = cpui::Offscreen::new(width as f32, 680., scale)?;
+            for page in 0..3 {
+                app.page = page;
+                if page == 2 {
+                    app.inspect(0, app.games[0].participants[0].puuid.clone());
+                }
+                for _ in 0..3 {
+                    ctx.frame(&mut buf, &mut app);
+                }
+                let tree = ctx.accessibility();
+                let labels = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().or(n.value()))
+                    .collect::<Vec<_>>();
+                assert!(!labels.contains(&"已连接"));
+                assert!(labels.contains(&"● 已连接"));
+                if page == 0 {
+                    assert!(labels.contains(&"暂无英雄数据"));
+                } else {
+                    assert!(labels.iter().any(|s| s.contains("2026-")), "{labels:?}");
+                }
+                if let Some(dir) = std::env::var_os("UI_QA") {
+                    std::fs::write(
+                        std::path::PathBuf::from(dir).join(format!("{width}-{dark}-{page}.rgb")),
+                        buf.snapshot()
+                            .pixels
+                            .iter()
+                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+            }
+            let shortcut = format!("自动化 {} 项", app.automation.enabled());
+            let bounds = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label().or(n.value()) == Some(&shortcut))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap();
+            assert!(bounds.x1 <= 194.);
+            ctx.input.pointer = Some((
+                (bounds.x0 + bounds.x1) as f32 / 2.,
+                (bounds.y0 + bounds.y1) as f32 / 2.,
+            ));
+            ctx.frame(&mut buf, &mut app);
+            ctx.input.down = true;
+            ctx.input.pressed = true;
+            ctx.frame(&mut buf, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut buf, &mut app);
+            assert_eq!(app.page, 4);
+            assert_eq!(app.settings_nav.group, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_time() {
+    let seconds = 1_704_038_400;
+    assert_eq!(
+        archived_start(br#"{"json":{"info":{"gameStartTimestamp":"1704038400"}}}"#),
+        Some(seconds * 1000)
+    );
+    assert_eq!(archived_start(br#"{"gameStartTimestamp":1}"#), None);
+    for bad in [-1, 0, 1000, 1_704_038_400_000_000, i64::MAX] {
+        assert!(start_label(bad, false).is_empty());
+    }
+    assert_eq!(
+        start_label(seconds, false),
+        start_label(seconds * 1000, false)
+    );
+    if std::env::var("TZ").as_deref() == Ok("Asia/Taipei") {
+        assert_eq!(start_label(seconds - 1, true), "12/31 23:59");
+        assert_eq!(start_label(seconds, false), "2024-01-01 00:00");
+    }
 }

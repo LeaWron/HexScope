@@ -5,6 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const KEY: &str = "auto_check_updates";
+const DAY: Duration = Duration::from_secs(24 * 3600);
 type Failure = &'static str;
 const FAILED: Failure = "更新失败，请重试";
 const TIMEOUT: Failure = "连接超时，请重试";
@@ -83,6 +85,9 @@ pub(super) struct Updates {
     pub(super) available: Option<String>,
     message: Failure,
     notify: bool,
+    disabled: bool,
+    preference_error: bool,
+    schedule: Option<(u64, Instant)>,
 }
 fn handoff(mut pipe: impl Write, safe: bool) -> Result<(), Failure> {
     if !safe {
@@ -91,8 +96,42 @@ fn handoff(mut pipe: impl Write, safe: bool) -> Result<(), Failure> {
     pipe.write_all(b"GO\n").map_err(|_| FAILED)
 }
 impl Updates {
+    pub(super) fn load_preference(&mut self, db: &crate::Storage) {
+        match db.setting(KEY) {
+            Ok(value) => self.disabled = value.as_deref() == Some("0"),
+            Err(_) => {
+                self.disabled = true;
+                self.preference_error = true;
+            }
+        }
+    }
+    fn save_preference(&mut self, db: &crate::Storage, enabled: bool) {
+        self.preference_error = db
+            .save_setting(KEY, if enabled { "1" } else { "0" })
+            .is_err();
+        if !self.preference_error {
+            self.disabled = !enabled;
+        }
+    }
+    pub(super) fn schedule(&mut self, seq: Option<u64>, skip: bool, now: Instant) {
+        self.schedule = seq.map(|n| (n, if skip { now + DAY } else { now }));
+        self.tick(now);
+    }
+    pub(super) fn tick(&mut self, now: Instant) {
+        if let Some((seq, due)) = self.schedule
+            && !self.disabled
+            && now >= due
+            && self.job.is_none()
+        {
+            self.start_at(Some(seq), true, false, now);
+        }
+    }
+
     pub(super) fn start(&mut self, seq: Option<u64>, automatic: bool, install: bool) {
-        if self.job.is_some() {
+        self.start_at(seq, automatic, install, Instant::now());
+    }
+    fn start_at(&mut self, seq: Option<u64>, automatic: bool, install: bool, now: Instant) {
+        if self.job.is_some() || (automatic && (install || self.disabled)) {
             return;
         }
         let version = if install {
@@ -103,13 +142,17 @@ impl Updates {
         } else {
             None
         };
+        // Manual checks and failures also defer the next background attempt.
+        if let Some((_, due)) = &mut self.schedule {
+            *due = now + DAY;
+        }
         let (tx, rx) = mpsc::channel();
         self.message = "";
         self.job = Some(Job {
             rx,
             automatic,
             install,
-            deadline: Instant::now() + Duration::from_secs(if install { 600 } else { 60 }),
+            deadline: now + Duration::from_secs(if install { 600 } else { 60 }),
         });
         let _ = std::thread::Builder::new().spawn(move || {
             let _ = tx.send(
@@ -120,17 +163,27 @@ impl Updates {
         });
     }
     pub(super) fn finish(&mut self, ui: &mut cpui::Ui, safe: bool) {
-        let Some(job) = &self.job else { return };
-        ui.request_repaint_after(Duration::from_millis(150));
+        if self.job.is_some() {
+            ui.request_repaint_after(Duration::from_millis(150));
+            if self.poll_exit(safe) {
+                ui.close_window();
+            }
+        }
+    }
+    pub(super) fn poll_exit(&mut self, safe: bool) -> bool {
+        let Some(job) = &self.job else { return false };
         let result = match job.rx.try_recv() {
             _ if Instant::now() >= job.deadline => Err(TIMEOUT),
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => return false,
             Err(_) => Err(FAILED),
         };
         let automatic = job.automatic;
         self.job = None;
         self.message = "";
+        if automatic && self.disabled {
+            return false;
+        }
         match result {
             Ok(Reply::Current) => {
                 self.available = None;
@@ -140,11 +193,14 @@ impl Updates {
                 }
             }
             Ok(Reply::Available(v)) => {
+                if !automatic || self.available.as_ref() != Some(&v) {
+                    self.notify = true;
+                }
                 self.available = Some(v);
-                self.notify = true;
             }
+            Ok(Reply::Ready(_)) if automatic => return false,
             Ok(Reply::Ready(pipe)) => match handoff(pipe, safe) {
-                Ok(()) => ui.request_close(),
+                Ok(()) => return true,
                 Err(msg) => self.message = msg,
             },
             Err(msg) if !automatic => {
@@ -153,8 +209,15 @@ impl Updates {
             }
             Err(_) => (),
         }
+        false
     }
-    pub(super) fn draw(&mut self, ui: &mut cpui::Ui, seq: Option<u64>, banner: bool) {
+    pub(super) fn draw(
+        &mut self,
+        ui: &mut cpui::Ui,
+        seq: Option<u64>,
+        db: Option<&crate::Storage>,
+    ) {
+        let banner = db.is_none();
         if banner && !self.notify {
             return;
         }
@@ -173,19 +236,101 @@ impl Updates {
             } else if ui.button("检查更新").clicked() {
                 self.start(seq, false, false);
             }
-            if !self.message.is_empty() {
-                ui.text(self.message).muted();
+            if let Some(db) = db {
+                let mut enabled = !self.disabled;
+                if ui.switch(&mut enabled, "自动检查更新").changed() {
+                    self.save_preference(db, enabled);
+                }
             }
             if banner && self.job.is_none() && ui.button("稍后").clicked() {
                 self.notify = false;
             }
         });
+        if !self.message.is_empty() {
+            ui.text(self.message).muted();
+        }
+        if !banner && self.preference_error {
+            ui.text("无法读写自动检查设置，请重试");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn complete(u: &mut Updates, outcome: Outcome) {
+        let (tx, rx) = mpsc::channel();
+        u.job.as_mut().unwrap().rx = rx;
+        tx.send(outcome).unwrap();
+        assert!(!u.poll_exit(true));
+        assert!(u.job.is_none());
+    }
+
+    #[test]
+    fn automatic_schedule() -> crate::Result<()> {
+        let db = crate::Storage::open(":memory:")?;
+        let mut u = Updates::default();
+        u.load_preference(&db);
+        let now = Instant::now();
+        u.schedule(None, false, now);
+        assert!(u.job.is_none());
+        u.schedule(Some(7), false, now);
+        let first = u.job.as_ref().unwrap();
+        assert!(first.automatic && !first.install);
+        let deadline = first.deadline;
+        u.start(None, false, false);
+        u.tick(now);
+        assert_eq!(u.job.as_ref().unwrap().deadline, deadline);
+        complete(&mut u, parse(&b"ERROR network\n"[..], None));
+        assert!(u.message.is_empty() && !u.notify);
+        u.save_preference(&db, false);
+        u.save_preference(&db, true);
+        u.tick(now + DAY - Duration::from_secs(1));
+        assert!(u.job.is_none());
+        u.tick(now + DAY);
+        complete(&mut u, Ok(Reply::Current));
+        assert!(u.message.is_empty() && !u.notify);
+        u.tick(now + DAY);
+        assert!(u.job.is_none());
+        u.tick(now + DAY * 2);
+        complete(&mut u, Ok(Reply::Available("1.0.0".into())));
+        assert!(u.notify);
+        u.start(Some(7), true, true);
+        assert!(u.job.is_none());
+        u.notify = false;
+        u.tick(now + DAY * 3);
+        complete(&mut u, Ok(Reply::Available("1.0.0".into())));
+        assert!(!u.notify);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_and_manual_override() -> crate::Result<()> {
+        let db = crate::Storage::open(":memory:")?;
+        let now = Instant::now();
+        let mut u = Updates::default();
+        u.schedule(Some(7), true, now);
+        assert!(u.job.is_none());
+        u.tick(now + DAY);
+        u.save_preference(&db, false);
+        complete(&mut u, Ok(Reply::Available("1.0.0".into())));
+        assert!(!u.notify && u.available.is_none());
+        let mut restarted = Updates::default();
+        restarted.load_preference(&db);
+        restarted.schedule(Some(7), false, now);
+        restarted.tick(now + DAY);
+        assert!(restarted.job.is_none());
+        restarted.start(Some(7), false, false);
+        assert!(!restarted.job.as_ref().unwrap().automatic);
+        complete(&mut restarted, Ok(Reply::Current));
+        assert_eq!(restarted.message, "已是最新版本");
+        restarted.save_preference(&db, true);
+        u.load_preference(&db);
+        u.schedule(Some(7), false, now);
+        assert!(u.job.is_some());
+        Ok(())
+    }
+
     #[test]
     fn retry_offscreen() -> crate::Result<()> {
         let mut app = crate::Dashboard::load(crate::Storage::open(":memory:")?, String::new())?;
@@ -245,6 +390,30 @@ mod tests {
                 panic!()
             };
             assert_eq!(handoff(pipe, safe).is_ok(), safe);
+            let result = child.wait_with_output().unwrap();
+            assert_eq!(result.stdout, if safe { &b"GO\n"[..] } else { &[] });
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn tray_ready_without_frame() {
+        for safe in [false, true] {
+            let mut child = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            let mut updates = Updates::default();
+            updates.job = Some(Job {
+                rx,
+                deadline: Instant::now() + Duration::from_secs(5),
+                automatic: false,
+                install: true,
+            });
+            tx.send(parse(&b"READY\n"[..], child.stdin.take())).unwrap();
+            assert_eq!(updates.poll_exit(safe), safe);
+            assert!(!updates.poll_exit(safe));
             let result = child.wait_with_output().unwrap();
             assert_eq!(result.stdout, if safe { &b"GO\n"[..] } else { &[] });
         }

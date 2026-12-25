@@ -268,7 +268,7 @@ impl Dashboard {
             .take(self.automation.count)
             .collect();
         let Some(_) = hist.first() else {
-            ui.text("暂无同区本地战绩").muted();
+            ui.text("暂无同区战绩").muted();
             return;
         };
         let h = hist.iter().map(|(_, q)| *q).collect::<Vec<_>>();
@@ -286,7 +286,7 @@ impl Dashboard {
         let cache = std::cell::RefCell::new(summary);
         let records = Records(cache.borrow());
         if count > 0 {
-            ui.text(format!("含临时 {count} 场 · 未归档，无法复盘"))
+            ui.text(format!("含临时战绩 {count} 场"))
                 .muted();
         }
         let (wr, k) = records.stats(&h);
@@ -369,6 +369,10 @@ impl Dashboard {
                 Some(false) => "负",
                 None => "—",
             };
+            let date = start_label(archive.start(i.game), true);
+            if !date.is_empty() {
+                ui.text(date).text_size(12).muted();
+            }
             let label = format!(
                 "#{} · {outcome} · {} · {}",
                 i.game.game_id,
@@ -388,11 +392,7 @@ impl Dashboard {
         }
     }
     pub(super) fn live_view(&mut self, ui: &mut Ui) {
-        let live = self
-            .live
-            .clone()
-            .filter(|_| self.automation.history)
-            .unwrap_or_default();
+        let live = self.live.clone().unwrap_or_default();
         let snapshot = self
             .worker
             .as_ref()
@@ -402,7 +402,7 @@ impl Dashboard {
             return;
         }
         let mut snapshot = snapshot.unwrap_or_default();
-        if self.automation.archive || !self.automation.history {
+        if !self.automation.history {
             snapshot.games = Default::default();
         }
         self.render_live(ui, live, &snapshot);
@@ -416,6 +416,7 @@ impl Dashboard {
     ) {
         let me = my_player(&live, &self.account);
         let mut jump = None;
+        let mut public_player = None;
         ui.scroll().both_axes().fill().children(|ui| {
             ui.column().gap(12).children(|ui| {
                 if snapshot.locked {
@@ -430,11 +431,11 @@ impl Dashboard {
                     snapshot.locked || snapshot.disabled,
                 );
                 if live.participants.is_empty() {
-                    ui.text("实时阵容不可用 · 请检查战绩开关或等待公开数据");
+                    ui.text("实时阵容不可用 · 等待公开数据");
                     return;
                 }
                 ui.heading(format!(
-                    "实时阵容 · {} · 本地同区最近 {} 场（所有模式）",
+                    "实时阵容 · {} · 同区最近 {} 场（所有模式）",
                     crate::region_label(&live.platform_id),
                     self.automation.count
                 ));
@@ -510,6 +511,10 @@ impl Dashboard {
                                 .muted();
                                 for p in roster {
                                     ui.card().w_fill().p(12).gap(6).children(|ui| {
+                                        if disclosed(&live,p) && self.worker.is_some()
+                                            && ui.button("查询公开战绩").clicked() {
+                                            public_player = Some(p.clone());
+                                        }
                                         self.live_card(
                                             ui, &live, &badges, p, snapshot, &records, &games, &mut jump,
                                         );
@@ -526,7 +531,9 @@ impl Dashboard {
                 }
             });
         });
-        if let Some((i, id)) = jump {
+        if let Some(p) = public_player {
+            self.open_live_history(&live,&p);
+        } else if let Some((i, id)) = jump {
             self.previous_player = None;
             self.inspect(i, id);
             self.from_live = true;

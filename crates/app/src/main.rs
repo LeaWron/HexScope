@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod sidebar;
+#[cfg(any(windows, test))]
+mod tray;
 #[cfg(windows)]
 mod window_icon;
 fn platform_code(raw: &str) -> String {
@@ -65,6 +67,7 @@ use cpui::{App, Options, Ui};
 use league_bridge::{AutomationConfig, BridgeWorker, Command};
 use overlay_ocr::Overlay;
 use storage::{Result, Storage};
+#[cfg(test)]
 fn seed(db: &mut Storage) -> Result<()> {
     let empty = db.db_stats()?.0 == 0;
     for game_id in 1..=8 {
@@ -244,6 +247,8 @@ struct Dashboard {
     cache: Option<(String, i64)>,
     bench: Vec<i64>,
     sync_rx: Option<std::sync::mpsc::Receiver<sync::Event>>,
+    #[cfg(any(windows, test))]
+    tray: tray::State,
     client: client::Settings,
     network: network::Settings,
     sync_status: String,
@@ -270,6 +275,7 @@ struct Dashboard {
     page: usize,
     index: usize,
     hero: usize,
+    hero_detail: bool,
     band: usize,
     rarity: usize,
     min: usize,
@@ -280,23 +286,35 @@ struct Dashboard {
     bytes: i64,
     cross: Vec<analysis::CrossTeamEncounter>,
 }
-fn visible_games(games: &mut Vec<MatchRecord>) {
-    if games.iter().any(|g| g.platform_id != "DEMO") {
-        games.retain(|g| g.platform_id != "DEMO");
-    }
+fn is_sample(g: &MatchRecord) -> bool {
+    g.source.eq_ignore_ascii_case("demo")
+        || (g.platform_id == "DEMO"
+            && g.game_version == "演示"
+            && (1..=8).contains(&g.game_id)
+            && matches!(g.source.as_str(), "import" | ""))
 }
+
 impl Dashboard {
-    fn load(mut db: Storage, path: String) -> Result<Self> {
-        seed(&mut db)?;
+    #[cfg(test)]
+    fn demo_fixture() -> Result<Self> {
+        let mut app = Self::load(Storage::open(":memory:")?, String::new())?;
+        seed(&mut app.db)?;
+        for m in app.db.list_matches()? {
+            app.games
+                .push(app.db.get_match_detail(&m.platform_id, m.game_id)?.unwrap());
+        }
+        app.analyze();
+        Ok(app)
+    }
+
+    fn load(db: Storage, path: String) -> Result<Self> {
         let mut snapshots = vec![];
         for fallback in [meta_data::dictionary(), meta_data::sample()] {
-            snapshots.push(match db.load_latest_meta_snapshot(&fallback.source)? {
-                Some(v) if v.patch_version != "演示" || v == fallback => v,
-                _ => {
-                    db.save_meta_snapshot(&fallback)?;
-                    fallback
-                }
-            })
+            snapshots.push(
+                db.load_latest_meta_snapshot(&fallback.source)?
+                    .filter(|m| !m.patch_version.is_empty() && m.patch_version != "演示")
+                    .unwrap_or(fallback),
+            );
         }
         let mut games = vec![];
         for m in db.list_matches()? {
@@ -304,7 +322,7 @@ impl Dashboard {
                 games.push(v)
             }
         }
-        visible_games(&mut games);
+        games.retain(|g| !is_sample(g));
         let mut meta = snapshots.pop().unwrap();
         if meta.champions.iter().all(|h| h.rank == 0) {
             meta.champions
@@ -315,7 +333,11 @@ impl Dashboard {
         let mut app = Self {
             tips: selection_tips::Tips::load(&db)?,
             settings_nav: Default::default(),
-            release: release::Info::load(),
+            release: {
+                let mut info = release::Info::load();
+                info.updates.load_preference(&db);
+                info
+            },
             pinned: None,
             save_error: None,
             from_live: false,
@@ -333,6 +355,8 @@ impl Dashboard {
             cache: session
                 .as_ref()
                 .map(|s| (s.platform_id.clone(), s.expires_at)),
+            #[cfg(any(windows, test))]
+            tray: tray::State::load(&db),
             client: client::Settings::load(&db),
             network: network::Settings::load(&db),
             sync_rx: None,
@@ -368,6 +392,7 @@ impl Dashboard {
             page: 2,
             index: 0,
             hero: 0,
+            hero_detail: false,
             band: 0,
             rarity: 0,
             min: cfg.threshold.clamp(2, 5),
@@ -377,9 +402,9 @@ impl Dashboard {
         Ok(app)
     }
     fn refresh_archive(&mut self, restore: impl FnOnce(&mut Self)) {
-        let leaving_demo = self.games.iter().any(|g| g.platform_id == "DEMO")
-            && self.games.iter().any(|g| g.platform_id != "DEMO");
-        visible_games(&mut self.games);
+        let leaving_demo =
+            self.games.iter().any(is_sample) && self.games.iter().any(|g| !is_sample(g));
+        self.games.retain(|g| !is_sample(g));
         if leaving_demo && self.login.is_none() {
             self.reset_players();
             self.index = 0;
@@ -456,7 +481,7 @@ fn main() -> Result<()> {
 }
 #[test]
 fn offline() -> Result<()> {
-    let app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let app = Dashboard::demo_fixture()?;
     assert_eq!(app.games.len(), 8);
     assert!(app.games[0].participants.iter().all(|p| p.spell1_casts > 0));
     assert_eq!(app.games[0].participants.len(), 10);
@@ -615,10 +640,51 @@ impl Dashboard {
         self.confirm_login();
     }
 }
+impl Dashboard {
+    fn settings_saved(&self) -> bool {
+        !self.client.pending()
+            && !self.network.pending()
+            && self.save_error.is_none()
+            && self.visual_error.is_none()
+    }
+}
 impl App for Dashboard {
+    #[cfg(windows)]
+    fn close_requested(&mut self, window: cpui::Window) -> bool {
+        window != cpui::Window::MAIN || self.tray.close(self.settings_saved())
+    }
+
+    #[cfg(windows)]
+    fn update(&mut self, app: &mut cpui::AppControl<'_>) {
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
+        if self.tray.update(app) {
+            return;
+        }
+        self.release.updates.tick(std::time::Instant::now());
+        if !app.is_window_visible(cpui::Window::MAIN) || app.is_window_minimized(cpui::Window::MAIN)
+        {
+            self.poll_sync();
+            self.poll_picker();
+            if let Some(worker) = &self.worker {
+                worker.finish_privacy_frame(std::time::Instant::now());
+                let events = worker.pending_events().collect::<Vec<_>>();
+                self.apply_events(events);
+            }
+            if self.release.updates.poll_exit(self.settings_saved()) {
+                tray::quit(app);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
-        window_icon::install(ui);
+        {
+            window_icon::install(ui);
+            tray::install(ui);
+        }
         let privacy_frame = std::time::Instant::now();
         self.visual.apply(ui);
         let t = ui.theme();
@@ -652,6 +718,7 @@ impl App for Dashboard {
             (2, I::Archive, "战绩"),
             (4, I::Settings, "设置"),
         ];
+        let content_width = (ui.available_width() - 194.).max(1.);
         ui.row().fill().bg(t.background).children(|ui| {
             ui.column()
                 .w(194)
@@ -671,6 +738,17 @@ impl App for Dashboard {
                     for (i, icon, title) in pages {
                         ui.sidebar_item(&mut self.page, i, title).icon(icon);
                     }
+                    let mut shortcut = false;
+                    ui.sidebar_item(
+                        &mut shortcut,
+                        true,
+                        format!("自动化 {} 项", self.automation.enabled()),
+                    )
+                    .icon(I::Zap);
+                    if shortcut {
+                        self.page = 4;
+                        self.settings_nav = settings::Navigation::default();
+                    }
                     self.on_page_change(previous);
                     ui.spacer();
                     ui.card().w_fill().p(10).gap(8).children(|ui| {
@@ -687,99 +765,80 @@ impl App for Dashboard {
                         }
                     });
                 });
-            ui.column().fill().gap(12).px(14).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .h(50)
-                    .items_center()
-                    .gap(10)
-                    .children(|ui| {
-                        if self.origin.is_some()
-                            && ui
-                                .button(if self.from_live {
-                                    "返回实时"
-                                } else {
-                                    "返回对局"
-                                })
-                                .clicked()
-                        {
-                            self.from_live = false;
-                            self.back();
-                        }
-                        ui.heading(pages.iter().find(|p| p.0 == self.page).unwrap().2);
-                        if self.page != 4
-                            && self.automation.enabled() > 0
-                            && ui
-                                .button(format!("自动化 {} 项", self.automation.enabled()))
-                                .clicked()
-                        {
-                            let previous = self.page;
-                            self.page = 4;
-                            self.on_page_change(previous);
-                        }
-                        ui.spacer();
-                        if self.page == 4 {
-                            self.settings_nav.search(ui);
-                        } else if self.page == 0 {
-                            ui.text_input(&mut self.queries[0])
-                                .icon(I::Search)
-                                .placeholder("搜索英雄")
-                                .clearable()
-                                .w(340)
-                                .response();
-                        }
-                        ui.spacer();
-                        if !(self.page == 1
-                            && (self.automation.history && self.live.is_some()
-                                || !self.bench.is_empty()))
-                            && self.games.first().is_some_and(|g| g.platform_id == "DEMO")
-                        {
-                            ui.text(if self.page == 4 {
-                                "演示模式"
-                            } else {
-                                "演示模式 · DEMO 为仿真对局"
-                            })
-                            .muted();
-                        }
-                        ui.badge(state);
-                    });
-                if let Some(msg) = &self.save_error {
-                    ui.text(msg).text_color(t.danger);
-                }
-                if self.page != 1
-                    && self.automation.bench_quick_swap
-                    && !self.bench.is_empty()
-                    && ui.button("查看备战席与换人").clicked()
-                {
-                    if self.page == 2 {
-                        self.leave_players();
+            ui.column()
+                .fill()
+                .max_w(content_width)
+                .gap(12)
+                .px(14)
+                .children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .h(50)
+                        .items_center()
+                        .gap(10)
+                        .children(|ui| {
+                            if self.origin.is_some()
+                                && ui
+                                    .button(if self.from_live {
+                                        "返回实时"
+                                    } else {
+                                        "返回对局"
+                                    })
+                                    .clicked()
+                            {
+                                self.from_live = false;
+                                self.back();
+                            }
+                            ui.heading(pages.iter().find(|p| p.0 == self.page).unwrap().2);
+                            ui.spacer();
+                            if self.page == 4 {
+                                self.settings_nav.search(ui);
+                            } else if self.page == 0 {
+                                ui.text_input(&mut self.queries[0])
+                                    .icon(I::Search)
+                                    .placeholder("搜索英雄")
+                                    .clearable()
+                                    .w(220)
+                                    .response();
+                            }
+                            ui.spacer();
+                        });
+                    if let Some(msg) = &self.save_error {
+                        ui.text(msg).text_color(t.danger);
                     }
-                    self.page = 1;
-                    self.origin = None;
-                    self.from_live = false;
-                    self.selected = None;
-                    self.previous_player = None;
-                    self.profile = None;
-                }
-                self.data_reminder(ui);
-                if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
-                    self.release.banner(ui);
-                }
-                match self.page {
-                    0 => self.heroes(ui),
-                    4 => self.settings(ui),
-                    1 if self.automation.history && self.live.is_some()
-                        || !self.bench.is_empty() =>
+                    if self.page != 1
+                        && self.automation.bench_quick_swap
+                        && !self.bench.is_empty()
+                        && ui.button("查看备战席与换人").clicked()
                     {
-                        self.live_view(ui)
+                        if self.page == 2 {
+                            self.leave_players();
+                        }
+                        self.page = 1;
+                        self.origin = None;
+                        self.from_live = false;
+                        self.selected = None;
+                        self.previous_player = None;
+                        self.profile = None;
                     }
-                    _ if self.games.is_empty() && self.page != 2 => {
-                        ui.heading("暂无归档");
+                    self.data_reminder(ui);
+                    if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
+                        self.release.banner(ui);
                     }
-                    1 => self.versus(ui),
-                    _ => self.review(ui),
-                }
-            });
+                    if self.page == 1 && self.sidebar_verified {
+                        ui.switch(&mut self.automation.history, "自动同步双方公开战绩");
+                    }
+                    match self.page {
+                        0 => self.heroes(ui, content_width - 28.),
+                        4 => self.settings(ui),
+                        1 if self.live.is_some() || !self.bench.is_empty() => self.live_view(ui),
+                        _ if self.games.is_empty() && self.page != 2 => {
+                            ui.heading("暂无对局");
+                        }
+                        1 => self.versus(ui),
+                        _ => self.review(ui),
+                    }
+                });
         });
         if let Some(worker) = &self.worker {
             worker.finish_privacy_frame(privacy_frame);
@@ -801,10 +860,9 @@ impl App for Dashboard {
         self.asset_dialog(ui);
         self.chart_dialog(ui);
         self.tips_dialog(ui);
-        let safe = !self.client.pending()
-            && !self.network.pending()
-            && self.save_error.is_none()
-            && self.visual_error.is_none();
+        let safe = self.settings_saved();
+        #[cfg(any(windows, test))]
+        self.tray.dialog(ui, safe);
         self.release.finish(ui, safe);
     }
 }
@@ -891,14 +949,29 @@ impl Dashboard {
     fn band_rows(&self) -> &[ChampionMeta] {
         stats_rows(&self.meta, self.band)
     }
-    fn heroes(&mut self, ui: &mut Ui) {
+    fn heroes(&mut self, ui: &mut Ui, width: f32) {
         let t = ui.theme();
+        let version = self.meta.patch_version.trim().to_owned();
+        let mut parts = version.trim_start_matches('v').split('.');
+        let valid = parts
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| n > 0)
+            && parts.next().is_some_and(|n| n.parse::<u32>().is_ok())
+            && !stats_rows(&self.meta, 0).is_empty();
         ui.row().gap(8).children(|ui| {
             self.sync_button(ui);
             ui.badge("海克斯大乱斗").primary();
-            ui.badge(format!("版本 {}", self.meta.patch_version));
+            if valid {
+                ui.badge(format!("版本 {version}"));
+            }
         });
         self.sync_feedback(ui);
+        if !valid {
+            ui.heading("暂无英雄数据");
+            ui.text("同步后可查看英雄胜率和出装。").muted();
+            return;
+        }
         let selected = self.band_rows().get(self.hero).map(|h| h.id);
         if self.meta.bands.is_empty() {
             ui.text("同步最新数据后可切换分段").muted();
@@ -939,85 +1012,102 @@ impl Dashboard {
         let mut hero = self.hero;
         let mut paging = self.paging;
         let mut rarity = self.rarity;
+        let compact = width < 1040.;
+        let list_width = if compact { width } else { 620. };
+        let detail = compact && self.hero_detail;
+        let mut next_detail = detail;
+        if detail && ui.button("返回英雄列表").clicked() {
+            next_detail = false;
+        }
         ui.row().fill().gap(16).children(|ui| {
-            ui.scroll().w(620).h_fill().gap(6).children(|ui| {
-                ui.row().p(12).gap(10).children(|ui| {
-                    for (l, w) in [
-                        ("排名", 50),
-                        ("英雄", 120),
-                        ("档位", 55),
-                        ("胜率", 140),
-                        ("选取率", 65),
-                        ("场次", 90),
-                    ] {
-                        ui.text(l).w(w).muted();
-                    }
-                });
-                for i in rows {
-                    let h = &champions[i];
-                    let active = i == hero;
-                    if ui
-                        .row()
-                        .w_fill()
-                        .items_center()
-                        .gap(10)
-                        .p(12)
-                        .rounded(10)
-                        .bg(if active { t.muted } else { t.surface })
-                        .border(1, if active { t.accent } else { t.border })
-                        .hover(|s| s.bg(t.muted))
-                        .children_with_response(|ui| {
-                            ui.column().w(50).children(|ui| {
-                                let rank = if h.rank > 0 { h.rank } else { i + 1 };
-                                if rank <= 3 {
-                                    chip(ui, format!("#{rank}"), t.warning);
-                                } else {
-                                    ui.text(rank).muted();
-                                }
-                            });
-                            ui.row().w(120).gap(6).items_center().children(|ui| {
-                                self.icon(ui, "champion", h.id, 32);
-                                ui.column().children(|ui| {
-                                    ui.text(self.names("champion", &[h.id])).font_bold();
-                                    if let Some(a) =
-                                        self.dict.assets.iter().find(|a| {
-                                            a.id == h.id && a.icon.starts_with("champion")
-                                        })
-                                    {
-                                        ui.text(&a.description).muted().text_size(12);
+            if !detail {
+                ui.scroll().w(list_width).h_fill().gap(6).children(|ui| {
+                    ui.row().p(12).gap(10).children(|ui| {
+                        for (l, w) in [
+                            ("排名", 50),
+                            ("英雄", 120),
+                            ("档位", 55),
+                            ("胜率", 140),
+                            ("选取率", 65),
+                            ("场次", 90),
+                        ] {
+                            if width < 620. && matches!(l, "选取率" | "场次") {
+                                continue;
+                            }
+                            ui.text(l).w(w).muted();
+                        }
+                    });
+                    for i in rows {
+                        let h = &champions[i];
+                        let active = i == hero;
+                        if ui
+                            .row()
+                            .w_fill()
+                            .items_center()
+                            .gap(10)
+                            .p(12)
+                            .rounded(10)
+                            .bg(if active { t.muted } else { t.surface })
+                            .border(1, if active { t.accent } else { t.border })
+                            .hover(|s| s.bg(t.muted))
+                            .children_with_response(|ui| {
+                                ui.column().w(50).children(|ui| {
+                                    let rank = if h.rank > 0 { h.rank } else { i + 1 };
+                                    if rank <= 3 {
+                                        chip(ui, format!("#{rank}"), t.warning);
+                                    } else {
+                                        ui.text(rank).muted();
                                     }
                                 });
-                            });
-                            ui.column().w(55).children(|ui| {
-                                chip(
-                                    ui,
-                                    &h.tier,
-                                    match h.tier.as_str() {
-                                        "S" => t.warning,
-                                        "A" => t.success,
-                                        "B" => t.accent,
-                                        _ => t.muted_foreground,
-                                    },
-                                )
-                            });
-                            ui.column().w(140).gap(4).children(|ui| {
-                                ui.text(format!("{:.1}%", h.win_rate)).font_bold();
-                                ui.progress(h.win_rate / 100.).w(125);
-                            });
-                            if h.games > 0 {
-                                ui.text(format!("{:.2}%", h.pick_rate)).w(65);
-                                ui.text(games_label(h.games));
-                            } else {
-                                chip(ui, &h.balance, t.accent);
-                            }
-                        })
-                        .1
-                        .clicked()
-                    {
-                        hero = i;
+                                ui.row().w(120).gap(6).items_center().children(|ui| {
+                                    self.icon(ui, "champion", h.id, 32);
+                                    ui.column().children(|ui| {
+                                        ui.text(self.names("champion", &[h.id])).font_bold();
+                                        if let Some(a) = self.dict.assets.iter().find(|a| {
+                                            a.id == h.id && a.icon.starts_with("champion")
+                                        }) {
+                                            ui.text(&a.description).muted().text_size(12);
+                                        }
+                                    });
+                                });
+                                ui.column().w(55).children(|ui| {
+                                    chip(
+                                        ui,
+                                        &h.tier,
+                                        match h.tier.as_str() {
+                                            "S" => t.warning,
+                                            "A" => t.success,
+                                            "B" => t.accent,
+                                            _ => t.muted_foreground,
+                                        },
+                                    )
+                                });
+                                ui.column().w(140).gap(4).children(|ui| {
+                                    ui.text(format!("{:.1}%", h.win_rate)).font_bold();
+                                    ui.progress(h.win_rate / 100.).w(125);
+                                });
+                                if width < 620. {
+                                    return;
+                                }
+                                if h.games > 0 {
+                                    ui.text(format!("{:.2}%", h.pick_rate)).w(65);
+                                    ui.text(games_label(h.games));
+                                } else {
+                                    chip(ui, &h.balance, t.accent);
+                                }
+                            })
+                            .1
+                            .clicked()
+                        {
+                            hero = i;
+                            next_detail = compact;
+                        }
                     }
+                });
+                if compact {
+                    return;
                 }
-            });
+            }
             let h = &champions[hero];
             ui.scroll().fill().gap(12).children(|ui| {
                 ui.card().w_fill().p(14).gap(8).children(|ui| {
@@ -1100,21 +1190,6 @@ impl Dashboard {
                     }
                 }
                 ui.card().w_fill().p(12).gap(8).children(|ui| {
-                    if self.meta.patch_version == "演示" && h.games == 0 {
-                        if !h.combos.is_empty() {
-                            ui.heading("演示组合 · 非联合统计");
-                        }
-                        for c in &h.combos {
-                            ui.card().w_fill().p(14).children(|ui| {
-                                ui.row().gap(5).children(|ui| {
-                                    for &id in &c.ids {
-                                        self.icon(ui, "augment", id, 26);
-                                    }
-                                });
-                                ui.text(self.names("augment", &c.ids));
-                            });
-                        }
-                    }
                     ui.heading("海克斯胜率");
                     ui.text("低样本胜率波动大 · 结算持有率不等于选取率").muted();
                     ui.tabs(
@@ -1169,6 +1244,7 @@ impl Dashboard {
             });
         });
         self.hero = hero;
+        self.hero_detail = next_detail;
         self.paging = paging;
         self.rarity = rarity;
     }
@@ -1249,7 +1325,7 @@ fn pagination() {
 
 #[test]
 fn ordinary_archive_replaces_demo_view() -> Result<()> {
-    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut app = Dashboard::demo_fixture()?;
     app.index = 7;
     let mut m = app.games[0].clone();
     m.platform_id = "TEST".into();
@@ -1377,5 +1453,132 @@ fn region_sidebar() -> Result<()> {
         ctx.frame(&mut buf, &mut app);
     }
     assert!(has(&ctx, "卡拉曼达"));
+    Ok(())
+}
+
+#[test]
+fn clean_archive_start() -> Result<()> {
+    let app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    assert!(app.games.is_empty());
+    assert_eq!(app.db.db_stats()?.0, 0);
+    let mut db = app.db;
+    seed(&mut db)?;
+    let mut old = db.get_match_detail("DEMO", 1)?.unwrap();
+    old.participants[0].augments = vec![9001];
+    db.upsert_match(&old, None)?;
+    let app = Dashboard::load(db, String::new())?;
+    assert!(app.games.is_empty());
+    assert_eq!(app.db.db_stats()?.0, 8);
+    assert_eq!(
+        app.db.get_match_detail("DEMO", 1)?.unwrap().participants[0].augments,
+        [9001]
+    );
+    let mut db = app.db;
+    old.platform_id = "HN1".into();
+    old.source = "sgp".into();
+    for p in &mut old.participants {
+        p.platform_id = old.platform_id.clone();
+    }
+    db.upsert_match(&old, None)?;
+    let app = Dashboard::load(db, String::new())?;
+    assert_eq!(app.games.len(), 1);
+    assert_eq!(app.games[0].platform_id, "HN1");
+    assert_eq!(app.db.db_stats()?.0, 9);
+    Ok(())
+}
+
+#[test]
+fn clean_first_frame() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    if let Some(path) = std::env::var_os("CLEAN_UI_META") {
+        let public = Storage::open(path)?;
+        for source in ["aramhex", "cdragon"] {
+            db.save_meta_snapshot(&public.load_latest_meta_snapshot(source)?.unwrap())?;
+        }
+    } else {
+        let mut meta = meta_data::sample();
+        meta.patch_version = "16.24".into();
+        db.save_meta_snapshot(&meta)?;
+    }
+    let mut app = Dashboard::load(db, String::new())?;
+    assert!(app.games.is_empty());
+    for width in [720, 960] {
+        for dark in [false, true] {
+            app.page = 2;
+            app.hero = 0;
+            app.mode = if dark {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+            let mut ctx = cpui::Context::new(palette(dark));
+            ctx.set_themes(palette(false), palette(true));
+            ctx.set_appearance(app.mode);
+            let mut buf = cpui::Offscreen::new(width as f32, 680., 1.25)?;
+            for stage in ["empty", "list", "detail", "back"] {
+                if stage == "list" {
+                    app.page = 0;
+                }
+                for _ in 0..if stage == "empty" { 1 } else { 3 } {
+                    ctx.frame(&mut buf, &mut app);
+                }
+                let tree = ctx.accessibility();
+                let labels: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().or(n.value()))
+                    .collect();
+                assert!(
+                    !labels
+                        .iter()
+                        .any(|l| l.contains("演示") || l.contains("近场胜率"))
+                );
+                if let Some(dir) = std::env::var_os("CLEAN_UI_QA") {
+                    std::fs::write(
+                        std::path::Path::new(&dir).join(format!("{width}-{dark}-{stage}.rgb")),
+                        buf.snapshot()
+                            .pixels
+                            .iter()
+                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+                if stage == "empty" {
+                    assert!(labels.contains(&"暂无本地战绩"), "{labels:?}");
+                    continue;
+                }
+                if stage == "back" {
+                    assert!(!app.hero_detail && app.hero == 1 && labels.contains(&"排名"));
+                    continue;
+                }
+                let target = if stage == "detail" {
+                    assert!(app.hero_detail && app.hero == 1);
+                    "返回英雄列表".to_string()
+                } else {
+                    app.names("champion", &[app.band_rows()[1].id])
+                };
+                let r = tree
+                    .nodes
+                    .iter()
+                    .find_map(|(_, n)| {
+                        (n.label().or(n.value()) == Some(&target))
+                            .then(|| n.bounds())
+                            .flatten()
+                    })
+                    .expect(&target);
+                assert!(r.x1 <= width as f64 && r.y1 <= 680.);
+                ctx.input.pointer =
+                    Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+                ctx.frame(&mut buf, &mut app);
+                ctx.input.down = true;
+                ctx.input.pressed = true;
+                ctx.frame(&mut buf, &mut app);
+                ctx.input.down = false;
+                ctx.input.released = true;
+                ctx.frame(&mut buf, &mut app);
+            }
+        }
+    }
+    assert_eq!(app.db.db_stats()?.0, 0);
     Ok(())
 }

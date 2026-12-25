@@ -67,7 +67,7 @@ foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.i
 }
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.2.6' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.2.7' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target,'--target-dir',"$base/build")
 $launcher = @('--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')
@@ -80,6 +80,27 @@ foreach ($required in 'launcher_layout','startup_limits','redirects','package','
 }
 cargo build @common @launcher --release
 cargo build @common --release -p app --bin app
+# Reuse release dependencies. A successful cargo exit alone permits zero tests.
+function Invoke-TrayTest([string]$Case) {
+    $filter = "tray::native::tests::$Case"
+    $log = "$base/$Case.txt"
+    cargo test @common --release -j3 -p app --bin app -- $filter --ignored --exact | Tee-Object $log
+    if ($LASTEXITCODE -ne 0) { throw "Failed $filter" }
+    $lines = Get-Content $log
+    if ($lines -cnotcontains "test $filter ... ok" -or
+        !($lines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) { throw "Missing passing test $filter" }
+    "PASS $filter" | Tee-Object "$out/tests.txt" -Append
+}
+Add-Type -Namespace TrayCI -Name Desktop -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr FindWindow(string className, string title);
+'@
+if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -eq [IntPtr]::Zero) {
+    'SKIP tray::native::tests::shell_roundtrip (Shell_TrayWnd unavailable)' | Tee-Object "$out/tests.txt" -Append
+} else {
+    Invoke-TrayTest shell_roundtrip
+}
+Invoke-TrayTest window_recovery
 $release = "$base/build/$target/release"
 Copy-Item "$release/lolhelper-launcher.exe" "$payload/LolHelper.exe"
 Copy-Item "$release/app.exe" $payload

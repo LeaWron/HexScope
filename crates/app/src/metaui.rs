@@ -177,6 +177,7 @@ mod tests {
     #[test]
     fn legacy_view() -> Result<()> {
         let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+        app.meta.patch_version = "16.1".into();
         let h = &mut app.meta.champions[app.hero];
         h.games = 200;
         h.augments = vec![

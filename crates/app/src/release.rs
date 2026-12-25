@@ -146,7 +146,7 @@ fn registered(actual: &str, owner: &str, location: &str, fixed: bool) -> bool {
 }
 
 #[cfg(all(windows, not(test)))]
-fn custom_install(dir: &Path) -> Option<()> {
+fn custom_install(dir: &Path, helper_seq: Option<u64>) -> Option<()> {
     use std::ffi::c_void;
     type Key = *mut c_void;
     #[link(name = "advapi32")]
@@ -211,11 +211,15 @@ fn custom_install(dir: &Path) -> Option<()> {
     }
     let owner = read(key, "Owner");
     let location = read(key, "InstallLocation");
+    let managed = helper_seq.is_none_or(|seq| {
+        let expected = Some(seq.to_string());
+        read(key, "BuildSeq") == expected && read(key, "FixedUpdateSeq") == expected
+    });
     unsafe {
         RegCloseKey(key);
     }
     let location = location?;
-    if !registered(actual, &owner?, &location, fixed) {
+    if !managed || !registered(actual, &owner?, &location, fixed) {
         return None;
     }
     let resolved = dir.canonicalize().ok()?;
@@ -229,7 +233,7 @@ fn installed(exe: &Path, root: &Path) -> bool {
     #[cfg(test)]
     let custom = |_: &Path| false;
     #[cfg(all(windows, not(test)))]
-    let custom = |dir: &Path| custom_install(dir).is_some();
+    let custom = |dir: &Path| custom_install(dir, None).is_some();
     layout(exe, root, custom)
 }
 
@@ -363,18 +367,66 @@ pub(super) fn helper(seq: u64) -> Option<std::path::PathBuf> {
     if cfg!(test) || !installed_here() {
         return None;
     }
-    let p = std::env::current_exe()
-        .ok()?
-        .with_file_name(format!("Update-{seq}.exe"));
-    let meta = fs::symlink_metadata(&p).ok()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
+    let exe = std::env::current_exe().ok()?;
+    let root = exe.parent()?;
+    #[cfg(all(windows, not(test)))]
+    custom_install(root, Some(seq))?;
+    fixed_helper(root, seq)
+}
+
+fn fixed_helper(root: &Path, seq: u64) -> Option<std::path::PathBuf> {
+    let folder = root.join(format!("Update-{seq}"));
+    let helper = folder.join("Update.exe");
+    let launcher = root.join("LolHelper.exe");
+    for path in [&folder, &helper, &launcher] {
+        let meta = fs::symlink_metadata(path).ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+        let valid = if path == &folder {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        };
+        if !valid {
             return None;
         }
     }
-    meta.is_file().then_some(p)
+    let hash = |path: &Path| {
+        let mut file = fs::File::open(path).ok()?;
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        let mut buf = [0; 16384];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                return Some(ctx.finish());
+            }
+            ctx.update(&buf[..n]);
+        }
+    };
+    (hash(&helper)?.as_ref() == hash(&launcher)?.as_ref()).then_some(helper)
+}
+
+#[test]
+fn fixed_helper_identity() {
+    let root = std::env::temp_dir().join(format!("fixed-helper-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("Update-7");
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join("Update.exe");
+    fs::write(root.join("LolHelper.exe"), b"real").unwrap();
+    fs::write(root.join("Update-7.exe"), b"real").unwrap();
+    assert_eq!(fixed_helper(&root, 7), None);
+    fs::write(&exe, b"fake").unwrap();
+    assert_eq!(fixed_helper(&root, 7), None);
+    fs::write(&exe, b"real").unwrap();
+    assert_eq!(fixed_helper(&root, 8), None);
+    assert_eq!(fixed_helper(&root, 7), Some(exe));
+    fs::remove_dir_all(root).unwrap();
 }
 #[derive(Default)]
 pub(super) struct Info {
@@ -410,23 +462,21 @@ impl Info {
         }
     }
     pub(super) fn startup(&mut self) {
-        if self.sequence.is_some()
-            && std::env::var_os("LOLHELPER_SKIP_UPDATE_ONCE").as_deref()
-                != Some(std::ffi::OsStr::new("1"))
-        {
-            self.updates.start(self.sequence, true, false);
-        }
+        let skip = std::env::var_os("LOLHELPER_SKIP_UPDATE_ONCE").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        self.updates
+            .schedule(self.sequence, skip, std::time::Instant::now());
     }
     pub(super) fn finish(&mut self, ui: &mut cpui::Ui, safe: bool) {
         self.updates.finish(ui, safe);
     }
     pub(super) fn banner(&mut self, ui: &mut cpui::Ui) {
-        self.updates.draw(ui, self.sequence, true);
+        self.updates.draw(ui, self.sequence, None);
     }
-    pub(super) fn show(&mut self, ui: &mut cpui::Ui) {
+    pub(super) fn show(&mut self, ui: &mut cpui::Ui, db: &crate::Storage) {
         ui.card().w_fill().p(14).gap(8).children(|ui| {
             ui.heading(format!("当前版本  v{}", self.version));
-            self.updates.draw(ui, self.sequence, false);
+            self.updates.draw(ui, self.sequence, Some(db));
         });
     }
 }

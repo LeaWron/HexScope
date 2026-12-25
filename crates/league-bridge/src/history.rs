@@ -13,6 +13,7 @@ pub(super) struct State {
     pub rank_denied: std::collections::HashSet<String>,
     pub timeline: timeline::Gate,
     pub paging: bool,
+    pub summary_retry: Option<std::time::Instant>,
     pub generation: u64,
     pub owner: Option<(String, String)>,
     pub games: Arc<Vec<Arc<(MatchRecord, Details)>>>,
@@ -52,6 +53,21 @@ impl State {
             self.restricted_until
                 .insert(player.to_owned(), expires.min(t + 60_000));
         }
+    }
+    pub fn cooling_down(&self) -> bool {
+        self.summary_retry
+            .is_some_and(|end| end > std::time::Instant::now())
+    }
+    pub fn throttle(&mut self, error: &(dyn std::error::Error + 'static)) -> bool {
+        if error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(|e| e.status())
+            .is_some_and(|s| s.as_u16() == 429)
+        {
+            self.summary_retry = Some(std::time::Instant::now() + Duration::from_secs(60));
+            return true;
+        }
+        false
     }
     pub fn warn(&mut self, msg: &'static str) {
         self.error = Some((msg, now()));
@@ -121,9 +137,10 @@ impl Job {
                         id == &self.session.puuid
                             && r == &self.session.platform_id
                             && (id == &self.player
-                                || state.scope.as_ref().is_some_and(|(o, p, _, ids)| {
-                                    o == id && p == r && ids.contains(&self.player)
-                                }))
+                                || state.privacy.public(&self.player) == Some(true)
+                                    && state.scope.as_ref().is_some_and(|(o, p, _, ids)| {
+                                        o == id && p == r && ids.contains(&self.player)
+                                    }))
                     })
             }
             None => {
@@ -177,12 +194,27 @@ impl Job {
         tx: &mpsc::Sender<BridgeEvent>,
     ) -> std::result::Result<(), &'static str> {
         let cfg = AutomationConfig::load(db).map_err(|_| "无法读取同步设置")?;
-        if !self.allowed(&state.lock().unwrap(), &cfg) {
-            return Ok(());
+        {
+            let st = state.lock().unwrap();
+            if !self.allowed(&st, &cfg) {
+                return Ok(());
+            }
+            if self.live.is_some()
+                && self.player != self.session.puuid
+                && !st.privacy.visible_public(&self.player)
+            {
+                return Err("已离开实时阵容");
+            }
+        }
+        if state.lock().unwrap().cooling_down() {
+            return Err("战绩查询限频，请稍后重试");
         }
         let games = SgpClient::new(self.session.clone())
             .and_then(|c| c.fetch_match_history(&self.player, self.count))
             .map_err(|e| {
+                if state.lock().unwrap().throttle(e.as_ref()) {
+                    return "战绩查询限频，请稍后重试";
+                }
                 if let Some(status) = denial(e.as_ref()) {
                     let mut st = state.lock().unwrap();
                     if self.connection == st.connection && self.active.load(Ordering::Acquire) {
