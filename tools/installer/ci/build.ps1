@@ -67,7 +67,7 @@ foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.i
 }
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.2.4' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.2.5' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target,'--target-dir',"$base/build")
 $launcher = @('--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')
@@ -89,7 +89,7 @@ $size = (Get-Item $setup).Length
 if ($size -lt 1 -or $size -gt 268435456) { throw 'Installer outside launcher size limit' }
 $hash = (Get-FileHash $setup).Hash.ToLowerInvariant()
 # CI-only metadata fixture. Both wrappers embed the same release binaries.
-$oldSetup = "$base/previous setup.exe"
+$oldSetup = "$base/previous-$([guid]::NewGuid().ToString('N')).exe"
 try {
     New-Installer $oldSetup '0.1.9' $oldSeq $payload
     & ./tools/installer/windows/verify-install.ps1 -Setup $oldSetup -InputDir $payload -Version '0.1.9' -Sequence "$oldSeq" `

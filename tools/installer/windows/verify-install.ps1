@@ -2,12 +2,13 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.4',
+    [string]$Version = '0.2.5',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
     [string]$Sequence,
     [string]$UpgradeSequence,
+    [string]$V024Setup,
     [switch]$Precheck
 )
 $ErrorActionPreference = 'Stop'
@@ -204,6 +205,9 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
         $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($link))
         $item = $folder.ParseName([IO.Path]::GetFileName($link))
         $destination = $item.GetLink.Path
+        $iconPath = ''
+        $iconIndex = $item.GetLink.GetIconLocation([ref]$iconPath)
+        Assert-Condition ($iconIndex -eq 0 -and $iconPath -eq "$root\LolHelper.ico") "Invalid shortcut icon $iconPath,$iconIndex"
         Assert-Condition ($item.IsLink -and $destination -eq $launcher) "Invalid link $link -> $destination (expected $launcher)"
     }
     Assert-Condition ($entry.NoticeOwned -eq '1' -and (Get-FileHash $notice).Hash -eq $noticeHash) 'NOTICE mismatch'
@@ -227,7 +231,7 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
 foreach ($item in (@($key,$root) + $links)) {
     Assert-Condition (!(Test-Path $item)) "Existing installation or conflict $item"
 }
-$defaultRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'LolHelper'
+$defaultRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'HexScope'
 $firstSibling = "$defaultRoot-2"
 function Assert-Absent($Path) {
     # Include hidden entries and dangling junctions.
@@ -418,13 +422,15 @@ public static class InstallerUI {
             || result==IntPtr.Zero || Read(id,h)!=path)
             throw new Exception("Directory edit failed: "+path);
     }
-    public static void Choose(uint id, IntPtr h, int control, bool wanted) {
+    public static void Choose(uint id, IntPtr h, int control, bool wanted, bool initial) {
         if(control<1201 || control>1203 || !Mine(h,id) || Class(h)!="Button" ||
            GetDlgCtrlID(h)!=control || !IsWindowEnabled(h))
             throw new Exception("Invalid checkbox "+control);
         IntPtr state;
         if(SendMessageTimeout(h,0xF0,IntPtr.Zero,(string)null,2,1000,out state)==IntPtr.Zero ||
-           state!=(IntPtr)1) throw new Exception("Expected checked "+control);
+           state!=(IntPtr)(initial?1:0)) throw new Exception("Unexpected checkbox state "+control);
+        if(!initial && !wanted) return;
+        if(!initial) throw new Exception("Unexpected request to enable "+control);
         if(!wanted && (!Mine(h,id) || GetDlgCtrlID(h)!=control ||
            SendMessageTimeout(h,0xF5,IntPtr.Zero,(string)null,2,1000,out state)==IntPtr.Zero ||
            !Mine(h,id) || GetDlgCtrlID(h)!=control ||
@@ -441,7 +447,15 @@ public static class InstallerUI {
 }
 '@
 
-function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup) {
+function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
+    [string]$InitialRoot = '', [int]$InitialMask = 3, [switch]$Existing,
+    [switch]$Migration, [switch]$ParentInput, [ValidateSet('none','locked','helper','hardlink','owner','missing','changed')]$Failure = 'none') {
+    $typedPath = if ($ParentInput) { Split-Path $ExpectedRoot -Parent } else { $ExpectedRoot }
+    $confirmed = $false
+    $held = $null
+    $linked = $false
+    $altered = $false
+    $expectedExit = 0
     $proc = Start-Process -FilePath (Resolve-Path -LiteralPath $Package).Path -PassThru
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $edited = $false
@@ -480,6 +494,24 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup)
                 $details = $labels -join ' | '
                 if (($wizard -ne [IntPtr]::Zero -and $dialog -ne $wizard) -or
                     ($dialogs.Length -gt 1 -and [InstallerUI]::IsWindowEnabled($dialog))) {
+                    if ($ParentInput -and !$confirmed -and $stage -eq 'shortcuts' -and
+                        $details.Contains('确认安装到以下位置') -and $details.Contains($ExpectedRoot)) {
+                        [InstallerUI]::Click($proc.Id,$dialog,$button)
+                        $confirmed = $true
+                        break
+                    }
+                    if ($stage -eq 'install' -and $Failure -ne 'none' -and $button.ToInt64()) {
+                        $pattern = if ($Failure -eq 'owner') { 'Owner.*不匹配' }
+                        elseif ($Failure -eq 'missing') { '无法读取安装登记' }
+                        elseif ($Failure -eq 'changed') { '登记.*(变化|更改|改变|变更|变动)' } else { '安装未完成|占用|锁定|无法迁移|迁移失败' }
+                        Assert-Condition ($details -match $pattern -and $details -notmatch '更改或无法读取') "Wrong failure for $Failure"
+                        Write-Host "GUI rejected $Failure controls=$details"
+                        $expectedExit = 1
+                        $stage = 'failed'
+                        [InstallerUI]::Click($proc.Id,$dialog,$button)
+                        break
+                    }
+                    if ($stage -eq 'failed') { continue }
                     throw 'Unexpected installer dialog'
                 }
                 if (!$button.ToInt64() -or ![InstallerUI]::IsWindowEnabled($dialog) -or
@@ -489,26 +521,62 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup)
                     Write-Output 'GUI welcome -> Next'
                     $stage = 'directory'
                 } elseif ($stage -eq 'directory' -and $caption -match '下一步' -and $edit) {
-                    if ($Custom -and $edit -cne $ExpectedRoot -and !$edited) {
-                        Write-Output "GUI changing directory from=$edit to=$ExpectedRoot"
-                        [InstallerUI]::SetDirectory($proc.Id,$editHandle,$ExpectedRoot)
+                    if (!$edited -and $InitialRoot) {
+                        Assert-Condition ($edit -ceq $InitialRoot) "Unexpected suggestion $edit expected=$InitialRoot"
+                    }
+                    if ($Migration -and !$edited) {
+                        Assert-Condition ($details -match '迁移|移至|移到|更名|改名') "Missing migration explanation"
+                        if ($Custom) { [InstallerUI]::SetDirectory($proc.Id,$editHandle,$root) }
+                    }
+                    if ($Custom -and ($Migration -or $edit -cne $typedPath) -and !$edited) {
+                        if ($InitialRoot -and ($Existing -or $Migration)) {
+                            [InstallerUI]::SetDirectory($proc.Id,$editHandle,'')
+                        }
+                        Write-Output "GUI changing directory from=$edit to=$typedPath"
+                        [InstallerUI]::SetDirectory($proc.Id,$editHandle,$typedPath)
                         $edited = $true
                         continue
                     }
                     if ($Custom) { Assert-Condition $edited 'Directory was never edited' }
-                    $actual = $edit
+                    Assert-Condition ($edit -ceq $typedPath) "Unexpected input $edit expected=$typedPath"
+                    $actual = $ExpectedRoot
                     Write-Output "GUI directory=$actual"
-                    Assert-Condition ($actual -ceq $ExpectedRoot) "Unexpected target $actual (expected $ExpectedRoot)"
-                    Assert-Absent $ExpectedRoot
+                    if ($Existing) { Assert-PlainDirectory $ExpectedRoot } else { Assert-Absent $ExpectedRoot }
                     $stage = 'shortcuts'
                 } elseif ($stage -eq 'shortcuts' -and $caption -match '^安装' -and $checks[1201] -and $checks[1202]) {
-                    [InstallerUI]::Choose($proc.Id,$checks[1201],1201,[bool]($linkMask -band 1))
-                    [InstallerUI]::Choose($proc.Id,$checks[1202],1202,[bool]($linkMask -band 2))
+                    if ($ParentInput) { Assert-Condition $confirmed 'Missing completed path confirmation' }
+                    [InstallerUI]::Choose($proc.Id,$checks[1201],1201,[bool]($linkMask -band 1),[bool]($InitialMask -band 1))
+                    [InstallerUI]::Choose($proc.Id,$checks[1202],1202,[bool]($linkMask -band 2),[bool]($InitialMask -band 2))
+                    if ($Failure -eq 'helper') {
+                        $held = [IO.File]::Open("$root\Update-$UpgradeSequence.exe",'Open','Read','Read')
+                    } elseif ($Failure -eq 'hardlink') {
+                        $external = Join-Path $migrationBase "external-$token.exe"
+                        Assert-Absent $external
+                        $originalHash = (Get-FileHash -LiteralPath $app).Hash
+                        New-Item -ItemType HardLink -Path $external -Target $app | Out-Null
+                        $linked = $true
+                    } elseif ($Failure -eq 'locked') {
+                        $held = [IO.File]::Open($app,'Open','Read','Read')
+                    } elseif ($Failure -in 'changed','owner','missing') {
+                        $fixtureEntry = Get-ItemProperty $key
+                        Assert-Condition ($fixtureEntry.InstallLocation -ceq $root -and
+                            $fixtureEntry.Owner -ceq 'LolHelper.Archive.1' -and $root -ceq "$migrationParent\LolHelper") 'Unexpected fixture'
+                        $field = if ($Failure -eq 'owner') { 'Owner' } else { 'InstallLocation' }
+                        $fake = if ($Failure -eq 'owner') { "foreign-$token" } else { "$root-$token" }
+                        if ($Failure -eq 'missing') {
+                            Remove-ItemProperty -LiteralPath $key -Name $field
+                        } else {
+                            Set-ItemProperty -LiteralPath $key -Name $field -Value $fake
+                        }
+                        $altered = $true
+                    }
                     $stage = 'install'
+                } elseif ($stage -eq 'failed' -and $caption -match '关闭|完成|Close') {
+                    $stage = 'exit'
                     Write-Output 'GUI clicking Install'
                 } elseif ($stage -eq 'install' -and $caption -match '^完成') {
                     if (!$checks[1203]) { continue }
-                    [InstallerUI]::Choose($proc.Id,$checks[1203],1203,$false)
+                    [InstallerUI]::Choose($proc.Id,$checks[1203],1203,$false,$true)
                     Assert-Condition (Test-Path -LiteralPath "$actual\LolHelper.exe" -PathType Leaf) 'Missing installed launcher'
                     Write-Output 'GUI finish -> Finish'
                     $stage = 'exit'
@@ -519,14 +587,32 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup)
                 [InstallerUI]::Click($proc.Id,$dialog,$button)
             }
         }
-        Assert-Condition ($stage -eq 'exit' -and $proc.ExitCode -eq 0) "Unexpected exit $($proc.ExitCode)"
+        Assert-Condition (($stage -eq 'exit' -or $stage -eq 'failed') -and
+            ($Failure -eq 'none') -eq ($expectedExit -eq 0) -and $proc.ExitCode -eq $expectedExit) "Unexpected exit $($proc.ExitCode)"
+        if ($expectedExit) { Write-Output "PASS GUI $Failure exit=1"; return }
         Write-Output "PASS GUI shortcut defaults mask=$linkMask launch checked then cancelled exit=0 target=$actual"
         $script:root = $actual
     } catch {
         throw "GUI stage=$stage pid=$($proc.Id) target=$actual controls=[$details] error=$_"
     } finally {
-        if (!$proc.HasExited) { $proc.Kill() }
+        if (!$proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(5000) }
         $proc.Dispose()
+        if ($held) { $held.Dispose() }
+        if ($linked) {
+            try {
+                Assert-Condition ((Get-Item -LiteralPath $external).LinkType -eq 'HardLink' -and
+                    (Get-FileHash -LiteralPath $external).Hash -eq $originalHash) 'External file changed'
+            } finally { [IO.File]::Delete($external) }
+        }
+        if ($altered) {
+            $current = Get-ItemProperty $key
+            $other = if ($field -eq 'Owner') { 'InstallLocation' } else { 'Owner' }
+            Assert-Condition ($current.$other -ceq $fixtureEntry.$other -and
+                $current.BuildSeq -ceq $fixtureEntry.BuildSeq -and $current.UninstallString -ceq $fixtureEntry.UninstallString -and
+                $(if ($Failure -eq 'missing') { $null -eq $current.PSObject.Properties[$field] }
+                  else { $current.$field -ceq $fake })) 'Fixture changed during refusal'
+            Set-ItemProperty -LiteralPath $key -Name $field -Value $fixtureEntry.$field
+        }
     }
 }
 
@@ -778,7 +864,7 @@ function Assert-Outside {
     Assert-Absent $defaultRoot
     Assert-Absent $firstSibling
 }
-$expectedRoot = Join-Path $parentDir 'LolHelper'
+$expectedRoot = Join-Path $parentDir 'HexScope'
 Assert-Absent $expectedRoot
 Write-Output "GUI custom target=$expectedRoot drive=$($drive.Name) system=$systemRoot changedDrive=$($drive.Name -ne $systemRoot)"
 Invoke-Wizard $expectedRoot -Custom
@@ -806,6 +892,18 @@ Assert-Outside
 Assert-Absent $expectedRoot
 Write-Output "PASS GUI custom install, registered repair and uninstall target=$root"
 
+# Repeat with just the Chinese parent and check the expanded confirmation.
+Invoke-Wizard $expectedRoot -Custom -ParentInput
+Assert-Outside
+Assert-PlainDirectory $root
+Assert-Absent $sentinel
+[IO.File]::WriteAllText($sentinel,'keep')
+Test-ReleaseLayout
+Invoke-CheckedUninstall
+Assert-Clean
+Assert-Outside
+Assert-Absent $expectedRoot
+
 # The leaf is absent and valid. Only its parent is a junction.
 $aliasPath = Join-Path $base 'redirect'
 New-Item -ItemType Junction -Path $aliasPath -Target $parentDir | Out-Null
@@ -823,3 +921,208 @@ Assert-Condition ($junction.LinkType -eq 'Junction' -and $junction.LinkTarget -e
 [IO.File]::Delete($guard)
 [IO.Directory]::Delete($base,$false)
 Write-Output "PASS refused junction parent exit=1 sentinel unchanged path=$aliasPath"
+
+# Always isolate the screenshot layout below a new GUID, never a real Program Files.
+$token = [guid]::NewGuid().ToString('N')
+$migrationBase = $null
+foreach ($letter in 'E:\','D:\') {
+    $volume = [IO.DriveInfo]::GetDrives() | Where-Object {
+        $_.Name -eq $letter -and $_.Name -ne $systemRoot -and $_.DriveType -eq 'Fixed' -and $_.IsReady
+    }
+    if (!$volume) { continue }
+    Assert-PlainDirectory $letter
+    $candidate = Join-Path $letter "GameTools-CI-$token"
+    Assert-Absent $candidate
+    try { New-Item -ItemType Directory -Path $candidate | Out-Null }
+    catch { Write-Host "Cannot create $candidate error=$_"; continue }
+    $migrationBase = $candidate
+    break
+}
+Assert-Condition $migrationBase 'No writable E: or D: migration volume'
+Assert-PlainDirectory $migrationBase
+$migrationParent = Join-Path $migrationBase 'Program Files'
+New-Item -ItemType Directory -Path $migrationParent | Out-Null
+Assert-PlainDirectory $migrationParent
+
+function Set-FixtureRoot($Path) {
+    Assert-PlainDirectory $Path
+    $script:root = $Path
+    $script:launcher = Join-Path $Path 'LolHelper.exe'
+    $script:notice = Join-Path $Path 'NOTICE.txt'
+    $script:app = Join-Path $Path 'app.exe'
+    $script:uninstaller = Join-Path $Path 'Uninstall.exe'
+    $script:sentinel = Join-Path $Path 'unrelated.txt'
+}
+function Assert-OldSentinel($Path) {
+    Assert-PlainDirectory $Path
+    Assert-Condition ([IO.Directory]::GetFileSystemEntries($Path).Length -eq 1 -and
+        [IO.File]::ReadAllText("$Path\unrelated.txt") -ceq 'keep') "Old payload or damaged sentinel at $Path"
+}
+
+foreach ($suffix in '','-CI-2') {
+    Assert-Clean
+    $old = Join-Path $migrationParent "LolHelper$suffix"
+    $new = Join-Path $migrationParent "HexScope$suffix"
+    Write-Host "Migration fixture from=$old to=$new"
+    Assert-Absent $old
+    Assert-Absent $new
+    New-Item -ItemType Directory -Path $old | Out-Null
+    Set-FixtureRoot $old
+    [IO.File]::WriteAllText($sentinel,'keep')
+    Invoke-Setup $UpgradeSetup "/S /D=$old" 1 unregistered-legacy
+    Assert-Clean
+    Assert-OldSentinel $old
+    [IO.File]::Delete($sentinel)
+    [IO.Directory]::Delete($old,$false)
+    foreach ($nested in "$old\HexScope","$new\LolHelper","$new\HexScope") {
+        Invoke-Setup $UpgradeSetup "/S /D=$nested" 1 nested-product
+        Assert-Clean
+        Assert-Absent $old
+        Assert-Absent $new
+    }
+    if (!$suffix) {
+        foreach ($leaf in 'LolHelper','HexScope') {
+            foreach ($tail in @('-', '-bad.name', ('-' + ('x' * 64)))) {
+                $invalid = Join-Path $migrationParent "$leaf$tail"
+                Invoke-Setup $UpgradeSetup "/S /D=$invalid" 1 invalid-suffix
+                Assert-Clean
+                Assert-Absent $invalid
+                Assert-Absent $old
+                Assert-Absent $new
+            }
+        }
+    }
+    $linkMask = 3
+    Invoke-Setup $UpgradeSetup "/S /D=$old" 0 legacy-location
+    Set-FixtureRoot $old
+    Assert-Absent $sentinel
+    [IO.File]::WriteAllText($sentinel,'keep')
+    Test-ReleaseLayout
+    Invoke-Setup $UpgradeSetup '/S' 0 silent-keep-location
+    Test-ReleaseLayout
+    Invoke-Setup $UpgradeSetup "/S /D=$new" 1 silent-move
+    Test-ReleaseLayout
+    Assert-Absent $new
+
+    # Keep the original path when occupied and deselect one shortcut for the next wizard.
+    $linkMask = if ($suffix) { 2 } else { 1 }
+    $occupied = $new
+    if ($suffix) {
+        $occupied = Join-Path $migrationBase 'junction-target'
+        New-Item -ItemType Directory -Path $occupied | Out-Null
+        New-Item -ItemType Junction -Path $new -Target $occupied | Out-Null
+    } else {
+        New-Item -ItemType Directory -Path $new | Out-Null
+    }
+    $stamp = [IO.Directory]::GetLastWriteTimeUtc($occupied)
+    Invoke-Wizard $old -Existing
+    Test-ReleaseLayout
+    Assert-EmptyUnchanged $occupied $stamp
+    if ($suffix) {
+        $junction = Get-Item -LiteralPath $new -Force
+        Assert-Condition ($junction.LinkType -eq 'Junction' -and $junction.LinkTarget -eq $occupied) 'Changed migration junction'
+        [IO.Directory]::Delete($new,$false)
+    }
+    [IO.Directory]::Delete($occupied,$false)
+    Assert-Absent $new
+    if (!$suffix) {
+        Invoke-Wizard $old -InitialRoot $new -Custom -Existing -InitialMask $linkMask
+        Test-ReleaseLayout
+        foreach ($failureCase in 'changed','locked','helper','owner','missing','hardlink') {
+            $protectedFiles = @(Get-ChildItem -LiteralPath $old -Force -File | ForEach-Object FullName) + $links[$linkMask - 1]
+            $baseline = Get-FileHash -LiteralPath $protectedFiles
+            Write-Host "Inject $failureCase immediately before Install"
+            Invoke-Wizard $new -Migration -InitialMask $linkMask -Failure $failureCase
+            Assert-Absent $new
+            foreach ($saved in $baseline) {
+                Assert-Condition ((Get-FileHash -LiteralPath $saved.Path).Hash -eq $saved.Hash) "Changed after $failureCase $($saved.Path)"
+            }
+            Test-ReleaseLayout
+        }
+    }
+    Invoke-Wizard $new -Migration -InitialRoot $new -InitialMask $linkMask -Custom:(!$suffix)
+    Assert-OldSentinel $old
+    Set-FixtureRoot $new
+    Assert-Absent $sentinel
+    [IO.File]::WriteAllText($sentinel,'keep')
+    Test-ReleaseLayout
+    Invoke-Wizard $new -Existing -InitialMask $linkMask
+    Test-ReleaseLayout
+    Invoke-Setup $UpgradeSetup '/S' 0 migrated-repair
+    Test-ReleaseLayout
+    Invoke-CheckedUninstall
+    Assert-Clean
+    Assert-Absent $new
+    Assert-OldSentinel $old
+    [IO.File]::Delete("$old\unrelated.txt")
+    [IO.Directory]::Delete($old,$false)
+    Write-Output "PASS migration, repair and uninstall target=$new mask=$linkMask"
+}
+# Full hosted verification only. The synthetic wrappers above never substitute for this release.
+Assert-Condition ($env:ImageOS -ceq 'win25' -and [uint64]$UpgradeSequence -gt 12000001) 'Expected windows-2025 and a newer sequence'
+Assert-Clean
+foreach ($link in ($links + $legacyLinks)) { Assert-Absent $link }
+$old = Join-Path $migrationParent 'LolHelper'
+$new = Join-Path $migrationParent 'HexScope'
+Assert-Absent $old
+Assert-Absent $new
+$linkMask = 3
+$tempDir = [IO.Directory]::CreateTempSubdirectory('HexScope-v024-').FullName
+$fixture = Join-Path $tempDir 'setup.exe'
+try {
+    Assert-PlainDirectory $tempDir
+    Assert-Absent $fixture
+    if ($V024Setup) {
+        Assert-Condition ($V024Setup -match '^[A-Za-z]:\\' -and
+            [IO.DriveInfo]::new([IO.Path]::GetPathRoot($V024Setup)).DriveType -eq 'Fixed') 'Expected absolute local path'
+        $sourceFile = Get-Item -LiteralPath $V024Setup
+        Assert-Condition ($sourceFile -is [IO.FileInfo] -and !$sourceFile.LinkType) 'Expected local v0.2.4 file'
+        [IO.File]::Copy($sourceFile.FullName,$fixture,$false)
+    } else {
+        $url = 'https://github.com/LeaWron/HexScope/releases/download/v0.2.4/HexScope-Setup-x64.exe'
+        $client = [Net.Http.HttpClient]::new()
+        try {
+            $bytes = $client.GetByteArrayAsync($url).GetAwaiter().GetResult()
+            [IO.File]::WriteAllBytes($fixture,$bytes)
+        } finally { $client.Dispose() }
+    }
+    $pin = '57a999e36987fbf987d9058f9cb5aa558cfff6f4ae47864d5dc3ea9362ca5e46'
+    $guard = [IO.File]::Open($fixture,'Open','Read','Read')
+    try {
+        Assert-Condition ($guard.Length -eq 8575968 -and
+            (Get-FileHash -InputStream $guard -Algorithm SHA256).Hash -eq $pin) 'Invalid v0.2.4 installer'
+        Invoke-Setup $fixture "/S /D=$old" 0 official-v024
+    } finally { $guard.Dispose() }
+} finally {
+    [IO.File]::Delete($fixture)
+    [IO.Directory]::Delete($tempDir,$false)
+}
+Set-FixtureRoot $old
+$entry024 = Get-ItemProperty -LiteralPath $key
+Assert-Condition ($entry024.Owner -ceq 'LolHelper.Archive.1' -and $entry024.InstallLocation -ceq $old -and
+    $entry024.DisplayVersion -ceq '0.2.4' -and $entry024.DisplayName -ceq 'HexScope' -and
+    $entry024.UninstallString -ceq ('"' + $uninstaller + '"') -and $entry024.BuildSeq -ceq '12000001' -and
+    $entry024.UpdateSeq -ceq '12000001' -and $entry024.PendingUpdateSeq -ceq '') 'Unexpected original v0.2.4 registration'
+foreach ($file in (@($launcher,$app,$notice,$uninstaller,"$old\LolHelper.ico") + $links)) {
+    Assert-Condition (Test-Path -LiteralPath $file -PathType Leaf) "Missing original v0.2.4 file $file"
+}
+Assert-Condition ((Get-FileHash "$old\Update-12000001.exe").Hash -eq (Get-FileHash $launcher).Hash) 'Invalid original helper'
+Assert-Absent $new
+Assert-Absent $sentinel
+[IO.File]::WriteAllText($sentinel,'keep')
+Invoke-Wizard $new -Migration -InitialRoot $new
+Assert-OldSentinel $old
+Set-FixtureRoot $new
+Assert-Absent $sentinel
+[IO.File]::WriteAllText($sentinel,'keep')
+Test-ReleaseLayout
+Invoke-CheckedUninstall
+Assert-Clean
+Assert-Absent $new
+Assert-OldSentinel $old
+[IO.File]::Delete("$old\unrelated.txt")
+[IO.Directory]::Delete($old,$false)
+Write-Output "PASS official v0.2.4 seq=12000001 sha256=$pin -> GUI $UpgradeVersion seq=$UpgradeSequence migration and uninstall"
+
+[IO.Directory]::Delete($migrationParent,$false)
+[IO.Directory]::Delete($migrationBase,$false)

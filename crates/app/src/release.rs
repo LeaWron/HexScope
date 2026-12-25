@@ -81,9 +81,12 @@ unsafe extern "system" {
 }
 #[cfg(any(test, windows))]
 fn dedicated(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "lolhelper"
-        || lower.strip_prefix("lolhelper-").is_some_and(|suffix| {
+    let (base, suffix) = match name.split_once('-') {
+        Some((base, suffix)) => (base, Some(suffix)),
+        None => (name, None),
+    };
+    (base.eq_ignore_ascii_case("HexScope") || base.eq_ignore_ascii_case("LolHelper"))
+        && suffix.is_none_or(|suffix| {
             (1..=63).contains(&suffix.len())
                 && suffix
                     .bytes()
@@ -256,6 +259,42 @@ fn layout(exe: &Path, root: &Path, custom: impl FnOnce(&Path) -> bool) -> bool {
             .iter()
             .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
 }
+#[test]
+fn hexscope_install_paths() {
+    let owner = "LolHelper.Archive.1";
+    let dir = r"E:\Program Files\HexScope";
+    assert!(registered(
+        dir,
+        owner,
+        r"\\?\e:\program files\HEXSCOPE\",
+        true
+    ));
+    assert!(registered(
+        r"D:\游戏 工具\HexScope-QA_1-a",
+        owner,
+        r"d:\游戏 工具\hexscope-qa_1-A",
+        true
+    ));
+    assert!(!registered(dir, owner, r"E:\Program Files\LolHelper", true));
+    assert!(!registered(dir, owner, dir, false));
+    assert!(!registered(dir, "HexScope.Archive.1", dir, true));
+    for bad in [
+        r"\\host\share\HexScope",
+        r"\\?\UNC\host\share\HexScope",
+        r"E:\..\HexScope",
+        r"E:\HexScope-",
+        r"E:\HexScope2",
+        r"E:\HexScope-甲",
+        r"E:\HexScope-a.b",
+        r"E:\HexScope-foo/bar",
+    ] {
+        assert!(!registered(bad, owner, bad, true), "{bad}");
+    }
+    assert!(dedicated("HexScope-x"));
+    assert!(dedicated(&format!("HexScope-{}", "x".repeat(63))));
+    assert!(!dedicated(&format!("HexScope-{}", "x".repeat(64))));
+}
+
 #[test]
 fn dedicated_install_names() {
     let owner = "LolHelper.Archive.1";

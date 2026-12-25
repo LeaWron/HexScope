@@ -36,6 +36,14 @@ Var ciStep
 !endif
 !macroend
 Var targetHandle
+!include FileFunc.nsh
+Var directoryText
+Var migrationPath
+Var migrate
+Var selectedMigration
+Var originalHandle
+Var leaf
+Var registrationOK
 Var explicitPath
 Var choice
 Var parent
@@ -43,7 +51,8 @@ Var commitPath
 Var suggestionRoot
 !define MUI_DIRECTORYPAGE_VARIABLE $choice
 !define MUI_DIRECTORYPAGE_VERIFYONLEAVE
-!define MUI_DIRECTORYPAGE_TEXT_TOP "可选 D 盘等本地固定磁盘。选择盘根或父目录后会补上 LolHelper，确认位置后再安装。升级沿用原位置。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "$directoryText"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE "DirectoryEnter"
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom ShortcutPage ShortcutLeave
@@ -193,13 +202,16 @@ rootOK:
   !insertmacro step 6
   Call ${prefix}Registration
   IfErrors 0 loaded
-  MessageBox MB_ICONSTOP "无法核实原安装信息。$\r$\n$registered" /SD IDOK
+  MessageBox MB_ICONSTOP "$reason" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
 loaded:
   StrCpy $previous $registered
 !if "${prefix}" == ""
   !insertmacro step 7
+  StrCpy $directoryText "选择盘根或父目录后会补上 HexScope。"
+  StrCmp $previous "" +2
+  StrCpy $directoryText "升级请保留原安装位置。$\r$\n$previous"
   Push $INSTDIR
   StrCpy $INSTDIR $previous
   StrCpy $sourceLink "${LINK}"
@@ -232,7 +244,34 @@ badArgs:
 implicit:
   StrCmp $INSTDIR "" 0 ready
   StrCpy $INSTDIR $previous
-  StrCmp $previous "" 0 ready
+  StrCmp $previous "" fresh
+  IfSilent ready
+  ${GetParameters} $0
+  StrCmp $0 "" 0 ready
+  ; Derive the sibling only from a fully validated registered path.
+  StrCpy $choice $previous
+  Call Validate
+  StrCmp $registrationOK 1 0 badRegistration
+  IfErrors ready
+  StrCmp $leaf LolHelper 0 ready
+  StrCpy $0 $R1 "" 9
+  StrCpy $migrationPath "$parent\HexScope$0"
+  StrCpy $choice $migrationPath
+  Call Validate
+  StrCmp $registrationOK 1 0 badRegistration
+  IfErrors occupiedOriginal ready
+badRegistration:
+  MessageBox MB_ICONSTOP "$reason" /SD IDOK
+  SetErrorLevel ${FAILURE}
+  Abort
+occupiedOriginal:
+  StrCpy $migrationPath ""
+  StrCpy $INSTDIR $previous
+  StrCpy $directoryText "新目录不可用，将在原位置升级。$\r$\n$previous"
+  Goto ready
+fresh:
+  StrCpy $INSTDIR "$root64\HexScope"
+  IfSilent 0 +2
   StrCpy $INSTDIR "$root64\LolHelper"
   StrCpy $suggestionRoot $root64
   IfSilent ready
@@ -283,6 +322,9 @@ end:
 FunctionEnd
 
 Function ${prefix}Registration
+  SetRegView 64
+  ClearErrors
+  StrCpy $reason "无法读取安装登记，请检查注册表权限。"
   StrCpy $registered ""
   StrCpy $ownsNotice ""
   System::Call 'advapi32::RegOpenKeyExW(p 0x80000002, w "${KEY}", i 0, i 0x20119, *p .r1) i.r0'
@@ -292,10 +334,13 @@ Function ${prefix}Registration
   ReadRegStr $ownsNotice HKLM "${KEY}" "NoticeOwned"
   ClearErrors
   ReadRegStr $registered HKLM "${KEY}" "InstallLocation"
-  ReadRegStr $0 HKLM "${KEY}" "Owner"
   IfErrors bad
   StrCmp $registered "" bad
-  StrCmp $0 "LolHelper.Archive.1" ok
+  StrCpy $reason "安装登记的 Owner 缺失或不匹配。"
+  ClearErrors
+  ReadRegStr $0 HKLM "${KEY}" "Owner"
+  IfErrors bad
+  StrCmpS $0 "LolHelper.Archive.1" ok
 bad:
   SetErrors
   Return
@@ -304,10 +349,13 @@ ok:
 FunctionEnd
 
 Function ${prefix}Validate
-  StrCpy $reason "安装登记信息已更改或无法读取，请重新运行安装程序。"
+  StrCpy $migrate 0
+  StrCpy $registrationOK 0
   Call ${prefix}Registration
   IfErrors invalid
-  StrCmp $registered $previous 0 invalid
+  StrCpy $reason "安装登记已变化，请关闭并重新打开安装程序。"
+  StrCmpS $registered $previous 0 invalid
+  StrCpy $registrationOK 1
   StrCpy $suggestionRoot ""
   StrCpy $reason "请选择本地固定盘的绝对路径，长度不超过 210 个字符。"
   StrLen $0 $choice
@@ -330,6 +378,13 @@ Function ${prefix}Validate
   StrCmp $1 1 0 invalid
   IntOp $2 $2 & 8
   StrCmp $2 8 0 invalid
+!if "${prefix}" == ""
+  ${If} $previous != ""
+  ${AndIf} $explicitPath == 1
+    StrCpy $reason "升级参数 /D= 必须与原安装位置一致。"
+    StrCmpS $choice $previous 0 invalid
+  ${EndIf}
+!endif
   StrCpy $reason "路径含无效字符、保留名称、空目录名或相对路径。"
   StrCpy $0 $choice 1 -1
   StrCmpS $0 "\" 0 +2
@@ -361,12 +416,18 @@ endComponent:
   StrCmp $0 " " invalid
   System::Call 'ntdll::RtlIsDosDeviceName_U(w "$R1") i.r0'
   StrCmp $0 0 0 invalid
-  StrCpy $0 "LolHelper"
+  StrCpy $leaf "HexScope"
+  StrCpy $2 $R1 8
+  System::Call 'kernel32::CompareStringOrdinal(w r2,i -1,w "HexScope",i -1,i 1) i.r3'
+  StrCmp $3 2 reserved
+  StrCpy $leaf "LolHelper"
+  StrCpy $0 $leaf
   StrCpy $2 $R1 9
   System::Call 'kernel32::CompareStringOrdinal(w r2,i -1,w r0,i -1,i 1) i.r3'
   StrCmp $3 2 0 ancestor
+reserved:
   StrCmp $R0 "" dedicated
-  StrCpy $reason "请勿在已有的 LolHelper 专用路径下嵌套安装。"
+  StrCpy $reason "请勿在 HexScope 或 LolHelper 专用路径下嵌套安装。"
   Goto invalid
 ancestor:
   StrCpy $parent "$parent\$R1"
@@ -404,21 +465,41 @@ appendLeaf:
   Goto invalid
 !endif
   StrCpy $reason "补全后的路径超过 210 个字符。"
-  StrLen $0 $parent
-  IntCmp $0 200 +1 +1 invalid
-  StrCpy $R1 "LolHelper"
+  StrCpy $leaf HexScope
+!if "${prefix}" == ""
+  IfSilent legacyLeaf
+  StrCmp $explicitPath 1 0 +2
+legacyLeaf:
+  StrCpy $leaf LolHelper
+!endif
+  StrCpy $R1 $leaf
   StrCpy $choice "$parent\$R1"
+  StrLen $0 $choice
+  IntCmp $0 210 +1 +1 invalid
 dedicated:
   StrCpy $INSTDIR $choice
   StrCmpS $INSTDIR $choice 0 invalid
   ${If} $previous != ""
-    StrCpy $reason "升级或卸载必须使用原安装位置。$\r$\n$previous"
+    StrCpy $reason "不支持移到此目录。原安装位置：$\r$\n$previous"
     System::Call 'kernel32::CompareStringOrdinal(w "$previous",i -1,w "$INSTDIR",i -1,i 1) i.r3'
-    StrCmp $3 2 0 invalid
+    StrCmp $3 2 inplace
+!if "${prefix}" == ""
+    IfSilent invalid
+    StrCmp $migrationPath "" invalid
+    StrCmpS $choice $migrationPath 0 invalid
+    StrCpy $migrate 1
+    Goto checkLeaf
+!else
+    Goto invalid
+!endif
+inplace:
     StrCpy $INSTDIR $previous
   ${EndIf}
-  StrCpy $reason "LolHelper 后仅可加短横线和 1 至 63 个英文字母、数字、短横线或下划线。"
-  StrCpy $0 "$parent\LolHelper"
+!if "${prefix}" == ""
+checkLeaf:
+!endif
+  StrCpy $reason "HexScope 或 LolHelper 后仅可加短横线和 1 至 63 个英文字母、数字、短横线或下划线。"
+  StrCpy $0 "$parent\$leaf"
   StrLen $1 $0
   StrCpy $2 $INSTDIR $1
   ; Avoid locale-dependent prefix comparisons. Handle the exact default
@@ -465,11 +546,17 @@ occupied:
   ${EndIf}
 !endif
   StrCmp $previous "" invalid
+  ${If} $migrate == 1
+    StrCpy $reason "新目录已存在或不可访问，请保留原位置。"
+    StrCmp $0 -1 0 invalid
+    StrCmp $1 2 0 invalid
+    System::Call 'kernel32::GetFileAttributesW(w "$previous") i.r0'
+  ${EndIf}
   StrCpy $reason "原安装目录不存在、无法访问或是重解析点。"
   IntOp $0 $0 & 0x410
   IntCmp $0 16 +1 invalid invalid
   StrCmp $commitPath 1 0 valid
-  StrCpy $R3 $INSTDIR
+  StrCpy $R3 $previous
   Call ${prefix}Pin
   IfErrors invalid valid
 invalid:
@@ -597,6 +684,7 @@ Function CheckUpgrade
 checkVersion:
   StrCpy $R0 $oldVersion
   StrCpy $R1 "${APP_VERSION}"
+  StrCpy $R2 0
   StrCpy $versionOrder 0
 
 component:
@@ -636,7 +724,7 @@ reject:
 FunctionEnd
 
 Function Recommend
-  StrCpy $recommended "$suggestionRoot\LolHelper"
+  StrCpy $recommended "$suggestionRoot\HexScope"
   StrCpy $2 1
 probe:
   System::Call 'kernel32::GetFileAttributesW(w "$recommended") i.r0 ?e'
@@ -646,11 +734,22 @@ probe:
 next:
   IntOp $2 $2 + 1
   IntCmp $2 100 unavailable +1 unavailable
-  StrCpy $recommended "$suggestionRoot\LolHelper-$2"
+  StrCpy $recommended "$suggestionRoot\HexScope-$2"
   Goto probe
 unavailable:
   StrCpy $recommended ""
 available:
+FunctionEnd
+
+Function DirectoryEnter
+  Call Validate
+  StrCmp $registrationOK 1 +4
+  MessageBox MB_ICONSTOP "$reason"
+  SetErrorLevel ${FAILURE}
+  Quit
+  StrCmp $migrationPath "" done
+  StrCpy $directoryText "可迁移到同级 HexScope 目录。若要原地升级，请填回原位置。$\r$\n$previous"
+done:
 FunctionEnd
 
 Function DirectoryLeave
@@ -669,7 +768,7 @@ tooLong:
   MessageBox MB_ICONSTOP "所选路径超过 210 个字符，请缩短路径。"
   Goto stay
 rejected:
-  StrCmp $registered $previous 0 explain
+  StrCmp $registrationOK 1 0 explain
   StrCpy $recommended $previous
   StrCmp $previous "" 0 offer
   StrCmp $suggestionRoot "" explain
@@ -687,6 +786,7 @@ explain:
 stay:
   Abort
 done:
+  StrCpy $selectedMigration $migrate
 FunctionEnd
 
 !macro move from to fail
@@ -694,15 +794,37 @@ FunctionEnd
   StrCmp $9 1 +2
   Goto ${fail}
 !macroend
+!macro verifyOriginal file count failure
+  ; v0.2.4 normalized the two binaries, but NSIS-created files may
+  ; retain the elevated installer's user SID. Never repair an original.
+!if ${count} <= 2
+  !insertmacro secure "$previous\${file}" 0 0 ${failure}
+!else
+  !insertmacro secure "$previous\${file}" 0 3 ${failure}
+!endif
+!macroend
+
+!macro inspectOriginal file count
+  !insertmacro verifyOriginal "${file}" ${count} stop
+!macroend
+
 !macro backup file count
   !insertmacro step 4${count}
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\${file}") i.r0'
-  IntOp $0 $0 & 0x410
-  IntCmp $0 0 +1 failed failed
-  System::Call 'kernel32::CreateFileW(w "$INSTDIR\${file}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r8'
-  StrCmp $8 -1 failed
-  System::Call 'kernel32::CloseHandle(p r8)'
-  !insertmacro move "$INSTDIR\${file}" "$INSTDIR\.lh-stage\${file}.old" failed
+!ifndef UNINSTALL_BACKUP
+  ${If} $migrate == 1
+    !insertmacro verifyOriginal "${file}" ${count} failed
+  ${Else}
+!endif
+    System::Call 'kernel32::GetFileAttributesW(w "$previous\${file}") i.r0'
+    IntOp $0 $0 & 0x410
+    IntCmp $0 0 +1 failed failed
+    System::Call 'kernel32::CreateFileW(w "$previous\${file}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r8'
+    StrCmp $8 -1 failed
+    System::Call 'kernel32::CloseHandle(p r8)'
+!ifndef UNINSTALL_BACKUP
+  ${EndIf}
+!endif
+  !insertmacro move "$previous\${file}" "$INSTDIR\.lh-stage\${file}.old" failed
   StrCpy $moved ${count}
 !macroend
 !macro place file count
@@ -725,10 +847,13 @@ Var restoreFailed
 !macroend
 !macro rollback file count
   ${If} $placed >= ${count}
+    ClearErrors
     Delete "$INSTDIR\${file}"
+    IfErrors 0 +2
+    StrCpy $restoreFailed 1
   ${EndIf}
   ${If} $moved >= ${count}
-    !insertmacro restore "$INSTDIR\.lh-stage\${file}.old" "$INSTDIR\${file}"
+    !insertmacro restore "$INSTDIR\.lh-stage\${file}.old" "$previous\${file}"
   ${EndIf}
 !macroend
 !macro files action
@@ -736,12 +861,21 @@ Var restoreFailed
   !insertmacro ${action} "app.exe" 2
   !insertmacro ${action} "LolHelper.ico" 3
   !insertmacro ${action} "Uninstall.exe" 4
-!if "${action}" == "backup"
+!if "${action}" == "inspectOriginal"
+  ${If} $ownsNotice == "1"
+    System::Call 'kernel32::GetFileAttributesW(w "$previous\NOTICE.txt") i.r0 ?e'
+    Pop $1
+    ${If} $0 == -1
+      StrCmp $1 2 0 stop
+    ${Else}
+      !insertmacro inspectOriginal "NOTICE.txt" 5
+    ${EndIf}
+  ${EndIf}
+!else if "${action}" == "backup"
   ; Older installations do not own any existing NOTICE.txt.
   ${If} $ownsNotice == "1"
-    IfFileExists "$INSTDIR\NOTICE.txt" 0 skipNotice
+  ${AndIf} ${FileExists} "$previous\NOTICE.txt"
     !insertmacro backup "NOTICE.txt" 5
-skipNotice:
   ${EndIf}
 !else
   !insertmacro ${action} "NOTICE.txt" 5
@@ -757,8 +891,17 @@ skipNotice:
 !macro updateLink id folder
   StrCpy $linkPath "${folder}\$sourceLink"
   StrCpy $stamp $${id}Old
+  Push $INSTDIR
+  StrCpy $INSTDIR $previous
   Call InspectLink
+  Pop $INSTDIR
   StrCpy $${id}New 0
+  ${If} $migrate == 1
+  ${AndIf} $owned == 1
+    !insertmacro move "$linkPath" "$linkPath.lh-old" failed
+    StrCpy $${id}Removed 1
+    StrCpy $owned 0
+  ${EndIf}
   ${If} $owned == 1
     ${If} $${id}Want == 1
       ${If} $sourceLink != "${LINK}"
@@ -804,13 +947,6 @@ skip${id}:
 !macro finishLink id folder rollback
   Delete "$INSTDIR\.lh-stage\${id}.lnk"
   StrCpy $linkPath "${folder}\$sourceLink"
-  ${If} $${id}Removed == 1
-!if ${rollback}
-    !insertmacro move "$linkPath.lh-old" "$linkPath" +1
-!else
-    Delete "$linkPath.lh-old"
-!endif
-  ${EndIf}
 !if ${rollback}
   StrCpy $linkPath "${folder}\${LINK}"
   ${If} $${id}Renamed == 1
@@ -825,10 +961,24 @@ skip${id}:
   ${If} $${id}Made == 1
     StrCpy $stamp $${id}New
     Call InspectLink
-    StrCmp $owned 1 0 +2
-    Delete "$linkPath"
+    ${If} $owned == 1
+      ClearErrors
+      Delete "$linkPath"
+      IfErrors 0 +2
+      StrCpy $restoreFailed 1
+    ${Else}
+      StrCpy $restoreFailed 1
+    ${EndIf}
   ${EndIf}
 !endif
+  ${If} $${id}Removed == 1
+    StrCpy $linkPath "${folder}\$sourceLink"
+!if ${rollback}
+    !insertmacro restore "$linkPath.lh-old" "$linkPath"
+!else
+    Delete "$linkPath.lh-old"
+!endif
+  ${EndIf}
 !macroend
 
 Var currentUpdate
@@ -867,7 +1017,7 @@ Var updatePlaced
 !macroend
 
 !macro saveUpdate prefix seq saved
-  StrCpy $7 "$INSTDIR\Update-${seq}.exe"
+  StrCpy $7 "$previous\Update-${seq}.exe"
   System::Call 'kernel32::GetFileAttributesW(w r7) i.r0 ?e'
   Pop $1
   ${If} $0 == -1
@@ -875,6 +1025,12 @@ Var updatePlaced
   ${Else}
     IntOp $0 $0 & 0x411
     StrCmp $0 0 0 failed
+!if "${prefix}" == ""
+    ${If} $migrate == 1
+      !insertmacro secure "$7" 0 0 failed
+      StrCpy $7 "$R3"
+    ${EndIf}
+!endif
     ; Open the entry itself and reject hard links (nNumberOfLinks at 40).
     System::Call 'kernel32::CreateFileW(w r7,i 0,i 7,p 0,i 3,i 0x200000,p 0) p.r8'
     StrCmp $8 -1 failed
@@ -896,6 +1052,7 @@ Var updatePlaced
     Pop $1
     ${If} $8 == -1
 !if "${prefix}" == ""
+      StrCmp $migrate 1 failed
       StrCmp $1 32 +2
       StrCmp $1 5 0 failed
       StrCmpS ${seq} "${BUILD_SEQ}" failed
@@ -953,7 +1110,7 @@ Var updatePlaced
 !macro finishUpdate seq saved rollback
   ${If} ${saved} == 1
 !if ${rollback}
-    !insertmacro restore "$INSTDIR\.lh-stage\Update-${seq}.old" "$INSTDIR\Update-${seq}.exe"
+    !insertmacro restore "$INSTDIR\.lh-stage\Update-${seq}.old" "$previous\Update-${seq}.exe"
 !else
     Delete "$INSTDIR\.lh-stage\Update-${seq}.old"
 !endif
@@ -991,6 +1148,11 @@ Function SecureObject
   StrCpy $1 3
   StrCmp $securityKind 16 +2
   StrCpy $1 0
+  ; Probe exclusive write access on the same no-follow handle.
+  ${If} $migrate == 1
+  ${AndIf} $securityKind == 0
+    StrCpy $0 0x40020080
+  ${EndIf}
   StrCmp $repairOwner 1 0 +2
   StrCpy $0 0xa0080
   System::Call 'kernel32::CreateFileW(w "$R3",i r0,i r1,p 0,i 3,i 0x02200000,p 0) p.r8'
@@ -1027,6 +1189,20 @@ inspect:
   StrCmp $0 1 verified
   System::Call 'advapi32::IsWellKnownSid(p r1,i 26) i.r0'
   StrCmp $0 1 verified
+  ; Mode 3 accepts only the current process user in addition to SY/BA.
+  ; TOKEN_USER fits in 80 bytes (32-bit SID_AND_ATTRIBUTES + 68-byte SID).
+  ${If} $repairOwner == 3
+    System::Alloc 80
+    Pop $6
+    StrCmp $6 0 releaseSD
+    System::Call 'advapi32::GetTokenInformation(p -4,i 1,p r6,i 80,*i .r5) i.r0'
+    ${If} $0 == 1
+      System::Call '*$6(p .r7)'
+      System::Call 'advapi32::EqualSid(p r1,p r7) i.r0'
+    ${EndIf}
+    System::Free $6
+    StrCmp $0 1 verified releaseSD
+  ${EndIf}
   StrCmp $repairOwner 2 verified
   StrCmp $repairOwner 1 0 releaseSD
   StrCpy $repairOwner 0
@@ -1059,6 +1235,8 @@ FunctionEnd
   IfErrors ${failure}
 !macroend
 
+Var oldIcon
+Var oldQuiet
 Section
   !insertmacro step 10
   Call Validate
@@ -1072,7 +1250,12 @@ pathError:
   SetErrorLevel ${FAILURE}
   Abort
 validated:
+  StrCpy $restoreFailed 0
   StrCpy $created 0
+  ${If} $migrate == 1
+    StrCmp $selectedMigration 1 0 stop
+    StrCpy $originalHandle $targetHandle
+  ${EndIf}
   ${If} $previous != ""
     Call CheckUpgrade
     IfErrors 0 accepted
@@ -1083,7 +1266,27 @@ accepted:
   ${EndIf}
   StrCpy $placed 0
   StrCpy $moved 0
+  ${If} $previous != ""
+    ClearErrors
+    !insertmacro step 23
+    ReadRegStr $0 HKLM "${KEY}" "UninstallString"
+    IfErrors stop
+    StrCmpS $0 '"$previous\Uninstall.exe"' 0 stop
+    ; Mode 2 checks the old protected DACL without changing the owner.
+    !insertmacro step 24
+    ${If} $migrate == 1
+      !insertmacro secure "$previous" 16 0 stop
+      !insertmacro files inspectOriginal
+      ClearErrors
+      ReadRegStr $oldIcon HKLM "${KEY}" "DisplayIcon"
+      ReadRegStr $oldQuiet HKLM "${KEY}" "QuietUninstallString"
+      IfErrors stop
+    ${Else}
+      !insertmacro secure "$previous" 16 2 stop
+    ${EndIf}
+  ${EndIf}
   ${If} $previous == ""
+  ${OrIf} $migrate == 1
     StrCpy $R3 $INSTDIR
     !insertmacro step 20
     Call CreatePrivate
@@ -1095,15 +1298,6 @@ accepted:
     IfErrors createFailed
     !insertmacro step 22
     !insertmacro secure "$INSTDIR" 16 0 removeEmpty
-  ${Else}
-    ClearErrors
-    !insertmacro step 23
-    ReadRegStr $0 HKLM "${KEY}" "UninstallString"
-    IfErrors stop
-    StrCmpS $0 '"$INSTDIR\Uninstall.exe"' 0 stop
-    ; Mode 2 checks the old protected DACL without changing the owner.
-    !insertmacro step 24
-    !insertmacro secure "$INSTDIR" 16 2 stop
   ${EndIf}
   !insertmacro step 25
   StrCpy $R3 "$INSTDIR\.lh-stage"
@@ -1135,6 +1329,7 @@ accepted:
   SetOutPath "$INSTDIR"
   IfErrors failed
   ${If} $previous != ""
+  ${AndIf} $migrate != 1
     !insertmacro prepareUpdates ""
     !insertmacro files backup
     ; Only after all registered originals passed backup. Owner-only
@@ -1146,22 +1341,38 @@ accepted:
   !insertmacro move "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe" "$INSTDIR\Update-${BUILD_SEQ}.exe" failed
   StrCpy $updatePlaced 1
   !insertmacro files place
+  ; The sibling is now populated. Keep every original in protected
+  ; staging until both links and all registration writes commit.
+  ${If} $migrate == 1
+    !insertmacro prepareUpdates ""
+    !insertmacro files backup
+  ${EndIf}
   !insertmacro step 61
   !insertmacro updateLink Desktop "$DESKTOP"
   !insertmacro step 62
   !insertmacro updateLink Menu "$SMPROGRAMS"
   ClearErrors
   !insertmacro step 63
+  Call Registration
+  IfErrors registrationFailed
+  StrCpy $reason "安装登记已变化，请关闭并重新打开安装程序。"
+  StrCmpS $registered $previous 0 registrationFailed
+  ClearErrors
   WriteRegStr HKLM "${KEY}" "DisplayName" "${PRODUCT}"
   WriteRegStr HKLM "${KEY}" "Publisher" "HexScope Project"
   WriteRegStr HKLM "${KEY}" "DesktopStamp" "$DesktopNew"
   WriteRegStr HKLM "${KEY}" "MenuStamp" "$MenuNew"
   ${If} $previous == ""
     WriteRegStr HKLM "${KEY}" "Owner" "LolHelper.Archive.1"
+  ${EndIf}
+  ${If} $previous == ""
+  ${OrIf} $migrate == 1
     WriteRegStr HKLM "${KEY}" "DisplayIcon" "$INSTDIR\LolHelper.ico"
     WriteRegStr HKLM "${KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKLM "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
     WriteRegStr HKLM "${KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  ${EndIf}
+  ${If} $previous == ""
     WriteRegDWORD HKLM "${KEY}" "NoModify" 1
     WriteRegDWORD HKLM "${KEY}" "NoRepair" 1
   ${EndIf}
@@ -1180,11 +1391,25 @@ accepted:
   !insertmacro finishUpdates 0
   !insertmacro files discard
   RMDir "$INSTDIR\.lh-stage"
+  ${If} $migrate == 1
+    System::Call 'kernel32::CloseHandle(p "$originalHandle")'
+    RMDir "$previous"
+  ${EndIf}
   Goto done
+registrationFailed:
+  StrCpy $registrationOK 0
+  Goto failed
 regFailed:
+  ClearErrors
   ${If} $previous == ""
     DeleteRegKey HKLM "${KEY}"
   ${Else}
+    ${If} $migrate == 1
+      WriteRegStr HKLM "${KEY}" "DisplayIcon" "$oldIcon"
+      WriteRegStr HKLM "${KEY}" "InstallLocation" "$previous"
+      WriteRegStr HKLM "${KEY}" "UninstallString" '"$previous\Uninstall.exe"'
+      WriteRegStr HKLM "${KEY}" "QuietUninstallString" "$oldQuiet"
+    ${EndIf}
     WriteRegStr HKLM "${KEY}" "DisplayName" "$oldName"
     WriteRegStr HKLM "${KEY}" "Publisher" "$oldPublisher"
     WriteRegStr HKLM "${KEY}" "DesktopStamp" "$DesktopOld"
@@ -1199,13 +1424,17 @@ regFailed:
       WriteRegStr HKLM "${KEY}" "PendingUpdateSeq" "$pendingUpdate"
     ${EndIf}
   ${EndIf}
+  IfErrors 0 failed
+  StrCpy $restoreFailed 1
 failed:
-  StrCpy $restoreFailed 0
   !insertmacro finishLink Desktop "$DESKTOP" 1
   !insertmacro finishLink Menu "$SMPROGRAMS" 1
   SetOutPath "$root64"
   ${If} $updatePlaced == 1
+    ClearErrors
     Delete "$INSTDIR\Update-${BUILD_SEQ}.exe"
+    IfErrors 0 +2
+    StrCpy $restoreFailed 1
   ${EndIf}
   Delete "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe"
   !insertmacro finishUpdates 1
@@ -1225,6 +1454,10 @@ createFailed:
   SetErrorLevel ${FAILURE}
   Abort
 stop:
+  StrCmp $registrationOK 1 +4
+  MessageBox MB_ICONSTOP "$reason" /SD IDOK
+  SetErrorLevel ${FAILURE}
+  Abort
   MessageBox MB_ICONSTOP "安装未完成。请退出 HexScope，检查同名快捷方式、目录冲突和磁盘空间后重试。$\r$\n$INSTDIR" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
@@ -1255,7 +1488,9 @@ Section "Uninstall"
   StrCpy $placed 0
   StrCpy $moved 0
   !insertmacro prepareUpdates "un."
+!define UNINSTALL_BACKUP
   !insertmacro files backup
+!undef UNINSTALL_BACKUP
   ClearErrors
   !insertmacro finishUpdates 0
   !insertmacro files discard
