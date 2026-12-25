@@ -1096,7 +1096,11 @@ foreach ($suffix in '','-CI-2') {
     Write-Output "PASS migration, repair and uninstall target=$new mask=$linkMask"
 }
 # Full hosted verification only. The synthetic wrappers above never substitute for this release.
-Assert-Condition ($env:ImageOS -ceq 'win25' -and [uint64]$UpgradeSequence -gt 12000001) 'Expected windows-2025 and a newer sequence'
+$hostOS = Get-CimInstance -ClassName Win32_OperatingSystem -Property Caption,Version,ProductType
+Write-Host "Hosted verification OS=$($hostOS.Caption) version=$($hostOS.Version) sequence=$UpgradeSequence"
+Assert-Condition ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:RUNNER_OS -ceq 'Windows' -and
+    $hostOS.ProductType -eq 3 -and $hostOS.Caption -match 'Windows Server 2025\b' -and
+    ([version]$hostOS.Version).Build -eq 26100 -and [uint64]$UpgradeSequence -gt 12000001) 'Expected windows-2025 and a newer sequence'
 Assert-Clean
 foreach ($link in ($links + $legacyLinks)) { Assert-Absent $link }
 $old = Join-Path $migrationParent 'LolHelper'
