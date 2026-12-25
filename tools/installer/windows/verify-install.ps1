@@ -323,9 +323,14 @@ foreach ($case in 'rename','deleted','protected') {
         $linkMask = 1
     } elseif ($case -eq 'protected') {
         $stamp = [IO.File]::GetLastWriteTimeUtc($legacyLinks[0])
-        $custom = (New-Object -ComObject WScript.Shell).CreateShortcut($legacyLinks[0])
+        # WScript can lose Unicode characters when saving a shortcut on an English runner.
+        $editLink = Join-Path $env:RUNNER_TEMP ("edit-" + [guid]::NewGuid().ToString('N') + ".lnk")
+        [IO.File]::Copy($legacyLinks[0],$editLink,$false)
+        $custom = (New-Object -ComObject WScript.Shell).CreateShortcut($editLink)
         $custom.Arguments = '--custom'
         $custom.Save()
+        [IO.File]::Copy($editLink,$legacyLinks[0],$true)
+        [IO.File]::Delete($editLink)
         [IO.File]::SetLastWriteTimeUtc($legacyLinks[0],$stamp)
         # An identical copy at the destination is still not installer-owned.
         [IO.File]::Copy($legacyLinks[1],$links[1],$false)
