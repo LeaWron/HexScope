@@ -1,4 +1,7 @@
 include!("player_tabs.rs");
+include!("match_timeline.rs");
+include!("match_build.rs");
+include!("match_events.rs");
 use super::*;
 fn profile_key(platform: &str, id: &str) -> String {
     format!("region:{}:{platform}:{id}", platform.len())
@@ -40,6 +43,7 @@ fn kda(p: &P) -> f64 {
     (p.kills + p.assists) as f64 / p.deaths.max(1) as f64
 }
 // The archive event clears Dashboard.details. Keep only summary columns across frames.
+include!("match_team.rs");
 struct Records<'a>(std::cell::Ref<'a, Details>);
 fn record_key(platform: &str, game: i64, id: &str) -> String {
     format!("{}:{platform}:{game}:{id}", platform.len())
@@ -540,9 +544,9 @@ impl Dashboard {
             let mut summary = Details::new();
             for g in games.iter().filter(|g| g.platform_id != "DEMO") {
                 let Ok(Some(bytes)) = db.raw(&g.platform_id, g.game_id) else { continue };
+                cache_objectives(&mut summary, g, &bytes);
                 let stopped = interrupted(&bytes);
                 let raw = match core_model::details(&bytes) {
-                    Ok(d) if d.is_empty() && !stopped => continue,
                     Ok(d) => d,
                     Err(_) => Details::new(),
                 };
@@ -889,7 +893,7 @@ impl Dashboard {
                         .children_with_response(|ui| {
                             ui.column().w(4).h(58).rounded(2).bg(c).children(|_| {});
                             self.icon(ui, "champion", p.champion_id, 36);
-                            ui.column().gap(5).children(|ui| {
+                            ui.column().gap(2).children(|ui| {
                                 let date = chrono::DateTime::from_timestamp_millis(m.game_creation)
                                     .map(|d| {
                                         d.with_timezone(&chrono::Local).format(" · %m/%d").to_string()
@@ -901,14 +905,15 @@ impl Dashboard {
                                 .text_size(12);
                                 ui.row().gap(8).children(|ui| {
                                     ui.text(records.score(p)).font_bold();
-                                    ui.text(format!(
+                                    records.draw_conversion(ui, p, 0);
+                                });
+                                ui.text(format!(
                                         "参团 {} · {}",
                                         records.participation(m, p),
                                         duration(m)
                                     ))
                                     .text_size(12)
                                     .muted();
-                                });
                             });
                         })
                         .1
@@ -920,9 +925,13 @@ impl Dashboard {
             });
             });
             let m = &self.games[idx];
-            ui.scroll().both_axes().fill().children(|ui| {
-                let sheet_width=if tab==3 {156+(detail_layout(m).0+4)*m.participants.len() as i32+12}else{1056};
-                ui.column().w(sheet_width.max(1056)).gap(10).children(|ui| {
+            let sheet_width = match tab {
+                4 | 5 => build_width(ui),
+                3 => (156 + (detail_layout(m).0 + 4) * m.participants.len() as i32 + 12).max(1056),
+                _ => 1056,
+            };
+            let (_, sheet) = ui.scroll().both_axes().fill().children_with_response(|ui| {
+                ui.column().w(sheet_width).gap(10).children(|ui| {
                     ui.card().w_fill().px(14).py(21).gap(12).children(|ui| {
                         ui.row().items_center().gap(12).children(|ui| {
                             if self.mine(m,p){chip(ui,"我",t.accent);}
@@ -999,12 +1008,24 @@ impl Dashboard {
                         &mut tab,
                         &[
                             (0, "总览"),
+                            (4, "构筑"),
+                            (5, "事件"),
                             (3, "详尽表格"),
                             (1, "伤害与承伤"),
                             (2, "治疗与护盾"),
                         ],
                     )
                     .line();
+                    if matches!(tab, 4 | 5) {
+                        let mut state = self.timeline.borrow_mut();
+                        state.update(self, m, p);
+                        if tab == 5 {
+                            self.match_events(ui, m, &mut state);
+                        } else {
+                            self.match_build(ui, m, &mut state);
+                        }
+                        return;
+                    }
                     let view = if tab == 3 {
                         BadgeView::All
                     } else {
@@ -1034,6 +1055,9 @@ impl Dashboard {
                     }
                 });
             });
+            if tab != self.tab && matches!(tab, 4 | 5) {
+                ui.set_scroll_offset_x(&sheet, 0);
+            }
         });
         drop(records);
         if next == idx
@@ -1051,6 +1075,9 @@ impl Dashboard {
         if chart.is_some() {
             self.chart = chart;
             ui.open_dialog("comparison");
+        }
+        if next != idx {
+            self.timeline.take();
         }
         self.tab = tab;
         if let Some(player)=player && player.puuid!=p.puuid && linkable(&self.games[idx],&player){
@@ -1388,15 +1415,12 @@ impl Dashboard {
             .filter(|p| p.team_id == team)
             .collect();
 
-        let dealt = |p: &P| p.total_damage_dealt_to_champions;
-        let taken = |p: &P| p.total_damage_taken;
-        let shield = |p: &P| p.total_damage_shielded_on_teammates;
         let cols: &[(&str, i32)] = match tab {
             0 => &[
                 ("K/D/A · 参团", 142),
-                ("海克斯", 176),
+                ("海克斯", 156),
                 ("输出 / 承伤 · 占比", 194),
-                ("经济", 64),
+                ("经济", 84),
                 ("装备", 180),
             ],
             1 => &[
@@ -1420,39 +1444,34 @@ impl Dashboard {
             ],
         };
         ui.card().w_fill().p(12).gap(7).children(|ui| {
-            ui.row().w_fill().items_center().gap(10).children(|ui| {
-                ui.text(if blue { "蓝队" } else { "红队" })
-                    .font_bold()
-                    .text_color(side);
-                if let Some(w) = win {
-                    result(ui, w);
-                } else {
-                    ui.text("胜负未知");
-                }
-                ui.spacer();
-
-                let total = |key: &str, f: fn(&P) -> i64| {
-                    players
-                        .iter()
-                        .map(|p| records.value(p, key, f(p)))
-                        .sum::<Option<f64>>()
-                        .map_or("—".into(), |v| v.to_string())
-                };
-                ui.text(format!(
-                    "{} / {} / {}  经济 {}  伤害 {}  承伤 {}  队友护盾 {}  治疗 {}",
-                    total("kills", |p| p.kills),
-                    total("deaths", |p| p.deaths),
-                    total("assists", |p| p.assists),
-                    total("goldEarned", |p| p.gold_earned),
-                    total("totalDamageDealtToChampions", dealt),
-                    total("totalDamageTaken", taken),
-                    total("totalDamageShieldedOnTeammates", shield),
-                    total("totalHeal", |p| p.total_heal)
-                ))
-                .text_size(13)
-                .font_semibold();
-                ui.column().w(48).children(|_| {});
-            });
+            ui.row().w_fill().items_center().gap(12).p(7).rounded(6)
+                .bg(side.alpha(0.10)).text_size(13).children(|ui| {
+                    if let Some(w) = win {
+                        result(ui, w);
+                    } else {
+                        ui.text("胜负未知").muted();
+                    }
+                    ui.text(if blue { "蓝队" } else { "红队" }).font_bold().text_color(side);
+                    let sum = |key: &str, f: fn(&P) -> i64| {
+                        players.iter().map(|p| records.value(p, key, f(p))).sum::<Option<f64>>()
+                            .filter(|_| !players.is_empty())
+                    };
+                    let count = |v: Option<f64>| v.map_or("—".into(), |n| n.to_string());
+                    ui.text(format!("{} / {} / {}", count(sum("kills", |p| p.kills)),
+                        count(sum("deaths", |p| p.deaths)), count(sum("assists", |p| p.assists))))
+                        .font_semibold().tooltip("团队击杀 / 死亡 / 助攻");
+                    let gold = sum("goldEarned", |p| p.gold_earned);
+                    ui.text(gold.map_or("—".into(), |n| format!("{:.2}k", n / 1000.)))
+                        .font_semibold().tooltip(format!("团队经济 {}", count(gold)));
+                    if let Some(row) = records.0.get(&objective_key(m, team)) {
+                        for (i, name) in OBJECTIVE_NAMES.into_iter().enumerate() {
+                            ui.row().items_center().gap(3).children(|ui| {
+                                objective_icon(ui, i, t.muted_foreground);
+                                ui.text(count(row.get(name).copied())).tooltip(name);
+                            });
+                        }
+                    }
+                });
             ui.row().gap(7).px(6).text_size(12).muted().children(|ui| {
                 ui.text("玩家 / 英雄").w(202);
                 for &(l, w) in cols {
@@ -1576,7 +1595,7 @@ impl Dashboard {
                                         .text_size(12)
                                         .muted();
                                 });
-                                ui.row().w(176).gap(4).children(|ui| {
+                                ui.row().w(156).gap(2).children(|ui| {
                                     for &id in p.augments.iter().take(6) {
                                         icon(ui, "augment", id, 24, Some(p.champion_id));
                                     }
@@ -1619,13 +1638,14 @@ impl Dashboard {
                                         inc,
                                     );
                                 });
-                                ui.column().w(64).children(|ui| {
+                                ui.column().w(84).gap(1).children(|ui| {
                                     ui.text(
                                         records
                                             .value(p, "goldEarned", p.gold_earned)
                                             .map_or("—".into(), |v| format!("{:.1}k", v / 1000.)),
                                     )
                                     .font_bold();
+                                    records.draw_conversion(ui, p, 1);
                                     ui.text(format!("{}/分", records.gpm(m, p)))
                                         .text_size(12)
                                         .muted();
@@ -1909,12 +1929,15 @@ impl Dashboard {
                                                 .hover(|s| s.bg(color.alpha(0.26)))
                                                 .children_with_response(|ui| {
                                                     self.icon(ui, "champion", q.champion_id, 20);
-                                                    ui.text(format!("{mode} {}", duration(g)))
-                                                        .text_size(11);
+                                                    ui.column().gap(0).children(|ui| {
+                                                        ui.text(mode).text_size(11);
+                                                        ui.text(duration(g)).text_size(11).muted();
+                                                    });
                                                     ui.spacer();
-                                                    ui.text(records.score(q))
-                                                        .text_size(12)
-                                                        .font_bold();
+                                                    ui.column().gap(0).children(|ui| {
+                                                        ui.text(records.score(q)).text_size(12).font_bold();
+                                                        records.draw_conversion(ui, q, 0);
+                                                    });
                                                 })
                                                 .1
                                                 .clicked()
@@ -2114,7 +2137,7 @@ fn detail_value(m: &MatchRecord, p: &P, raw: &Details, key: &str, index: usize, 
         && let Some(r) = row
     {
         return match (r.get("totalDamageDealtToChampions"), r.get("goldEarned")) {
-            (Some(&damage), Some(&gold)) if damage >= 0. && gold > 0. => damage / gold * 100.,
+            (Some(&damage), Some(&gold)) => efficiency(damage, gold).unwrap_or(f64::NAN),
             _ => f64::NAN,
         };
     }
@@ -2122,8 +2145,7 @@ fn detail_value(m: &MatchRecord, p: &P, raw: &Details, key: &str, index: usize, 
         return match key {
             "teamDamagePercentage"
             | "damageTakenOnTeamPercentage"
-            | "killParticipation"
-            | "damageGoldEfficiency" => n * 100.,
+            | "killParticipation" => n * 100.,
             _ => n,
         };
     }
@@ -2149,9 +2171,7 @@ fn detail_value(m: &MatchRecord, p: &P, raw: &Details, key: &str, index: usize, 
         match key {
             "champLevel" => p.champion_level as f64,
             "gameLength" => valid_duration(m),
-            "damageGoldEfficiency" if p.gold_earned > 0 => {
-                100. * p.total_damage_dealt_to_champions as f64 / p.gold_earned as f64
-            }
+            "damageGoldEfficiency" => archived_efficiency(p).unwrap_or(f64::NAN),
             _ if m.platform_id == "DEMO" => demo_metric(key, i, m.game_id),
             _ => f64::NAN,
         }
@@ -2722,6 +2742,8 @@ fn versus_alignment() -> Result<()> {
                     puuid: n.to_string(),
                     riot_name: format!("旅人{n}{}", "长".repeat(if n == 4 { 30 } else { 0 })),
                     champion_id: n + 1,
+                    gold_earned: 12000,
+                    total_damage_dealt_to_champions: 15000,
                     premade_group_id: (n % 5 < 2).then(|| "party".into()),
                     ..Default::default()
                 })
@@ -2735,6 +2757,11 @@ fn versus_alignment() -> Result<()> {
     let mut ctx = cpui::Context::new(Theme::light());
     for _ in 0..3 {
         ctx.frame(&mut buf, &mut app);
+    }
+    if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
+        let mut bytes = b"P6\n1280 1000\n255\n".to_vec();
+        bytes.extend(buf.snapshot().pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        std::fs::write(std::path::Path::new(&dir).join("versus.ppm"), bytes)?;
     }
     // Archive history includes the selected game, even with no earlier matches.
     let team_gap = |ctx: &cpui::Context| {
@@ -2786,6 +2813,17 @@ fn versus_alignment() -> Result<()> {
         ctx.frame(&mut buf, &mut app);
     }
     assert!(team_gap(&ctx) < mixed_gap);
+    let target = ctx.accessibility().nodes.iter().filter_map(|(_, node)| {
+        (node.label().or(node.value()) == Some("伤转 125%")).then(|| node.bounds().unwrap())
+    }).nth(1).unwrap();
+    ctx.input.pointer = Some((target.x0 as f32 + 4., target.y0 as f32 + 4.));
+    ctx.input.down = true;
+    ctx.input.pressed = true;
+    ctx.frame(&mut buf, &mut app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut buf, &mut app);
+    assert_eq!(app.0.selected.as_deref(), Some("1"));
     Ok(())
 }
 
@@ -3053,7 +3091,7 @@ fn match_review_scroll() -> Result<()> {
         "totalDamageDealtToChampions":15000,"totalMinionsKilled":70,"neutralMinionsKilled":0,
         "goldEarned":12000,"visionScore":15,"akariScore":999,"computedAkari":998,"reviewScore":997,"reviewMask":6
     })).collect();
-    let bytes = serde_json::to_vec(&serde_json::json!({"gameDuration":600,"participants":rows}))?;
+    let bytes = serde_json::to_vec(&serde_json::json!({"gameDuration":600,"participants":rows,"teams":[{"teamId":100,"towerKills":4,"inhibitorKills":2,"dragonKills":3,"baronKills":0,"hordeKills":5,"riftHeraldKills":1},{"teamId":200,"towerKills":0}]}))?;
     view.0.db.upsert_match(&view.0.games[0], Some(&bytes))?;
     view.0.apply_events([
         BridgeEvent::Account("10".into()),
@@ -3135,19 +3173,13 @@ fn match_review_scroll() -> Result<()> {
                             assert!((first.x0 - value.x0).abs() < 1.);
                             assert!(bounds("我").x0 >= last.x1 && bounds("我").x1 <= width as f64);
                         }
-                        if tab == 2 {
-                            let summary = ctx
-                                .accessibility()
-                                .nodes
-                                .iter()
-                                .find_map(|(_, n)| {
-                                    n.label()
-                                        .or(n.value())
-                                        .filter(|l| l.ends_with("治疗 61725"))
-                                        .and_then(|_| n.bounds())
-                                })
-                                .unwrap();
-                            assert!(summary.x0 >= 272. && summary.x1 <= width as f64);
+                    }
+                    if x == 0. && tab != 3 {
+                        let summary = bounds("60.00k");
+                        assert!(summary.x0 >= 272. && summary.x1 <= width as f64);
+                        assert!(bounds("伤转 125%").x1 < 272.);
+                        if tab == 0 {
+                            assert!(bounds("伤转 125.0%").x1 <= bounds("装备").x0);
                         }
                     }
                 } else if tab == 2 {

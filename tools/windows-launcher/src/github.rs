@@ -1,6 +1,6 @@
 use super::*;
-const SETUP: &str = "LolHelper-Setup-x64.exe";
-const BASE: &str = "https://github.com/LeaWron/LolHelper/releases/latest/download/";
+const SETUP: &str = "HexScope-Setup-x64.exe";
+const BASE: &str = "https://github.com/LeaWron/HexScope/releases/latest/download/";
 fn allowed(url: &Url, name: &str) -> bool {
     if url.scheme() != "https"
         || url.port().is_some()
@@ -14,7 +14,7 @@ fn allowed(url: &Url, name: &str) -> bool {
         Some("github.com") => {
             let p: Vec<_> = url.path().split('/').collect();
             p.len() == 7
-                && p[..5] == ["", "LeaWron", "LolHelper", "releases", "download"]
+                && p[..5] == ["", "LeaWron", "HexScope", "releases", "download"]
                 && !p[5].is_empty()
                 && p[5]
                     .bytes()
@@ -1168,13 +1168,19 @@ mod tests {
     fn redirects() {
         let ok = |s: &str| allowed(&Url::parse(s).unwrap(), SETUP);
         assert!(ok(
-            "https://github.com/LeaWron/LolHelper/releases/download/v0.2.0/LolHelper-Setup-x64.exe"
+            "https://github.com/LeaWron/HexScope/releases/download/v0.2.4/HexScope-Setup-x64.exe"
         ));
         assert!(ok(
             "https://release-assets.githubusercontent.com/github-production-release-asset/1/id?q=x"
         ));
         assert!(ok("https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/id?token=x"));
-        for bad in ["http://release-assets.githubusercontent.com/github-production-release-asset/1/id","https://github.com/LeaWron/LolHelper/releases/download/v1/app.exe","https://github.com/other/LolHelper/releases/download/v1/LolHelper-Setup-x64.exe","https://release-assets.githubusercontent.com.evil.test/github-production-release-asset/1/id"]{assert!(!ok(bad))}
+        assert!(!ok(
+            "https://github.com/LeaWron/LolHelper/releases/download/v0.2.4/HexScope-Setup-x64.exe"
+        ));
+        assert!(!ok(
+            "https://github.com/LeaWron/HexScope/releases/download/v0.2.4/LolHelper-Setup-x64.exe"
+        ));
+        for bad in ["http://release-assets.githubusercontent.com/github-production-release-asset/1/id","https://github.com/LeaWron/HexScope/releases/download/v1/app.exe","https://github.com/other/HexScope/releases/download/v1/HexScope-Setup-x64.exe","https://release-assets.githubusercontent.com.evil.test/github-production-release-asset/1/id"]{assert!(!ok(bad))}
     }
     #[test]
     fn package() {

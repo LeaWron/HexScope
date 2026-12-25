@@ -29,7 +29,7 @@ if (!(Test-Path $nsis)) {
     choco install nsis --version=3.11 --source=https://community.chocolatey.org/api/v2/ --yes --no-progress
 }
 if ((& $nsis /VERSION) -notmatch '^v3\.') { throw 'NSIS 3 required' }
-$setup = "$out/LolHelper-Setup-x64.exe"
+$setup = "$out/HexScope-Setup-x64.exe"
 function New-Installer([string]$Destination, [string]$PackageVersion, [uint64]$Sequence, [string]$Source, [switch]$Diagnostic) {
     $flags = @()
     if ($Diagnostic) { $flags += "/DCI_DIAGNOSTIC" }
@@ -67,7 +67,7 @@ foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.i
 }
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.2.3' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.2.4' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target,'--target-dir',"$base/build")
 $launcher = @('--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')

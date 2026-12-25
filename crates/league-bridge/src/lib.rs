@@ -512,6 +512,8 @@ impl SgpClient {
         Ok(history.games)
     }
 }
+mod timeline;
+pub use timeline::{TimelineError, TimelineQuery};
 mod automation;
 mod history;
 pub mod older;
@@ -775,6 +777,10 @@ impl BridgeWorker {
             for work in queue {
                 let job = match work {
                     older::Work::Auto(job) => job,
+                    older::Work::Timeline(request) => {
+                        request.run(&archive);
+                        continue;
+                    }
                     older::Work::Page(page) => {
                         page.run(&mut archive, &cache);
                         continue;

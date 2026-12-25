@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.3',
+    [string]$Version = '0.2.4',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
@@ -21,7 +21,11 @@ if ($env:GITHUB_WORKFLOW_REF -cnotlike "$env:GITHUB_REPOSITORY/.github/workflows
 }
 $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LolHelper.Archive.x64'
 $root = Join-Path $env:ProgramFiles ("LolHelper-CI-" + [guid]::NewGuid().ToString('N'))
-$name = '峡谷档案（LolHelper）'
+$name = 'HexScope'
+$legacyName = '峡谷档案（LolHelper）'
+$legacyLinks = 'CommonDesktopDirectory','CommonPrograms' | ForEach-Object {
+    Join-Path ([Environment]::GetFolderPath($_)) "$legacyName.lnk"
+}
 $links = 'CommonDesktopDirectory','CommonPrograms' | ForEach-Object {
     Join-Path ([Environment]::GetFolderPath($_)) "$name.lnk"
 }
@@ -172,7 +176,7 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
     Assert-Condition ([IO.File]::ReadAllText($sentinel) -ceq 'keep') 'Existing data changed'
     Assert-Condition ($entry.InstallLocation -eq $root -and $entry.DisplayName -eq $name -and
         $entry.DisplayVersion -eq $Expected -and $entry.UninstallString -eq ('"' + $uninstaller + '"') -and
-        $entry.Publisher -eq 'LolHelper Project' -and (Test-Path $uninstaller)) 'Invalid uninstall registration'
+        $entry.Publisher -eq 'HexScope Project' -and (Test-Path $uninstaller)) 'Invalid uninstall registration'
     Assert-Condition ($entry.Owner -ceq 'LolHelper.Archive.1' -and $entry.DisplayIcon -eq "$root\LolHelper.ico" -and
         (Get-FileHash "$root\LolHelper.ico").Hash -eq (Get-FileHash "$PSScriptRoot\LolHelper.ico").Hash) 'Owner or icon mismatch'
     foreach ($field in 'BuildSeq','UpdateSeq','PendingUpdateSeq') {
@@ -300,6 +304,54 @@ function Invoke-CheckedUninstall {
 }
 Invoke-CheckedUninstall
 Write-Output 'PASS install, same-build repair, locked upgrade rollback, upgrade and uninstall'
+
+# Both mock wrappers use current NSIS sources. Reproduce the previous
+# registration and names only on a separate, verified disposable fixture.
+foreach ($case in 'rename','deleted','protected') {
+    foreach ($path in ($legacyLinks + $links)) { Assert-Absent $path }
+    Assert-Absent $root
+    Assert-Condition (!(Test-Path $key)) 'Unexpected registration before migration'
+    Invoke-Setup $Setup $arguments 0 "legacy-install-$case"
+    [IO.File]::WriteAllText($sentinel,'keep')
+    Test-Installation $InputDir $Version $Sequence
+    $registration = Get-ItemProperty $key
+    Set-ItemProperty -LiteralPath $key -Name DisplayName -Value $legacyName
+    Set-ItemProperty -LiteralPath $key -Name Publisher -Value 'LolHelper Project'
+    for ($i=0; $i -lt 2; $i++) { [IO.File]::Move($links[$i],$legacyLinks[$i]) }
+    if ($case -eq 'deleted') {
+        [IO.File]::Delete($legacyLinks[1])
+        $linkMask = 1
+    } elseif ($case -eq 'protected') {
+        $stamp = [IO.File]::GetLastWriteTimeUtc($legacyLinks[0])
+        $custom = (New-Object -ComObject WScript.Shell).CreateShortcut($legacyLinks[0])
+        $custom.Arguments = '--custom'
+        $custom.Save()
+        [IO.File]::SetLastWriteTimeUtc($legacyLinks[0],$stamp)
+        # An identical copy at the destination is still not installer-owned.
+        [IO.File]::Copy($legacyLinks[1],$links[1],$false)
+        $protected = @{}
+        foreach ($path in ($legacyLinks + $links[1])) { $protected[$path] = (Get-FileHash -LiteralPath $path).Hash }
+        $linkMask = 0
+    }
+    Invoke-Setup $UpgradeSetup $arguments 0 "legacy-upgrade-$case"
+    $updated = Get-ItemProperty $key
+    if ($case -eq 'protected') {
+        Assert-Condition ($updated.DesktopStamp -ceq '0' -and $updated.MenuStamp -ceq '0') 'Adopted custom shortcut'
+        Assert-Absent $links[0]
+        foreach ($path in $protected.Keys) {
+            Assert-Condition ((Get-FileHash -LiteralPath $path).Hash -ceq $protected[$path]) "Changed protected file $path"
+            [IO.File]::Delete($path)
+        }
+    } else {
+        foreach ($path in $legacyLinks) { Assert-Absent $path }
+        Assert-Condition ($updated.DesktopStamp -ceq $registration.DesktopStamp -and
+            ($case -eq 'deleted' -or $updated.MenuStamp -ceq $registration.MenuStamp)) 'Migration changed shortcut stamp'
+    }
+    Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence
+    Invoke-CheckedUninstall
+    $linkMask = 3
+    Write-Output "PASS legacy shortcut migration $case"
+}
 
 if ($Precheck) {
     foreach ($item in (@($root,$defaultRoot,$firstSibling) + $links)) { Assert-Absent $item }
@@ -531,7 +583,7 @@ function Test-ReleaseWindow {
                 $proc.Refresh()
                 if ($proc.HasExited) { throw "Early app exit=$($proc.ExitCode)" }
                 $hwnd = $proc.MainWindowHandle
-                if ($hwnd -ne [IntPtr]::Zero -and $proc.MainWindowTitle -ceq '峡谷档案 · 海克斯大乱斗' -and
+                if ($hwnd -ne [IntPtr]::Zero -and $proc.MainWindowTitle -ceq 'HexScope · 海克斯大乱斗' -and
                     [ProductIcons]::Ready($hwnd,$proc.Id,$app)) { break }
                 Assert-Condition ($timer.ElapsedMilliseconds -lt 40000) "WM_GETICON timeout title=$($proc.MainWindowTitle)"
             } while ($true)

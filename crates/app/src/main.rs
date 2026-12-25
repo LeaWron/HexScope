@@ -232,6 +232,7 @@ struct Dashboard {
     save_error: Option<String>,
     from_live: bool,
     details: std::cell::RefCell<Option<(String, i64, Details)>>,
+    timeline: std::cell::RefCell<matches::MatchTimeline>,
     all_metrics: std::cell::Cell<bool>,
     pool_query: String,
     live: Option<MatchRecord>,
@@ -318,6 +319,7 @@ impl Dashboard {
             pinned: None,
             save_error: None,
             from_live: false,
+            timeline: Default::default(),
             details: Default::default(),
             all_metrics: Default::default(),
             pool_query: String::new(),
@@ -438,7 +440,7 @@ fn main() -> Result<()> {
     )?);
     overlay_ocr::NativeOverlay.present(&Default::default());
     cpui::run(
-        Options::new("峡谷档案 · 海克斯大乱斗")
+        Options::new("HexScope · 海克斯大乱斗")
             .themes(palette(false), palette(true))
             .size(1500, 920)
             .min_size(1080, 640),
@@ -655,7 +657,7 @@ impl App for Dashboard {
                     ui.row().items_center().gap(9).py(15).children(|ui| {
                         ui.icon(I::Shield).size(34).text_color(t.accent);
                         ui.column().children(|ui| {
-                            ui.heading("峡谷档案");
+                            ui.heading("HexScope");
                             ui.text("海克斯大乱斗").muted().text_size(12);
                         });
                     });
@@ -785,6 +787,9 @@ impl App for Dashboard {
         });
         if let Some(worker) = &self.worker {
             worker.finish_privacy_frame(privacy_frame);
+        }
+        if self.page != 2 {
+            self.timeline.take();
         }
         self.automation.theme = MODES
             .iter()

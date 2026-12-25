@@ -8,15 +8,13 @@ use windows_sys::{
     },
 };
 pub fn message(s: &str, flags: u32) -> i32 {
+    let title = if cfg!(feature = "github") {
+        "HexScope"
+    } else {
+        "LolHelper"
+    };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
-    unsafe {
-        MessageBoxW(
-            null_mut(),
-            wide(s).as_ptr(),
-            wide("LolHelper").as_ptr(),
-            flags,
-        )
-    }
+    unsafe { MessageBoxW(null_mut(), wide(s).as_ptr(), wide(title).as_ptr(), flags) }
 }
 pub(super) fn folder(id: GUID) -> Option<PathBuf> {
     unsafe {

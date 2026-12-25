@@ -368,13 +368,16 @@ impl Dashboard {
                 self.names("champion", &[q.champion_id]),
                 records.score(q)
             );
-            if i.temporary.is_some() {
-                ui.text(format!("临时 {label}")).muted();
-            } else if ui.button(format!("复盘 {label}")).clicked()
-                && let Some(idx) = saved_target(&self.games, i, &p.puuid)
-            {
-                *jump = Some((idx, p.puuid.clone()))
-            }
+            ui.row().items_center().gap(6).text_size(12).children(|ui| {
+                if i.temporary.is_some() {
+                    ui.text(format!("临时 {label}")).muted().truncate().tooltip(&label);
+                } else if ui.button(format!("复盘 {label}")).tooltip(&label).clicked()
+                    && let Some(idx) = saved_target(&self.games, i, &p.puuid)
+                {
+                    *jump = Some((idx, p.puuid.clone()))
+                }
+                records.draw_conversion(ui, q, 0);
+            });
         }
     }
     pub(super) fn live_view(&mut self, ui: &mut Ui) {

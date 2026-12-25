@@ -1,0 +1,423 @@
+use super::MatchRecord;
+use serde_json::Value as V;
+use std::collections::BTreeMap;
+#[derive(Clone, Debug, Default)]
+pub struct Timeline {
+    pub events: Vec<Event>,
+    pub players: BTreeMap<i64, String>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Event {
+    pub at_ms: i64,
+    pub kind: String,
+    pub participant: Option<i64>,
+    pub item: Option<i64>,
+    pub skill: Option<i64>,
+    pub level_up: String,
+    pub killer: Option<i64>,
+    pub victim: Option<i64>,
+    pub assists: Vec<i64>,
+    pub team: Option<i64>,
+    pub building: String,
+    pub lane: String,
+    pub monster: String,
+    pub monster_subtype: String,
+    pub special: String,
+    pub multi: Option<i64>,
+    pub position: Option<(i64, i64)>,
+    pub damage: Vec<Hit>,
+    pub before: Option<i64>,
+    pub after: Option<i64>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Hit {
+    pub source: Option<i64>,
+    pub name: String,
+    pub spell: String,
+    pub physical: i64,
+    pub magic: i64,
+    pub true_damage: i64,
+}
+impl Timeline {
+    pub fn player_id(&self, puuid: &str) -> Option<i64> {
+        self.players
+            .iter()
+            .find_map(|(&id, p)| (p == puuid).then_some(id))
+    }
+}
+/// Missing frames or missing event arrays invalidate the timeline. Explicitly
+/// empty event arrays are valid. Events without a type or timestamp are skipped.
+pub fn parse(game: &MatchRecord, raw: &str, summary: Option<&str>) -> Option<Timeline> {
+    decode(game, raw, summary)
+}
+/// Towers, inhibitors, dragons, barons, grubs and heralds. None means unknown.
+pub fn objectives(summary: &str, team_id: i64) -> [Option<i64>; 6] {
+    counts(summary, team_id)
+}
+pub fn perks(summary: &str, puuid: &str) -> Vec<i64> {
+    runes(summary, puuid).unwrap_or_default()
+}
+fn read(raw: &str) -> Option<V> {
+    if raw.len() > 8 * 1024 * 1024
+        || raw
+            .bytes()
+            .filter(|b| matches!(b, b',' | b'[' | b'{'))
+            .take(500001)
+            .count()
+            > 500000
+    {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+fn body(v: &V) -> &V {
+    v.get("json").or_else(|| v.get("info")).unwrap_or(v)
+}
+fn rows(v: &V) -> impl Iterator<Item = &V> {
+    v.as_array().into_iter().flatten()
+}
+fn positive(v: &V) -> Option<i64> {
+    v.as_i64().filter(|n| *n > 0)
+}
+fn identity(p: &V) -> Option<&str> {
+    let s = p
+        .get("puuid")
+        .or_else(|| p.pointer("/player/puuid"))?
+        .as_str()?;
+    (s.len() <= 128
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && s.bytes().any(|c| !matches!(c, b'0' | b'-' | b'_'))
+        && !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "hidden" | "anonymous" | "unknown" | "null" | "redacted"
+        ))
+    .then_some(s)
+}
+fn region(s: &str) -> String {
+    let s = s.to_ascii_uppercase();
+    s.strip_prefix("TENCENT_").unwrap_or(&s).to_owned()
+}
+fn check(v: &V, g: &MatchRecord, required: bool) -> Option<()> {
+    let mut found = false;
+    for part in [v, body(v), &v["metadata"]] {
+        for key in ["platformId", "platform_id"] {
+            if let Some(x) = part.get(key) {
+                if region(x.as_str()?) != region(&g.platform_id) {
+                    return None;
+                }
+            }
+        }
+        for key in ["gameId", "game_id", "matchId", "match_id"] {
+            if let Some(x) = part.get(key) {
+                let id = if let Some(s) = x.as_str() {
+                    let digits = if let Some((prefix, d)) = s.rsplit_once('_') {
+                        if region(prefix) != region(&g.platform_id) {
+                            return None;
+                        }
+                        d
+                    } else {
+                        s
+                    };
+                    digits.parse().ok()?
+                } else {
+                    x.as_i64()?
+                };
+                if id != g.game_id {
+                    return None;
+                }
+                found = true;
+            }
+        }
+    }
+    (found || !required).then_some(())
+}
+fn mapping(v: &V) -> Option<BTreeMap<i64, String>> {
+    let mut map = BTreeMap::new();
+    let mut masked = std::collections::BTreeSet::new();
+    for key in ["participants", "participantIdentities"] {
+        let mut seen = BTreeMap::new();
+        for p in rows(&v[key]) {
+            let Some(id) = positive(&p["participantId"]) else {
+                continue;
+            };
+            if id > 128 || seen.insert(id, ()).is_some() {
+                return None;
+            }
+            if identity(p).is_none()
+                && (p.get("puuid").is_some() || p.pointer("/player/puuid").is_some())
+            {
+                masked.insert(id);
+            }
+            if let Some(s) = identity(p) {
+                if map.insert(id, s.to_owned()).is_some_and(|old| old != s) {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut unique = std::collections::BTreeSet::new();
+    if !map.values().all(|p| unique.insert(p)) {
+        return None;
+    }
+    map.retain(|id, _| !masked.contains(id));
+    Some(map)
+}
+fn decode(g: &MatchRecord, raw: &str, summary: Option<&str>) -> Option<Timeline> {
+    if g.game_id <= 0 || region(&g.platform_id).trim().is_empty() {
+        return None;
+    }
+    let root = read(raw)?;
+    check(&root, g, true)?;
+    let data = body(&root);
+    let mut players = mapping(data)?;
+    let mut known = std::collections::BTreeSet::new();
+    for p in &g.participants {
+        if !p.puuid.is_empty() && !known.insert(p.puuid.as_str()) {
+            return None;
+        }
+    }
+    let matches = |m: &BTreeMap<i64, String>| m.values().any(|s| known.contains(s.as_str()));
+    if !players.is_empty() && !matches(&players) {
+        return None;
+    }
+    if let Some(s) = summary {
+        let extra = read(s)?;
+        check(&extra, g, players.is_empty())?;
+        let other = mapping(body(&extra))?;
+        if !other.is_empty() && !matches(&other) {
+            return None;
+        }
+        for (id, p) in other {
+            if players.get(&id).is_some_and(|old| old != &p)
+                || players.iter().any(|(i, x)| *i != id && x == &p)
+            {
+                return None;
+            }
+            // Never fill a masked identity in DETAILS.
+            if !["participants", "participantIdentities"]
+                .iter()
+                .any(|key| rows(&data[*key]).any(|row| positive(&row["participantId"]) == Some(id)))
+            {
+                players.insert(id, p);
+            }
+        }
+    }
+    if !matches(&players) {
+        return None;
+    }
+    players.retain(|_, p| known.contains(p.as_str()));
+    let frames = data["frames"].as_array()?;
+    if frames.is_empty() || frames.len() > 4096 {
+        return None;
+    }
+    let mut events = vec![];
+    let mut total = 0;
+    for f in frames {
+        let list = f["events"].as_array()?;
+        total += list.len();
+        if total > 20000 {
+            return None;
+        }
+        for e in list {
+            if e.get("gameId").is_some() {
+                check(e, g, true)?
+            }
+            if let Some(event) = event(e) {
+                events.push(event)
+            }
+        }
+    }
+    events.sort_by_key(|e| e.at_ms);
+    Some(Timeline { players, events })
+}
+fn string(v: &V) -> String {
+    v.as_str()
+        .filter(|s| s.len() <= 256)
+        .unwrap_or_default()
+        .into()
+}
+fn event(e: &V) -> Option<Event> {
+    let kind = string(&e["type"]);
+    if kind.is_empty() {
+        return None;
+    }
+    let pos = &e["position"];
+    let amount = |x: &V| {
+        x.as_i64()
+            .filter(|n| (0..=i32::MAX as i64).contains(n))
+            .unwrap_or(0)
+    };
+    Some(Event {
+        at_ms: e["timestamp"]
+            .as_i64()
+            .filter(|t| (0..=86400000).contains(t))?,
+        kind,
+        participant: positive(&e["participantId"]),
+        item: positive(&e["itemId"]),
+        skill: positive(&e["skillSlot"]),
+        level_up: string(&e["levelUpType"]),
+        killer: e["killerId"].as_i64(),
+        victim: positive(&e["victimId"]),
+        assists: rows(&e["assistingParticipantIds"])
+            .filter_map(positive)
+            .collect(),
+        team: positive(&e["teamId"]).or_else(|| positive(&e["killerTeamId"])),
+        building: string(&e["buildingType"]),
+        lane: string(&e["laneType"]),
+        monster: string(&e["monsterType"]),
+        monster_subtype: string(&e["monsterSubType"]),
+        special: string(&e["killType"]),
+        multi: positive(&e["multiKillLength"]),
+        position: pos["x"].as_i64().zip(pos["y"].as_i64()),
+        before: e["beforeId"].as_i64(),
+        after: e["afterId"].as_i64(),
+        damage: rows(&e["victimDamageReceived"])
+            .filter(|h| h.is_object())
+            .map(|h| Hit {
+                source: h["participantId"].as_i64(),
+                name: string(&h["name"]),
+                spell: string(&h["spellName"]),
+                physical: amount(&h["physicalDamage"]),
+                magic: amount(&h["magicDamage"]),
+                true_damage: amount(&h["trueDamage"]),
+            })
+            .collect(),
+    })
+}
+fn counts(raw: &str, id: i64) -> [Option<i64>; 6] {
+    let Some(v) = read(raw) else { return [None; 6] };
+    let mut teams = rows(&body(&v)["teams"]).filter(|t| positive(&t["teamId"]) == Some(id));
+    let Some(t) = teams.next() else {
+        return [None; 6];
+    };
+    if teams.next().is_some() {
+        return [None; 6];
+    }
+    [
+        "tower",
+        "inhibitor",
+        "dragon",
+        "baron",
+        "horde",
+        "riftHerald",
+    ]
+    .map(|k| {
+        let count = |v: &V| v.as_i64().filter(|n| *n >= 0);
+        count(&t["objectives"][k]["kills"]).or_else(|| count(&t[format!("{k}Kills")]))
+    })
+}
+fn runes(raw: &str, s: &str) -> Option<Vec<i64>> {
+    let root = read(raw)?;
+    let v = body(&root);
+    let ids = mapping(v)?;
+    let mut ps = rows(&v["participants"]).filter(|p| {
+        identity(p) == Some(s)
+            || (p.get("puuid").is_none()
+                && positive(&p["participantId"])
+                    .and_then(|id| ids.get(&id))
+                    .map(String::as_str)
+                    == Some(s))
+    });
+    let p = ps.next()?;
+    if ps.next().is_some() {
+        return None;
+    }
+    let mut out: Vec<_> = rows(&p["perks"]["styles"])
+        .flat_map(|style| rows(&style["selections"]))
+        .filter_map(|sel| positive(&sel["perk"]))
+        .take(12)
+        .collect();
+    if out.is_empty() {
+        let stats = p.get("stats").unwrap_or(p);
+        out = (0..6)
+            .filter_map(|i| positive(&stats[format!("perk{i}")]))
+            .collect();
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn game() -> MatchRecord {
+        MatchRecord {
+            game_id: 42,
+            platform_id: "TENCENT_TJ100".into(),
+            participants: vec![crate::ParticipantRecord {
+                puuid: "alice".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn details() {
+        let raw = json!({"metadata":{"match_id":"TJ100_42"},"json":{"gameId":42,"participants":[{"participantId":7,"puuid":"alice"}],"frames":[{"events":[
+ {"type":"CHAMPION_KILL","timestamp":5001,"killerId":7,"victimId":4,"assistingParticipantIds":[2],"position":{"x":5,"y":9},"victimDamageReceived":[{"participantId":7,"magicDamage":23,"spellName":"test"}]},
+ {"type":"ITEM_PURCHASED","timestamp":123,"participantId":7,"itemId":1001},
+ {"type":"ITEM_UNDO","timestamp":123,"beforeId":1001,"afterId":0},
+ {"type":"SKILL_LEVEL_UP","timestamp":500,"skillSlot":3,"levelUpType":"NORMAL"},
+ {"type":"CHAMPION_SPECIAL_KILL","timestamp":6000,"killType":"KILL_MULTI","multiKillLength":2},
+ {"type":"ELITE_MONSTER_KILL","timestamp":7000,"killerTeamId":100,"monsterType":"DRAGON"},
+ {"type":"ITEM_SOLD"}]}]}});
+        let t = parse(&game(), &raw.to_string(), None).unwrap();
+        assert_eq!(t.player_id("alice"), Some(7));
+        let e = t.events;
+        assert_eq!(e.len(), 6);
+        assert_eq!(
+            (e[0].item, e[0].at_ms, e[1].after, e[2].skill),
+            (Some(1001), 123, Some(0), Some(3))
+        );
+        assert_eq!(e[3].position, Some((5, 9)));
+        assert_eq!(e[3].assists, [2]);
+        assert_eq!(e[3].damage[0].magic, 23);
+        assert_eq!((e[4].multi, e[5].team), (Some(2), Some(100)));
+    }
+    #[test]
+    fn fallback_and_conflicts() {
+        let summary =
+            r#"{"info":{"gameId":42,"participants":[{"participantId":7,"puuid":"alice"}]}}"#;
+        let mut v = json!({"gameId":42,"frames":[{"events":[]}]});
+        let run = |v: &V| parse(&game(), &v.to_string(), Some(summary));
+        assert!(run(&v).unwrap().events.is_empty());
+        assert!(parse(&game(), &v.to_string(), None).is_none());
+        for bad in [
+            json!({"gameId":43}),
+            json!({"platformId":"HN1"}),
+            json!({"metadata":{"matchId":"TJ100_41"}}),
+            json!({"frames":[]}),
+            json!({"frames":[{}]}),
+            json!({"participants":[{"participantId":7,"puuid":""}]}),
+            json!({"participants":[{"participantId":2,"puuid":"alice"}]}),
+            json!({"participants":[{"participantId":7,"puuid":"alice"},{"participantId":8,"puuid":"alice"}]}),
+        ] {
+            let mut w = v.clone();
+            w.as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert!(run(&w).is_none(), "{bad}");
+        }
+        v["frames"] = json!(null);
+        assert!(run(&v).is_none());
+    }
+    #[test]
+    fn summary_fields() {
+        let s = r#"{"info":{"teams":[{"teamId":100,"towerKills":4,"objectives":{"tower":{"kills":0},"horde":{"kills":3}},"riftHeraldKills":1}],"participants":[{"puuid":"alice","perks":{"styles":[{"selections":[{"perk":8005},{"perk":0}]}]}}]}}"#;
+        assert_eq!(
+            objectives(s, 100),
+            [Some(0), None, None, None, Some(3), Some(1)]
+        );
+        assert_eq!(objectives(s, 200), [None; 6]);
+        assert_eq!(perks(s, "alice"), [8005]);
+        assert!(perks(s, "bob").is_empty());
+        assert_eq!(
+            perks(
+                r#"{"participantIdentities":[{"participantId":5,"player":{"puuid":"alice"}}],"participants":[{"participantId":5,"stats":{"perk0":123}}]}"#,
+                "alice"
+            ),
+            [123]
+        );
+    }
+}

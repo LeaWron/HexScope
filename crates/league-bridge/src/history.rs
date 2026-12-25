@@ -10,6 +10,7 @@ pub(super) struct State {
     pub denied: std::collections::HashSet<String>,
     restricted_until: std::collections::HashMap<String, i64>,
     pub rank_denied: std::collections::HashSet<String>,
+    pub timeline: timeline::Gate,
     pub paging: bool,
     pub generation: u64,
     pub owner: Option<(String, String)>,
@@ -27,6 +28,7 @@ impl State {
             self.denied.clear();
             self.rank_denied.clear();
         }
+        self.timeline.reset(self.owner.is_none());
         self.privacy.invalidate();
         self.restricted_until.clear();
         self.generation += 1;
@@ -141,6 +143,9 @@ impl Job {
         let mut state = state.lock().unwrap();
         if !self.allowed(&state, &cfg) {
             return Ok(None);
+        }
+        if self.live.is_some() {
+            state.timeline.grant(&record, &self.player, raw);
         }
         if !self.persist || !cfg.archive {
             if !state

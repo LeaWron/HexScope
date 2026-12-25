@@ -100,6 +100,7 @@ impl Dashboard {
             .position(|m| m.platform_id == k.0 && m.game_id == k.1)
     }
     fn park(&mut self) {
+        self.timeline.take();
         let game = self.game_key(self.index);
         let extra = self.detach();
         let view = PlayerView {
@@ -127,6 +128,7 @@ impl Dashboard {
         self.clear_view();
     }
     fn clear_view(&mut self) {
+        self.timeline.take();
         self.players.waiting = false;
         self.detach();
         self.players.pages = Paging::default();
@@ -351,15 +353,21 @@ impl Dashboard {
         self.players.waiting = self.waiting_for_self();
         self.strip(ui);
         if self.waiting_for_self() {
+            self.timeline.take();
             self.older_button(ui);
             ui.heading("本人暂无战绩");
             return;
         }
         if self.players.blank && self.selected.is_none() && self.queries[1].trim().is_empty() {
+            self.timeline.take();
             ui.heading("输入昵称#编号或英雄查询战绩");
             return;
         }
+        self.timeline.get_mut().visible = false;
         self.review_body(ui);
+        if !self.timeline.get_mut().visible {
+            self.timeline.take();
+        }
     }
 }
 #[test]

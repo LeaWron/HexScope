@@ -29,6 +29,7 @@ pub struct Page {
 pub(super) enum Work {
     Auto(history::Job),
     Page(Request),
+    Timeline(timeline::Request),
 }
 #[derive(Clone)]
 struct Target {
@@ -246,7 +247,7 @@ impl Request {
             return Err(Error::Stale);
         }
         if archive {
-            for (m, raw) in page.records.iter().zip(games) {
+            for (m, raw) in page.records.iter().zip(&games) {
                 let _guard = history::COMMIT.lock().unwrap();
                 if !self.session(db, state)?.1 {
                     return Err(Error::Stale);
@@ -263,6 +264,12 @@ impl Request {
                 }
             }
         }
+        let mut st = state.lock().unwrap();
+        self.target.check(&st)?;
+        for (game, raw) in page.records.iter().zip(&games) {
+            st.timeline
+                .grant(game, &self.target.player, raw.get().as_bytes());
+        }
         Ok(page)
     }
     pub(super) fn run(self, db: &mut Storage, state: &history::Shared) {
@@ -274,7 +281,7 @@ impl Request {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn bind_live(st: &mut history::State) {
         let client = LcuClient::new(config("1", "synthetic", "HN1").unwrap()).unwrap();
@@ -286,7 +293,7 @@ mod tests {
         st.privacy.bind(&client);
         st.privacy.roster(&game);
     }
-    fn fixture() -> (BridgeWorker, mpsc::Receiver<Work>) {
+    pub(crate) fn fixture() -> (BridgeWorker, mpsc::Receiver<Work>) {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut commands = CommandSender::channel().0;
         commands.pages = Some(Arc::new(tx));

@@ -353,3 +353,4 @@ fn public_name_formats() {
     assert_eq!(riot_id(" A ", ""), "A");
     assert_eq!(riot_id(" ", "00123"), "");
 }
+pub mod timeline;

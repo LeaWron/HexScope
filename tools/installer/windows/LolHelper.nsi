@@ -3,7 +3,8 @@
 !include x64.nsh
 !include LogicLib.nsh
 AllowSkipFiles off
-!define PRODUCT "峡谷档案（LolHelper）"
+!define PRODUCT "HexScope"
+!define LEGACY "峡谷档案（LolHelper）"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LolHelper.Archive.x64"
 !define LINK "${PRODUCT}.lnk"
 !define MUI_ICON "LolHelper.ico"
@@ -15,8 +16,8 @@ RequestExecutionLevel admin
 ManifestSupportedOS all
 VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "${PRODUCT}"
-VIAddVersionKey "CompanyName" "LolHelper Project"
-VIAddVersionKey "LegalCopyright" "Copyright LolHelper contributors"
+VIAddVersionKey "CompanyName" "HexScope Project"
+VIAddVersionKey "LegalCopyright" "Copyright HexScope contributors"
 VIAddVersionKey "FileDescription" "${PRODUCT} 安装程序"
 VIAddVersionKey "FileVersion" "${APP_VERSION} (build ${BUILD_SEQ})"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
@@ -48,7 +49,7 @@ Var suggestionRoot
 Page custom ShortcutPage ShortcutLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_TEXT "启动峡谷档案"
+!define MUI_FINISHPAGE_RUN_TEXT "启动 HexScope"
 !define MUI_FINISHPAGE_RUN_FUNCTION Launch
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishShow
 !insertmacro MUI_PAGE_FINISH
@@ -65,6 +66,7 @@ Var linkPath
 Var stamp
 Var owned
 !macro linkVars id
+  Var ${id}Renamed
   Var ${id}Made
   Var ${id}Removed
   Var ${id}Check
@@ -74,6 +76,9 @@ Var owned
 !macroend
 !insertmacro linkVars Desktop
 !insertmacro linkVars Menu
+Var sourceLink
+Var oldName
+Var oldPublisher
 Var oldVersion
 Var oldSeq
 Var ownsNotice
@@ -156,7 +161,7 @@ FunctionEnd
   ${If} $previous != ""
     ReadRegStr $${id}Old HKLM "${KEY}" "${id}Stamp"
     StrCpy $stamp $${id}Old
-    StrCpy $linkPath "${folder}\${LINK}"
+    StrCpy $linkPath "${folder}\$sourceLink"
     Call InspectLink
     StrCpy $${id}Want $owned
   ${EndIf}
@@ -197,6 +202,14 @@ loaded:
   !insertmacro step 7
   Push $INSTDIR
   StrCpy $INSTDIR $previous
+  StrCpy $sourceLink "${LINK}"
+  ${If} $previous != ""
+    ReadRegStr $oldName HKLM "${KEY}" "DisplayName"
+    ReadRegStr $oldPublisher HKLM "${KEY}" "Publisher"
+    ${If} $oldName == "${LEGACY}"
+      StrCpy $sourceLink "${LEGACY}.lnk"
+    ${EndIf}
+  ${EndIf}
   !insertmacro loadLink Desktop "$DESKTOP"
   !insertmacro loadLink Menu "$SMPROGRAMS"
   Pop $INSTDIR
@@ -742,18 +755,34 @@ skipNotice:
 !macroend
 
 !macro updateLink id folder
-  StrCpy $linkPath "${folder}\${LINK}"
+  StrCpy $linkPath "${folder}\$sourceLink"
   StrCpy $stamp $${id}Old
   Call InspectLink
   StrCpy $${id}New 0
   ${If} $owned == 1
     ${If} $${id}Want == 1
+      ${If} $sourceLink != "${LINK}"
+        ; Same-directory rename preserves the original shortcut and stamp.
+        ; Never adopt the destination, even if its contents look identical.
+        System::Call 'kernel32::MoveFileW(w "$linkPath",w "${folder}\${LINK}") i.r9 ?e'
+        Pop $8
+        ${If} $9 != 1
+          StrCmp $8 80 conflict${id}
+          StrCmp $8 183 conflict${id}
+          Goto failed
+conflict${id}:
+          DetailPrint "同名文件已存在，已保留原快捷方式：$linkPath"
+          Goto skip${id}
+        ${EndIf}
+        StrCpy $${id}Renamed 1
+      ${EndIf}
       StrCpy $${id}New $stamp
     ${Else}
       !insertmacro move "$linkPath" "$linkPath.lh-old" failed
       StrCpy $${id}Removed 1
     ${EndIf}
   ${ElseIf} $${id}Want == 1
+    StrCpy $linkPath "${folder}\${LINK}"
     ; Silent upgrades never recreate a link lost during setup.
     ${If} $previous != ""
       IfSilent skip${id}
@@ -774,7 +803,7 @@ skip${id}:
 
 !macro finishLink id folder rollback
   Delete "$INSTDIR\.lh-stage\${id}.lnk"
-  StrCpy $linkPath "${folder}\${LINK}"
+  StrCpy $linkPath "${folder}\$sourceLink"
   ${If} $${id}Removed == 1
 !if ${rollback}
     !insertmacro move "$linkPath.lh-old" "$linkPath" +1
@@ -783,6 +812,16 @@ skip${id}:
 !endif
   ${EndIf}
 !if ${rollback}
+  StrCpy $linkPath "${folder}\${LINK}"
+  ${If} $${id}Renamed == 1
+    StrCpy $stamp $${id}Old
+    Call InspectLink
+    ${If} $owned == 1
+      !insertmacro restore "$linkPath" "${folder}\$sourceLink"
+    ${Else}
+      StrCpy $restoreFailed 1
+    ${EndIf}
+  ${EndIf}
   ${If} $${id}Made == 1
     StrCpy $stamp $${id}New
     Call InspectLink
@@ -1113,12 +1152,12 @@ accepted:
   !insertmacro updateLink Menu "$SMPROGRAMS"
   ClearErrors
   !insertmacro step 63
+  WriteRegStr HKLM "${KEY}" "DisplayName" "${PRODUCT}"
+  WriteRegStr HKLM "${KEY}" "Publisher" "HexScope Project"
   WriteRegStr HKLM "${KEY}" "DesktopStamp" "$DesktopNew"
   WriteRegStr HKLM "${KEY}" "MenuStamp" "$MenuNew"
   ${If} $previous == ""
     WriteRegStr HKLM "${KEY}" "Owner" "LolHelper.Archive.1"
-    WriteRegStr HKLM "${KEY}" "DisplayName" "${PRODUCT}"
-    WriteRegStr HKLM "${KEY}" "Publisher" "LolHelper Project"
     WriteRegStr HKLM "${KEY}" "DisplayIcon" "$INSTDIR\LolHelper.ico"
     WriteRegStr HKLM "${KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKLM "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -1146,6 +1185,8 @@ regFailed:
   ${If} $previous == ""
     DeleteRegKey HKLM "${KEY}"
   ${Else}
+    WriteRegStr HKLM "${KEY}" "DisplayName" "$oldName"
+    WriteRegStr HKLM "${KEY}" "Publisher" "$oldPublisher"
     WriteRegStr HKLM "${KEY}" "DesktopStamp" "$DesktopOld"
     WriteRegStr HKLM "${KEY}" "MenuStamp" "$MenuOld"
     WriteRegStr HKLM "${KEY}" "DisplayVersion" "$oldVersion"
@@ -1159,6 +1200,7 @@ regFailed:
     ${EndIf}
   ${EndIf}
 failed:
+  StrCpy $restoreFailed 0
   !insertmacro finishLink Desktop "$DESKTOP" 1
   !insertmacro finishLink Menu "$SMPROGRAMS" 1
   SetOutPath "$root64"
@@ -1166,7 +1208,6 @@ failed:
     Delete "$INSTDIR\Update-${BUILD_SEQ}.exe"
   ${EndIf}
   Delete "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe"
-  StrCpy $restoreFailed 0
   !insertmacro finishUpdates 1
   !insertmacro files rollback
   !insertmacro checkRestore
@@ -1184,7 +1225,7 @@ createFailed:
   SetErrorLevel ${FAILURE}
   Abort
 stop:
-  MessageBox MB_ICONSTOP "安装未完成。请退出峡谷档案，检查同名快捷方式、目录冲突和磁盘空间后重试。$\r$\n$INSTDIR" /SD IDOK
+  MessageBox MB_ICONSTOP "安装未完成。请退出 HexScope，检查同名快捷方式、目录冲突和磁盘空间后重试。$\r$\n$INSTDIR" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
 done:
@@ -1226,13 +1267,12 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   Goto done
 failed:
-  StrCpy $restoreFailed 0
   !insertmacro finishUpdates 1
   !insertmacro files rollback
   !insertmacro checkRestore
   RMDir "$INSTDIR\.lh-stage"
 stop:
-  MessageBox MB_ICONSTOP "卸载未完成，请退出峡谷档案并检查安装目录后重试。$\r$\n$INSTDIR" /SD IDOK
+  MessageBox MB_ICONSTOP "卸载未完成，请退出 HexScope 并检查安装目录后重试。$\r$\n$INSTDIR" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
 done:

@@ -8,7 +8,7 @@ pub(super) struct Navigation {
     query: String,
 }
 
-const RIOT_NOTICE: &str = "峡谷档案（LolHelper） isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.";
+const RIOT_NOTICE: &str = "HexScope isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.";
 
 const GROUPS: &[(usize, &str, &str)] = &[
     (
@@ -110,7 +110,7 @@ impl Dashboard {
                                 return;
                             }
                             ui.card().w_fill().p(14).gap(4).children(|ui| {
-                                ui.text("峡谷档案是独立产品，未获 Riot Games 背书。")
+                                ui.text("HexScope是独立产品，未获 Riot Games 背书。")
                                     .muted();
                                 ui.text(
                                     "更新后助手会自动重启。连接异常时，请在「客户端」重新检测。",
@@ -289,7 +289,7 @@ fn settings_navigation_offscreen() -> Result<()> {
         locate!("检查更新");
         click!("青绿");
         click!("关于与致谢");
-        locate!("峡谷档案是独立产品，未获 Riot Games 背书。");
+        locate!("HexScope是独立产品，未获 Riot Games 背书。");
         click!("搜索设置");
         ctx.input.text = "代理".into();
         settle!();

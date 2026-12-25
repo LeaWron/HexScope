@@ -1,0 +1,583 @@
+//! DETAILS shares the read-only history queue. Grants are never reconstructed
+//! from an archived opponent's participation.
+use super::*;
+use std::{
+    io::Read,
+    sync::atomic::{AtomicBool, AtomicI64},
+    time::Instant,
+};
+type Out<T> = std::result::Result<T, TimelineError>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineError {
+    Unavailable,
+    Forbidden,
+    Failed,
+    Invalid,
+    Busy,
+}
+use TimelineError::*;
+#[derive(Default)]
+pub(super) struct Gate {
+    grants: std::collections::HashSet<(i64, String)>,
+    busy: bool,
+    last: Option<Instant>,
+    blocked: bool,
+}
+impl Gate {
+    pub(super) fn reset(&mut self, disconnected: bool) {
+        self.grants.clear();
+        if disconnected {
+            self.blocked = false;
+        }
+    }
+    pub(super) fn grant(&mut self, m: &MatchRecord, player: &str, raw: &[u8]) {
+        if let Ok(root) = serde_json::from_slice::<Value>(raw)
+            && validate(&root, &m.platform_id, m.game_id).is_ok()
+        {
+            self.grants.insert((m.game_id, player.into()));
+        }
+    }
+}
+fn own_summary(game: &MatchRecord, account: &str) -> bool {
+    let mut rows = game.participants.iter().filter(|p| p.puuid == account);
+    account.len() <= 128
+        && rows.next().is_some_and(|p| {
+            public_identity(account, &p.riot_name) && p.platform_id == game.platform_id
+        })
+        && rows.next().is_none()
+}
+
+struct Ticket {
+    manual: bool,
+    state: history::Shared,
+    active: Arc<AtomicBool>,
+    generation: u64,
+    connection: u64,
+    owner: String,
+    region: String,
+    player: String,
+    id: i64,
+    expires: AtomicI64,
+    cancelled: AtomicBool,
+}
+impl Ticket {
+    fn check(&self, st: &history::State) -> Out<()> {
+        if self.cancelled.load(Ordering::Acquire)
+            || !self.active.load(Ordering::Acquire)
+            || self.generation != st.generation
+            || now() >= self.expires.load(Ordering::Acquire)
+            || !st
+                .owner
+                .as_ref()
+                .is_some_and(|(o, r)| o == &self.owner && r == &self.region)
+        {
+            return Err(Unavailable);
+        }
+        if st.timeline.blocked
+            || st.denied.contains(&self.player)
+            || st.denied.contains(&self.owner)
+            || (self.player != self.owner
+                && !st.scope.as_ref().is_some_and(|(o, r, _, ids)| {
+                    o == &self.owner && r == &self.region && ids.contains(&self.player)
+                }))
+        {
+            return Err(Forbidden);
+        }
+        Ok(())
+    }
+    fn current(&self) -> Out<()> {
+        self.check(&self.state.lock().unwrap())
+    }
+}
+/// Clones share a single result. Dropping the last handle cancels delivery.
+#[derive(Clone)]
+pub struct TimelineQuery(Arc<Handle>);
+struct Handle {
+    ticket: Arc<Ticket>,
+    rx: std::sync::Mutex<Option<mpsc::Receiver<Out<String>>>>,
+}
+impl std::fmt::Debug for TimelineQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimelineQuery").finish_non_exhaustive()
+    }
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.ticket.cancelled.store(true, Ordering::Release);
+    }
+}
+impl TimelineQuery {
+    pub fn valid(&self) -> bool {
+        self.0.ticket.current().is_ok()
+    }
+    pub fn poll(&mut self) -> Option<Out<String>> {
+        let t = &self.0.ticket;
+        let st = t.state.try_lock().ok()?;
+        let mut rx = self.0.rx.try_lock().ok()?;
+        let result = match rx.as_ref()?.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) if t.check(&st).is_ok() => return None,
+            _ => Err(Unavailable),
+        };
+        *rx = None;
+        Some(t.check(&st).and(result))
+    }
+}
+pub(super) struct Request {
+    ticket: Arc<Ticket>,
+    tx: mpsc::Sender<Out<String>>,
+    queued: Instant,
+}
+impl BridgeWorker {
+    pub fn match_timeline(&self, account: &str, game: &MatchRecord) -> Out<TimelineQuery> {
+        self.enqueue_timeline(account, game, false)
+    }
+    /// One explicit click for the connected player's archived game only.
+    pub fn load_own_timeline(&self, account: &str, game: &MatchRecord) -> Out<TimelineQuery> {
+        if !own_summary(game, account) {
+            return Err(Forbidden);
+        }
+        self.enqueue_timeline(account, game, true)
+    }
+    fn enqueue_timeline(
+        &self,
+        account: &str,
+        game: &MatchRecord,
+        manual: bool,
+    ) -> Out<TimelineQuery> {
+        let active = self.control.try_lock().map_err(|_| Busy)?.active.clone();
+        let mut st = self.state.try_lock().map_err(|_| Busy)?;
+        let (owner, region) = st.owner.as_ref().ok_or(Unavailable)?;
+        if owner.is_empty() || owner != account || region != &game.platform_id {
+            return Err(Forbidden);
+        }
+        if sgp_base_url(region).is_none() {
+            return Err(Unavailable);
+        }
+        if game.game_id <= 0 || game.source != "sgp" {
+            return Err(Invalid);
+        }
+        let player = if game.participants.iter().any(|p| p.puuid == account) {
+            account
+        } else {
+            game.participants
+                .iter()
+                .map(|p| p.puuid.as_str())
+                .find(|p| {
+                    !p.is_empty()
+                        && !st.denied.contains(*p)
+                        && st.timeline.grants.contains(&(game.game_id, p.to_string()))
+                })
+                .ok_or(Forbidden)?
+        };
+        let ticket = Arc::new(Ticket {
+            manual,
+            state: self.state.clone(),
+            active,
+            generation: st.generation,
+            connection: st.connection,
+            owner: owner.clone(),
+            region: region.clone(),
+            player: player.into(),
+            id: game.game_id,
+            expires: AtomicI64::new(now() + 15000),
+            cancelled: AtomicBool::new(false),
+        });
+        ticket.check(&st)?;
+        if st.timeline.busy
+            || st
+                .timeline
+                .last
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return Err(Busy);
+        }
+        let (tx, rx) = mpsc::channel();
+        self.commands
+            .pages
+            .as_ref()
+            .ok_or(Unavailable)?
+            .try_send(older::Work::Timeline(Request {
+                ticket: ticket.clone(),
+                tx,
+                queued: Instant::now(),
+            }))
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => Busy,
+                _ => Unavailable,
+            })?;
+        st.timeline.busy = true;
+        Ok(TimelineQuery(Arc::new(Handle {
+            ticket,
+            rx: std::sync::Mutex::new(Some(rx)),
+        })))
+    }
+}
+const LIMIT: u64 = 8 * 1024 * 1024;
+impl Request {
+    fn run_with(self, db: &Storage, fetch: impl FnOnce(&SgpClient, &str) -> Out<(u16, Vec<u8>)>) {
+        let result = self.execute(db, fetch);
+        self.ticket.state.lock().unwrap().timeline.busy = false;
+        let _ = self.tx.send(result);
+    }
+    pub(super) fn run(self, db: &Storage) {
+        self.run_with(db, Self::get);
+    }
+    fn get(client: &SgpClient, url: &str) -> Out<(u16, Vec<u8>)> {
+        let mut response = client
+            .http
+            .get(url)
+            .bearer_auth(&client.session.sgp_token)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .map_err(|_| Failed)?;
+        let status = response.status().as_u16();
+        let mut bytes = Vec::new();
+        if status == 200 {
+            response
+                .by_ref()
+                .take(LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Failed)?;
+        }
+        Ok((status, bytes))
+    }
+    fn block(&self) {
+        let mut st = self.ticket.state.lock().unwrap();
+        if st.connection == self.ticket.connection {
+            st.timeline.blocked = true;
+        }
+    }
+    fn execute(
+        &self,
+        db: &Storage,
+        fetch: impl FnOnce(&SgpClient, &str) -> Out<(u16, Vec<u8>)>,
+    ) -> Out<String> {
+        let t = &self.ticket;
+        t.current()?;
+        let session = || {
+            if !t.manual && !AutomationConfig::load(db).map_err(|_| Unavailable)?.history {
+                return Err(Forbidden);
+            }
+            db.load_valid_session_cache(now())
+                .map_err(|_| Unavailable)?
+                .filter(|s| {
+                    s.puuid == t.owner && s.platform_id == t.region && !s.sgp_token.is_empty()
+                })
+                .ok_or(Unavailable)
+        };
+        let s = session()?;
+        t.expires.store(s.expires_at, Ordering::Release);
+        if t.manual
+            || !t
+                .state
+                .lock()
+                .unwrap()
+                .timeline
+                .grants
+                .contains(&(t.id, t.player.clone()))
+        {
+            if t.owner != t.player {
+                return Err(Forbidden);
+            }
+            let raw = db
+                .raw(&t.region, t.id)
+                .map_err(|_| Unavailable)?
+                .ok_or(Forbidden)?;
+            let m = older::checked_match(&t.region, &t.owner, &raw).map_err(|_| Invalid)?;
+            if t.manual && !own_summary(&m, &t.owner) {
+                return Err(Forbidden);
+            }
+            if m.game_id != t.id {
+                return Err(Invalid);
+            }
+            validate(
+                &serde_json::from_slice(&raw).map_err(|_| Invalid)?,
+                &t.region,
+                t.id,
+            )?;
+        }
+        let client = SgpClient::new(s).map_err(|_| Unavailable)?;
+        // sgp_base_url accepts Tencent RSO IDs only (including Tencent PBE).
+        let url = format!(
+            "{}/match-history-query/v1/products/lol/{}_{}/DETAILS",
+            sgp_base_url(&t.region).ok_or(Unavailable)?,
+            t.region.to_ascii_uppercase(),
+            t.id
+        );
+        {
+            let mut st = t.state.lock().unwrap();
+            t.check(&st)?;
+            if self.queued.elapsed() > Duration::from_secs(5) {
+                return Err(Unavailable);
+            }
+            st.timeline.last = Some(Instant::now());
+        }
+        let (status, bytes) = fetch(&client, &url)?;
+        if matches!(status, 401 | 403) {
+            self.block();
+            return Err(Forbidden);
+        }
+        t.current()?;
+        session()?;
+        match status {
+            200 => (),
+            404 => return Err(Unavailable),
+            429 => return Err(Busy),
+            _ => return Err(Failed),
+        }
+        if bytes.len() as u64 > LIMIT {
+            return Err(Invalid);
+        }
+        let raw = String::from_utf8(bytes).map_err(|_| Invalid)?;
+        let root: Value = serde_json::from_str(&raw).map_err(|_| Invalid)?;
+        if let Err(e) = validate(&root, &t.region, t.id) {
+            if e == Forbidden {
+                self.block();
+            }
+            return Err(e);
+        }
+        let data = root
+            .get("json")
+            .or_else(|| root.get("info"))
+            .unwrap_or(&root);
+        if t.manual
+            && data["participants"].as_array().is_some_and(|rows| {
+                rows.iter().any(|p| {
+                    p["puuid"] == t.owner && (!roster::name_visible(p) || p["private"] == true)
+                })
+            })
+        {
+            self.block();
+            return Err(Forbidden);
+        }
+        if !data["frames"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_object))
+        {
+            return Err(Invalid);
+        }
+        t.current()?;
+        Ok(raw)
+    }
+}
+fn validate(root: &Value, region: &str, id: i64) -> Out<()> {
+    let key = format!("{}_{}", region, id);
+    let mut identified = false;
+    for v in [root, &root["metadata"], &root["json"], &root["info"]] {
+        if v["private"] == true || !roster::name_visible(v) {
+            return Err(Forbidden);
+        }
+        for k in ["platformId", "platformID", "platform_id"] {
+            if let Some(x) = v.get(k)
+                && !x.as_str().is_some_and(|p| p.eq_ignore_ascii_case(region))
+            {
+                return Err(Invalid);
+            }
+        }
+        for k in ["gameId", "game_id", "match_id", "matchId"] {
+            if let Some(x) = v.get(k) {
+                if x.as_i64() != Some(id)
+                    && !x
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&key) || s == id.to_string())
+                {
+                    return Err(Invalid);
+                }
+                identified = true;
+            }
+        }
+    }
+    identified.then_some(()).ok_or(Invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const RAW: &str = r#"{"gameId":7,"participants":[{"puuid":"me"}]}"#;
+    const GOOD: &str =
+        r#"{"metadata":{"match_id":"HN1_7"},"json":{"gameId":7,"frames":[{"events":[]}]}}"#;
+    fn setup() -> (
+        Storage,
+        BridgeWorker,
+        mpsc::Receiver<older::Work>,
+        MatchRecord,
+    ) {
+        let (w, rx) = older::tests::fixture();
+        let mut db = Storage::open(":memory:").unwrap();
+        AutomationConfig {
+            history: true,
+            ..Default::default()
+        }
+        .save(&db)
+        .unwrap();
+        db.save_session_cache(&SessionCache {
+            platform_id: "HN1".into(),
+            puuid: "me".into(),
+            expires_at: now() + 60000,
+            updated_at: now(),
+            sgp_token: "synthetic".into(),
+        })
+        .unwrap();
+        let m = parse_sgp_match_json("HN1", RAW.as_bytes()).unwrap();
+        db.upsert_match(&m, Some(RAW.as_bytes())).unwrap();
+        (db, w, rx, m)
+    }
+    fn take(rx: &mpsc::Receiver<older::Work>) -> Request {
+        let older::Work::Timeline(req) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        req
+    }
+    #[test]
+    fn read_only_details() {
+        use std::io::Write;
+        let (db, w, rx, m) = setup();
+        let mut q = w.match_timeline("me", &m).unwrap();
+        assert!(q.poll().is_none());
+        assert!(matches!(w.match_timeline("me", &m), Err(Busy)));
+        take(&rx).run_with(&db, |client, url| {
+            let path = "/match-history-query/v1/products/lol/HN1_7/DETAILS";
+            assert_eq!(url, format!("https://hn1-k8s-sgp.lol.qq.com:21019{path}"));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut data = [0; 2048];
+                let n = stream.read(&mut data).unwrap();
+                assert!(
+                    String::from_utf8_lossy(&data[..n])
+                        .starts_with(&format!("GET {path} HTTP/1.1"))
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    GOOD.len(),
+                    GOOD
+                )
+                .unwrap();
+            });
+            let local = SgpClient {
+                session: client.session.clone(),
+                http: Client::builder().no_proxy().build().unwrap(),
+            };
+            let result = Request::get(&local, &format!("http://{addr}{path}"));
+            server.join().unwrap();
+            result
+        });
+        assert_eq!(q.poll(), Some(Ok(GOOD.into())));
+        assert!(q.valid() && q.poll().is_none());
+        assert!(matches!(w.match_timeline("me", &m), Err(Busy)));
+    }
+    #[test]
+    fn rejects_and_stops() {
+        for (code, raw, error) in [
+            (401, "", Forbidden),
+            (403, "", Forbidden),
+            (429, "", Busy),
+            (200, "bad", Invalid),
+            (200, r#"{"gameId":8,"frames":[{}]}"#, Invalid),
+            (
+                200,
+                r#"{"gameId":7,"platformId":"HN2","frames":[{}]}"#,
+                Invalid,
+            ),
+        ] {
+            let (db, w, rx, m) = setup();
+            let mut q = w.match_timeline("me", &m).unwrap();
+            take(&rx).run_with(&db, |_, _| Ok((code, raw.as_bytes().to_vec())));
+            assert_eq!(q.poll(), Some(Err(error)));
+            if error == Forbidden {
+                assert!(matches!(w.match_timeline("me", &m), Err(Forbidden)))
+            }
+        }
+    }
+    #[test]
+    fn scoped_and_cancelled() {
+        let (db, w, rx, mut m) = setup();
+        assert!(matches!(w.match_timeline("other", &m), Err(Forbidden)));
+        m.platform_id = "HN2".into();
+        assert!(matches!(w.match_timeline("me", &m), Err(Forbidden)));
+        m.platform_id = "HN1".into();
+        drop(w.match_timeline("me", &m).unwrap());
+        take(&rx).run_with(&db, |_, _| panic!());
+        m.participants[0].puuid = "p".into();
+        assert!(matches!(w.match_timeline("me", &m), Err(Forbidden)));
+        w.state
+            .lock()
+            .unwrap()
+            .timeline
+            .grant(&m, "p", RAW.replace("\"me\"", "\"p\"").as_bytes());
+        let mut q = w.match_timeline("me", &m).unwrap();
+        take(&rx).run_with(&db, |_, _| {
+            w.state.lock().unwrap().reset();
+            Ok((200, GOOD.as_bytes().to_vec()))
+        });
+        assert!(!q.valid());
+        assert_eq!(q.poll(), Some(Err(Unavailable)));
+    }
+    #[test]
+    fn manual_archive_only() {
+        for mode in ["success", "missing", "hidden", "late", "denied", "private"] {
+            let (mut db, w, rx, _) = setup();
+            AutomationConfig::default().save(&db).unwrap();
+            let raw = r#"{"gameId":7,"platformId":"HN1","participants":[{"participantId":1,"puuid":"me","riotIdGameName":"Player"}]}"#;
+            let mut m = parse_sgp_match_json("HN1", raw.as_bytes()).unwrap();
+            if mode != "missing" {
+                let stored = if mode == "hidden" {
+                    raw.replace("Player", "anonymous")
+                } else {
+                    raw.into()
+                };
+                db.upsert_match(&m, Some(stored.as_bytes())).unwrap();
+            }
+            m.participants[0].puuid = "other".into();
+            assert!(matches!(w.load_own_timeline("me", &m), Err(Forbidden)));
+            m.participants[0].puuid = "me".into();
+            let mut q = w.load_own_timeline("me", &m).unwrap();
+            take(&rx).run_with(&db, |_, _| match mode {
+                "late" => {
+                    w.state.lock().unwrap().reset();
+                    Ok((200, GOOD.as_bytes().to_vec()))
+                }
+                "success" => Ok((200, GOOD.as_bytes().to_vec())),
+                "denied" => Ok((403, vec![])),
+                "private" => Ok((200, br#"{"private":true,"gameId":7}"#.to_vec())),
+                _ => panic!("invalid archive fetched"),
+            });
+            match mode {
+                "success" => assert_eq!(q.poll(), Some(Ok(GOOD.into()))),
+                "late" => assert_eq!(q.poll(), Some(Err(Unavailable))),
+                _ => assert_eq!(q.poll(), Some(Err(Forbidden))),
+            }
+            if matches!(mode, "denied" | "private") {
+                assert!(matches!(w.load_own_timeline("me", &m), Err(Forbidden)));
+            }
+            assert!(!AutomationConfig::load(&db).unwrap().history);
+        }
+    }
+    #[test]
+    fn manual_requires_cached_session() {
+        let (w, rx) = older::tests::fixture();
+        let mut db = Storage::open(":memory:").unwrap();
+        let raw = br#"{"gameId":7,"participants":[{"puuid":"me","riotIdGameName":"Player"}]}"#;
+        let m = parse_sgp_match_json("HN1", raw).unwrap();
+        db.upsert_match(&m, Some(raw)).unwrap();
+        let mut q = w.load_own_timeline("me", &m).unwrap();
+        take(&rx).run_with(&db, |_, _| panic!());
+        assert_eq!(q.poll(), Some(Err(Unavailable)));
+    }
+    #[test]
+    fn disabled() {
+        let (db, w, rx, m) = setup();
+        AutomationConfig {
+            history: false,
+            ..Default::default()
+        }
+        .save(&db)
+        .unwrap();
+        let mut q = w.match_timeline("me", &m).unwrap();
+        take(&rx).run_with(&db, |_, _| panic!());
+        assert_eq!(q.poll(), Some(Err(Forbidden)));
+    }
+}
