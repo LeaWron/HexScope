@@ -142,7 +142,147 @@ fn dedicated(name: &str) -> bool {
         })
 }
 #[cfg(any(test, windows))]
+fn drive_dir(raw: &str) -> Option<&str> {
+    let path = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let path = path.strip_suffix('\\').unwrap_or(path);
+    if !path.as_bytes().first()?.is_ascii_alphabetic() || !path.get(1..)?.starts_with(":\\") {
+        return None;
+    }
+    let parts = path[3..].split('\\');
+    if parts.clone().any(|part| {
+        part.is_empty()
+            || part.ends_with(['.', ' '])
+            || part
+                .chars()
+                .any(|c| c.is_control() || r#"/:*?"<>|"#.contains(c))
+    }) {
+        return None;
+    }
+    dedicated(parts.last()?).then_some(path)
+}
+
+#[cfg(any(test, windows))]
+fn same_path(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CompareStringOrdinal(
+                a: *const u16,
+                n: i32,
+                b: *const u16,
+                m: i32,
+                ignore_case: i32,
+            ) -> i32;
+        }
+        let a: Vec<_> = a.encode_utf16().collect();
+        let b: Vec<_> = b.encode_utf16().collect();
+        // CSTR_EQUAL, with Windows ordinal case folding and no locale conversions.
+        unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2
+        }
+    }
+    #[cfg(not(windows))]
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(any(test, windows))]
+fn registered(actual: &str, owner: &str, location: &str, fixed: bool) -> bool {
+    fixed
+        && owner == "LolHelper.Archive.1"
+        && matches!((drive_dir(actual), drive_dir(location)), (Some(a), Some(b)) if same_path(a,b))
+}
+
+#[cfg(all(windows, not(test)))]
+fn custom_install(dir: &Path) -> Option<()> {
+    use std::ffi::c_void;
+    type Key = *mut c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            root: Key,
+            name: *const u16,
+            options: u32,
+            access: u32,
+            key: *mut Key,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: Key,
+            name: *const u16,
+            reserved: *mut u32,
+            kind: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(key: Key) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+    fn read(key: Key, name: &str) -> Option<String> {
+        let mut data = vec![0u16; 32768];
+        let mut bytes = (data.len() * 2) as u32;
+        let mut kind = 0;
+        // Require a single terminated REG_SZ, without expansion or embedded NULs.
+        if unsafe {
+            RegQueryValueExW(
+                key,
+                wide(name).as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        } != 0
+            || kind != 1
+            || bytes % 2 != 0
+        {
+            return None;
+        }
+        let value = data.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
+        if value.contains(&0) {
+            return None;
+        }
+        String::from_utf16(value).ok()
+    }
+    let actual = drive_dir(dir.to_str()?)?;
+    let fixed = unsafe { GetDriveTypeW(wide(&actual[..3]).as_ptr()) } == 3;
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LolHelper.Archive.x64");
+    let mut key = std::ptr::null_mut();
+    // HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE | KEY_WOW64_64KEY.
+    if unsafe { RegOpenKeyExW(-2147483646isize as Key, subkey.as_ptr(), 0, 0x101, &mut key) } != 0 {
+        return None;
+    }
+    let owner = read(key, "Owner");
+    let location = read(key, "InstallLocation");
+    unsafe {
+        RegCloseKey(key);
+    }
+    let location = location?;
+    if !registered(actual, &owner?, &location, fixed) {
+        return None;
+    }
+    let resolved = dir.canonicalize().ok()?;
+    (resolved == Path::new(&location).canonicalize().ok()?
+        && same_path(drive_dir(resolved.to_str()?)?, actual))
+    .then_some(())
+}
+
+#[cfg(any(test, windows))]
 fn installed(exe: &Path, root: &Path) -> bool {
+    #[cfg(test)]
+    let custom = |_: &Path| false;
+    #[cfg(all(windows, not(test)))]
+    let custom = |dir: &Path| custom_install(dir).is_some();
+    layout(exe, root, custom)
+}
+
+#[cfg(any(test, windows))]
+fn layout(exe: &Path, root: &Path, custom: impl FnOnce(&Path) -> bool) -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
@@ -153,7 +293,8 @@ fn installed(exe: &Path, root: &Path) -> bool {
     let (Ok(parent), Ok(root)) = (parent.canonicalize(), root.canonicalize()) else {
         return false;
     };
-    parent.as_os_str().eq_ignore_ascii_case(root.as_os_str())
+    let trusted = parent.as_os_str().eq_ignore_ascii_case(root.as_os_str());
+    (trusted || custom(dir))
         && dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -168,6 +309,36 @@ fn installed(exe: &Path, root: &Path) -> bool {
 }
 #[test]
 fn dedicated_install_names() {
+    let owner = "LolHelper.Archive.1";
+    let dir = r"\\?\D:\游戏 工具\LolHelper-QA_1";
+    let loc = r"d:\游戏 工具\lolhelper-qa_1\";
+    assert!(registered(dir, owner, loc, true));
+    assert!(registered(r"D:\LolHelper", owner, r"D:\LolHelper", true));
+    assert!(!registered(dir, owner, loc, false));
+    assert!(!registered(dir, "LolHelper.Archive.10", loc, true));
+    for bad in [
+        r"\\host\share\LolHelper",
+        r"\\?\UNC\host\share\LolHelper",
+        r"D:LolHelper",
+        r"..\LolHelper",
+        r"D:\..\LolHelper",
+        r"D:\.\LolHelper",
+        r"D:\bad \LolHelper",
+        r"D:\\LolHelper",
+        r"D:\LolHelper-fake.",
+        r"D:\LolHelper-甲",
+        r"D:\LolHelper-1:ads",
+        "",
+    ] {
+        assert!(!registered(bad, owner, bad, true));
+    }
+    for other in [
+        r"C:\游戏 工具\LolHelper-QA_1",
+        r"D:\游戏工具\LolHelper-QA_1",
+        r"D:\游戏 工具\LolHelper-QA_12",
+    ] {
+        assert!(!registered(dir, owner, other, true));
+    }
     assert!(dedicated("LOLHELPER"));
     assert!(dedicated("lolHelper-Test_1-a"));
     assert!(dedicated(&format!("LolHelper-{}", "x".repeat(63))));
@@ -189,9 +360,15 @@ pub fn run() -> Option<()> {
         Shell::FOLDERID_ProgramFiles,
         WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_YESNO},
     };
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let current = std::env::current_exe().ok()?;
+    if !installed(&current, &win::folder(FOLDERID_ProgramFiles)?) {
+        return None;
+    }
+    let exe = current.canonicalize().ok()?;
     let dir = exe.parent()?;
-    if !installed(&exe, &win::folder(FOLDERID_ProgramFiles)?) {
+    if !exe.file_name()?.eq_ignore_ascii_case("LolHelper.exe")
+        || current.parent()?.canonicalize().ok()? != dir
+    {
         return None;
     }
     let v = env!("LOLHELPER_GH_VERSION");
@@ -250,7 +427,10 @@ mod tests {
         let exe = dir.join("LOLHELPER.EXE");
         fs::write(&exe, b"test").unwrap();
         assert!(!installed(&exe, &root));
+        assert!(!layout(&exe, &dir, |candidate| candidate == dir));
         fs::write(dir.join("app.exe"), b"test").unwrap();
+        assert!(layout(&exe, &dir, |candidate| candidate == dir));
+        assert!(!layout(&exe, &dir, |candidate| candidate == root));
         assert!(installed(&exe, &root.canonicalize().unwrap()));
         assert!(!installed(&exe, root.parent().unwrap()));
         assert!(!installed(&dir.join("app.exe"), &root));
