@@ -801,16 +801,24 @@ Var updatePlaced
 
 ; Both REG_SZ values are absent on legacy installs. Never infer ownership
 ; from BuildSeq alone. RRF_SUBKEY_WOW6464KEY | RRF_RT_REG_SZ.
-!macro readUpdate name dest
+!macro readUpdate name dest code
   System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "${name}",i 0x10002,p 0,p 0,*i .r1) i.r0'
+!ifdef CI_DIAGNOSTIC
+  IntOp $ciStep $0 + ${code}000
+!endif
   StrCmp $0 0 0 failed
+  !insertmacro step ${code}1
   IntCmp $1 42 +1 +1 failed
+  !insertmacro step ${code}2
   ClearErrors
   ReadRegStr ${dest} HKLM "${KEY}" "${name}"
   IfErrors failed
   StrLen $2 ${dest}
   IntOp $2 $2 + 1
   IntOp $2 $2 * 2
+!ifdef CI_DIAGNOSTIC
+  IntOp $ciStep $1 + ${code}300
+!endif
   IntCmp $2 $1 +1 failed failed
 !macroend
 
@@ -865,19 +873,24 @@ Var updatePlaced
   System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "UpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
   ${If} $0 == 2
     System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "PendingUpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
+    !insertmacro step 90
     StrCmp $0 2 0 failed
   ${Else}
-    !insertmacro readUpdate UpdateSeq $currentUpdate
-    !insertmacro readUpdate PendingUpdateSeq $pendingUpdate
+    !insertmacro readUpdate UpdateSeq $currentUpdate 7
+    !insertmacro readUpdate PendingUpdateSeq $pendingUpdate 8
+    !insertmacro step 91
     ReadRegStr $incomingPart HKLM "${KEY}" "BuildSeq"
     IfErrors failed
+    !insertmacro step 92
     StrCmpS $currentUpdate $incomingPart 0 failed
+    !insertmacro step 93
     StrCpy $installedPart $currentUpdate
     StrCpy $incomingPart "18446744073709551615"
     Call ${prefix}ComparePart
     IntCmp $comparison 0 +1 +1 failed
     ${If} $pendingUpdate != ""
-      StrCpy $installedPart $pendingUpdate
+      !insertmacro step 94
+    StrCpy $installedPart $pendingUpdate
       StrCpy $incomingPart $currentUpdate
       Call ${prefix}ComparePart
       StrCmp $comparison -1 0 failed
