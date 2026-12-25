@@ -16,6 +16,29 @@ STORE = "https://storage.cnb.cool/object"
 
 
 class Tests(unittest.TestCase):
+    @patch.object(c, "git")
+    def test_commit_hints(self, git):
+        refs = {REF: OLD, MAIN: OLD}
+        args = ("hint", TAG, OLD, refs, ".", None)
+        for hint in (TAG, REF, MAIN, "main", OLD):
+            c.check_hint(hint, *args)
+        for hint in ("--private", "HEAD~1", NEW, "aaa", "v1.2.4"):
+            with self.assertRaises(c.Validation) as err:
+                c.check_hint(hint, *args)
+            self.assertNotIn("private", str(err.exception))
+        git.assert_not_called()
+        git.return_value = f"ref: {MAIN}\tHEAD\n{OLD}\tHEAD\n".encode()
+        c.check_hint("HEAD", *args)
+        git.return_value = (OLD + "\n").encode()
+        self.assertRaises(c.Validation, c.check_hint, "HEAD", *args)
+        c.check_hint(OLD[:8], *args)
+        git.return_value += ("aaaaaaaa" + "b" * 32 + "\n").encode()
+        self.assertRaises(c.Validation, c.check_hint, OLD[:8], *args)
+        refs[MAIN] = NEW
+        self.assertRaises(c.Validation, c.check_hint, "main", *args)
+        refs[REF] = NEW
+        self.assertRaises(c.Validation, c.check_hint, TAG, *args)
+
     @patch.object(c, "local", return_value=FILES)
     @patch.object(c, "verify")
     @patch.object(c, "write")

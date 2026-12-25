@@ -202,6 +202,41 @@ def publish_git(root, tag, commit, token, preflight):
     require(not plan(refs_at(root, token), tag, commit, ancestor))
 
 
+def check_hint(hint, label, tag, commit, refs, root, token):
+    target = "refs/tags/" + tag
+    main = "refs/heads/main"
+    require(refs.get(target) == commit, "git.tag conflict")
+    if not hint:
+        return
+    aliases = {tag: target, target: target, "main": main, main: main, "HEAD": main}
+    value = hint.lower()
+    hex_id = bool(re.fullmatch("[0-9a-fA-F]+", hint))
+    prefix = hex_id and commit.startswith(value)
+    kind = "hex" if hex_id else "symbol"
+    matches = "unchecked"
+    if hint in aliases:
+        kind = "tag" if aliases[hint] == target else "branch"
+        if hint == "HEAD":
+            kind = "HEAD"
+            lines = git(root, "ls-remote", "--symref", REMOTE, "HEAD",
+                        token=token).decode().splitlines()
+            require(lines == ["ref: refs/heads/main\tHEAD", commit + "\tHEAD"],
+                    label + " conflict kind=HEAD length=4 resolution mismatch")
+        if refs.get(aliases[hint]) == commit:
+            return
+    elif prefix and len(value) == 40:
+        return
+    elif prefix and 4 <= len(value) < 40:
+        # Use only a derived prefix of the verified commit in the full checkout.
+        ids = git(root, "rev-parse", "--disambiguate=" + commit[:len(value)]).decode().splitlines()
+        matches = len(ids)
+        if ids == [commit]:
+            return
+    raise Validation(f"{label} conflict kind={kind} length={len(hint)} prefix={prefix} "
+                     f"candidates={matches} main_matches={refs.get(main) == commit} "
+                     f"tag_matches=True known_ref={hint in aliases}")
+
+
 def write(tag, commit, files, token):
     require(token and re.fullmatch(r"[!-~]+", token))
     title = "HexScope " + tag
@@ -224,15 +259,17 @@ def write(tag, commit, files, token):
         for key in ("tag_commitish", "target_commitish"):
             if key in row:
                 hint = field(row, key, str, "release." + key)
-                require(hint in ("", commit) or
-                        hint == "main" and remote.get("refs/heads/main") == commit,
-                        "release." + key + " conflict")
+                check_hint(hint, "release." + key, tag, commit, remote, Path(directory), token)
 
     def inspect(row):
         identity(row)
-        match(row, "name", title, "release.name")
-        match(row, "body", body, "release.body")
-        match(row, "prerelease", False, "release.prerelease")
+        errors = []
+        for key, expected in (("name", title), ("body", body), ("prerelease", False)):
+            try:
+                match(row, key, expected, "release." + key)
+            except Validation as exc:
+                errors.append(str(exc))
+        require(not errors, ", ".join(errors))
         draft = field(row, "draft", bool, "release.draft")
         seen = set()
         assets = [] if row.get("assets", False) is None else field(row, "assets", list, "release.assets")
@@ -240,10 +277,12 @@ def write(tag, commit, files, token):
             name = field(asset, "name", str, "asset.name")
             require(name in files and name not in seen, "asset.name conflict")
             match(asset, "size", len(files[name]), "asset.size")
-            require(field(asset, "hash_algo", str, "asset.hash_algo").lower()
-                    in ("sha256", "sha-256"), "asset.hash_algo conflict")
-            require(field(asset, "hash_value", str, "asset.hash_value").lower()
-                    == digest(files[name]), "asset.hash_value conflict")
+            algo = field(asset, "hash_algo", str, "asset.hash_algo").lower()
+            checksum = field(asset, "hash_value", str, "asset.hash_value").lower()
+            require(algo
+                    in ("sha256", "sha-256"), f"asset.hash_algo conflict length={len(algo)}")
+            require(checksum == digest(files[name]), "asset.hash_value conflict "
+                    f"length={len(checksum)} hex={bool(re.fullmatch('[0-9a-f]+', checksum))}")
             seen.add(name)
         require(draft or seen == set(files), "published assets incomplete")
         return seen
@@ -327,9 +366,14 @@ def write(tag, commit, files, token):
                 require(field(ticket, "expires_in_sec", int, "expiry") > 0, "expiry invalid")
                 require(re.fullmatch(
                     re.escape(endpoint + "/asset-upload-confirmation/") +
-                    r"[\w-][\w.~-]*/[\w-][\w.~-]*(?:\?ttl=0)?", confirm, re.ASCII), "confirmation format")
-                require(urlsplit(ticket["upload_url"]).hostname != "api.cnb.cool")
-                request("PUT", ticket["upload_url"], data=data)
+                    r"[\w-][\w.~-]*/[\w-][\w.~-]*(?:\?ttl=0)?", confirm, re.ASCII), "confirmation format "
+                    f"endpoint={confirm.startswith(endpoint + '/asset-upload-confirmation/')} "
+                    f"segments={urlsplit(confirm).path.count('/')} query={'?' in confirm}")
+                try:
+                    require(urlsplit(ticket["upload_url"]).hostname != "api.cnb.cool", "API host")
+                    request("PUT", ticket["upload_url"], data=data)
+                except Validation as exc:
+                    raise Validation(f"upload {name} {exc}") from None
                 request("POST", confirm, token=token)
                 seen = refresh()
                 require(name in seen, "confirmed asset missing")
