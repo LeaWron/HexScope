@@ -35,7 +35,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         4,
         "关于",
-        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 接收测试版更新 立即更新 帮助 许可 关于与致谢 独立产品声明 riot games",
+        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 接收测试版更新 立即更新 帮助 许可 关于与致谢 riot games",
     ),
 ];
 
@@ -112,12 +112,7 @@ impl Dashboard {
                                 return;
                             }
                             ui.card().w_fill().p(14).gap(4).children(|ui| {
-                                ui.text("HexScope是独立产品，未获 Riot Games 背书。")
-                                    .muted();
-                                ui.text(
-                                    "更新后助手会自动重启。连接异常时，请在「客户端」重新检测。",
-                                )
-                                .w_fill();
+                                ui.text("更新后助手会自动重启。").w_fill();
                                 ui.text(RIOT_NOTICE).w_fill().text_sm().muted().selectable();
                                 for line in include_str!("../../../NOTICE.txt")
                                     .lines()
@@ -171,7 +166,7 @@ impl Dashboard {
                                                 region_label(r)
                                             )
                                         }
-                                        None => "会话缓存 · 未缓存".into(),
+                                        None => "暂无会话缓存".into(),
                                     });
                                 }
                             }
@@ -344,7 +339,7 @@ fn settings_navigation_offscreen() -> Result<()> {
         locate!("检查更新");
         click!("青绿");
         click!("关于与致谢");
-        locate!("HexScope是独立产品，未获 Riot Games 背书。");
+        locate!(RIOT_NOTICE);
         click!("搜索设置");
         ctx.input.text = "X".into();
         settle!();

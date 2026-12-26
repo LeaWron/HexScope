@@ -117,7 +117,6 @@ fn game_names_panel(
     width: i32,
 ) {
     ui.heading("游戏内公开名单");
-    ui.text("来自本机当前游戏 · 仅展示，不关联战绩").muted();
     let mut teams = [100, 200];
     teams.sort_by_key(|id| !players.iter().any(|p| p.is_self && p.team_id == *id));
     for group in teams.chunks(columns) {
@@ -165,8 +164,6 @@ impl Dashboard {
             "英雄比较 · 海克斯大乱斗 · {}",
             BAND_NAMES[self.band]
         ));
-        ui.text("仅比较有样本的当前和备战席英雄 · 固定仅限助手")
-            .muted();
         let mut requested_tip = None;
         let mut pin = self.pinned;
         let rows = self.band_rows();
@@ -195,11 +192,8 @@ impl Dashboard {
         let reference = pin.and_then(stat).map(|h| h.win_rate);
         if let Some(id) = pin {
             let accent = ui.theme().accent;
-            ui.text(format!(
-                "已固定 {} · 仅比较胜率，不锁英雄",
-                self.names("champion", &[id])
-            ))
-            .text_color(accent);
+            ui.text(format!("已固定 {}", self.names("champion", &[id])))
+                .text_color(accent);
         }
         let columns = (((ui.window_size().0 - 246.) / 292.) as usize).clamp(1, 4);
         for chunk in ids.chunks(columns) {
@@ -314,7 +308,6 @@ impl Dashboard {
             tag_row(ui, |ui| match seat.map(|s| &s.identity) {
                 Some(SeatIdentity::DisplayOnly(label)) => {
                     ui.text(label).w(220).font_bold().truncate().tooltip(label);
-                    ui.badge("仅显示姓名");
                 }
                 Some(SeatIdentity::Hidden) => {
                     ui.text("身份已隐藏").muted();
@@ -350,11 +343,9 @@ impl Dashboard {
         };
         let h = hist.iter().map(|(_, q)| *q).collect::<Vec<_>>();
         let mut summary = Details::new();
-        let mut count = 0;
         for (row, q) in &hist {
             let key = participant_key(q);
             if let Some(stats) = row.temporary {
-                count += 1;
                 summary.insert(key, stats.get(&q.puuid).cloned().unwrap_or_default());
             } else if let Some(stats) = archive.0.get(&key) {
                 summary.insert(key, stats.clone());
@@ -362,9 +353,6 @@ impl Dashboard {
         }
         let cache = std::cell::RefCell::new(summary);
         let records = Records(cache.borrow());
-        if count > 0 {
-            ui.text(format!("含临时战绩 {count} 场")).muted();
-        }
         let (wr, k) = records.stats(&h);
         let wins = |rows: &[&P]| rows.iter().filter(|q| records.win(q).is_some()).count();
         ui.text(format!(
@@ -457,10 +445,7 @@ impl Dashboard {
             );
             ui.row().items_center().gap(6).text_size(12).children(|ui| {
                 if i.temporary.is_some() {
-                    ui.text(format!("临时 {label}"))
-                        .muted()
-                        .truncate()
-                        .tooltip(&label);
+                    ui.text(&label).muted().truncate().tooltip(&label);
                 } else if ui.button(format!("复盘 {label}")).tooltip(&label).clicked()
                     && let Some(idx) = saved_target(&self.games, i, &p.puuid)
                 {
@@ -556,7 +541,7 @@ impl Dashboard {
                 }
                 if !show_names {
                     if snapshot.locked {
-                        ui.text("选人确认阶段 · 仅供比较");
+                        ui.text("选人确认阶段");
                     }
                     if snapshot.disabled {
                         ui.text("备战席已停用");
@@ -592,16 +577,13 @@ impl Dashboard {
                 let uniform = compact && (hidden == 0 || hidden == live.participants.len());
                 if compact {
                     ui.text(if hidden == 0 {
-                        "当前仅有英雄信息，玩家资料不完整"
+                        "玩家资料不完整"
                     } else if uniform {
-                        "玩家身份均已隐藏，仅显示英雄信息"
+                        "玩家身份均已隐藏"
                     } else {
                         "部分身份已隐藏，其余玩家资料不完整"
                     })
                     .muted();
-                } else if live.participants.iter().any(|p| disclosed(&live, p)) {
-                    ui.text(format!("公开席位 · 同队 ≥ {} 场仅提示可能开黑", self.min))
-                        .muted();
                 }
                 let records = Self::records(&self.db, &self.games, &self.details);
                 let games = merged_games(&live, &self.games, snapshot);
@@ -703,7 +685,7 @@ impl Dashboard {
                                     ui.card().w_fill().p(12).gap(6).children(|ui| {
                                         if disclosed(&live, p)
                                             && self.worker.is_some()
-                                            && ui.button("查询可见战绩").clicked()
+                                            && ui.button("查询战绩").clicked()
                                         {
                                             public_player = Some(p.clone());
                                         }
@@ -934,9 +916,10 @@ mod live_tests {
                 "{text}"
             );
             assert!(
-                !text.contains("查询可见战绩")
+                !text.contains("查询战绩")
                     && !text.contains("已收到")
                     && !text.contains("仅有英雄")
+                    && !text.contains("仅展示")
             );
             assert_eq!(text.matches("模拟队员").count(), 10, "{text}");
         }
@@ -1032,7 +1015,7 @@ mod live_tests {
         assert_eq!(text.lines().filter(|l| *l == "我").count(), 1);
         assert!(
             text.contains("合成长姓名")
-                && text.contains("仅显示姓名")
+                && !text.contains("仅显示姓名")
                 && text.contains("资料不完整")
                 && text.contains("身份已隐藏")
         );
@@ -1369,6 +1352,7 @@ mod live_tests {
         }
         let pinned = click!("应用内固定");
         assert!(pinned.contains("-1.00 个百分点"));
+        assert!(pinned.contains("已固定") && !pinned.contains("不锁英雄"));
         assert_eq!(app.pinned, Some(15));
         click!("复盘 #11");
         assert_eq!(app.page, 2);

@@ -57,8 +57,6 @@ impl State {
 
     pub(super) fn settings(&mut self, ui: &mut Ui, db: &Storage) {
         ui.heading("点击主窗口右上角 × 时");
-        ui.text("选择后自动保存。最小化到托盘后，助手会继续运行。")
-            .muted();
         let mut choice = self.policy;
         ui.segmented(&mut choice)
             .small()

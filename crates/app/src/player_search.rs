@@ -39,7 +39,7 @@ fn lookup_error(e: lookup::Error) -> &'static str {
         Malformed => "客户端返回的数据格式异常",
         FriendsUnavailable => "暂无匹配，好友服务不可用",
         Hidden => "玩家已隐藏战绩",
-        Forbidden => "访问受限，当前无权查看",
+        Forbidden => "访问受限",
         RateLimited => "上次查询频繁，可重试",
         Timeout => "查询超时，请重试",
         Unavailable => "客户端服务不可用，请稍后重试",
@@ -110,7 +110,7 @@ impl Lookup {
                     self.retryable = false;
                     let first = self.records.len();
                     self.message = if games.is_empty() && first == 0 {
-                        "暂无可见战绩"
+                        "暂无战绩"
                     } else {
                         ""
                     };
@@ -301,7 +301,7 @@ impl Dashboard {
                 Err(e) => l.note = lookup_error(e),
             }
         } else {
-            l.note = "客户端未连接 · 仅搜索本地玩家"
+            l.note = "客户端未连接 · 搜索本地玩家"
         }
     }
     fn open_live_history(&mut self, game: &MatchRecord, p: &P) {
@@ -324,7 +324,7 @@ impl Dashboard {
         match w.live_history(&self.account, game, &p.puuid) {
             Ok(job) => {
                 lookup.history = Some(job);
-                lookup.message = "正在加载可见战绩…";
+                lookup.message = "正在加载战绩…";
             }
             Err(e) => lookup.history_error(e),
         }
@@ -394,7 +394,7 @@ impl Dashboard {
             match s.history(p) {
                 Ok(job) => {
                     l.history = Some(job);
-                    l.message = "正在加载可见战绩…"
+                    l.message = "正在加载战绩…"
                 }
                 Err(e) => l.history_error(e),
             }
@@ -472,7 +472,7 @@ impl Dashboard {
                         match result {
                             Ok(()) => {
                                 l.retryable = false;
-                                l.message = "正在加载可见战绩…";
+                                l.message = "正在加载战绩…";
                             }
                             Err(e) => l.history_error(e),
                         }
@@ -514,7 +514,7 @@ impl Dashboard {
             if !l.records.is_empty() {
                 let total = l.records.len();
                 ui.row().gap(8).items_center().children(|ui| {
-                    ui.text(format!("可见战绩 · {} 场", total));
+                    ui.text(format!("战绩 · {} 场", total));
                     if l.offset > 0 && ui.button("上一组").clicked() {
                         l.offset -= 5
                     }
@@ -589,11 +589,8 @@ impl Dashboard {
         } else if !l.note.is_empty() {
             ui.text(l.note).muted();
         }
-        if l.name.is_empty() && l.search.is_some() {
-            ui.text("仅编号 · 好友、本人、公开阵容及本地玩家").muted();
-        }
         if l.rows.is_empty() && !l.pending && l.note.is_empty() {
-            ui.heading("可查范围内暂无匹配玩家");
+            ui.heading("未找到匹配玩家");
         }
         let mut pick = None;
         ui.scroll().both_axes().fill().gap(6).children(|ui| {

@@ -947,13 +947,14 @@ impl BridgeWorker {
         let settings = control.clone();
         let db = Storage::open(&path)?;
         let mut cfg = AutomationConfig::load(&db)?;
-        let mut archive = Storage::open(path)?;
+        let mut archive = Storage::open(&path)?;
         let (mut commands, rx) = CommandSender::channel();
         let published = commands.published.clone();
         let mut ranks = ranks::Loader::new(commands.ranks.clone());
         let (tx, events) = mpsc::channel();
         let (jobs, queue) = mpsc::sync_channel::<older::Work>(32);
         let state = history::Shared::default();
+        older::start_recent(&path, &state)?;
         let cache = state.clone();
         let updates = tx.clone();
         let (failed, retries) = mpsc::channel();

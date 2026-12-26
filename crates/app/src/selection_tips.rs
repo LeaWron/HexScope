@@ -192,7 +192,6 @@ impl Dashboard {
                                 ui.text(self.names("item", &[*item]));
                             });
                         }
-                        ui.text("组合不代表购买顺序").muted();
                     } else {
                         ui.text("出装样本不足或分段未知");
                     }

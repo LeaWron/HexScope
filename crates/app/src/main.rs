@@ -967,7 +967,7 @@ impl Dashboard {
             }
             ui.spacer();
             if r.low_sample {
-                ui.text("样本少 · 仅供参考").muted();
+                ui.text("样本少").muted();
             }
             ui.text(format!("胜率 {:.2}%", r.win_rate)).font_bold();
         });
@@ -1199,10 +1199,9 @@ impl Dashboard {
                         .iter()
                         .any(|r| r.group == "核心三件套" && r.core_band.is_none())
                     {
-                        ui.text("旧快照统计不完整，请手动同步最新数据").muted();
+                        ui.text("统计不完整，请同步最新数据").muted();
                     }
-                    ui.text("单件装备按全分段统计 · 三件套展示顺序不代表购买顺序")
-                        .muted();
+                    ui.text("单件装备 · 全分段").muted();
                     for group in [
                         "核心三件套",
                         "出门装",
@@ -1234,7 +1233,6 @@ impl Dashboard {
                 }
                 ui.card().w_fill().p(12).gap(8).children(|ui| {
                     ui.heading("海克斯胜率");
-                    ui.text("低样本胜率波动大 · 结算持有率不等于选取率").muted();
                     ui.tabs(
                         &mut rarity,
                         &[(0, "全部"), (1, "棱彩"), (2, "黄金"), (3, "白银")],

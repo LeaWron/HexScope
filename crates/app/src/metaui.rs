@@ -72,7 +72,6 @@ impl Dashboard {
     pub(super) fn suggestions(&self, ui: &mut Ui, h: &ChampionMeta) {
         ui.card().w_fill().p(12).gap(6).children(|ui| {
             ui.heading(format!("{} · 海克斯独立推荐", BAND_NAMES[self.band]));
-            ui.text("排除低样本 · 暂无双强化联合胜率或平衡数值").muted();
             let mut rows = h.recommended_augments().take(3).peekable();
             if rows.peek().is_none() {
                 ui.text("当前分段样本不足").muted();

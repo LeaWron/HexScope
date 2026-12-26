@@ -25,7 +25,7 @@ impl Dashboard {
                 *mode = AutomationConfig::MODES[0].0;
             }
             ui.row().gap(10).children(|ui| {
-                ui.text("仅设置此模式");
+                ui.text("对局模式");
                 ui.select(mode, AutomationConfig::MODES).w(210);
             });
             let mut rule = c.ready.get(mode).copied().unwrap_or_default();
@@ -67,7 +67,7 @@ impl Dashboard {
                 &[(0, "英雄最常用"), (1, "闪现 + 雪球")],
             );
             if c.spell_strategy == 0 {
-                ui.text("推荐分段 · 缺少数据时不修改双召");
+                ui.text("推荐分段");
                 ui.tabs(
                     &mut c.spell_band,
                     &[(0, "全分段"), (1, "娱乐段"), (2, "中分段"), (3, "高分段")],
@@ -78,7 +78,6 @@ impl Dashboard {
         ui.card().w_fill().p(20).gap(10).children(|ui| {
             ui.heading("客户端与数据联动");
             ui.switch(&mut c.history, "自动加载双方战绩");
-            ui.text("查看对局时，按战绩服务返回结果加载可识别玩家的战绩。");
             ui.tabs(
                 &mut c.count,
                 &[(10, "近 10 场"), (20, "近 20 场"), (30, "近 30 场")],
@@ -88,15 +87,14 @@ impl Dashboard {
                 &mut self.min,
                 &[(2, "2 场"), (3, "3 场"), (4, "4 场"), (5, "5 场")],
             );
-            ui.switch(&mut c.archive, "归档本人战绩与原始 JSON（他人查询仅暂存）");
-            ui.text("关闭归档后保留旧记录。他人战绩临时显示，不存入本地战绩库。");
+            ui.switch(&mut c.archive, "归档本人战绩");
+            ui.text("关闭归档后保留旧记录");
             if c.history
                 && !c.archive
                 && let (Some(worker), Some(mut live)) = (&self.worker, self.live.clone())
             {
                 let games = worker.temporary_matches();
                 let mut graph = TeamUpGraph::default();
-                let mut count = 0;
                 for mut game in games {
                     if game.platform_id != live.platform_id
                         || game.game_id == live.game_id
@@ -107,10 +105,8 @@ impl Dashboard {
                     game.participants
                         .retain(|p| !p.puuid.is_empty() && matches!(p.team_id, 100 | 200));
                     graph.add(&game);
-                    count += 1;
                 }
                 graph.infer(&mut live, self.min);
-                ui.text(format!("本阶段暂存 {count} 场 · 同组仅表示可能组队"));
                 for (i, p) in live.participants.iter().enumerate() {
                     if let Some(group) = &p.premade_group_id {
                         let side = if p.team_id == 100 {
@@ -119,7 +115,7 @@ impl Dashboard {
                             "队伍二"
                         };
                         ui.text(format!(
-                            "席位 {} · {} · {side} 组 {}",
+                            "席位 {} · {} · {side} 疑似组队 {}",
                             i + 1,
                             self.names("champion", &[p.champion_id]),
                             group.chars().skip(1).collect::<String>()

@@ -55,6 +55,11 @@ fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
     let (sum, count) = values.fold((0., 0), |(s, c), v| (s + v, c + 1));
     (count > 0).then(|| sum / count as f64)
 }
+fn solo_label(value: Option<f64>) -> Option<String> {
+    let n = value?;
+    let shown = format!("{n:.1}");
+    (n > 0. && shown != "0.0").then(|| format!("场均单杀 {shown}"))
+}
 fn interrupted(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else { return false };
     if !["ABORT", "Abort", "abort", "REMAKE", "Remake", "remake"].iter().any(|k| text.contains(k)) {
@@ -1208,13 +1213,13 @@ impl Dashboard {
             Ok(Some(bytes)) => match core_model::match_details(&bytes) {
                 Ok((data, roles)) => (data, roles),
                 Err(_) => {
-                    ui.text("原始指标解析失败");
+                    ui.text("指标格式异常");
                     return None;
                 }
             },
             Ok(None) => Default::default(),
             Err(_) => {
-                ui.text("原始指标读取失败");
+                ui.text("指标读取失败");
                 return None;
             }
         };
@@ -1228,7 +1233,7 @@ impl Dashboard {
             .flat_map(|row| row.keys().map(String::as_str))
             .filter(|k| !is_player_rating(k) && !known.contains(k) && !k.ends_with("Id"))
             .collect();
-        rows.extend(extra.into_iter().map(|k| ("其他原始指标", k, k, 99)));
+        rows.extend(extra.into_iter().map(|k| ("其他指标", k, k, 99)));
         for (group, label, key, index) in rows {
             if !metric_matches(group, label, key, &q) {
                 continue;
@@ -1690,6 +1695,7 @@ impl Dashboard {
         let t = ui.theme();
         let m = &self.games[self.index];
         let badges = labels(self, m);
+        let load_recent = self.recent_owner(m).is_some();
         ui.text(match_identity(m)).muted();
         ui.text(match_time(&records, m)).muted();
         ui.scroll().both_axes().fill().children(|ui| {
@@ -1717,6 +1723,7 @@ impl Dashboard {
                     let mut groups = std::collections::BTreeMap::new();
                     let mut rate = vec![];
                     let mut ratio = vec![];
+                    let mut histories = Vec::with_capacity(roster.len());
                     for p in &roster {
                         if let Some(g) = &p.premade_group_id {
                             *groups.entry(g).or_insert(0) += 1;
@@ -1726,6 +1733,7 @@ impl Dashboard {
                         let (w, k) = records.rates(&h);
                         rate.extend(w);
                         ratio.extend(k);
+                        histories.push((recent, h));
                     }
                     let (w, k) = format_rates(mean(rate.into_iter()), mean(ratio.into_iter()));
                     ui.column().w(1140).gap(10).children(|ui| {
@@ -1752,9 +1760,12 @@ impl Dashboard {
                                 ui.text(format!("平均 {w} · {k} KDA")).font_bold();
                             });
                         // Reserve optional tag rows only for teams that use them.
+                        let mut show_status = false;
+                        let mut show_stats = false;
                         let cards: Vec<_> = roster
                             .into_iter()
-                            .map(|p| {
+                            .zip(histories)
+                            .map(|(p, (recent, h))| {
                                 let party = groups.iter().position(|(key, n)| {
                                     Some(key.as_str()) == p.premade_group_id.as_deref() && *n > 1
                                 });
@@ -1794,25 +1805,32 @@ impl Dashboard {
                                 if cross {
                                     tags.push(("跨队相遇".into(), t.warning));
                                 }
-                                (p, party, tags)
+                                let status = if load_recent {
+                                    self.recent_label(m, p, h.len())
+                                } else {
+                                    String::new()
+                                };
+                                let solo = solo_label(mean(h.iter().filter_map(|q| {
+                                    records.value(q, "soloKills", q.solo_kills)
+                                })));
+                                let result = records.win(p);
+                                let streak = h
+                                    .iter()
+                                    .take_while(|q| result.is_some() && records.win(q) == result)
+                                    .count();
+                                show_status |= !status.is_empty();
+                                show_stats |= solo.is_some() || streak >= 2;
+                                (p, party, tags, recent, h, status, solo, streak)
                             })
                             .collect();
                         let lines = cards.iter().map(|c| c.2.len()).max().unwrap_or(0).div_ceil(3);
                         ui.row().items_stretch().gap(10).children(|ui| {
-                            for (p, party, tags) in cards {
-                                let recent = self.combined_recent(p);
-                                let h: Vec<_> = recent.iter().map(|r| r.1).collect();
+                            for (p, party, tags, recent, h, status, solo, streak) in cards {
                                 let (w, k) = records.stats(&h);
-                                let streak = h
-                                    .iter()
-                                    .take_while(|q| {
-                                        records.win(p).is_some() && records.win(q) == records.win(p)
-                                    })
-                                    .count();
                                 ui.card()
                                     .w(220)
                                     .p(8)
-                                    .gap(5)
+                                    .gap(3)
                                     .border(
                                         if party.is_some() { 2 } else { 1 },
                                         party.map(squad_color).unwrap_or(t.border),
@@ -1845,7 +1863,13 @@ impl Dashboard {
                                         {
                                             player = Some(p.clone());
                                         }
-                                        ui.text(self.recent_label(m, p, h.len())).text_size(12).muted();
+                                        if show_status {
+                                            ui.row().min_h(16).children(|ui| {
+                                                if !status.is_empty() {
+                                                    ui.text(status).text_size(12).muted();
+                                                }
+                                            });
+                                        }
                                         for line in 0..lines {
                                             tag_row(ui, |ui| {
                                                 for (label, color) in tags.iter().skip(line * 3).take(3) {
@@ -1853,35 +1877,27 @@ impl Dashboard {
                                                 }
                                             });
                                         }
-                                        ui.row().gap(3).children(|ui| {
-                                            chip(
-                                                ui,
-                                                format!(
-                                                    "场均单杀 {}",
-                                                    mean(h.iter().filter_map(|q| records.value(
-                                                        q,
-                                                        "soloKills",
-                                                        q.solo_kills
-                                                    )))
-                                                    .map_or("—".into(), |n| format!("{n:.1}"))
-                                                ),
-                                                side,
-                                            );
-                                            if streak >= 2 {
-                                                chip(
-                                                    ui,
-                                                    format!(
-                                                        "{streak}连{}",
-                                                        if p.win { "胜" } else { "败" }
-                                                    ),
-                                                    match records.win(p) {
-                                                        Some(true) => t.success,
-                                                        Some(false) => t.danger,
-                                                        None => t.border,
-                                                    },
-                                                )
-                                            }
-                                        });
+                                        if show_stats {
+                                            tag_row(ui, |ui| {
+                                                if let Some(label) = solo {
+                                                    chip(ui, label, side);
+                                                }
+                                                if streak >= 2 {
+                                                    chip(
+                                                        ui,
+                                                        format!(
+                                                            "{streak}连{}",
+                                                            if p.win { "胜" } else { "败" }
+                                                        ),
+                                                        match records.win(p) {
+                                                            Some(true) => t.success,
+                                                            Some(false) => t.danger,
+                                                            None => t.border,
+                                                        },
+                                                    )
+                                                }
+                                            });
+                                        }
                                         ui.row().gap(5).min_h(22).items_center().children(|ui| {
                                             ui.text("常用").muted().text_size(12);
                                             let mut counts = std::collections::BTreeMap::new();
@@ -1921,12 +1937,7 @@ impl Dashboard {
                                                     if !date.is_empty() {
                                                         ui.text(date).text_size(11);
                                                     }
-                                                    if target.is_some() {
-                                                        ui.text(mode).text_size(11);
-                                                    } else {
-                                                        ui.text(format!("{mode} · 只读摘要")).text_size(11)
-                                                            .tooltip("暂无整局详情，点击卡头查看玩家战绩");
-                                                    }
+                                                    ui.text(mode).text_size(11);
                                                     ui.text(duration(g)).text_size(11).muted();
                                                 });
                                                 ui.spacer();
@@ -2807,6 +2818,15 @@ fn roles_filters_and_chart() {
 }
 
 #[test]
+fn solo_label_precision() {
+    assert_eq!(solo_label(None), None);
+    assert_eq!(solo_label(Some(0.)), None);
+    assert_eq!(solo_label(Some(0.049)), None);
+    assert_eq!(solo_label(Some(0.06)).as_deref(), Some("场均单杀 0.1"));
+    assert_eq!(solo_label(Some(1. / 3.)).as_deref(), Some("场均单杀 0.3"));
+}
+
+#[test]
 fn versus_alignment() -> Result<()> {
     struct View(Dashboard);
     impl App for View {
@@ -2836,6 +2856,7 @@ fn versus_alignment() -> Result<()> {
                     puuid: n.to_string(),
                     riot_name: format!("旅人{n}{}", "长".repeat(if n == 4 { 30 } else { 0 })),
                     champion_id: n + 1,
+                    solo_kills: i64::from(i == 0 && n % 5 == 1),
                     gold_earned: 12000,
                     total_damage_dealt_to_champions: 15000,
                     premade_group_id: (n % 5 < 2).then(|| "party".into()),
@@ -2895,30 +2916,23 @@ fn versus_alignment() -> Result<()> {
                 "{label}"
             );
         }
-        for prefix in ["旅人", "场) ·", "场均单杀", "常用", "大乱斗"] {
-            let mut mode_index = 0;
+        let tree = ctx.accessibility();
+        let labels: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value())).collect();
+        for text in ["截至本局", "临时显示", "只读摘要", "暂无整局详情"] {
+            assert!(!labels.iter().any(|l| l.contains(text)), "{text}");
+        }
+        assert_eq!(
+            labels.iter().copied().filter(|l| l.starts_with("场均单杀")).collect::<Vec<_>>(),
+            ["场均单杀 0.3"; 2]
+        );
+        for prefix in ["旅人", "场) ·", "常用", "大乱斗"] {
             let rows: Vec<_> = ctx
                 .accessibility()
                 .nodes
                 .iter()
                 .filter_map(|(_, n)| {
                     let label = n.label().or(n.value())?;
-                    let matched = if prefix == "大乱斗" {
-                        if !matches!(label, "大乱斗" | "大乱斗 · 只读摘要") {
-                            return None;
-                        }
-                        // TEST rejects ID "0". Only the first player's three rows are read-only.
-                        let expected = if mode_index < 3 {
-                            "大乱斗 · 只读摘要"
-                        } else {
-                            "大乱斗"
-                        };
-                        assert_eq!(label, expected);
-                        mode_index += 1;
-                        true
-                    } else {
-                        label.contains(prefix)
-                    };
+                    let matched = if prefix == "大乱斗" { label == prefix } else { label.contains(prefix) };
                     matched.then(|| n.bounds().unwrap().y0)
                 })
                 .collect();
@@ -2981,7 +2995,7 @@ fn versus_alignment() -> Result<()> {
             ctx.frame(buf, app);
         }
         let before = app.0.selected.clone();
-        click(&mut ctx, &mut buf, &mut app, "大乱斗 · 只读摘要", 1);
+        click(&mut ctx, &mut buf, &mut app, "大乱斗", 1);
         assert_eq!(app.0.selected, before);
         assert_eq!(app.0.index, 0);
         app.0.games.truncate(1);

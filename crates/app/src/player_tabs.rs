@@ -579,7 +579,7 @@ fn player_paging_clicks() -> Result<()> {
     let serial = view.0.players.pages.pending.as_ref().unwrap().serial;
     let local = view.0.games[..20].to_vec();
     view.0.complete_batch(serial, batch(local, 20));
-    assert!(view.0.players.pages.note.contains("新增 0"));
+    assert!(view.0.players.pages.note.is_empty());
     draw!();
     click!("加载更早战绩");
     let next = view.0.players.pages.pending.as_ref().unwrap().serial;

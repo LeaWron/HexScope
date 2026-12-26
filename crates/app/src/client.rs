@@ -178,9 +178,9 @@ impl Dashboard {
         let worker = self.worker.as_ref();
         let state = &mut self.client;
         ui.text(if state.saved.is_some() {
-            "已指定本机目录 · 路径已隐藏"
+            "已指定游戏目录"
         } else {
-            "自动识别 · 默认"
+            "自动识别"
         })
         .muted();
         ui.row().gap(8).children(|ui| {
@@ -221,7 +221,7 @@ impl Dashboard {
             if ui.button("重新检测").clicked() {
                 state.detect(worker);
                 state.message = if worker.is_some() {
-                    "已按当前保存的设置请求检测"
+                    "已请求重新检测"
                 } else {
                     "检测服务未启动"
                 };
@@ -243,7 +243,7 @@ impl Dashboard {
                 if ui
                     .text_input(&mut state.draft)
                     .password()
-                    .placeholder("本机绝对路径（输入已隐藏）")
+                    .placeholder("游戏目录完整路径")
                     .w(310)
                     .changed()
                 {

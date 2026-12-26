@@ -76,9 +76,9 @@ impl Panel {
             || m.archived_at <= 0
             || league_bridge::sgp_base_url(&m.platform_id).is_none()
         {
-            "演示、临时或未知对局不可回放"
+            "本局无法回放"
         } else if self.region.is_empty() {
-            "需连接本地客户端后使用"
+            "请连接游戏客户端"
         } else if self.region != m.platform_id {
             "跨区对局不可回放"
         } else if self.pending.contains_key(&k) {
@@ -93,28 +93,30 @@ impl Panel {
                     if ui.button("下载回放").clicked() {
                         action = Some(Action::Download)
                     }
-                    "可下载"
+                    ""
                 }
                 Ready => {
                     if ui.button("观看回放").clicked() {
                         action = Some(Action::Watch)
                     }
-                    "可播放"
+                    ""
                 }
                 Waiting => "客户端忙或正在检查，请稍后刷新",
                 Downloading => "下载中，请稍后刷新",
-                Submitted(Action::Watch) => "观看请求已提交，播放未确认",
-                Submitted(_) => "下载请求已提交，完成未确认，请刷新",
+                Submitted(Action::Watch) => "观看请求已提交",
+                Submitted(_) => "下载请求已提交，请刷新进度",
                 Failed => "回放请求失败，请刷新重试",
                 Expired => "回放已过期或版本不兼容",
                 Unsupported => "客户端不支持或未启用回放",
-                Offline => "需连接本地客户端后使用",
+                Offline => "请连接游戏客户端",
                 Region => "区服不匹配",
                 Invalid => "未找到有效归档",
-                Unknown => "回放资格未确认",
+                Unknown => "回放状态未知，请刷新",
             }
         };
-        ui.text(message).muted();
+        if !message.is_empty() {
+            ui.text(message).muted();
+        }
         action
     }
 }
@@ -210,11 +212,12 @@ mod tests {
             .filter_map(|(_, n)| n.label().or(n.value()))
             .collect::<Vec<_>>()
             .join(" ");
+        assert!(!labels.contains("播放未确认"));
         for label in [
             "下载回放",
             "观看回放",
             "下载中",
-            "播放未确认",
+            "观看请求已提交",
             "已过期",
             "请求失败",
         ] {

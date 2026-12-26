@@ -324,7 +324,7 @@ impl Dashboard {
             let result = run().map_err(|e| {
                 let message = e.to_string();
                 if message.contains("://") || message.contains('@') {
-                    "资料处理失败，已隐藏可能包含敏感信息的详情".into()
+                    "资料处理失败，请重新同步".into()
                 } else {
                     message
                 }

@@ -131,7 +131,7 @@ impl Updates {
         self.notify = false;
         self.available = None;
         self.include_rc = enabled;
-        self.message = "请点击「检查更新」查看可用版本";
+        self.message = "";
     }
     fn save_preference(&mut self, db: &crate::Storage, enabled: bool) {
         self.preference_error = db
