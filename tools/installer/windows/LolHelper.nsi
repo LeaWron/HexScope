@@ -679,6 +679,23 @@ FunctionEnd
 !insertmacro decimalCompare ""
 !insertmacro decimalCompare "un."
 
+; Validate both fields even if an earlier component decided the order.
+Function CompareRCField
+  StrCmp $installedPart "0" invalid
+  Call ComparePart
+  StrCmp $comparison 2 invalid
+  StrCmp $versionOrder 0 0 bounds
+  StrCpy $versionOrder $comparison
+bounds:
+  StrCpy $incomingPart "65534"
+  Call ComparePart
+  StrCmp $comparison 1 invalid
+  ClearErrors
+  Return
+invalid:
+  SetErrors
+FunctionEnd
+
 Function CheckUpgrade
   ClearErrors
   ReadRegStr $oldVersion HKLM "${KEY}" "DisplayVersion"
@@ -735,21 +752,28 @@ ordered:
   IntOp $R2 $R2 + 1
   IntCmp $R2 3 complete component reject
 complete:
-  ; Validate RC even when the core already decided the order.
+  ; Stable sorts above all RCs. Missing patch sorts as zero.
   StrCpy $incomingPart "${VERSION_RC}"
   StrCmp $R5 "" installedStable
-  StrCpy $installedPart $R5
-  StrCmp $incomingPart "" 0 compareRC
-  StrCpy $incomingPart "0"
+  StrCpy $installedPart ""
+splitRC:
+  StrCpy $R6 $R5 1
+  StrCmp $R6 "" compareRC
+  StrCpy $R5 $R5 "" 1
+  StrCmp $R6 "." compareRC
+  StrCpy $installedPart "$installedPart$R6"
+  Goto splitRC
 compareRC:
-  Call ComparePart
-  StrCmp $comparison 2 reject
-  StrCmp $versionOrder 0 0 decided
-  StrCmp "${VERSION_RC}" "" accept
-  StrCmp $comparison 1 reject accept
+  Call CompareRCField
+  IfErrors reject
+  StrCmp $R6 "" decided
+  StrCpy $installedPart $R5
+  StrCpy $incomingPart "${VERSION_PATCH}"
+  Call CompareRCField
+  IfErrors reject decided
 installedStable:
   StrCmp $versionOrder 0 0 decided
-  StrCmp $incomingPart "" accept reject
+  StrCmp $incomingPart "65535" accept reject
 decided:
   StrCmp $versionOrder 1 reject
 accept:

@@ -3,32 +3,35 @@ use super::*;
 use std::collections::HashSet;
 type Outcome<T> = std::result::Result<T, Error>;
 const SIZE: usize = 20;
-const RECENT_LIMIT: usize = 3;
+#[derive(Clone)]
+pub(super) struct Recent {
+    path: std::path::PathBuf,
+    #[cfg(test)]
+    port: u16,
+}
 
-pub(super) fn start_recent(path: &std::path::Path, state: &history::Shared) -> Result<()> {
-    let (tx, rx) = mpsc::sync_channel(RECENT_LIMIT);
-    let rx = Arc::new(std::sync::Mutex::new(rx));
-    for _ in 0..RECENT_LIMIT {
-        let mut db = Storage::open(path)?;
-        let rx = rx.clone();
-        let weak = Arc::downgrade(state);
-        #[cfg(test)]
-        let port = SUMMARY_PORT.get();
-        thread::Builder::new().spawn(move || {
-            loop {
-                #[cfg(test)]
-                SUMMARY_PORT.set(port);
-                // Release the receiver before doing any I/O.
-                let work = rx.lock().unwrap().recv();
-                let (Ok(Work::Page(page)), Some(state)) = (work, weak.upgrade()) else {
-                    break;
-                };
-                page.run(&mut db, &state);
-            }
-        })?;
+impl Recent {
+    pub(super) fn new(path: &std::path::Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            #[cfg(test)]
+            port: SUMMARY_PORT.get(),
+        }
     }
-    state.lock().unwrap().recent = Some(tx);
-    Ok(())
+
+    fn spawn(self, request: Request, state: history::Shared) -> Outcome<()> {
+        thread::Builder::new()
+            .spawn(move || {
+                #[cfg(test)]
+                SUMMARY_PORT.set(self.port);
+                match Storage::open(self.path) {
+                    Ok(mut db) => request.run(&mut db, &state),
+                    Err(_) => request.finish(Err(Error::Storage), &state),
+                }
+            })
+            .map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
 }
 
 pub(super) fn params(start: usize, count: usize) -> [(&'static str, usize); 2] {
@@ -195,10 +198,7 @@ impl BridgeWorker {
     }
     pub fn recent_ready(&self) -> bool {
         let state = self.state.lock().unwrap();
-        !state.enabling
-            && state.paging == 0
-            && state.loading.len() < RECENT_LIMIT
-            && state.privacy.current().is_some()
+        !state.enabling && state.paging == 0 && state.privacy.current().is_some()
     }
     pub fn history_cooling_down(&self) -> bool {
         self.state.lock().unwrap().cooling_down()
@@ -338,12 +338,11 @@ impl Cursor {
             return Err(Error::RateLimited);
         }
         let auto = self.target.visible && !self.target.manual;
-        let parallel = auto && self.offset == 0 && state.recent.is_some();
+        let recent = state.recent.as_ref().filter(|_| auto && self.offset == 0);
+        let parallel = recent.is_some();
         if self.pending.is_some()
             || (auto && (state.paging > 0 || state.enabling))
-            || (parallel
-                && (state.loading.len() >= RECENT_LIMIT
-                    || state.loading.contains(&self.target.player)))
+            || (parallel && state.loading.contains(&self.target.player))
         {
             return Err(Error::Busy);
         }
@@ -377,17 +376,15 @@ impl Cursor {
                 .retain(|r| r.target.selected.load(Ordering::Acquire));
             t.dispatched.store(true, Ordering::Release);
             flight.details.push(request);
+        } else if let Some(recent) = recent {
+            recent.clone().spawn(request, self.state.clone())?;
+            state.loading.insert(self.target.player.clone());
         } else {
-            let queue = state.recent.as_ref().filter(|_| parallel).unwrap_or(&pages);
-            queue.try_send(Work::Page(request)).map_err(|e| match e {
+            pages.try_send(Work::Page(request)).map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => Error::Busy,
                 _ => Error::Unavailable,
             })?;
-            if parallel {
-                state.loading.insert(self.target.player.clone());
-            } else {
-                state.paging += 1;
-            }
+            state.paging += 1;
         }
         self.revision = state.session_revision;
         self.pending = Some((id, rx));
@@ -634,6 +631,9 @@ impl Request {
     }
     pub(super) fn run(self, db: &mut Storage, state: &history::Shared) {
         let result = self.execute(db, state);
+        self.finish(result, state);
+    }
+    fn finish(self, result: Outcome<Page>, state: &history::Shared) {
         let mut lock = state.lock().unwrap();
         if self.parallel {
             lock.loading.remove(&self.target.player);
@@ -671,7 +671,7 @@ pub(crate) mod tests {
             updated_at: now(),
         })?;
         let old = SUMMARY_PORT.replace(port);
-        start_recent(&path, &w.state)?;
+        w.state.lock().unwrap().recent = Some(Recent::new(&path));
         SUMMARY_PORT.set(old);
         let cursor = |id| w.cursor("me", "HN1", id, true, false).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -743,7 +743,7 @@ pub(crate) mod tests {
         Ok(())
     }
     #[test]
-    fn recent_parallel_limits_and_cooldown() -> Result<()> {
+    fn nine_recent_requests_before_first_reply_and_cooldown() -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         let (w, manual) = fixture();
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -763,7 +763,7 @@ pub(crate) mod tests {
             updated_at: now(),
         })?;
         let old = SUMMARY_PORT.replace(port);
-        start_recent(&path, &w.state)?;
+        w.state.lock().unwrap().recent = Some(Recent::new(&path));
         SUMMARY_PORT.set(old);
         let cursor = |id| w.cursor("me", "HN1", id, true, false).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -783,14 +783,17 @@ pub(crate) mod tests {
         submit(&mut b, 2);
         let mut c = c;
         submit(&mut c, 3);
-        assert_eq!(d.request(4), Err(Error::Busy));
+        let mut others = ["e", "f", "g", "h", "i", "j"].map(cursor);
+        for (i, other) in others.iter_mut().enumerate() {
+            submit(other, 10 + i as u64);
+        }
         let mut own = w.older_history("me", "HN1", "me").unwrap();
         own.request(5).unwrap();
         assert!(matches!(manual.try_recv(), Ok(Work::Page(_))));
         w.state.lock().unwrap().paging -= 1;
         let (send, streams) = mpsc::channel();
         thread::spawn(move || {
-            for stream in listener.incoming().take(4) {
+            for stream in listener.incoming().take(10) {
                 let Ok(stream) = stream else { break };
                 if send.send(stream).is_err() {
                     break;
@@ -813,7 +816,9 @@ pub(crate) mod tests {
                 stream,
             )
         };
-        let mut open: std::collections::HashMap<_, _> = (0..3).map(|_| accept()).collect();
+        let mut open: std::collections::HashMap<_, _> = (0..9).map(|_| accept()).collect();
+        assert_eq!(open.len(), 9);
+        assert!("abcefghij".chars().all(|id| open.contains_key(&id)));
         let reply = |mut stream: std::net::TcpStream, code| {
             let body = r#"{"games":[]}"#;
             write!(stream,"HTTP/1.1 {code} Test\r\nRetry-After: 60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
@@ -857,6 +862,11 @@ pub(crate) mod tests {
         assert_eq!(rx.recv_timeout(wait)?, 4);
         assert_eq!(d.poll().unwrap().1.unwrap_err(), Error::Refused);
         assert!(w.state.lock().unwrap().denied.contains("d"));
+        for (i, other) in others.iter_mut().enumerate() {
+            reply(open.remove(&char::from(b'e' + i as u8)).unwrap(), 200);
+            assert_eq!(rx.recv_timeout(wait)?, 10 + i as u64);
+            other.poll().unwrap().1.unwrap();
+        }
         drop(db);
         let _ = std::fs::remove_file(path);
         Ok(())

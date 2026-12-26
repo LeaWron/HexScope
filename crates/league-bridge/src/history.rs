@@ -59,7 +59,7 @@ pub(super) struct State {
     pub rank_denied: std::collections::HashSet<String>,
     pub timeline: timeline::Gate,
     pub paging: usize,
-    pub recent: Option<mpsc::SyncSender<older::Work>>,
+    pub recent: Option<older::Recent>,
     pub flights: std::collections::HashMap<String, older::Flight>,
     pub loading: std::collections::HashSet<String>,
     pub enabling: bool,

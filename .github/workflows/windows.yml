@@ -4,6 +4,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   installer:
@@ -52,6 +53,36 @@ jobs:
           workspaces: |
             . -> target/ux-next/ci/build
             tools/windows-launcher -> ../../target/ux-next/ci/launcher
+      - name: Fetch original RC.1 for RC.2
+        if: github.repository_id == '1510948945' && github.ref == 'refs/heads/release/0.3'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if (!(Select-String -Quiet -SimpleMatch 'version="0.3.0-rc.2"' crates/app/Cargo.toml)) { return }
+          if ([DateTimeOffset]::UtcNow -ge [DateTimeOffset]::Parse('2026-12-29T11:08:48Z')) {
+            Write-Warning 'SKIP original RC.1 #29 expired'
+            return
+          }
+          $api = 'repos/LeaWron/HexScope/actions/artifacts/17908840700'
+          $a = gh api $api 2>$null | ConvertFrom-Json
+          $run = $a.workflow_run
+          $hash = '3e9a4ab043267ff9b02a1815b1ff05a8566bd0d2fe1e2dd7eeb5159c8b0bf73a'
+          if ($LASTEXITCODE -or $a.id -ne 17908840700 -or $a.expired -ne $false -or
+              $a.digest -cne "sha256:$hash" -or $run.id -ne 51938143720 -or
+              $run.repository_id -ne 1510948945 -or $run.head_repository_id -ne 1510948945 -or
+              $run.head_branch -cne 'release/0.3' -or
+              $run.head_sha -cne '6a64f80ea04f639995a76cc5e402e23bf5bbe575') { throw 'Unexpected #29 artifact' }
+          $zip = "$env:RUNNER_TEMP/rc1.zip"
+          gh api "$api/zip" > $zip 2>$null
+          if ($LASTEXITCODE -or (Get-FileHash $zip).Hash -ne $hash) { throw 'Invalid #29 ZIP' }
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entry = $archive.GetEntry('HexScope-Setup-x64.exe')
+            if ($entry.Length -ne 29033894) { throw 'Invalid #29 entry' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, "$env:RUNNER_TEMP/rc1.exe")
+          } finally { $archive.Dispose() }
+          "VERIFY_ORIGINAL_RC1=1" >> $env:GITHUB_ENV
       - name: Build and verify installer
         shell: pwsh
         run: |

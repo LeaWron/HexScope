@@ -18,8 +18,21 @@ pub(super) fn canonical(s: &str) -> bool {
 }
 
 pub(super) fn valid_version(v: &str, include_rc: bool) -> bool {
+    let valid_rc = |s: &str| {
+        s.parse::<u16>()
+            .is_ok_and(|n| (1..=65534).contains(&n) && n.to_string() == s)
+    };
     let core = match v.split_once("-rc.") {
-        Some((core, n)) if include_rc && canonical(n) && n != "0" => core,
+        Some((core, suffix)) if include_rc => {
+            let valid = match suffix.split_once('.') {
+                Some((n, m)) => valid_rc(n) && valid_rc(m),
+                None => valid_rc(suffix),
+            };
+            if !valid {
+                return false;
+            }
+            core
+        }
         Some(_) => return false,
         None => v,
     };
