@@ -1,9 +1,19 @@
+param([switch]$PrepareToolchain)
+
 Remove-Item Env:LOL_LOCKFILE -ErrorAction SilentlyContinue
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or ![Environment]::Is64BitProcess -or $env:RUNNER_OS -ne 'Windows' -or
     $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Hosted Windows dispatch required' }
 Set-Location "$PSScriptRoot/../../.."
 $PSNativeCommandUseErrorActionPreference = $true
+$target = 'x86_64-pc-windows-msvc'
+$toolchain = "1.100.0-$target"
+if ((rustup toolchain list --quiet) -notcontains $toolchain) {
+    rustup toolchain install $toolchain --profile minimal --no-self-update
+}
+$env:RUSTUP_TOOLCHAIN = $toolchain
+if ($PrepareToolchain) { return }
+
 $notice = [IO.File]::ReadAllText((Resolve-Path ./NOTICE.txt).Path).Replace("`r`n","`n")
 $mit = $notice.IndexOf("MIT License`n", [StringComparison]::Ordinal)
 if ($mit -lt 0 -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
@@ -73,9 +83,6 @@ try {
     [IO.Directory]::Delete($probe,$true)
 }
 
-$target = 'x86_64-pc-windows-msvc'
-$env:RUSTUP_TOOLCHAIN = "1.100.0-$target"
-rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
 $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
@@ -87,8 +94,9 @@ $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
 if ($app.version -ne '0.2.8-rc.2' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
-$common = @('--locked','--target',$target,'--target-dir',"$base/build")
-$launcher = @('--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')
+$common = @('--locked','--target',$target)
+$appTarget = @('--target-dir',"$base/build")
+$launcher = @('--target-dir',"$base/launcher",'--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')
 cargo test @common @launcher github:: | Tee-Object "$out/tests.txt"
 if ($LASTEXITCODE -ne 0) { throw 'GitHub tests failed' }
 $results = Get-Content "$out/tests.txt"
@@ -97,12 +105,12 @@ foreach ($required in 'launcher_layout','startup_limits','redirects','package','
     if ($results -cnotcontains "test github::tests::$required ... ok") { throw "Missing passing test $required" }
 }
 cargo build @common @launcher --release
-cargo build @common --release -p app --bin app
+cargo build @common @appTarget --release -p app --bin app
 # Reuse release dependencies. A successful cargo exit alone permits zero tests.
 function Invoke-TrayTest([string]$Case) {
     $filter = "tray::native::tests::$Case"
     $log = "$base/$Case.txt"
-    cargo test @common --release -j3 -p app --bin app -- $filter --ignored --exact | Tee-Object $log
+    cargo test @common @appTarget --release -j3 -p app --bin app -- $filter --ignored --exact | Tee-Object $log
     if ($LASTEXITCODE -ne 0) { throw "Failed $filter" }
     $lines = Get-Content $log
     if ($lines -cnotcontains "test $filter ... ok" -or
@@ -120,7 +128,7 @@ if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -eq [IntPtr]::Zero) {
 }
 Invoke-TrayTest window_recovery
 $release = "$base/build/$target/release"
-Copy-Item "$release/lolhelper-launcher.exe" "$payload/LolHelper.exe"
+Copy-Item "$base/launcher/$target/release/lolhelper-launcher.exe" "$payload/LolHelper.exe"
 Copy-Item "$release/app.exe" $payload
 
 New-Installer $setup $version $seq $payload

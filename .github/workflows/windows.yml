@@ -35,6 +35,17 @@ jobs:
             /tools/installer/windows/LolHelper.ico
             /tools/installer/windows/LolHelper.nsi
             /tools/installer/windows/verify-install.ps1
+      - name: Install Rust toolchain for cache lookup
+        shell: pwsh
+        run: |
+          ./tools/installer/ci/build.ps1 -PrepareToolchain
+          "RUSTUP_TOOLCHAIN=$env:RUSTUP_TOOLCHAIN" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Each workspace cleans its own target directory before saving.
+          workspaces: |
+            . -> target/ux-next/ci/build
+            tools/windows-launcher -> ../../target/ux-next/ci/launcher
       - name: Build and verify installer
         shell: pwsh
         run: |
