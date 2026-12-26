@@ -34,6 +34,18 @@ class Prepare(unittest.TestCase):
         with patch.object(p, "fetch", side_effect=[json.dumps(self.release)] + [b"x"] * 4):
             p.download(self.release["tag_name"], self.folder)
 
+    def test_rc_revision(self):
+        suffixes = ("-rc.7", "-rc.8", "-rc.8.1", "-rc.8.2", "-rc.8.10", "-rc.9",
+                    "-rc.65534.65534", "")
+        keys = [p.version("v0.2.8" + s) for s in suffixes]
+        self.assertLess(p.version("v0.2.7"), keys[0])
+        self.assertLess(keys[-1], p.version("v0.2.9-rc.1.1"))
+        for left, right in zip(keys, keys[1:]):
+            self.assertLess(left, right)
+        for bad in ("8.", "8.0", "8.01", "8.１", "8.65535", "8.1.2", "8.1+x",
+                    "8.1\n", "08.1", "0.1", "65535.1"):
+            self.assertRaises(ValueError, p.version, "v0.2.8-rc." + bad)
+
     def test_windows_versions(self):
         self.assertLess(p.version("v65535.65535.65535-rc.65534"), p.version("v65535.65535.65535"))
         for tag in ("v65536.0.0", "v0.65536.0", "v0.0.65536", "v0.0.0-rc.65535",
@@ -71,7 +83,12 @@ class Prepare(unittest.TestCase):
                 redirect(req, None, 302, "", {}, host + "/github-production-release-asset/1510948945/x")
 
     def test_rc(self):
-        tag = "v0.2.8-rc.1"
+        self.check_rc("v0.2.8-rc.1")
+
+    def test_revised_rc(self):
+        self.check_rc("v0.2.8-rc.8.1")
+
+    def check_rc(self, tag):
         self.release.update(tag_name=tag, prerelease=True)
         for asset in self.release["assets"]:
             asset["browser_download_url"] = asset["browser_download_url"].replace(TAG, tag)

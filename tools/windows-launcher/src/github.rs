@@ -270,17 +270,21 @@ fn bounded_fetch(
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Stage {
-    Rc(u64),
+    Rc(u16, u16),
     Stable,
 }
 pub(super) fn version(s: &str) -> Option<([u64; 3], Stage)> {
     let (s, stage) = match s.split_once("-rc.") {
         Some((base, suffix)) => {
-            let n = suffix.parse::<u64>().ok()?;
-            if !(1..=65534).contains(&n) || n.to_string() != suffix {
-                return None;
-            }
-            (base, Stage::Rc(n))
+            let number = |part: &str| {
+                let n = part.parse::<u16>().ok()?;
+                ((1..=65534).contains(&n) && n.to_string() == part).then_some(n)
+            };
+            let (n, revision) = match suffix.split_once('.') {
+                Some((n, m)) => (number(n)?, number(m)?),
+                None => (number(suffix)?, 0),
+            };
+            (base, Stage::Rc(n, revision))
         }
         None => (s, Stage::Stable),
     };
@@ -297,7 +301,7 @@ pub(super) fn version(s: &str) -> Option<([u64; 3], Stage)> {
 }
 
 fn is_rc(v: &str) -> bool {
-    matches!(version(v), Some((_, Stage::Rc(_))))
+    matches!(version(v), Some((_, Stage::Rc(..))))
 }
 
 fn github_rc(request: impl Request, end: Instant) -> Outcome<String> {
@@ -505,7 +509,7 @@ fn unpack<'a>(packet: &'a [u8], key: &[u8; 32]) -> Outcome<(Manifest, &'a [u8])>
 fn check_status(m: &Manifest, v: &str, seq: u64) -> Status {
     if m.sequence < seq
         && matches!((version(&m.version), version(v)),
-            (Some((stable, Stage::Stable)), Some((installed, Stage::Rc(_)))) if stable < installed)
+            (Some((stable, Stage::Stable)), Some((installed, Stage::Rc(..)))) if stable < installed)
     {
         return Status::Current;
     }
@@ -1530,6 +1534,12 @@ mod tests {
             "0.2.8-RC.1",
             "v0.2.8-rc.1",
             "0.2.8-rc.1.0",
+            "0.2.8-rc.8.01",
+            "0.2.8-rc.8.65535",
+            "0.2.8-rc.8.+1",
+            "0.2.8-rc.8.１",
+            "0.2.8-rc.8.",
+            "0.2.8-rc.8.1.2",
         ] {
             assert!(version(v).is_none());
         }
@@ -1538,6 +1548,9 @@ mod tests {
             let (args, rc) = options(&a);
             install_args(args, rc).is_ok()
         };
+        assert!(version("0.2.8-rc.65534.65534").is_some());
+        assert!(!parse("--install-update 1 0.2.8-rc.8.1"));
+        assert!(parse("--install-update 1 0.2.8-rc.8.1 --include-rc"));
         assert!(!parse("--install-update 1 0.2.8-rc.1"));
         assert!(parse("--install-update 1 0.2.8-rc.1 --include-rc"));
         assert!(!parse(
@@ -1582,7 +1595,7 @@ mod tests {
         use signature::KeyPair;
         let signer = signature::Ed25519KeyPair::from_seed_unchecked(&[18; 32]).unwrap();
         let key = signer.public_key().as_ref().try_into().unwrap();
-        let rc = "0.2.8-rc.2";
+        let rc = "0.2.8-rc.8.10";
         let old = "0.2.7";
         let stable = "0.2.8";
         let run = |installed: &'static str,
@@ -1601,14 +1614,14 @@ mod tests {
             );
             let newer = signed(stable, 10);
             let b = signed(
-                if fault == "tag" { "0.2.8-rc.1" } else { rc },
+                if fault == "tag" { "0.2.8-rc.8.2" } else { rc },
                 if fault == "seq" { 7 } else { 9 },
             );
             let hint = |v: &str| format!("[package]\nname=\"app\"\nversion=\"{v}\"").into_bytes();
             discover(
                 key,
                 installed,
-                if installed == "0.2.8-rc.1" { 8 } else { 7 },
+                if installed == "0.2.8-rc.8.2" { 8 } else { 7 },
                 wanted,
                 enabled,
                 move |src, name, _, _| {
@@ -1623,7 +1636,9 @@ mod tests {
                             Source::RcHint if fault == "fallback" => return Err("network"),
                             Source::RcHint => return Ok(hint(rc)),
                             Source::Api(1) if fault == "fallback" => return Ok(
-                                br#"[{"draft":false,"prerelease":true,"tag_name":"v0.2.8-rc.2"}]"#
+                                br#"[{"draft":false,"prerelease":true,"tag_name":"v0.2.8-rc.8.10"},
+                                {"draft":false,"prerelease":true,"tag_name":"v0.2.8-rc.8.2"},
+                                {"draft":false,"prerelease":true,"tag_name":"v0.2.8-rc.9.01"}]"#
                                     .to_vec(),
                             ),
                             Source::Cnb(v) if v == main => &a,
@@ -1646,6 +1661,10 @@ mod tests {
         for fault in ["", "stable", "fallback"] {
             assert_eq!(run(old, old, true, Some(rc), fault).as_deref(), Ok(rc));
         }
+        assert_eq!(
+            run(old, old, true, Some("0.2.8-rc.8.2"), ""),
+            Err("changed")
+        );
         for fault in ["tag", "seq", "sig", "slow"] {
             assert_eq!(run(old, old, true, None, fault).as_deref(), Ok(old));
         }
@@ -1655,7 +1674,7 @@ mod tests {
         assert_eq!(run(old, stable, true, None, "").as_deref(), Ok(stable));
         assert_eq!(run(old, stable, true, Some(rc), ""), Err("changed"));
         assert!(run(rc, old, false, None, "").is_err());
-        let first = "0.2.8-rc.1";
+        let first = "0.2.8-rc.8.2";
         assert_eq!(run(first, old, false, None, "older").as_deref(), Ok(old));
         assert_eq!(run(first, old, true, None, "older").as_deref(), Ok(rc));
         assert_eq!(run(first, old, false, None, "newer").as_deref(), Ok(stable));
@@ -1984,7 +2003,7 @@ mod tests {
     }
     #[test]
     fn package() {
-        let m = Manifest {
+        let mut m = Manifest {
             schema: 1,
             product: "lolhelper".into(),
             target: "windows-x86_64".into(),
@@ -2002,5 +2021,37 @@ mod tests {
         assert_eq!(check_status(&m, "0.3.0-rc.1", 1), Status::NoUpdate);
         assert_eq!(applicable(&m, "0.3.0", 1), Status::NoUpdate);
         assert_eq!(applicable(&m, "0.2.0", 2), Status::Current);
+        m.version = "0.2.8-rc.8.10".into();
+        let data = download(&m, |source, name, _, _| {
+            assert!(source
+                .url(name)?
+                .ends_with("/download/v0.2.8-rc.8.10/HexScope-Setup-x64.exe"));
+            Ok(if matches!(source, Source::Cnb(_)) {
+                b"bad"
+            } else {
+                b"abc"
+            }
+            .to_vec())
+        });
+        assert_eq!(data, Ok(b"abc".to_vec()));
+
+        let chain = [
+            "0.2.8-rc.7",
+            "0.2.8-rc.8",
+            "0.2.8-rc.8.1",
+            "0.2.8-rc.8.2",
+            "0.2.8-rc.8.10",
+            "0.2.8-rc.9",
+            "0.2.8",
+        ];
+        for pair in chain.windows(2) {
+            let (old, new) = (pair[0], pair[1]);
+            m.version = new.into();
+            assert!(confirmed(&m, old, 1, new).is_ok());
+            assert!(confirmed(&m, old, 2, new).is_err());
+            assert!(confirmed(&m, old, 3, new).is_err());
+            m.version = old.into();
+            assert_eq!(applicable(&m, new, 1), Status::NoUpdate);
+        }
     }
 }

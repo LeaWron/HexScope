@@ -48,11 +48,11 @@ def git(*args):
 
 def version(tag):
     match = re.fullmatch(r"v((?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2})"
-                         r"(?:-rc\.([1-9][0-9]{0,19}))?", tag)
+                         r"(?:-rc\.([1-9][0-9]{0,19})(?:\.([1-9][0-9]{0,19}))?)?", tag)
     require(match, "invalid tag")
-    base, rc = match.groups()
-    parts = tuple(map(int, base.split("."))) + (rc is None, int(rc or 0))
-    require(max(parts[:3]) <= 65535 and parts[4] <= 65534, "version overflow")
+    base, rc, revision = match.groups()
+    parts = tuple(map(int, base.split("."))) + (rc is None, int(rc or 0), int(revision or 0))
+    require(max(parts[:3]) <= 65535 and max(parts[4:]) <= 65534, "version overflow")
     return parts
 
 

@@ -16,6 +16,18 @@ STORE = "https://storage.cnb.cool/object"
 
 
 class Tests(unittest.TestCase):
+    def test_rc_revision(self):
+        suffixes = ("-rc.7", "-rc.8", "-rc.8.1", "-rc.8.2", "-rc.8.10", "-rc.9",
+                    "-rc.65534.65534", "")
+        keys = [c.version("v0.2.8" + s) for s in suffixes]
+        self.assertLess(c.version("v0.2.7"), keys[0])
+        self.assertLess(keys[-1], c.version("v0.2.9-rc.1.1"))
+        for left, right in zip(keys, keys[1:]):
+            self.assertLess(left, right)
+        for bad in ("8.", "8.0", "8.01", "8.１", "8.65535", "8.1.2", "8.1+x",
+                    "8.1\n", "08.1", "0.1", "65535.1"):
+            self.assertRaises(ValueError, c.version, "v0.2.8-rc." + bad)
+
     def test_windows_versions(self):
         self.assertLess(c.version("v65535.65535.65535-rc.65534"), c.version("v65535.65535.65535"))
         for tag in ("v65536.0.0", "v0.65536.0", "v0.0.65536", "v0.0.0-rc.65535",
@@ -123,6 +135,10 @@ class Tests(unittest.TestCase):
             return c.plan(state, name, oid, lambda a, b: a <= b)
         self.assertEqual(plan(stable, tag+"2", NEW), [NEW+":"+rc, NEW+":refs/tags/"+tag+"2"])
         self.assertEqual(plan(refs, tag+"2", NEW), [])
+        revised = refs | {"refs/tags/" + tag + "2.2": NEW}
+        self.assertEqual(plan(revised, tag+"2.2", NEW), [])
+        self.assertEqual(plan(revised, tag+"2.10", third)[0], third+":"+rc)
+        self.assertRaises(ValueError, plan, revised, tag+"2.1", third)
         self.assertEqual(plan(refs, tag+"10", third)[0], third+":"+rc)
         self.assertEqual(plan(refs, "v0.2.8", third)[0], third+":"+MAIN)
         self.assertEqual(plan(refs, tag+"1", "ab"*20), ["ab"*20+":refs/tags/"+tag+"1"])
@@ -199,6 +215,7 @@ class Tests(unittest.TestCase):
 
     def test_rc_lifecycle(self):
         self.lifecycle("v0.2.8-rc.1", True)
+        self.lifecycle("v0.2.8-rc.8.1", True)
 
     def test_old_stable_backfill(self):
         self.lifecycle(TAG, False, old=True)

@@ -33,7 +33,7 @@ $run = [bigint]$env:GITHUB_RUN_NUMBER
 $attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
 if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
 $seq = [uint64]($run * 1000000 + $attempt)
-if ($seq -le 26000001) { throw "Sequence must exceed v0.2.8-rc.6" }
+if ($seq -le 27000001) { throw "Sequence must exceed v0.2.8-rc.7" }
 $env:LOLHELPER_GH_SEQUENCE = "$seq"
 $nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 if (!(Test-Path $nsis)) {
@@ -42,17 +42,19 @@ if (!(Test-Path $nsis)) {
 if ((& $nsis /VERSION) -notmatch '^v3\.') { throw 'NSIS 3 required' }
 $setup = "$out/HexScope-Setup-x64.exe"
 function New-Installer([string]$Destination, [string]$PackageVersion, [uint64]$Sequence, [string]$Source, [switch]$Diagnostic) {
-    if ($PackageVersion -cnotmatch '\A((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.([1-9][0-9]*))?\z') {
+    if ($PackageVersion -cnotmatch '\A((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.([1-9][0-9]*)(?:\.([1-9][0-9]*))?)?\z') {
         throw 'Invalid installer version'
     }
     $core = $Matches[1]
     $rc = $Matches[2]
+    $patch = [uint16]$Matches[3]
+    if ($patch -eq 65535) { throw 'RC patch overflow' }
     # Each fixed resource field is a WORD. Reserve the highest revision for stable.
     $revision = if ($rc) { [uint16]$rc } else { 65535 }
     if ($rc -and $revision -eq 65535) { throw 'RC resource revision overflow' }
     $fixed = [version]"$core.$revision"
     foreach ($part in $core.Split('.')) { [void][uint16]$part }
-    $flags = @("/DVERSION_CORE=$core", "/DVERSION_RC=$rc", "/DFIXED_VERSION=$fixed")
+    $flags = @("/DVERSION_CORE=$core", "/DVERSION_RC=$revision", "/DVERSION_PATCH=$patch", "/DFIXED_VERSION=$fixed")
     if ($Diagnostic) { $flags += "/DCI_DIAGNOSTIC" }
     & $nsis /V2 @flags /INPUTCHARSET UTF8 "/DOUTPUT_FILE=$Destination" "/DINPUT_DIR=$Source" "/DAPP_VERSION=$PackageVersion" "/DBUILD_SEQ=$Sequence" tools/installer/windows/LolHelper.nsi
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $Destination -PathType Leaf)) {
@@ -73,7 +75,8 @@ try {
     }
     New-Installer "$probe/previous setup.exe" '0.1.9' $oldSeq $probe -Diagnostic
     New-Installer "$probe/current setup.exe" '0.2.2' $seq $probe -Diagnostic
-    $cases = '0.2.7','0.2.8-rc.1','0.2.8-rc.2','0.2.8-rc.10','0.2.8-rc.2','0.2.8','0.2.8-rc.10','0.2.8'
+    $cases = '0.2.7','0.2.8-rc.1','0.2.8-rc.2','0.2.8-rc.8','0.2.8-rc.8.1','0.2.8-rc.8.2',
+        '0.2.8-rc.8.1','0.2.8-rc.8.10','0.2.8-rc.8.2','0.2.8-rc.9','0.2.8-rc.10','0.2.8-rc.2','0.2.8','0.2.8-rc.10','0.2.8'
     for ($i = 0; $i -lt $cases.Count; $i++) {
         New-Installer "$probe/order$i.exe" $cases[$i] (20000001 + $i) $probe -Diagnostic
     }
@@ -92,7 +95,7 @@ foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.i
 }
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.2.8-rc.7' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.2.8-rc.8' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target)
 $appTarget = @('--target-dir',"$base/build")

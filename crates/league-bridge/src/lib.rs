@@ -954,7 +954,7 @@ impl BridgeWorker {
         let (tx, events) = mpsc::channel();
         let (jobs, queue) = mpsc::sync_channel::<older::Work>(32);
         let state = history::Shared::default();
-        older::start_recent(&path, &state)?;
+        state.lock().unwrap().recent = Some(older::Recent::new(&path));
         let cache = state.clone();
         let updates = tx.clone();
         let (failed, retries) = mpsc::channel();

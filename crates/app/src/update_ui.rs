@@ -325,7 +325,7 @@ mod tests {
         let mut u = Updates::default();
         u.load_preference(&db);
         assert!(!u.include_rc);
-        let rc = || parse(&b"AVAILABLE 0.2.8-rc.10\n"[..], None);
+        let rc = || parse(&b"AVAILABLE 0.2.8-rc.8.10\n"[..], None);
         u.start(None, false, false);
         complete(&mut u, rc());
         assert!(u.available.is_none());
@@ -514,6 +514,13 @@ mod tests {
             "READY\n",
             "CURRENT",
             "AVAILABLE 1.2.3-rc.0\n",
+            "AVAILABLE 1.2.3-rc.65535\n",
+            "AVAILABLE 1.2.3-rc.8.0\n",
+            "AVAILABLE 1.2.3-rc.8.01\n",
+            "AVAILABLE 1.2.3-rc.8.65535\n",
+            "AVAILABLE 1.2.3-rc.8.1.2\n",
+            "AVAILABLE 1.2.3-rc.8.\n",
+            "AVAILABLE 1.2.3-rc.8.+1\n",
             "AVAILABLE 1.2.3-rc.01\n",
             "AVAILABLE 1.2.3-rc.2+build\n",
             "AVAILABLE v1.2.3-rc.1\n",

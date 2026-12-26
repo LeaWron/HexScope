@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.8-rc.7',
+    [string]$Version = '0.2.8-rc.8',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
@@ -338,12 +338,18 @@ $UpgradeSequence = (Get-ItemProperty $key).BuildSeq
 if (!$Precheck) { Test-ProductIcons }
 Write-Output "PASS Update-$UpgradeSequence.exe hash and cleanup"
 function Get-InstallerOrder([string]$Value) {
-    if ($Value -cnotmatch '\A((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.([1-9][0-9]*))?\z') {
+    if ($Value -cnotmatch '\A((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.([1-9][0-9]*)(?:\.([1-9][0-9]*))?)?\z') {
         throw 'Invalid verification version'
     }
     $revision = if ($Matches[2]) { [uint16]$Matches[2] } else { 65535 }
     if ($Matches[2] -and $revision -eq 65535) { throw 'Reserved stable revision' }
-    return [version]"$($Matches[1]).$revision"
+    $patch = [uint16]$Matches[3]
+    if ($patch -eq 65535) { throw 'RC patch overflow' }
+    $order = [bigint]0
+    foreach ($part in ($Matches[1].Split('.') + @($revision,$patch))) {
+        $order = $order * 65536 + [uint16]$part
+    }
+    return $order
 }
 if ((Get-InstallerOrder $Version) -lt (Get-InstallerOrder $UpgradeVersion) -or [uint64]$Sequence -lt [uint64]$UpgradeSequence) {
     $stamp = [IO.Directory]::GetLastWriteTimeUtc($root)
@@ -432,7 +438,18 @@ foreach ($case in 'rename','deleted','protected') {
 
 if ($Precheck) {
     for ($i = 0; $i -lt $OrderCases.Count; $i++) {
-        $reject = $i -in 4,6
+        if ($i -gt 0 -and $i -eq ($OrderCases.Count - 1)) {
+            # Try a newer setup against malformed installed versions on an older core.
+            try {
+                foreach ($suffix in '0.1','08.1','65535.1','8.','8.0','8.01','8.65535','8.1.1','8.１','8.-1') {
+                    Set-ItemProperty $key DisplayVersion "0.2.7-rc.$suffix"
+                    Invoke-Setup "$InputDir/order$i.exe" $arguments 3 "invalid-$suffix"
+                }
+            } finally {
+                Set-ItemProperty $key DisplayVersion $OrderCases[$installed]
+            }
+        }
+        $reject = $i -in 6,8,11,13
         Invoke-Setup "$InputDir/order$i.exe" $arguments $(if ($reject) { 3 } else { 0 }) "order-$i"
         if (!$i) { [IO.File]::WriteAllText($sentinel,'keep') }
         if (!$reject) { $installed = $i }
@@ -1574,6 +1591,34 @@ if ([uint64]$UpgradeSequence -gt 26000001) {
     Assert-Clean
     Assert-Absent $new
     Write-Output 'PASS official v0.2.8-rc.6 locked Update.exe in-place upgrade, repair and uninstall'
+}
+
+if ([uint64]$UpgradeSequence -gt 27000001) {
+    Install-PinnedRelease '0.2.8-rc.7' v028rc7 8963109 'ac2baef71e83ff30158008bbfa59cf27e1fd69bcb74805a1dcd4026e74c6b2a2'
+    Set-FixtureRoot $new
+    $entry028rc7 = Get-ItemProperty -LiteralPath $key
+    Assert-Condition ($entry028rc7.Owner -ceq 'LolHelper.Archive.1' -and $entry028rc7.InstallLocation -ceq $new -and
+        $entry028rc7.DisplayVersion -ceq '0.2.8-rc.7' -and $entry028rc7.BuildSeq -ceq '27000001' -and
+        $entry028rc7.UpdateSeq -ceq '27000001' -and $entry028rc7.FixedUpdateSeq -ceq '27000001' -and
+        !$entry028rc7.PendingUpdateSeq -and !$entry028rc7.PendingFixedSeq) 'Unexpected original v0.2.8-rc.7 registration'
+    $fixedHelper = Join-Path $root 'Update-27000001\Update.exe'
+    $originalHash = (Get-FileHash -LiteralPath $launcher).Hash
+    Assert-Condition ((Get-FileHash -LiteralPath $fixedHelper).Hash -eq $originalHash) 'Invalid v0.2.8-rc.7 helper'
+    $sentinel = Join-Path $root 'history.db'
+    Assert-Absent $sentinel
+    [IO.File]::WriteAllText($sentinel,'keep')
+    $lock = [IO.File]::Open($fixedHelper,'Open','Read','Read')
+    try {
+        Invoke-Setup $UpgradeSetup '/S' 0 locked-v028rc7-upgrade
+        Assert-Condition ((Get-ItemProperty $key).PendingFixedSeq -ceq '27000001') 'Lost locked v0.2.8-rc.7 helper'
+        Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence '27000001' $originalHash
+    } finally { $lock.Dispose() }
+    Invoke-Setup $UpgradeSetup '/S' 0 v028rc7-repair
+    Test-ReleaseLayout
+    Invoke-CheckedUninstall
+    Assert-Clean
+    Assert-Absent $new
+    Write-Output 'PASS official v0.2.8-rc.7 locked Update.exe in-place upgrade, repair and uninstall'
 }
 
 [IO.Directory]::Delete($migrationParent,$false)

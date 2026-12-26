@@ -1025,19 +1025,21 @@ impl Dashboard {
         {
             cache.errors.retain(|_, e| !Recent::transient(e));
         }
-        if let Some(p) = m
+        let mut targets: Vec<_> = m
             .participants
             .iter()
-            .filter(|p| {
-                recent_target(m, p, &owner)
-                    && cache.queued(&p.puuid)
-                    && !self.players.parked.iter().any(|v| {
-                        v.lends(&owner, m, &p.puuid, self.automation.archive)
-                            || v.awaiting_first(&owner, m, &p.puuid, self.automation.archive)
-                    })
-            })
-            .min_by_key(|p| cache.retried.contains_key(&p.puuid))
-        {
+            .filter(|p| recent_target(m, p, &owner) && cache.queued(&p.puuid))
+            .collect();
+        targets.sort_by_key(|p| cache.retried.contains_key(&p.puuid));
+        for p in targets {
+            if !cache.queued(&p.puuid)
+                || self.players.parked.iter().any(|v| {
+                    v.lends(&owner, m, &p.puuid, self.automation.archive)
+                        || v.awaiting_first(&owner, m, &p.puuid, self.automation.archive)
+                })
+            {
+                continue;
+            }
             let id = p.puuid.clone();
             match w.visible_history(&owner, m, &id).and_then(|mut c| {
                 if cache
