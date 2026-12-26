@@ -73,10 +73,9 @@ impl Target {
         if (self.owner == self.player || self.same_client(&st))
             && self.generation == st.generation
             && self.active.load(Ordering::Acquire)
-            && st
-                .owner
-                .as_ref()
-                .is_some_and(|(o, r)| o == &self.owner && r == &self.region)
+            && st.owner.as_ref().is_some_and(|(o, r)| {
+                o == &self.owner && player_search::same_platform(r, &self.region)
+            })
         {
             st.deny(&self.player, status, expires);
         }
@@ -94,7 +93,7 @@ impl Target {
         if owner != &self.owner || owner.is_empty() {
             return Err(Error::Stale);
         }
-        if region != &self.region {
+        if !player_search::same_platform(region, &self.region) {
             return Err(Error::CrossRegion);
         }
         if sgp_base_url(region).is_none() {
@@ -104,7 +103,9 @@ impl Target {
             || (!self.visible
                 && self.player != *owner
                 && !state.scope.as_ref().is_some_and(|(o, r, _, ids)| {
-                    o == owner && r == region && ids.contains(&self.player)
+                    o == owner
+                        && player_search::same_platform(r, region)
+                        && ids.contains(&self.player)
                 }))
         {
             return Err(Error::Forbidden);
@@ -124,7 +125,7 @@ impl Target {
                 if state
                     .privacy
                     .current()
-                    .is_some_and(|c| c.c.platform_id != self.region)
+                    .is_some_and(|c| !player_search::same_platform(&c.c.platform_id, &self.region))
                 {
                     return Err(Error::CrossRegion);
                 }
@@ -316,7 +317,13 @@ impl Cursor {
 pub(super) fn checked_match(region: &str, player: &str, raw: &[u8]) -> Outcome<MatchRecord> {
     let v: Value = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
     for info in [&v, &v["json"], &v["info"], &v["metadata"]] {
-        for field in ["platformId", "platformID", "platform_id"] {
+        for field in [
+            "platformId",
+            "platformID",
+            "platform_id",
+            "currentPlatformId",
+            "rsoPlatformId",
+        ] {
             if let Some(p) = info.get(field)
                 && !p
                     .as_str()
@@ -348,7 +355,9 @@ impl Request {
             .load_valid_session_cache(now())
             .map_err(|_| Error::Storage)?
             .ok_or(Error::SessionMissing)?;
-        if s.puuid != self.target.owner || s.platform_id != self.target.region {
+        if s.puuid != self.target.owner
+            || !player_search::same_platform(&s.platform_id, &self.target.region)
+        {
             return Err(Error::Stale);
         }
         if self.target.manual && *self.target.expires.get_or_init(|| s.expires_at) != s.expires_at {
@@ -647,6 +656,34 @@ pub(crate) mod tests {
             (2, 23, true)
         );
         assert_eq!(c.request(12), Err(Error::End));
+    }
+    #[test]
+    fn selected_alias_requires_matching_session_and_owner() -> Result<()> {
+        let (w, rx) = fixture();
+        let mut m = parse_sgp_match_json(
+            "Tencent-HN1",
+            br#"{"gameId":1,"participants":[{"puuid":"p","riotIdGameName":"Player"}]}"#,
+        )?;
+        m.participants[0].platform_id = "cn_hn1".into();
+        let mut c = w.selected_history("me", &m, "p").unwrap();
+        c.request(1).unwrap();
+        let Work::Page(req) = rx.try_recv()? else {
+            panic!()
+        };
+        for platform in ["CN-HN1", "TENCENT", "CN-HN2", "fake-HN1", "UNKNOWN"] {
+            let db = Storage::open(":memory:")?;
+            db.save_session_cache(&SessionCache {
+                puuid: "me".into(),
+                platform_id: platform.into(),
+                sgp_token: "synthetic".into(),
+                expires_at: now() + 60000,
+                updated_at: now(),
+            })?;
+            assert_eq!(req.session(&db, &w.state).is_ok(), platform == "CN-HN1");
+        }
+        w.state.lock().unwrap().owner = Some(("me".into(), "HN2".into()));
+        assert!(!c.valid());
+        Ok(())
     }
     #[test]
     fn rejects_unknown_and_stale() {

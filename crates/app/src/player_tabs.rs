@@ -57,10 +57,33 @@ impl Dashboard {
             return;
         }
         self.login = Some(key);
-        self.reset_players();
+        self.reset_history_session();
+        if self.selected.is_some() {
+            return;
+        }
         self.page = 2;
         self.players.waiting = true;
         self.resolve_landing();
+    }
+
+    // Restore only an explicit selection from a permanent match. Never carry
+    // a lookup, cursor, temporary result or parked view across login.
+    pub(super) fn reset_history_session(&mut self) {
+        let target =
+            (self.page == 2 && !self.players.dirty && self.players.lookup.history.is_none())
+                .then(|| self.game_key(self.index).zip(self.selected.clone()))
+                .flatten()
+                .filter(|(key, _)| !self.players.pages.temporary.contains(key));
+        self.reset_players();
+        if let Some((key, id)) = target
+            && let Some(i) = self.locate_game(&key)
+            && self
+                .login
+                .as_ref()
+                .is_none_or(|l| concrete_platform(&key.0).as_ref() == Some(&l.0))
+        {
+            self.inspect(i, id);
+        }
     }
 
     fn waiting_for_self(&self) -> bool {

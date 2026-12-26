@@ -6,6 +6,7 @@ struct Paging {
     manual: bool,
     attempted: bool,
     waiting_session: bool,
+    busy_retries: u8,
     retry_after: Option<std::time::Instant>,
     forward: Option<usize>,
     follow: u8,
@@ -47,6 +48,20 @@ impl Paging {
             Failed | Invalid => "加载失败，请重试",
         }
         .into();
+    }
+    fn submission_failed(&mut self, e: PageError, other: bool) {
+        self.pending = None;
+        self.error(e);
+        if e == PageError::Busy && self.offset == 0 && other && self.manual {
+            if self.busy_retries >= 2 {
+                self.note = "查询繁忙，请稍后手动重试".into();
+                return;
+            }
+            self.busy_retries += 1;
+            self.attempted = false;
+            self.retry_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            self.note = "请求繁忙，稍后自动重试".into();
+        }
     }
     fn available(&self) -> bool {
         #[cfg(test)]
@@ -112,30 +127,73 @@ impl Dashboard {
             .remove(&(m.platform_id.clone(), m.game_id));
     }
     fn page_scope(&self) -> Option<(String, String, String, bool)> {
-        if self.waiting_for_self() && self.page == 2 && self.sidebar_verified {
-            let (region, owner) = self.login.as_ref()?;
-            let card = self.connected.as_ref()?;
-            return (owner == &self.account
-                && platform_code(&card.region) == *region
-                && league_bridge::public_identity(owner, &card.name))
-            .then(|| {
-                (
-                    owner.clone(),
-                    card.region.clone(),
-                    owner.clone(),
-                    self.automation.archive,
-                )
-            });
+        self.history_scope().ok()
+    }
+    fn history_scope(&self) -> std::result::Result<(String, String, String, bool), String> {
+        let label = |raw: &str| {
+            let name = region_label(raw);
+            if name == raw {
+                "大区".to_string()
+            } else {
+                name.to_string()
+            }
+        };
+        if self.region_pending {
+            return Err("未识别登录大区，请进入大厅后重新检测".into());
         }
-        let m = self.games.get(self.index)?;
-        let id = self.selected.as_ref()?;
-        let p = m.participants.iter().find(|p| p.puuid == *id)?;
-        (self.page == 2
-            && linkable(m, p)
-            && (p.platform_id.is_empty()
-                || platform_code(&p.platform_id) == platform_code(&m.platform_id)))
-        .then_some((
-            self.verified_player(m)?.into(),
+        let card = self
+            .connected
+            .as_ref()
+            .ok_or("未连接，请登录游戏大厅后重新检测")?;
+        let current = label(&card.region);
+        let code = platform_code(&card.region);
+        let owner = &self.account;
+        if !self.sidebar_verified
+            || !self
+                .login
+                .as_ref()
+                .is_some_and(|l| l.0 == code && l.1 == *owner)
+        {
+            return Err(format!("{current}账号待核验，请进入大厅后重新检测"));
+        }
+        if self.page != 2 {
+            return Err("请打开玩家战绩".into());
+        }
+        if self.waiting_for_self() {
+            if !league_bridge::public_identity(owner, &card.name) {
+                return Err("本人资料不完整，请重新检测".into());
+            }
+            return Ok((
+                owner.clone(),
+                card.region.clone(),
+                owner.clone(),
+                self.automation.archive,
+            ));
+        }
+        let m = self.games.get(self.index).ok_or("请重新选择对局")?;
+        let region = concrete_platform(&m.platform_id)
+            .filter(|r| r != "DEMO")
+            .ok_or("未识别对局大区，请选择其他对局")?;
+        if region != code {
+            return Err(format!(
+                "当前{current}，请登录对局所在{}",
+                label(&m.platform_id)
+            ));
+        }
+        let hint = "身份不完整，请点＋ 查询玩家，用名字#编号查当前区服";
+        let id = self.selected.as_ref().ok_or(hint)?;
+        let p = m.participants.iter().find(|p| p.puuid == *id).ok_or(hint)?;
+        if !league_bridge::public_identity(id, &p.riot_name) {
+            return Err(hint.into());
+        }
+        if !linkable(m, p)
+            || (!p.platform_id.is_empty()
+                && concrete_platform(&p.platform_id).as_ref() != Some(&region))
+        {
+            return Err("身份冲突，请点＋ 查询玩家，用名字#编号查当前区服".into());
+        }
+        Ok((
+            owner.clone(),
             m.platform_id.clone(),
             id.clone(),
             self.automation.archive,
@@ -271,9 +329,10 @@ impl Dashboard {
         if self.selected.is_none() && !self.waiting_for_self() {
             return;
         }
-        let scope = self.page_scope();
+        let result = self.history_scope();
+        let reason = result.as_ref().err().cloned();
+        let scope = result.ok();
         let pages = &mut self.players.pages;
-        let mut reason = None;
         if let Some((owner, region, player, _)) = &scope {
             if pages.scope.is_none() && !pages.available() {
                 match self
@@ -301,8 +360,6 @@ impl Dashboard {
                     }
                 }
             }
-        } else {
-            reason = Some("仅限当前区服可识别玩家")
         }
         let loading = pages.pending.is_some();
         let disabled = reason.is_some() || loading || pages.stopped || !pages.available();
@@ -328,13 +385,26 @@ impl Dashboard {
                 .disabled(disabled)
                 .clicked()
                 && !disabled;
+            if reason.is_some()
+                && (self.connected.is_none() || self.login.is_none())
+                && ui
+                    .button("重新检测")
+                    .disabled(self.worker.is_none())
+                    .clicked()
+            {
+                self.client.detect(self.worker.as_ref());
+            }
             if !self.automation.archive || selected_other {
                 ui.text("仅本页签").muted();
             }
-            ui.text(reason.unwrap_or(&pages.note)).muted().text_size(12);
         });
+        let note = reason.as_deref().unwrap_or(&pages.note);
+        if !note.is_empty() {
+            ui.text(note).muted().text_size(12);
+        }
         if request || auto || (pages.follow > 0 && !disabled) {
             if request {
+                pages.busy_retries = 0;
                 pages.follow = u8::from(
                     pages.offset == 0
                         && pages.scope.as_ref().is_some_and(|(_, region, id, _)| {
@@ -358,6 +428,7 @@ impl Dashboard {
     fn request_page(&mut self) {
         if let Some(req) = self.begin_older_page() {
             let pages = &mut self.players.pages;
+            pages.retry_after = None;
             pages.waiting_session = false;
             pages.attempted = true;
             pages.note.clear();
@@ -366,14 +437,7 @@ impl Dashboard {
                 return;
             }
             if let Err(e) = pages.cursor.as_mut().unwrap().request(req.serial) {
-                pages.pending = None;
-                pages.error(e);
-                if e == PageError::Busy && pages.offset == 0 && req.account != req.player {
-                    pages.attempted = false;
-                    pages.retry_after =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
-                    pages.note = "请求繁忙，稍后自动重试".into();
-                }
+                pages.submission_failed(e, req.account != req.player);
             }
         }
     }
@@ -452,8 +516,8 @@ fn recent_cutoff() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn manual_selection_loads_once() -> Result<()> {
+#[cfg(test)]
+fn manual_selection_fixture() -> Result<Dashboard> {
     let mut app = Dashboard::demo_fixture()?;
     app.games.truncate(1);
     let g = &mut app.games[0];
@@ -474,6 +538,102 @@ fn manual_selection_loads_once() -> Result<()> {
     app.players.pages.simulated = true;
 
     app.players.pages.manual = true;
+    Ok(app)
+}
+#[test]
+fn first_page_busy_limit() -> Result<()> {
+    let mut app = manual_selection_fixture()?;
+    let mut buf = cpui::Offscreen::new(1080., 800., 1.)?;
+    let mut ctx = cpui::Context::new(Theme::light());
+    ctx.frame(&mut buf, &mut app);
+    for attempt in 0..3 {
+        assert!(app.players.pages.pending.is_some());
+        app.players.pages.submission_failed(PageError::Busy, true);
+        if attempt < 2 {
+            app.players.pages.retry_after =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+            ctx.frame(&mut buf, &mut app);
+            assert!(app.players.pages.pending.is_none());
+            app.players.pages.retry_after = Some(std::time::Instant::now());
+        }
+        for _ in 0..3 {
+            ctx.frame(&mut buf, &mut app);
+        }
+    }
+    assert!(app.players.pages.attempted);
+    assert!(app.players.pages.retry_after.is_none());
+    assert_eq!(app.games.len(), 1);
+    let tree = ctx.accessibility();
+    assert!(tree.nodes.iter().any(|(_, n)| {
+        n.label()
+            .or(n.value())
+            .is_some_and(|v| v.contains("稍后手动重试"))
+    }));
+    let r = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label().or(n.value()) == Some("加载更早战绩"))
+        .and_then(|(_, n)| n.bounds())
+        .unwrap();
+    ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+    ctx.frame(&mut buf, &mut app);
+    ctx.input.down = true;
+    ctx.input.pressed = true;
+    ctx.frame(&mut buf, &mut app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut buf, &mut app);
+    let serial = app.players.pages.pending.as_ref().unwrap().serial;
+    for _ in 0..3 {
+        ctx.frame(&mut buf, &mut app);
+        assert_eq!(app.players.pages.pending.as_ref().unwrap().serial, serial);
+    }
+    assert_eq!(app.players.pages.busy_retries, 0);
+    for e in [
+        PageError::LoginExpired,
+        PageError::Refused,
+        PageError::RateLimited,
+        PageError::Hidden,
+        PageError::Forbidden,
+        PageError::CrossRegion,
+    ] {
+        app.players.pages.submission_failed(e, true);
+        ctx.frame(&mut buf, &mut app);
+        assert!(app.players.pages.pending.is_none());
+        assert!(app.players.pages.retry_after.is_none());
+    }
+    app.players.pages.busy_retries = 2;
+    app.inspect(0, "test-2".into());
+    assert_eq!(app.selected.as_deref(), Some("test-2"));
+    app.poll_pages();
+    assert_eq!(app.players.pages.busy_retries, 0);
+    assert!(!app.players.pages.attempted);
+    app.players.pages.scope = app.page_scope();
+    app.players.pages.simulated = true;
+    app.players.pages.manual = true;
+    ctx.frame(&mut buf, &mut app);
+    assert!(app.players.pages.pending.is_some());
+    app.players.pages.submission_failed(PageError::Busy, true);
+    app.players.pages.retry_after = Some(std::time::Instant::now());
+    ctx.frame(&mut buf, &mut app);
+    let serial = app.players.pages.pending.as_ref().unwrap().serial;
+    app.complete_batch(
+        serial,
+        Ok(Batch {
+            records: vec![],
+            next_offset: 0,
+            end: true,
+            archived: false,
+        }),
+    );
+    ctx.frame(&mut buf, &mut app);
+    assert!(app.players.pages.stopped);
+    assert!(app.players.pages.pending.is_none());
+    Ok(())
+}
+#[test]
+fn manual_selection_loads_once() -> Result<()> {
+    let mut app = manual_selection_fixture()?;
     let mut buf = cpui::Offscreen::new(1080., 800., 1.)?;
     let mut ctx = cpui::Context::new(Theme::light());
     ctx.frame(&mut buf, &mut app);
@@ -758,4 +918,104 @@ impl Dashboard {
         });
         rows
     }
+}
+
+#[test]
+fn history_connection_recovery() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut game = Dashboard::demo_fixture()?.games.remove(0);
+    game.platform_id = "GZ100".into();
+    for (i, p) in game.participants.iter_mut().enumerate() {
+        p.platform_id = "GZ100".into();
+        p.puuid = format!("test-{i}");
+    }
+    app.games = vec![game];
+    app.page = 1;
+    app.inspect(0, "test-1".into());
+    let draw = |app: &mut Dashboard, width, expected: &str| -> Result<()> {
+        let mut buf = cpui::Offscreen::new(width, 850., 1.)?;
+        let mut ctx = cpui::Context::new(Theme::light());
+        for _ in 0..3 {
+            ctx.frame(&mut buf, app);
+        }
+        let tree = ctx.accessibility();
+        let bounds = |s: &str| {
+            tree.nodes
+                .iter()
+                .find_map(|(_, n)| {
+                    n.label()
+                        .or(n.value())?
+                        .contains(s)
+                        .then(|| n.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("missing {s}"))
+        };
+        let b = bounds("加载更早战绩");
+        let t = bounds(expected);
+        assert!(
+            t.x1 <= width as f64 && (t.y0 >= b.y1 || t.x0 >= b.x1),
+            "{t:?} {b:?}"
+        );
+        Ok(())
+    };
+    draw(&mut app, 900., "未连接")?;
+    let connect = || BridgeEvent::Connected("TENCENT-GZ100".into(), "合成".into());
+    app.apply_events([BridgeEvent::Connected("TENCENT".into(), "合成".into())]);
+    draw(&mut app, 900., "未识别登录大区")?;
+    app.apply_events([connect()]);
+    assert!(app.page_scope().is_none());
+    draw(&mut app, 900., "联盟二区账号待核验")?;
+    let account = || BridgeEvent::Account("test-0".into());
+    app.apply_events([account()]);
+    assert_eq!(app.page_scope().unwrap().2, "test-1");
+    app.players.pages.scope = app.page_scope();
+    app.players.pages.manual = true;
+    app.players.pages.simulated = true;
+    let mut buf = cpui::Offscreen::new(1280., 850., 1.)?;
+    let mut ctx = cpui::Context::new(Theme::light());
+    ctx.frame(&mut buf, &mut app);
+    let serial = app.players.pages.pending.as_ref().unwrap().serial;
+    app.apply_events([account(), connect()]);
+    app.complete_batch(serial, Err(PageError::Refused));
+    draw(&mut app, 1280., "403")?;
+    assert!(app.players.pages.pending.is_none());
+    for (error, text) in [
+        (PageError::LoginExpired, "401"),
+        (PageError::RateLimited, "查询频繁"),
+        (PageError::Unavailable, "连接不可用"),
+    ] {
+        app.players.pages.error(error);
+        draw(&mut app, 900., text)?;
+        assert!(app.players.pages.pending.is_none());
+    }
+    app.client.reset_requested = true;
+    app.reset_client_view();
+    assert!(app.login.is_none() && app.page_scope().is_none());
+    app.apply_events([connect()]);
+    assert!(app.page_scope().is_none());
+    app.apply_events([account()]);
+    assert_eq!(app.page_scope().unwrap().2, "test-1");
+    assert!(!app.players.pages.attempted);
+    app.apply_events([BridgeEvent::Mode(AppMode::Offline)]);
+    assert!(app.page_scope().is_none());
+    app.apply_events([account(), connect()]);
+    assert_eq!(app.page_scope().unwrap().2, "test-1");
+    app.leave_players();
+    app.resume_players();
+    assert_eq!(app.page_scope().unwrap().2, "test-1");
+    assert!(concrete_platform("CN-OTHER").is_none());
+    app.games[0].participants[1].riot_name.clear();
+    assert!(app.page_scope().is_none());
+    assert!(app.history_scope().unwrap_err().contains("＋ 查询玩家"));
+    app.games[0].participants[1].riot_name = "合成".into();
+    app.games[0].participants[2].puuid = "test-1".into();
+    assert!(app.page_scope().is_none());
+    assert!(app.history_scope().unwrap_err().contains("身份冲突"));
+    app.games[0].participants[2].puuid = "test-2".into();
+    app.apply_events([BridgeEvent::Connected("NJ100".into(), "合成".into())]);
+    assert_ne!(app.selected.as_deref(), Some("test-1"));
+    app.inspect(0, "test-1".into());
+    draw(&mut app, 900., "当前联盟一区")?;
+    Ok(())
 }

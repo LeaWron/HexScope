@@ -88,28 +88,40 @@ pub(super) fn disclosure(v: &Value, id: &str) -> Check {
     {
         return Err(Ambiguous);
     }
-    if !roster::name_visible(v)
-        || v["unnamed"] == true
-        || [
-            "name",
-            "displayName",
-            "gameName",
-            "internalName",
-            "summonerName",
-            "riotIdGameName",
-        ]
-        .iter()
-        .any(|k| {
-            v.get(*k)
-                .is_some_and(|x| !x.as_str().is_some_and(|s| s.is_empty() || visible(s)))
-        })
-    {
+    // Missing optional profile fields cannot establish PUBLIC or revoke
+    // an independently identified participant. Scan all fields for masks first.
+    let mut uncertain = !roster::name_visible(v);
+    if matches!(
+        v["visibility"].as_str(),
+        Some("HIDDEN" | "MASKED" | "ANONYMOUS" | "OBFUSCATED")
+    ) || !roster::visibility_matches(v, |x| {
+        x.is_null()
+            || x.as_str()
+                .is_some_and(|s| s.trim().is_empty() || s == "UNKNOWN")
+    }) {
         return Err(Hidden);
+    }
+    for key in [
+        "name",
+        "displayName",
+        "gameName",
+        "internalName",
+        "summonerName",
+        "riotIdGameName",
+    ] {
+        match v.get(key) {
+            None => (),
+            Some(Value::String(s)) if s.is_empty() => (),
+            Some(Value::String(s)) if s.trim().is_empty() => uncertain = true,
+            Some(Value::String(s)) if !visible(s) => return Err(Hidden),
+            Some(Value::String(_)) => (),
+            Some(_) => uncertain = true,
+        }
     }
     if v["privacy"] == "PRIVATE" || v["profilePrivacy"] == "PRIVATE" || v["isPrivate"] == true {
         return Err(Private);
     }
-    if v.get("unnamed").is_some() && v["unnamed"] != false
+    if uncertain
         || !v["profilePrivacy"].is_null() && v["profilePrivacy"] != "PUBLIC"
         || !v["isPrivate"].is_null() && v["isPrivate"] != false
     {

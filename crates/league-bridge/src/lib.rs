@@ -194,6 +194,53 @@ fn replay_routes() {
     assert_eq!(replay_path(42, false), "/lol-replays/v1/rofls/42/download");
     assert_eq!(replay_path(42, true), "/lol-replays/v1/rofls/42/watch");
 }
+fn connection_platform(raw: &str, get: impl FnMut(&str) -> Option<Value>) -> String {
+    let id = raw.trim().to_ascii_uppercase();
+    if id == "TENCENT" {
+        return player_search::cn_region(&resolve_platform(get)).unwrap_or(id);
+    }
+    let resolved = if id.is_empty() {
+        resolve_platform(get)
+    } else {
+        id
+    };
+    player_search::cn_region(&resolved).unwrap_or(resolved)
+}
+
+#[test]
+fn concrete_connection_route() {
+    for alias in ["cn-gz100", "CN_GZ100", "Tencent-GZ100", "tencent_gz100"] {
+        assert_eq!(connection_platform(alias, |_| panic!()), "GZ100");
+        assert_eq!(sgp_base_url(alias), sgp_base_url("GZ100"));
+        assert_eq!(
+            connection_platform("TENCENT", |path| path
+                .contains("LoginDataPacket")
+                .then(|| serde_json::json!(alias))),
+            "GZ100"
+        );
+    }
+    for unknown in [
+        "TENCENT",
+        "CN_CN-GZ100",
+        "FAKE_GZ100",
+        "UNKNOWN",
+        "NA1",
+        "PBE",
+    ] {
+        assert_eq!(
+            connection_platform("tencent", |_| Some(serde_json::json!({"region":unknown}))),
+            "TENCENT"
+        );
+    }
+    assert_eq!(
+        connection_platform("TENCENT", |path| path.ends_with("/session").then(
+            || serde_json::json!({"platformId":"GZ100","currentPlatformId":"HN1"})
+        )),
+        "TENCENT"
+    );
+    assert_eq!(connection_platform("na1", |_| panic!()), "NA1");
+}
+
 fn resolve_platform(mut get: impl FnMut(&str) -> Option<Value>) -> String {
     let normalize = |v: &Value| v.as_str().unwrap_or_default().trim().to_ascii_uppercase();
     let region = normalize(&get("/riotclient/region-locale").unwrap_or_default()["region"]);
@@ -208,7 +255,18 @@ fn resolve_platform(mut get: impl FnMut(&str) -> Option<Value>) -> String {
     }
     let session = get("/lol-login/v1/session").unwrap_or_default();
     let id = normalize(&session["platformId"]);
-    if id.is_empty() { region } else { id }
+    if id.is_empty()
+        || !["currentPlatformId", "rsoPlatformId"].iter().all(|field| {
+            session.get(*field).is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|other| player_search::same_platform(other, &id))
+            })
+        })
+    {
+        region
+    } else {
+        id
+    }
 }
 
 #[test]
@@ -339,7 +397,10 @@ pub fn decode_jwt_exp_ms(jwt: &str) -> Option<i64> {
         .checked_mul(1000)
 }
 pub fn sgp_base_url(platform_id: &str) -> Option<String> {
-    let id = platform_id.to_ascii_lowercase();
+    let id = player_search::cn_region(platform_id)
+        .as_deref()
+        .unwrap_or(platform_id)
+        .to_ascii_lowercase();
     let suffix = match id.as_str() {
         "hn1" | "hn2" | "hn10" | "bgp2" => "-k8s",
         "tj100" | "tj101" | "nj100" | "gz100" | "cq100" | "pbe" => "",
@@ -939,6 +1000,7 @@ impl BridgeWorker {
             let mut flow = automation::Flow::default();
             let mut seen = std::collections::HashSet::new();
             let mut client: Option<LcuClient> = None;
+            let mut launch_platform = String::new();
             let mut active = settings.lock().unwrap().active.clone();
             let mut last = String::new();
             let mut acted = false;
@@ -1045,37 +1107,42 @@ impl BridgeWorker {
                     let c = client.as_mut().unwrap();
                     let id = string(&me["puuid"]);
                     online = true;
-                    if change_account(&mut account, &id, &mut bench, &mut swap) {
+                    // Revoke old work before platform discovery can block on LCU.
+                    let changed = change_account(&mut account, &id, &mut bench, &mut swap);
+                    if changed {
                         let mut old = shared.lock().unwrap();
                         old.owner = None;
                         old.reset();
-                        drop(old);
-                        refresh = 0;
-                        sync = 0;
-                        last.clear();
-                        flow = Default::default();
-                        emit(BridgeEvent::Account(id.clone()));
                     }
-                    if c.c.platform_id.is_empty() {
-                        c.c.platform_id =
-                            resolve_platform(|path| c.request(path, false).ok()?.json().ok());
+                    // A resolved login region is valid for this poll, not a launch hint.
+                    if !was_ready {
+                        launch_platform.clone_from(&c.c.platform_id);
                     }
-                    #[cfg(windows)]
-                    discovery::remember_connected(&c.c);
+                    let region = connection_platform(&launch_platform, |path| {
+                        c.request(path, false).ok()?.json().ok()
+                    });
                     if !active.load(Ordering::Acquire) {
                         continue;
                     }
-                    let region = c.c.platform_id.clone();
-                    if platform != region {
-                        {
+                    #[cfg(windows)]
+                    if !was_ready {
+                        discovery::remember_connected(&c.c);
+                    }
+                    c.c.platform_id = region.clone();
+                    if changed || platform != region || !was_ready {
+                        if !changed && platform != region {
                             let mut old = shared.lock().unwrap();
                             old.owner = None;
                             old.reset();
                         }
                         platform = region.clone();
+                        refresh = 0;
+                        sync = 0;
                         last.clear();
                         flow = Default::default();
                         swap = None;
+                        bench.clear();
+                        emit(BridgeEvent::Account(id.clone()));
                     }
                     let (name, tag) = public_name(&me, true);
                     let display = if name.is_empty() {

@@ -52,7 +52,7 @@ fn directory(value: &str) -> Option<PathBuf> {
 #[derive(Default)]
 pub(super) struct Settings {
     pub saved: Option<PathBuf>,
-    reset_requested: bool,
+    pub(super) reset_requested: bool,
     manual: bool,
     draft: String,
     message: &'static str,
@@ -77,7 +77,7 @@ impl Settings {
         state
     }
 
-    fn detect(&mut self, worker: Option<&BridgeWorker>) {
+    pub(super) fn detect(&mut self, worker: Option<&BridgeWorker>) {
         if let Some(w) = worker {
             w.set_client_dir(self.saved.clone());
             self.reset_requested = true;
@@ -115,13 +115,16 @@ impl Settings {
 }
 
 impl Dashboard {
-    fn reset_client_view(&mut self) {
+    pub(super) fn reset_client_view(&mut self) {
         if !std::mem::take(&mut self.client.reset_requested) {
             return;
         }
         self.replay.connect("");
         self.connected = None;
         self.sidebar_verified = false;
+        self.region_pending = false;
+        self.login = None;
+        self.reset_history_session();
         self.live = None;
         self.pinned = None;
         self.bench.clear();
@@ -153,6 +156,12 @@ impl Dashboard {
         }
     }
     pub(super) fn client_hint(&self) -> (&'static str, &'static str) {
+        if self.region_pending {
+            return ("待识别大区", "未识别登录大区，请进入游戏大厅");
+        }
+        if self.connected.is_some() && self.login.is_none() {
+            return ("待核验账号", "已连接游戏大厅，账号待核验");
+        }
         if self.connected.is_some() {
             return ("已连接", "已连接游戏大厅");
         }

@@ -138,10 +138,16 @@ impl Cache {
         assert_eq!(entry.0, Failure::ProfileRetrying);
         entry.2 = Some(Instant::now());
     }
+    fn private_badge(&self, id: &str) -> bool {
+        self.current().is_some()
+            && self.results.get(id).is_some_and(|&(result, end)| {
+                result == Outcome::Known(true) && end > Instant::now()
+            })
+    }
     fn demand(&mut self, id: &str) -> bool {
         let now = Instant::now();
         if self.revoked.contains_key(id) {
-            return true;
+            return self.private_badge(id);
         }
         if self.failure(id, now).is_some() {
             return false;
@@ -186,12 +192,21 @@ impl Cache {
         }
         self.queue.retain(|(p, _)| p != &id);
         let now = Instant::now();
-        let result = if result == Outcome::Hidden {
+        if result == Outcome::Hidden {
             self.revoked.insert(id.clone(), now);
-            Outcome::Known(true)
-        } else {
-            result
-        };
+            if !self.private_badge(&id) {
+                self.results.remove(&id);
+            }
+            return;
+        }
+        // A later badge response must not clear a connection-scoped identity stop.
+        if matches!(
+            self.failure(&id, now),
+            Some(Failure::CrossRegion | Failure::ProfileMismatch)
+        ) && result != Outcome::Limited
+        {
+            return;
+        }
         if result != Outcome::Known(true)
             && self.public(&id) == Some(false)
             && !matches!(
@@ -264,7 +279,7 @@ impl BridgeWorker {
         st.owner
             .as_ref()
             .is_some_and(|(a, r)| a == account && r == platform)
-            && st.privacy.public(id) == Some(false)
+            && st.privacy.private_badge(id)
     }
     /// Call only for visible live rows. False includes unknown and pending.
     pub fn profile_hidden(
@@ -388,8 +403,12 @@ fn fetch(c: &LcuClient, id: &str) -> Outcome {
     if data.len() > 65536 {
         return Outcome::Failure(Failure::ProfileInvalid);
     }
-    match serde_json::from_slice::<profile_source::Row>(&data) {
-        Ok(profile_source::Row(v)) if !profile_source::local_region(&v, &c.c.platform_id) => {
+    decode_profile(id, &c.c.platform_id, &data)
+}
+
+fn decode_profile(id: &str, platform: &str, data: &[u8]) -> Outcome {
+    match serde_json::from_slice::<profile_source::Row>(data) {
+        Ok(profile_source::Row(v)) if !profile_source::local_region(&v, platform) => {
             Outcome::Failure(Failure::CrossRegion)
         }
         Ok(profile_source::Row(v)) => parse(id, &v),
@@ -757,6 +776,9 @@ mod tests {
         cache.hide(&client, &id);
         cache.finish(&client, id.clone(), Outcome::Known(false));
         assert_eq!(cache.public(&id), Some(false));
+        assert!(!cache.private_badge(&id));
+        assert!(!cache.demand(&id));
+        assert!(cache.next().is_none());
         cache.invalidate();
         cache.bind(&c);
         assert_eq!(cache.manual_access(&id), Err(Failure::Hidden));
@@ -897,10 +919,63 @@ mod tests {
         w.state.lock().unwrap().privacy.bind(&client);
         Ok((w, rx, m, db))
     }
+    #[test]
+    fn profile_identity_stops_survive_late_success() -> Result<()> {
+        for (patch, error) in [
+            (json!({"unnamed":true}), Failure::Hidden),
+            (json!({"name":"null"}), Failure::Hidden),
+            (json!({"internalName":"***"}), Failure::Hidden),
+            (json!({"isAnonymous":true}), Failure::Hidden),
+            (json!({"visibilityType":"HIDDEN"}), Failure::Hidden),
+            (json!({"visibility":"HIDDEN"}), Failure::Hidden),
+            (json!({"playerPuuid":"other"}), Failure::ProfileMismatch),
+            (json!({"platformId":"HN2"}), Failure::CrossRegion),
+        ] {
+            let (w, rx, m, _) = selected_fixture()?;
+            let mut v = json!({"puuid":"p","displayName":null,"isObfuscated":null});
+            v.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            primary(&w, v);
+            primary(&w, json!({"puuid":"p","privacy":"PUBLIC"}));
+            assert_eq!(w.selected_history("me", &m, "p").err(), Some(error));
+            assert!(!w.cached_profile_hidden("me", "HN1", "p"));
+            assert!(w.visible_history("me", &m, "p").is_err());
+            assert!(rx.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_profile_is_not_public() -> Result<()> {
+        for key in [
+            "name",
+            "displayName",
+            "internalName",
+            "unnamed",
+            "visibilityType",
+            "isObfuscated",
+        ] {
+            for value in [Value::Null, json!("   ")] {
+                let (w, _, m, _) = selected_fixture()?;
+                primary(&w, json!({"puuid":"p","privacy":"PUBLIC",(key):value}));
+                assert!(w.selected_history("me", &m, "p").is_ok());
+                assert_eq!(w.state.lock().unwrap().privacy.public("p"), None);
+                assert!(!w.archived_profile_hidden("me", &m, "p", "Player"));
+                assert!(w.state.lock().unwrap().privacy.queue.is_empty());
+            }
+        }
+        Ok(())
+    }
+
     fn primary(w: &BridgeWorker, v: Value) {
         let mut st = w.state.lock().unwrap();
         let c = st.privacy.current().unwrap().clone();
-        st.privacy.finish(&c, "p".into(), parse("p", &v));
+        st.privacy.finish(
+            &c,
+            "p".into(),
+            decode_profile("p", "HN1", &serde_json::to_vec(&v).unwrap()),
+        );
     }
     #[test]
     fn manual_pages_without_disclosure() -> Result<()> {
@@ -910,9 +985,14 @@ mod tests {
             Some(Value::Null),
             Some(json!({"puuid":"p"})),
             Some(json!({"puuid":"p","privacy":"UNKNOWN"})),
+            Some(
+                json!({"puuid":"p","privacy":"PRIVATE","name":null,"internalName":" ","displayName":""}),
+            ),
+            Some(json!({"puuid":"p","unnamed":null,"isObfuscated":null,"visibilityType":null})),
             Some(json!({"puuid":"p","privacy":"PRIVATE"})),
         ] {
             let (w, rx, m, mut db) = selected_fixture()?;
+            let private = profile.as_ref().is_some_and(|v| v["privacy"] == "PRIVATE");
             if let Some(v) = profile {
                 if v.is_null() {
                     let mut st = w.state.lock().unwrap();
@@ -925,6 +1005,7 @@ mod tests {
             }
             let mut cursor = w.selected_history("me", &m, "p").unwrap();
             let badge = w.cached_profile_hidden("me", "HN1", "p");
+            assert_eq!(badge, private);
             assert_eq!(
                 badge,
                 w.state.lock().unwrap().privacy.public("p") == Some(false)
@@ -939,10 +1020,24 @@ mod tests {
                 assert!(rx.try_recv().is_err());
                 let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
                 SUMMARY_PORT.set(listener.local_addr()?.port());
+                let state = w.state.clone();
                 let server = thread::spawn(move || {
                     let (mut socket, _) = listener.accept().unwrap();
                     let mut buf = [0; 2048];
                     let n = socket.read(&mut buf).unwrap();
+                    if offset == 20 {
+                        let mut st = state.lock().unwrap();
+                        let c = st.privacy.current().unwrap().clone();
+                        st.privacy.finish(
+                            &c,
+                            "p".into(),
+                            decode_profile(
+                                "p",
+                                "HN1",
+                                br#"{"puuid":"p","name":null,"unnamed":null}"#,
+                            ),
+                        );
+                    }
                     assert!(
                         std::str::from_utf8(&buf[..n])
                             .unwrap()

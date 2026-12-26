@@ -13,6 +13,19 @@ fn platform_code(raw: &str) -> String {
         .unwrap_or(&id);
     platform.to_owned()
 }
+// Only known mainland regions accept a prefixed alias. Other platform
+// codes must be literal ASCII alphanumerics, as in bridge player search.
+fn concrete_platform(raw: &str) -> Option<String> {
+    let code = platform_code(raw);
+    if matches!(
+        code.as_str(),
+        "" | "UNKNOWN" | "TENCENT" | "0" | "NULL" | "NONE" | "UNDEFINED"
+    ) || (region_label(raw) == raw && !raw.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    Some(code)
+}
 fn region_label(raw: &str) -> &str {
     match platform_code(raw).as_str() {
         "NJ100" => "联盟一区",
@@ -243,6 +256,7 @@ struct Dashboard {
     worker: Option<BridgeWorker>,
     automation: AutomationConfig,
     connected: Option<sidebar::Card>,
+    region_pending: bool,
     sidebar_verified: bool,
     login: Option<(String, String)>,
     cache: Option<(String, i64)>,
@@ -351,6 +365,7 @@ impl Dashboard {
             worker: None,
             automation: cfg.clone(),
             connected: None,
+            region_pending: false,
             sidebar_verified: false,
             login: None,
             bench: vec![],
@@ -535,41 +550,57 @@ impl Dashboard {
             match event {
                 BridgeEvent::Account(id) => {
                     if id.trim().is_empty() {
+                        if !self.sidebar_verified {
+                            continue;
+                        }
+                        self.sidebar_verified = false;
+                        self.login = None;
+                        self.reset_history_session();
                         continue;
                     }
                     if !self.sidebar_verified || id != self.account {
                         self.login = None;
                     }
-                    if !self.sidebar_verified {
-                        self.connected = None;
-                    }
+                    let first = !self.sidebar_verified;
                     if id != self.account {
                         self.reset_tips();
-                        self.reset_players();
+                        if !first || !self.account.is_empty() {
+                            self.reset_players();
+                        }
                         self.replay.clear();
-                        self.connected = None;
+                        if !first {
+                            self.connected = None;
+                        }
                         self.live = None;
                         self.pinned = None;
                         self.bench.clear();
                     }
                     self.sidebar_verified = true;
                     self.account = id;
+                    if first && let Some(c) = self.connected.take() {
+                        self.connected = Some(sidebar::Card::new(
+                            &self.db,
+                            c.region,
+                            c.name,
+                            &self.account,
+                        ));
+                    }
                 }
                 BridgeEvent::Connected(region, name) => {
-                    let code = platform_code(&region);
-                    if matches!(
-                        code.as_str(),
-                        "" | "UNKNOWN"
-                            | "TENCENT"
-                            | "未知"
-                            | "0"
-                            | "NULL"
-                            | "NONE"
-                            | "UNDEFINED"
-                            | "-"
-                    ) {
+                    let Some(code) = concrete_platform(&region) else {
+                        if self.connected.is_some() {
+                            self.reset_history_session();
+                            self.reset_tips();
+                            self.live = None;
+                            self.bench.clear();
+                            self.replay.connect("");
+                        }
+                        self.region_pending = true;
+                        self.connected = None;
+                        self.login = None;
                         continue;
-                    }
+                    };
+                    self.region_pending = false;
                     if self
                         .connected
                         .as_ref()
@@ -603,6 +634,7 @@ impl Dashboard {
                     // With a valid cache the worker only sends Mode. Reconnecting
                     // the same account may then send Connected without Account.
                     self.login = None;
+                    self.region_pending = false;
                     if matches!(event, BridgeEvent::Offline) {
                         self.cache = None;
                     }
@@ -610,7 +642,7 @@ impl Dashboard {
                         continue;
                     }
                     self.reset_tips();
-                    self.reset_players();
+                    self.reset_history_session();
                     self.replay.connect("");
                     self.connected = None;
                     self.live = None;
@@ -669,6 +701,7 @@ impl App for Dashboard {
         self.release.updates.tick(std::time::Instant::now());
         if !app.is_window_visible(cpui::Window::MAIN) || app.is_window_minimized(cpui::Window::MAIN)
         {
+            self.reset_client_view();
             self.poll_sync();
             self.poll_picker();
             if let Some(worker) = &self.worker {
@@ -695,6 +728,7 @@ impl App for Dashboard {
         let previous_ui = (self.mode, self.paging, self.min);
 
         ui.set_appearance(self.mode);
+        self.reset_client_view();
         self.poll_sync();
         #[cfg(windows)]
         self.poll_picker();
@@ -707,7 +741,7 @@ impl App for Dashboard {
         self.poll_pages();
         self.prepare_tips(ui);
         let (state, detail) = if self.connected.is_some() {
-            ("已连接", String::new())
+            (self.client_hint().0, String::new())
         } else {
             ("离线模式", self.client_hint().0.into())
         };

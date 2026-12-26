@@ -9,6 +9,8 @@ use std::{
 const PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
 const ME: &str = "/lol-summoner/v1/current-summoner";
 const REGION: &str = "/riotclient/region-locale";
+const CONFIG: &str = "/lol-platform-config/v1/namespaces/LoginDataPacket/platformId";
+const SESSION: &str = "/lol-login/v1/session";
 const TOKEN: &str = "/lol-league-session/v1/league-session-token";
 // Privacy requests run on a separate thread without the polling driver's PORT.
 const PROFILE: &str = "/lol-summoner/v2/summoners/puuid/p";
@@ -28,7 +30,7 @@ pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
     }
     let bound = PORT.get().expect("unbound test request");
     assert_eq!(port, bound);
-    assert!(!post && matches!(path, PHASE | ME | REGION | TOKEN));
+    assert!(!post && matches!(path, PHASE | ME | REGION | TOKEN | CONFIG | SESSION));
     format!("http://127.0.0.1:{bound}{path}")
 }
 
@@ -51,7 +53,10 @@ impl Driver {
 #[derive(Clone, Copy)]
 enum Identity {
     New,
-    Same,
+    Generic,
+    Concrete,
+    Unchanged,
+    Switched,
     Reset,
 }
 use Identity::*;
@@ -145,11 +150,17 @@ impl Lab {
                     Some(BridgeEvent::Mode(AppMode::Offline))
                 ));
             }
-            if !matches!(identity, Same) {
+            if !matches!(identity, Unchanged) {
                 assert!(matches!(events.next(),Some(BridgeEvent::Account(a)) if a==id));
             }
+            let expected_region = match identity {
+                New | Reset => "LAB",
+                Generic => "TENCENT",
+                Concrete | Unchanged => "GZ100",
+                Switched => "HN1",
+            };
             assert!(
-                matches!(events.next(),Some(BridgeEvent::Connected(r,n)) if r=="LAB" && n==format!("{id}#00123"))
+                matches!(events.next(),Some(BridgeEvent::Connected(r,n)) if r==expected_region && n==format!("{id}#00123"))
             );
         } else {
             assert!(matches!(events.next(), Some(BridgeEvent::Offline)));
@@ -228,12 +239,12 @@ fn worker_loopback_lifecycle() -> Result<()> {
     let fast = Duration::from_millis(750);
     assert_eq!(step(Stage::Refused, &[(PHASE, "{}")], None), normal);
     assert!(current_command(old, epoch(), Command::Swap(1)).is_none());
-    ready("A", Same);
+    ready("A", New);
     let restored = epoch();
     assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), fast);
     assert!(current_command(restored, epoch(), Command::Swap(1)).is_none());
     assert_eq!(step(Stage::Phase, &[(PHASE, r#"" ""#)], None), normal);
-    ready("A", Same);
+    ready("A", New);
     assert_eq!(step(Stage::Phase, &[(PHASE, r#"" ""#)], None), normal);
     assert!(current_command(old, epoch(), Command::Swap(1)).is_none());
     ready("B", New);
@@ -241,6 +252,60 @@ fn worker_loopback_lifecycle() -> Result<()> {
     worker.set_client_dir(Some(lab.root.clone()));
     ready("B", Reset);
     assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), fast);
+    let me = (ME, r#"{"puuid":"B","gameName":"B","tagLine":"00123"}"#);
+    let generic = (REGION, r#"{"region":"TENCENT"}"#);
+    let token = (TOKEN, r#""""#);
+    step(
+        Stage::Ready,
+        &[lobby, me, generic, (CONFIG, "null"), (SESSION, "{}"), token],
+        Some(("B", Generic)),
+    );
+    step(
+        Stage::Ready,
+        &[lobby, me, generic, (CONFIG, r#""CN-GZ100""#), token],
+        Some(("B", Concrete)),
+    );
+    assert_eq!(
+        worker.state.lock().unwrap().owner,
+        Some(("B".into(), "GZ100".into()))
+    );
+    let gz = epoch();
+    let connection = || worker.state.lock().unwrap().connection;
+    let first = connection();
+    step(
+        Stage::Ready,
+        &[lobby, me, (REGION, r#"{"region":"Tencent_GZ100"}"#)],
+        Some(("B", Unchanged)),
+    );
+    assert_eq!((epoch(), connection()), (gz, first));
+    step(
+        Stage::Ready,
+        &[lobby, me, (REGION, r#"{"region":"Tencent_HN1"}"#), token],
+        Some(("B", Switched)),
+    );
+    assert_eq!(
+        worker.state.lock().unwrap().owner,
+        Some(("B".into(), "HN1".into()))
+    );
+    assert_ne!(connection(), first);
+    assert!(current_command(gz, epoch(), Command::Swap(1)).is_none());
+    let hn = epoch();
+    step(
+        Stage::Ready,
+        &[lobby, me, generic, (CONFIG, "null"), (SESSION, "{}"), token],
+        Some(("B", Generic)),
+    );
+    assert_ne!(epoch(), hn);
+    assert_eq!(
+        worker.state.lock().unwrap().owner,
+        Some(("B".into(), "TENCENT".into()))
+    );
+    step(Stage::Identity, &[lobby, (ME, "{}")], None);
+    step(
+        Stage::Ready,
+        &[lobby, me, (REGION, r#"{"region":"Tencent_HN1"}"#), token],
+        Some(("B", Switched)),
+    );
     assert!(current_command(old, epoch(), Command::Swap(1)).is_none());
     Ok(())
 }

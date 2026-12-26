@@ -265,7 +265,7 @@ impl<T> Job<T> {
     }
 }
 // Keep aliases aligned with app::platform_code, restricted to named CN regions.
-fn cn_region(raw: &str) -> Option<String> {
+pub(super) fn cn_region(raw: &str) -> Option<String> {
     let id = raw.trim().to_ascii_uppercase();
     let code = ["TENCENT_", "TENCENT-", "CN_", "CN-"]
         .iter()
