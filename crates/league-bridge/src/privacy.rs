@@ -977,10 +977,100 @@ mod tests {
             decode_profile("p", "HN1", &serde_json::to_vec(&v).unwrap()),
         );
     }
+    fn modern_profile() -> Value {
+        json!({"puuid":"p","platformId":"HN1","gameName":"Player","tagLine":"00123",
+            "displayName":"","internalName":"","unnamed":true,"privacy":"PUBLIC"})
+    }
+
+    #[test]
+    fn modern_name_edges() -> Result<()> {
+        for name in ["小明·七", "Cafe\u{301}", "A. 2!", "Player", "123"] {
+            for legacy in [json!(""), Value::Null, json!("   ")] {
+                let (w, _, m, _) = selected_fixture()?;
+                let mut v = modern_profile();
+                v["gameName"] = json!(name);
+                v["displayName"] = legacy.clone();
+                v["internalName"] = legacy;
+                primary(&w, v);
+                assert!(w.selected_history("me", &m, "p").is_ok());
+                assert!(w.visible_history("me", &m, "p").is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn modern_invalid_edges() -> Result<()> {
+        for name in [
+            "...",
+            "A*",
+            "A•",
+            "A？",
+            "A#",
+            " A",
+            "A ",
+            "A\u{200b}",
+            "A\n",
+            "Hidden01",
+        ] {
+            let (w, _, m, _) = selected_fixture()?;
+            let mut v = modern_profile();
+            v["gameName"] = json!(name);
+            primary(&w, v);
+            assert!(w.selected_history("me", &m, "p").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn modern_unnamed_respects_identity_stops() -> Result<()> {
+        let profile = modern_profile();
+        assert!(!roster::name_visible(&profile));
+        assert_eq!(
+            decode_profile("p", "HN1", &serde_json::to_vec(&profile)?),
+            Outcome::Failure(Failure::ProfileInvalid)
+        );
+        for (key, value) in [
+            ("isAnonymous", json!(true)),
+            ("tagLine", json!("***")),
+            ("riotId", json!("Player#OTHER")),
+            ("masked", json!(true)),
+            ("visibilityType", json!("HIDDEN")),
+            ("displayName", json!("P***")),
+            ("gameName", json!("Hidden")),
+            ("tagLine", json!("")),
+            ("riotIdGameName", json!("Different")),
+            ("riotIdTagline", json!("EUW")),
+            ("obfuscatedPuuid", json!("p")),
+            ("playerPuuid", json!("different")),
+            ("platformId", json!("HN2")),
+            ("unnamed", json!("true")),
+        ] {
+            let (w, rx, m, _) = selected_fixture()?;
+            let mut bad = modern_profile();
+            bad[key] = value;
+            primary(&w, bad);
+            primary(&w, modern_profile());
+            assert!(w.selected_history("me", &m, "p").is_err(), "{key}");
+            assert!(rx.try_recv().is_err());
+        }
+        let (w, _, m, _) = selected_fixture()?;
+        let c = w.selected_history("me", &m, "p").unwrap();
+        primary(&w, modern_profile());
+        assert!(c.valid());
+        primary(&w, json!({"puuid":"p","isAnonymous":true}));
+        assert!(!c.valid());
+        Ok(())
+    }
+
     #[test]
     fn manual_pages_without_disclosure() -> Result<()> {
         use std::io::Write;
-        for profile in [
+        let mut private_profile = modern_profile();
+        private_profile["privacy"] = json!("PRIVATE");
+        for (profile, late_privacy) in [
+            Some(modern_profile()),
+            Some(private_profile),
             None,
             Some(Value::Null),
             Some(json!({"puuid":"p"})),
@@ -990,7 +1080,7 @@ mod tests {
             ),
             Some(json!({"puuid":"p","unnamed":null,"isObfuscated":null,"visibilityType":null})),
             Some(json!({"puuid":"p","privacy":"PRIVATE"})),
-        ] {
+        ].into_iter().map(|v| (v, None)).chain([(None, Some("PUBLIC")), (None, Some("PRIVATE"))]) {
             let (w, rx, m, mut db) = selected_fixture()?;
             let private = profile.as_ref().is_some_and(|v| v["privacy"] == "PRIVATE");
             if let Some(v) = profile {
@@ -1025,6 +1115,18 @@ mod tests {
                     let (mut socket, _) = listener.accept().unwrap();
                     let mut buf = [0; 2048];
                     let n = socket.read(&mut buf).unwrap();
+                    if let (Some(privacy), 0) = (late_privacy, offset) {
+                        let mut st = state.lock().unwrap();
+                        let c = st.privacy.current().unwrap().clone();
+                        let mut v = modern_profile();
+                        v["privacy"] = json!(privacy);
+                        if privacy == "PRIVATE" {
+                            v["gameName"] = json!("新·名字");
+                        }
+                        let bytes = serde_json::to_vec(&v).unwrap();
+                        st.privacy
+                            .finish(&c, "p".into(), decode_profile("p", "HN1", &bytes));
+                    }
                     if offset == 20 {
                         let mut st = state.lock().unwrap();
                         let c = st.privacy.current().unwrap().clone();
@@ -1059,8 +1161,17 @@ mod tests {
                 assert_eq!(page.records.len(), if offset == 40 { 0 } else { 20 });
                 assert_eq!(page.end, offset == 40);
                 server.join().unwrap();
+                if offset == 0 {
+                    if let Some(privacy) = late_privacy {
+                        assert_eq!(w.cached_profile_hidden("me", "HN1", "p"), privacy == "PRIVATE");
+                    }
+                }
                 assert!(db.list_matches()?.is_empty());
                 assert!(w.visible_history("me", &m, "p").is_err());
+            }
+            if late_privacy.is_some() {
+                primary(&w, json!({"puuid":"p","isAnonymous":true}));
+                assert!(!cursor.valid());
             }
         }
         Ok(())

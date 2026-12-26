@@ -35,17 +35,17 @@ pub(super) fn known_name(s: &str) -> bool {
 }
 
 pub(super) fn name_visible(p: &Value) -> bool {
-    visibility_matches(p, |_| false)
+    visibility_matches(p, |_, _| false)
 }
 
-pub(super) fn visibility_matches(p: &Value, unknown: impl Fn(&Value) -> bool) -> bool {
+pub(super) fn visibility_matches(p: &Value, unknown: impl Fn(&str, &Value) -> bool) -> bool {
     [
         "nameVisibilityType",
         "visibilityType",
         "summonerNameVisibilityType",
     ]
     .iter()
-    .all(|k| p.get(*k).is_none_or(|x| x == "VISIBLE" || unknown(x)))
+    .all(|k| p.get(*k).is_none_or(|x| x == "VISIBLE" || unknown(k, x)))
         && [
             "unnamed",
             "isMasked",
@@ -66,7 +66,7 @@ pub(super) fn visibility_matches(p: &Value, unknown: impl Fn(&Value) -> bool) ->
             "hidden",
         ]
         .iter()
-        .all(|k| p.get(*k).is_none_or(|x| x == false || unknown(x)))
+        .all(|k| p.get(*k).is_none_or(|x| x == false || unknown(k, x)))
 }
 
 pub(super) fn parse(region: &str, v: &Value, select: bool) -> MatchRecord {

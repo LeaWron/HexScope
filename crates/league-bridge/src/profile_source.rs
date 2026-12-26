@@ -74,6 +74,45 @@ pub(super) fn local_region(v: &Value, region: &str) -> bool {
         })
 }
 
+// Only supplement an independently identified participant. Never infer a
+// current Riot ID from legacy names or accept conflicting aliases.
+fn current_riot_id(v: &Value) -> bool {
+    let (Some(name), Some(tag)) = (v["gameName"].as_str(), v["tagLine"].as_str()) else {
+        return false;
+    };
+    visible(name)
+        && name == name.trim()
+        && name.len() <= 128
+        && name.chars().any(char::is_alphanumeric)
+        // Match game_names::label's mask and invisible-character checks.
+        && !name.chars().any(|c| matches!(c, '#' | '*' | '?' | '？' | '•' | '＊'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        && visible(tag)
+        && tag.len() <= 16
+        && tag.chars().all(char::is_alphanumeric)
+        && ["riotIdGameName", "game_name"]
+            .iter()
+            .all(|k| v.get(*k).is_none_or(|x| x == name))
+        && [
+            "riotIdTagLine",
+            "riotIdTagline",
+            "gameTag",
+            "game_tag",
+            "tagline",
+        ]
+        .iter()
+        .all(|k| v.get(*k).is_none_or(|x| x == tag))
+        && v.get("riotId")
+            .is_none_or(|x| x == &format!("{name}#{tag}"))
+        && ["displayName", "internalName"].iter().all(|k| {
+            v.get(*k).is_none_or(|x| x.is_null() || x == name || x.as_str().is_some_and(|s| s.trim().is_empty()))
+        })
+        && ["name", "summonerName"]
+            .iter()
+            .all(|k| v.get(*k).is_none_or(|x| x == "" || x == name))
+}
+
 pub(super) fn disclosure(v: &Value, id: &str) -> Check {
     if !identity(id) {
         return Err(Ambiguous);
@@ -94,8 +133,10 @@ pub(super) fn disclosure(v: &Value, id: &str) -> Check {
     if matches!(
         v["visibility"].as_str(),
         Some("HIDDEN" | "MASKED" | "ANONYMOUS" | "OBFUSCATED")
-    ) || !roster::visibility_matches(v, |x| {
-        x.is_null()
+    ) || !roster::visibility_matches(v, |key, x| {
+        // Strict name_visible above still makes this uncertain, never PUBLIC.
+        (key == "unnamed" && x == true && current_riot_id(v))
+            || x.is_null()
             || x.as_str()
                 .is_some_and(|s| s.trim().is_empty() || s == "UNKNOWN")
     }) {
