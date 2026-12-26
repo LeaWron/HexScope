@@ -56,11 +56,13 @@ impl State {
     }
 
     pub(super) fn settings(&mut self, ui: &mut Ui, db: &Storage) {
-        ui.heading("主窗口关闭策略");
+        ui.heading("点击主窗口右上角 × 时");
+        ui.text("选择后自动保存。最小化到托盘后，助手会继续运行。")
+            .muted();
         let mut choice = self.policy;
         ui.segmented(&mut choice)
             .small()
-            .aria_label("主窗口关闭策略")
+            .aria_label("点击主窗口右上角 × 时")
             .children(|group| {
                 for (mode, _, label) in OPTIONS {
                     group.item(mode, label);
@@ -90,16 +92,26 @@ impl State {
 
     #[cfg(windows)]
     pub(super) fn close(&mut self, saved: bool) -> bool {
-        if native::ending() {
+        self.handle_close(saved, native::ending(), native::hide, native::restore)
+    }
+
+    fn handle_close(
+        &mut self,
+        saved: bool,
+        ending: bool,
+        hide: impl FnOnce() -> bool,
+        restore: impl FnOnce(),
+    ) -> bool {
+        if ending {
             return true;
         }
         match self.decision(saved) {
             Policy::Exit => return true,
-            Policy::Tray if native::hide() => return false,
+            Policy::Tray if hide() => return false,
             mode => {
                 self.failed = mode == Policy::Tray;
                 self.prompt = true;
-                native::restore();
+                restore();
             }
         }
         false
@@ -157,11 +169,22 @@ impl State {
 
 #[test]
 fn policy_restart() -> crate::Result<()> {
-    let db = Storage::open(":memory:")?;
-    assert_eq!(State::load(&db).decision(true), Policy::Ask);
+    let dir = std::env::temp_dir().join(format!(
+        "hexscope-close-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("preferences.db");
+    assert_eq!(
+        State::load(&Storage::open(&path)?).decision(true),
+        Policy::Ask
+    );
     for (mode, value, _) in OPTIONS {
-        db.save_setting(KEY, value)?;
-        let state = State::load(&db);
+        Storage::open(&path)?.save_setting(KEY, value)?;
+        let state = State::load(&Storage::open(&path)?);
         assert_eq!(state.decision(true), mode);
         assert_eq!(
             state.decision(false),
@@ -172,8 +195,45 @@ fn policy_restart() -> crate::Result<()> {
             }
         );
     }
-    db.save_setting(KEY, "invalid")?;
-    assert_eq!(State::load(&db).decision(true), Policy::Ask);
+    Storage::open(&path)?.save_setting(KEY, "invalid")?;
+    assert_eq!(
+        State::load(&Storage::open(&path)?).decision(true),
+        Policy::Ask
+    );
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn close_routes() -> crate::Result<()> {
+    let db = Storage::open(":memory:")?;
+    for (policy, saved, ending, available, exit, prompt, failed) in [
+        ("ask", true, false, true, false, true, false),
+        ("exit", true, false, true, true, false, false),
+        ("exit", false, false, true, false, true, false),
+        ("tray", true, false, true, false, false, false),
+        ("tray", true, false, false, false, true, true),
+        ("tray", false, true, true, true, false, false),
+    ] {
+        db.save_setting(KEY, policy)?;
+        let mut state = State::load(&db);
+        let mut tried = false;
+        let mut restored = false;
+        let result = state.handle_close(
+            saved,
+            ending,
+            || {
+                tried = true;
+                available
+            },
+            || restored = true,
+        );
+        assert_eq!(tried, policy == "tray" && !ending);
+        assert_eq!(
+            (result, state.prompt, state.failed, restored),
+            (exit, prompt, failed, prompt)
+        );
+    }
     Ok(())
 }
 

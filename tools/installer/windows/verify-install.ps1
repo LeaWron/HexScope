@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.8-rc.4',
+    [string]$Version = '0.2.8-rc.5',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
@@ -1490,6 +1490,34 @@ if ([uint64]$UpgradeSequence -gt 23000001) {
     Assert-Clean
     Assert-Absent $new
     Write-Output 'PASS official v0.2.8-rc.3 locked Update.exe in-place upgrade, repair and uninstall'
+}
+
+if ([uint64]$UpgradeSequence -gt 24000001) {
+    Install-PinnedRelease '0.2.8-rc.4' v028rc4 8918418 '83f0587199c49e9d7bb0200f97e5dccaff704bcdbef6776e64cc2687653331d6'
+    Set-FixtureRoot $new
+    $entry028rc4 = Get-ItemProperty -LiteralPath $key
+    Assert-Condition ($entry028rc4.Owner -ceq 'LolHelper.Archive.1' -and $entry028rc4.InstallLocation -ceq $new -and
+        $entry028rc4.DisplayVersion -ceq '0.2.8-rc.4' -and $entry028rc4.BuildSeq -ceq '24000001' -and
+        $entry028rc4.UpdateSeq -ceq '24000001' -and $entry028rc4.FixedUpdateSeq -ceq '24000001' -and
+        !$entry028rc4.PendingUpdateSeq -and !$entry028rc4.PendingFixedSeq) 'Unexpected original v0.2.8-rc.4 registration'
+    $fixedHelper = Join-Path $root 'Update-24000001\Update.exe'
+    $originalHash = (Get-FileHash -LiteralPath $launcher).Hash
+    Assert-Condition ((Get-FileHash -LiteralPath $fixedHelper).Hash -eq $originalHash) 'Invalid v0.2.8-rc.4 helper'
+    $sentinel = Join-Path $root 'history.db'
+    Assert-Absent $sentinel
+    [IO.File]::WriteAllText($sentinel,'keep')
+    $lock = [IO.File]::Open($fixedHelper,'Open','Read','Read')
+    try {
+        Invoke-Setup $UpgradeSetup '/S' 0 locked-v028rc4-upgrade
+        Assert-Condition ((Get-ItemProperty $key).PendingFixedSeq -ceq '24000001') 'Lost locked v0.2.8-rc.4 helper'
+        Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence '24000001' $originalHash
+    } finally { $lock.Dispose() }
+    Invoke-Setup $UpgradeSetup '/S' 0 v028rc4-repair
+    Test-ReleaseLayout
+    Invoke-CheckedUninstall
+    Assert-Clean
+    Assert-Absent $new
+    Write-Output 'PASS official v0.2.8-rc.4 locked Update.exe in-place upgrade, repair and uninstall'
 }
 
 [IO.Directory]::Delete($migrationParent,$false)

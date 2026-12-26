@@ -432,13 +432,16 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                         Some(expected)
                     );
                 }
-                assert_eq!(page().err(), Some(expected));
+                assert_eq!(
+                    page().err(),
+                    matches!(code, 401 | 403 | 429).then_some(expected)
+                );
                 assert_eq!(worker.older_history("me", "HN1", "p").err(), Some(expected));
             }
             assert!(rx.try_recv().is_err());
             if code == 503 {
                 worker.state.lock().unwrap().privacy.expire_unknown("p");
-                assert_eq!(page().err(), Some(Busy));
+                assert!(page().is_ok());
                 let mut retry = loop {
                     assert!(std::time::Instant::now() < deadline);
                     if let Ok((socket, _)) = listener.accept() {
@@ -464,7 +467,11 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                     panic!()
                 };
                 let mut db = super::Storage::open(":memory:")?;
-                AutomationConfig::default().save(&db)?;
+                AutomationConfig {
+                    history: true,
+                    ..Default::default()
+                }
+                .save(&db)?;
                 db.save_session_cache(&SessionCache {
                     platform_id: "HN1".into(),
                     puuid: "me".into(),
@@ -507,7 +514,10 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                         Some(expected)
                     );
                 }
-                assert_eq!(page().err(), Some(expected));
+                assert_eq!(
+                    page().err(),
+                    matches!(code, 401 | 403 | 429).then_some(expected)
+                );
                 assert!(listener.accept().is_err());
             }
             client.active.store(false, Ordering::Release);
@@ -548,7 +558,7 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
     }
     if matches!(case, Allowed) {
         assert!(worker.selected_history("me", &game, "p").is_ok());
-        assert_eq!(page().err(), Some(older::Error::Hidden));
+        assert!(page().is_ok());
         assert_eq!(
             worker.older_history("me", "HN1", "p").err(),
             Some(older::Error::Hidden)

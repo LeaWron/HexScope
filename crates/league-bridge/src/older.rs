@@ -54,6 +54,8 @@ struct Target {
     region: String,
     player: String,
     generation: u64,
+    connection: u64,
+    dispatched: Arc<std::sync::atomic::AtomicBool>,
     active: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Target {
@@ -118,7 +120,7 @@ impl Target {
             });
         }
         if self.player != *owner || self.visible {
-            if self.manual {
+            if self.visible {
                 if self.expires.get().is_some_and(|t| *t <= now()) {
                     return Err(Error::SessionMissing);
                 }
@@ -156,6 +158,17 @@ pub struct Cursor {
     batches: HashSet<Vec<i64>>,
 }
 impl BridgeWorker {
+    pub fn configure_history(&self, before: &AutomationConfig, next: AutomationConfig) {
+        let mut state = self.state.lock().unwrap();
+        if !before.history && next.history {
+            state.enabling = true;
+        }
+        let _ = self.commands.send(Command::Configure(next));
+    }
+    pub fn recent_ready(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.enabling && !state.paging && state.privacy.current().is_some()
+    }
     pub fn history_cooling_down(&self) -> bool {
         self.state.lock().unwrap().cooling_down()
     }
@@ -220,9 +233,11 @@ impl BridgeWorker {
             region: platform.into(),
             player: puuid.into(),
             generation: state.generation,
+            connection: state.connection,
+            dispatched: Default::default(),
             active,
         };
-        if selected && state.cooling_down() {
+        if visible && state.cooling_down() {
             return Err(Error::RateLimited);
         }
         target.check(&state)?;
@@ -246,6 +261,26 @@ impl Drop for Cursor {
     }
 }
 impl Cursor {
+    pub fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state) && self.target.connection == other.target.connection
+    }
+    // Only an unsent automatic page may rejoin the queue after a reset.
+    pub fn can_requeue(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        let t = &self.target;
+        t.visible
+            && !t.manual
+            && t.active.load(Ordering::Acquire)
+            && t.generation != st.generation
+            && t.connection == st.connection
+            && !t.dispatched.load(Ordering::Acquire)
+            && !st.denied.contains(&t.player)
+            && !st.privacy.revoked_since(&t.player, t.started)
+            && st
+                .owner
+                .as_ref()
+                .is_some_and(|(o, r)| o == &t.owner && player_search::same_platform(r, &t.region))
+    }
     pub fn session_updated(&self) -> bool {
         self.state.lock().unwrap().session_revision != self.revision
     }
@@ -308,7 +343,7 @@ impl Cursor {
                     return Err(Error::Repeated);
                 }
                 self.offset = page.next_offset;
-                self.end = page.end;
+                self.end = page.end || (self.target.visible && !self.target.manual);
                 Ok(page)
             }),
         ))
@@ -348,7 +383,7 @@ pub(super) struct Request {
 impl Request {
     fn session(&self, db: &Storage, state: &history::Shared) -> Outcome<(SessionCache, bool)> {
         let cfg = AutomationConfig::load(db).map_err(|_| Error::Storage)?;
-        if !cfg.history && !self.target.visible && self.target.owner != self.target.player {
+        if !cfg.history && !self.target.manual && self.target.owner != self.target.player {
             return Err(Error::Forbidden);
         }
         let s = db
@@ -360,7 +395,8 @@ impl Request {
         {
             return Err(Error::Stale);
         }
-        if self.target.manual && *self.target.expires.get_or_init(|| s.expires_at) != s.expires_at {
+        if self.target.visible && *self.target.expires.get_or_init(|| s.expires_at) != s.expires_at
+        {
             return Err(Error::Stale);
         }
         self.target.check(&state.lock().unwrap())?;
@@ -387,6 +423,10 @@ impl Request {
                     return Err(Error::Invalid);
                 }
             }
+            let mut m = m;
+            if self.target.visible && !self.target.manual {
+                m.participants.retain(|p| p.puuid == self.target.player);
+            }
             records.push(m);
         }
         Ok(Page {
@@ -400,9 +440,13 @@ impl Request {
         let (s, archive) = self.session(db, state)?;
         let expires = s.expires_at;
         let client = SgpClient::new(s).map_err(|_| Error::Unavailable)?;
-        self.target.check(&state.lock().unwrap())?;
-        if state.lock().unwrap().cooling_down() {
-            return Err(Error::RateLimited);
+        {
+            let st = state.lock().unwrap();
+            self.target.check(&st)?;
+            if st.cooling_down() {
+                return Err(Error::RateLimited);
+            }
+            self.target.dispatched.store(true, Ordering::Release);
         }
         let (games, end) = client
             .fetch_range(&self.target.player, self.offset, SIZE)
@@ -426,7 +470,7 @@ impl Request {
             })?;
         let page = self.decode(&games, archive, end)?;
         let (current, archive_now) = self.session(db, state)?;
-        if archive_now != archive || (self.target.manual && current != client.session) {
+        if archive_now != archive || (self.target.visible && current != client.session) {
             return Err(Error::Stale);
         }
         if archive {
@@ -449,7 +493,7 @@ impl Request {
         }
         let mut st = state.lock().unwrap();
         self.target.check(&st)?;
-        if !self.target.manual {
+        if !self.target.visible {
             for (game, raw) in page.records.iter().zip(&games) {
                 st.timeline
                     .grant(game, &self.target.player, raw.get().as_bytes());
@@ -702,6 +746,55 @@ pub(crate) mod tests {
         w.state.lock().unwrap().owner = Some(("other".into(), "HN1".into()));
         assert_eq!(c.poll().unwrap().1.err(), Some(Error::Stale));
         assert!(!c.valid());
+    }
+    #[test]
+    fn recent_enable_waits_for_reset_and_rebind() {
+        let (mut w, _) = fixture();
+        let (commands, rx) = CommandSender::channel();
+        w.commands = commands;
+        let mut cfg = AutomationConfig::default();
+        cfg.history = false;
+        let mut next = cfg.clone();
+        next.history = true;
+        assert!(w.recent_ready());
+        w.configure_history(&cfg, next);
+        assert!(!w.recent_ready());
+        assert!(matches!(rx.try_recv(), Ok((_, Command::Configure(_)))));
+        {
+            let mut st = w.state.lock().unwrap();
+            st.deny("blocked", 403, now() + 60000);
+            st.deny("expired", 401, now() + 60000);
+            st.summary_retry = Some(std::time::Instant::now() + Duration::from_secs(60));
+            st.reset();
+            assert!(st.denied.contains("blocked") && st.expired.contains("expired"));
+        }
+        assert!(!w.recent_ready());
+        bind_live(&mut w.state.lock().unwrap());
+        assert!(w.recent_ready() && w.history_cooling_down());
+    }
+    #[test]
+    fn recent_only_requeues_unsent_same_connection() {
+        let (w, rx) = fixture();
+        let mut c = w.cursor("me", "HN1", "p", true, false).unwrap();
+        c.request(0).unwrap();
+        let Work::Page(r) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(!c.can_requeue());
+        w.state.lock().unwrap().reset();
+        assert_eq!(c.poll().unwrap().1.unwrap_err(), Error::Stale);
+        assert!(c.can_requeue());
+        r.target.dispatched.store(true, Ordering::Release);
+        assert!(!c.can_requeue());
+        let (w, _) = fixture();
+        let c = w.cursor("me", "HN1", "p", true, false).unwrap();
+        {
+            let mut st = w.state.lock().unwrap();
+            st.owner = None;
+            st.reset();
+            st.owner = Some(("me".into(), "HN1".into()));
+        }
+        assert!(!c.can_requeue());
     }
     #[test]
     fn rebind_discards_pending_page() {

@@ -862,8 +862,13 @@ impl App for Dashboard {
                     if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
                         self.release.banner(ui);
                     }
+                    // Disable immediately, but never queue from an unsaved enable click.
+                    let mut enable = false;
                     if self.page == 1 && self.sidebar_verified {
-                        ui.switch(&mut self.automation.history, "自动同步双方公开战绩");
+                        let mut history = self.automation.history;
+                        ui.switch(&mut history, "自动加载双方战绩");
+                        enable = history && !self.automation.history;
+                        self.automation.history &= history;
                     }
                     match self.page {
                         0 => self.heroes(ui, content_width - 28.),
@@ -875,6 +880,7 @@ impl App for Dashboard {
                         1 => self.versus(ui),
                         _ => self.review(ui),
                     }
+                    self.automation.history |= enable;
                 });
         });
         if let Some(worker) = &self.worker {
@@ -939,7 +945,7 @@ impl Dashboard {
             self.analyze()
         }
         if let Some(w) = &self.worker {
-            let _ = w.commands.send(Command::Configure(self.automation.clone()));
+            w.configure_history(&before, self.automation.clone());
         }
     }
     fn valid_cache(&self) -> Option<(&str, i64)> {

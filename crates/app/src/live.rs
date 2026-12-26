@@ -550,7 +550,7 @@ impl Dashboard {
                 if show_names {
                     game_names_panel(ui, &snapshot.game_players, columns, team_width);
                     if !live.participants.iter().any(|p| disclosed(&live, p)) {
-                        ui.text("客户端资料不完整，暂无公开战绩").muted();
+                        ui.text("客户端资料不完整，暂无战绩").muted();
                         return;
                     }
                 }
@@ -574,7 +574,7 @@ impl Dashboard {
                 ui.heading(format!(
                     "{} · {} · 同区最近 {} 场（所有模式）",
                     if show_names {
-                        "客户端公开战绩"
+                        "客户端战绩"
                     } else {
                         "实时阵容"
                     },

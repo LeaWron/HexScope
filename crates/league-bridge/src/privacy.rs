@@ -12,7 +12,7 @@ const LEASE: Duration = Duration::from_secs(15);
 pub(super) struct Cache {
     client: Option<(Arc<LcuClient>, Instant)>,
     live: Option<(HashMap<String, String>, Instant)>,
-    visible_live: HashMap<String, Instant>,
+    visible_live: HashMap<String, (Instant, Instant)>,
     queue: VecDeque<(String, Instant)>,
     revoked: HashMap<String, Instant>,
     results: HashMap<String, (Outcome, Instant)>,
@@ -60,14 +60,23 @@ impl Cache {
         ));
     }
     pub fn roster(&mut self, m: &MatchRecord) {
-        self.live = Some((
-            m.participants
-                .iter()
-                .filter(|p| public_identity(&p.puuid, &p.riot_name))
-                .map(|p| (p.puuid.clone(), p.riot_name.clone()))
-                .collect(),
-            Instant::now(),
-        ));
+        let rows: HashMap<_, _> = m
+            .participants
+            .iter()
+            .filter(|p| {
+                public_identity(&p.puuid, &p.riot_name)
+                    && profile_source::visible(riot_id_parts(&p.riot_name, "").0)
+                    && (p.platform_id.is_empty() || p.platform_id == m.platform_id)
+                    && m.participants.iter().filter(|q| q.puuid == p.puuid).count() == 1
+            })
+            .map(|p| (p.puuid.clone(), p.riot_name.clone()))
+            .collect();
+        self.visible_live.retain(|id, _| {
+            self.live.as_ref().is_some_and(|(old, t)| {
+                t.elapsed() < LEASE && old.contains_key(id) && old.get(id) == rows.get(id)
+            })
+        });
+        self.live = Some((rows, Instant::now()));
     }
     pub(super) fn current(&self) -> Option<&Arc<LcuClient>> {
         let (c, t) = self.client.as_ref()?;
@@ -79,6 +88,11 @@ impl Cache {
                 t.elapsed() < LEASE && rows.get(id).is_some_and(|n| n == name)
             })
     }
+    pub(super) fn cooling_down(&self) -> bool {
+        self.retry.is_some_and(|end| end > Instant::now())
+    }
+
+    // Cooldown gates dispatch, not the validity of previously loaded rows.
     // A profile badge never grants history access. The selected request must
     // still pass the caller's owner, region, session and denial checks.
     pub(super) fn manual_access(&self, id: &str) -> std::result::Result<(), older::Error> {
@@ -87,9 +101,6 @@ impl Cache {
             return Err(Failure::Hidden);
         }
         let now = Instant::now();
-        if self.retry.is_some_and(|t| t > now) {
-            return Err(Failure::RateLimited);
-        }
         if let Some(e @ (Failure::CrossRegion | Failure::ProfileMismatch)) = self.failure(id, now) {
             return Err(e);
         }
@@ -119,17 +130,34 @@ impl Cache {
     }
     #[cfg(test)]
     pub(super) fn seed_visible(&mut self, id: &str) {
-        self.visible_live.insert(id.into(), Instant::now());
+        self.renew(id);
     }
     #[cfg(test)]
     pub(super) fn seed_public(&mut self, id: &str) {
         self.results
             .insert(id.into(), (Outcome::Known(false), Instant::now() + LEASE));
     }
+    fn renew(&mut self, id: &str) {
+        let now = Instant::now();
+        let lease = self.visible_live.entry(id.into()).or_insert((now, now));
+        if lease.1.elapsed() >= VISIBLE {
+            lease.0 = now;
+        }
+        lease.1 = now;
+    }
+    pub(super) fn history_lease(&self, id: &str) -> Option<Instant> {
+        let &(start, last) = self.visible_live.get(id)?;
+        let (rows, t) = self.live.as_ref()?;
+        (last.elapsed() < VISIBLE
+            && t.elapsed() < LEASE
+            && rows.contains_key(id)
+            && self.manual_access(id).is_ok())
+        .then_some(start)
+    }
     pub(super) fn visible_public(&self, id: &str) -> bool {
         self.visible_live
             .get(id)
-            .is_some_and(|t| t.elapsed() < VISIBLE)
+            .is_some_and(|(_, t)| t.elapsed() < VISIBLE)
             && self.public(id) == Some(true)
     }
     #[cfg(all(test, not(windows)))]
@@ -268,7 +296,8 @@ impl BridgeWorker {
     /// Each visible row renews its timestamp in place. Keep FIFO order across frames.
     pub fn finish_privacy_frame(&self, started: Instant) {
         if let Ok(mut st) = self.state.try_lock() {
-            st.privacy.visible_live.retain(|_, t| *t >= started);
+            st.privacy.visible_live.retain(|_, (_, t)| *t >= started);
+            st.prune_games();
             st.privacy.queue.retain(|(_, seen)| *seen >= started);
         }
     }
@@ -341,7 +370,10 @@ impl BridgeWorker {
             None => st.privacy.live_current(platform, id, name),
         };
         if visible && game.is_none() {
-            st.privacy.visible_live.insert(id.into(), Instant::now());
+            st.privacy.renew(id);
+        }
+        if st.cooling_down() {
+            return visible && st.privacy.private_badge(id);
         }
         visible && !st.denied.contains(id) && st.privacy.demand(id)
     }
@@ -425,6 +457,10 @@ pub(super) fn start(state: &history::Shared) {
             let started = Instant::now();
             let (job, owner, connection) = {
                 let mut st = state.lock().unwrap();
+                if st.cooling_down() {
+                    st.privacy.queue.clear();
+                    continue;
+                }
                 (st.privacy.next(), st.owner.clone(), st.connection)
             };
             if let Some((client, id)) = job {
@@ -433,6 +469,20 @@ pub(super) fn start(state: &history::Shared) {
                     .is_some_and(|(a, r)| !a.is_empty() && r == &client.c.platform_id)
                 {
                     continue;
+                }
+                {
+                    let st = state.lock().unwrap();
+                    if st.cooling_down()
+                        || st.connection != connection
+                        || st.owner != owner
+                        || st.denied.contains(&id)
+                        || !st
+                            .privacy
+                            .current()
+                            .is_some_and(|c| Arc::ptr_eq(c, &client))
+                    {
+                        continue;
+                    }
                 }
                 let result = fetch(&client, &id);
                 let mut st = state.lock().unwrap();
@@ -449,7 +499,9 @@ pub(super) fn start(state: &history::Shared) {
                 if let Outcome::Denied(code) = result {
                     st.deny(&id, code, 0);
                 } else if result == Outcome::Limited {
-                    st.summary_retry = Some(Instant::now() + Duration::from_secs(60));
+                    st.summary_retry = st
+                        .summary_retry
+                        .max(Some(Instant::now() + Duration::from_secs(60)));
                 }
                 if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
                     || !st.privacy.revoked_since(&id, started)
@@ -482,6 +534,77 @@ mod tests {
         (w, c, m)
     }
     #[test]
+    fn live_summary_drops_late_responses() -> Result<()> {
+        use std::io::Write;
+        for change in ["disable", "switch", "revoke", "leave", "account"] {
+            let (w, c, m) = fixture();
+            let mut db = Storage::open(":memory:")?;
+            let cfg = AutomationConfig {
+                history: true,
+                archive: true,
+                ..Default::default()
+            };
+            cfg.save(&db)?;
+            let session = SessionCache {
+                puuid: "me".into(),
+                platform_id: "HN1".into(),
+                sgp_token: "synthetic".into(),
+                expires_at: now() + 60000,
+                updated_at: now(),
+            };
+            db.save_session_cache(&session)?;
+            {
+                let mut st = w.state.lock().unwrap();
+                st.owner = Some(("me".into(), "HN1".into()));
+                st.scope = Some(scope("me", &m));
+                st.privacy.bind(&c);
+                st.privacy.roster(&m);
+            }
+            w.profile_hidden("me", "HN1", "p", "Player");
+            let active = Arc::new(true.into());
+            let job = live_jobs(&w.state, &cfg, &session, &m, &active, 0, 0)
+                .pop()
+                .unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            SUMMARY_PORT.set(listener.local_addr()?.port());
+            let state = w.state.clone();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                assert!(socket.read(&mut [0; 2048]).unwrap() > 0);
+                {
+                    let mut st = state.lock().unwrap();
+                    match change {
+                        "disable" => active.store(false, Ordering::Release),
+                        "switch" => st.reset(),
+                        "account" => st.owner = Some(("other".into(), "HN1".into())),
+                        "revoke" => {
+                            let client = st.privacy.current().unwrap().clone();
+                            st.privacy.hide(&client, "p");
+                        }
+                        _ => {
+                            st.privacy.visible_live.clear();
+                            st.privacy.renew("p");
+                        }
+                    }
+                }
+                let body=json!({"games":[{"gameId":5,"participants":[{"puuid":"p","riotIdGameName":"Player"}]}]}).to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            job.run(&mut db, &w.state, &mpsc::channel().0).unwrap();
+            server.join().unwrap();
+            SUMMARY_PORT.set(0);
+            assert!(w.state.lock().unwrap().games.is_empty(), "{change}");
+            assert!(db.list_matches()?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn automatic_both_teams_visible_only() -> Result<()> {
         use std::io::Write;
         let (w, _rx) = older::tests::fixture();
@@ -491,7 +614,7 @@ mod tests {
             br#"{"gameId":42,"participants":[
             {"puuid":"ally","riotIdGameName":"Ally","teamId":100},
             {"puuid":"enemy","riotIdGameName":"Enemy","teamId":200},
-            {"puuid":"private","riotIdGameName":"Private","teamId":200},
+            {"puuid":"third","riotIdGameName":"Third","teamId":200},
             {"puuid":"unknown","teamId":200}]}"#,
         )?;
         let mut db = Storage::open(":memory:")?;
@@ -515,8 +638,11 @@ mod tests {
             st.privacy.roster(&game);
             let c = st.privacy.current().unwrap().clone();
             for p in &game.participants {
+                if p.puuid == "enemy" {
+                    continue;
+                }
                 st.privacy
-                    .finish(&c, p.puuid.clone(), Outcome::Known(p.puuid == "private"));
+                    .finish(&c, p.puuid.clone(), Outcome::Known(p.puuid == "third"));
             }
         }
         for p in &game.participants {
@@ -526,11 +652,12 @@ mod tests {
         cfg.history = true;
         cfg.save(&db)?;
         let pending = jobs(&cfg);
-        assert_eq!(pending.len(), 2);
+        db.save_session_cache(&session)?;
+        assert_eq!(pending.len(), 3);
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         SUMMARY_PORT.set(listener.local_addr()?.port());
         let server = thread::spawn(move || {
-            for (n, id) in [(1, "ally"), (2, "enemy")] {
+            for (n, id) in [(1, "ally"), (2, "enemy"), (1, "third")] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut buf = [0; 2048];
                 let len = socket.read(&mut buf).unwrap();
@@ -539,7 +666,7 @@ mod tests {
                         .unwrap()
                         .contains(&format!("/{id}/SUMMARY?startIndex=0&count=20"))
                 );
-                let body = json!({"games":[{"gameId":n,"participants":[{"puuid":id,"riotIdGameName":id}]}]}).to_string();
+                let body = json!({"games":[{"gameId":n,"participants":[{"puuid":id,"riotIdGameName":id},{"puuid":"stranger","riotIdGameName":"Other"}]}]}).to_string();
                 write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -550,6 +677,29 @@ mod tests {
         });
         let tx = mpsc::channel().0;
         for job in &pending {
+            if job.player == "enemy" {
+                {
+                    let mut st = w.state.lock().unwrap();
+                    let c = st.privacy.current().unwrap().clone();
+                    st.privacy.finish(&c, "enemy".into(), Outcome::Limited);
+                    st.summary_retry = st.privacy.retry;
+                }
+                let frame = Instant::now();
+                for p in &game.participants {
+                    w.profile_hidden("me", "HN1", &p.puuid, &p.riot_name);
+                }
+                w.finish_privacy_frame(frame);
+                assert!(jobs(&cfg).is_empty());
+                assert_eq!(w.temporary_matches().len(), 1);
+                assert!(job.run(&mut db, &w.state, &tx).is_err());
+                {
+                    let mut st = w.state.lock().unwrap();
+                    assert!(st.privacy.queue.is_empty());
+                    st.summary_retry = None;
+                    st.privacy.retry = None;
+                }
+                assert_eq!(jobs(&cfg)[0].lease, pending[0].lease);
+            }
             job.run(&mut db, &w.state, &tx).unwrap();
         }
         server.join().unwrap();
@@ -561,11 +711,24 @@ mod tests {
             let c = st.privacy.current().unwrap().clone();
             st.privacy.finish(&c, "enemy".into(), Outcome::Known(true));
         }
+        let all = w.temporary_matches();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].participants.len(), 2);
+        assert_eq!(all[0].participants[1].puuid, "third");
+        {
+            let mut st = w.state.lock().unwrap();
+            st.deny("enemy", 403, session.expires_at);
+            st.deny("third", 401, session.expires_at);
+        }
         let remaining = w.temporary_matches();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].participants[0].puuid, "ally");
         w.finish_privacy_frame(Instant::now());
         assert!(jobs(&cfg).is_empty());
+        assert!(w.temporary_matches().is_empty());
+        w.profile_hidden("me", "HN1", "ally", "Ally");
+        assert_ne!(pending[0].lease, jobs(&cfg)[0].lease);
+        pending[0].run(&mut db, &w.state, &tx).unwrap();
         cfg.history = false;
         cfg.save(&db)?;
         assert!(!AutomationConfig::load(&db)?.history);
@@ -599,12 +762,12 @@ mod tests {
                     st.privacy.finish(&c, "p".into(), outcome);
                     if st.privacy.public("p") != Some(true) {
                         drop(st);
-                        assert!(w.visible_history("me", &game, "p").is_err());
+                        assert!(w.visible_history("me", &game, "p").is_ok());
                         st = w.state.lock().unwrap();
                     }
                 }
             }
-            let mut cursor = w.visible_history("me", &game, "p").unwrap();
+            let mut cursor = w.selected_history("me", &game, "p").unwrap();
             let mut db = Storage::open(":memory:")?;
             AutomationConfig {
                 history: false,
@@ -622,7 +785,13 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             SUMMARY_PORT.set(listener.local_addr()?.port());
             let server = thread::spawn(move || {
-                for (offset, ids) in [(0, 1..21), (20, 20..40), (40, 40..41), (41, 41..43)] {
+                for (offset, ids) in [
+                    (0, 1..21),
+                    (0, 1..21),
+                    (20, 20..40),
+                    (40, 40..41),
+                    (41, 41..43),
+                ] {
                     let (mut socket, _) = listener.accept().unwrap();
                     let mut buf = [0; 2048];
                     let n = socket.read(&mut buf).unwrap();
@@ -637,6 +806,35 @@ mod tests {
                     .unwrap();
                 }
             });
+            let mut auto = w.visible_history("me", &game, "p").unwrap();
+            for enabled in [false, true] {
+                AutomationConfig {
+                    history: enabled,
+                    archive: true,
+                    ..Default::default()
+                }
+                .save(&db)?;
+                auto.request(0).unwrap();
+                let older::Work::Page(req) = rx.recv().unwrap() else {
+                    panic!()
+                };
+                req.run(&mut db, &w.state);
+                let result = auto.poll().unwrap().1;
+                if enabled {
+                    let page = result.unwrap();
+                    assert_eq!(page.records.len(), 20);
+                    assert!(!page.archived);
+                    assert_eq!(auto.request(1), Err(Failure::End));
+                } else {
+                    assert_eq!(result.err(), Some(Failure::Forbidden));
+                }
+            }
+            AutomationConfig {
+                history: false,
+                archive: true,
+                ..Default::default()
+            }
+            .save(&db)?;
             for count in [20, 19, 1, 2] {
                 cursor.request(1).unwrap();
                 let older::Work::Page(req) = rx.recv().unwrap() else {
@@ -646,6 +844,19 @@ mod tests {
                 let page = cursor.poll().unwrap().1.unwrap();
                 assert_eq!(page.records.len(), count);
                 assert_eq!(page.end, count == 2);
+                if count == 20 {
+                    let mut st = w.state.lock().unwrap();
+                    let c = st.privacy.current().unwrap().clone();
+                    st.privacy.finish(&c, "other".into(), Outcome::Limited);
+                    st.summary_retry = st.privacy.retry;
+                    drop(st);
+                    assert!(auto.valid() && cursor.valid());
+                    assert_eq!(cursor.request(2), Err(Failure::RateLimited));
+                    assert!(rx.try_recv().is_err());
+                    let mut st = w.state.lock().unwrap();
+                    st.summary_retry = None;
+                    st.privacy.retry = None;
+                }
                 assert!(!page.archived);
             }
             server.join().unwrap();
@@ -920,6 +1131,33 @@ mod tests {
         Ok((w, rx, m, db))
     }
     #[test]
+    fn summary_pause_blocks_profiles_and_queued_pages_but_not_revocation() -> Result<()> {
+        let (w, rx, m, mut db) = selected_fixture()?;
+        let mut cursor = w.selected_history("me", &m, "p").unwrap();
+        cursor.request(1).unwrap();
+        let older::Work::Page(req) = rx.try_recv()? else {
+            panic!()
+        };
+        w.state.lock().unwrap().summary_retry = Some(Instant::now() + LEASE);
+        assert_eq!(
+            w.visible_history("me", &m, "p").err(),
+            Some(Failure::RateLimited)
+        );
+        assert!(w.state.lock().unwrap().privacy.queue.is_empty());
+        req.run(&mut db, &w.state);
+        assert_eq!(cursor.poll().unwrap().1.err(), Some(Failure::RateLimited));
+        assert!(cursor.valid());
+        {
+            let mut st = w.state.lock().unwrap();
+            let c = st.privacy.current().unwrap().clone();
+            st.privacy.hide(&c, "p");
+        }
+        assert!(!cursor.valid());
+        assert_eq!(cursor.request(2), Err(Failure::Hidden));
+        Ok(())
+    }
+
+    #[test]
     fn profile_identity_stops_survive_late_success() -> Result<()> {
         for (patch, error) in [
             (json!({"unnamed":true}), Failure::Hidden),
@@ -993,7 +1231,7 @@ mod tests {
                 v["internalName"] = legacy;
                 primary(&w, v);
                 assert!(w.selected_history("me", &m, "p").is_ok());
-                assert!(w.visible_history("me", &m, "p").is_err());
+                assert!(w.visible_history("me", &m, "p").is_ok());
             }
         }
         Ok(())
@@ -1101,7 +1339,6 @@ mod tests {
                 w.state.lock().unwrap().privacy.public("p") == Some(false)
             );
             assert!(w.state.lock().unwrap().privacy.queue.is_empty());
-            assert!(w.visible_history("me", &m, "p").is_err());
             for offset in [0, 20, 40] {
                 cursor.request(1).unwrap();
                 let older::Work::Page(req) = rx.try_recv()? else {
@@ -1167,7 +1404,7 @@ mod tests {
                     }
                 }
                 assert!(db.list_matches()?.is_empty());
-                assert!(w.visible_history("me", &m, "p").is_err());
+                assert!(w.visible_history("me", &m, "p").is_ok());
             }
             if late_privacy.is_some() {
                 primary(&w, json!({"puuid":"p","isAnonymous":true}));

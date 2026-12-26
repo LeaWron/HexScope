@@ -37,11 +37,12 @@ pub(super) struct State {
     pub connection: u64,
     pub denied: std::collections::HashSet<String>,
     pub expired: std::collections::HashSet<String>,
-    sources: std::collections::HashMap<i64, String>,
+    sources: std::collections::HashMap<String, Option<std::time::Instant>>,
     restricted_until: std::collections::HashMap<String, i64>,
     pub rank_denied: std::collections::HashSet<String>,
     pub timeline: timeline::Gate,
     pub paging: bool,
+    pub enabling: bool,
     pub session_revision: u64,
     pub summary_retry: Option<std::time::Instant>,
     pub generation: u64,
@@ -81,6 +82,7 @@ impl State {
         self.timeline.reset(self.owner.is_none());
         self.privacy.invalidate();
         self.restricted_until.clear();
+        self.enabling = false;
         self.generation += 1;
         self.sources.clear();
         self.games = Default::default();
@@ -109,18 +111,29 @@ impl State {
         }
     }
     pub fn prune_games(&mut self) {
-        self.sources.retain(|_, id| {
+        let before = self.sources.len();
+        self.sources.retain(|id, lease| {
             !self.denied.contains(id)
-                && (self.owner.as_ref().is_some_and(|(o, _)| o == id)
-                    || self.privacy.public(id) == Some(true))
+                && match lease {
+                    Some(start) => self.privacy.history_lease(id) == Some(*start),
+                    None => self.owner.as_ref().is_some_and(|(o, _)| o == id),
+                }
         });
-        if self.sources.len() != self.games.len() {
-            Arc::make_mut(&mut self.games).retain(|g| self.sources.contains_key(&g.0.game_id));
+        if before != self.sources.len() {
+            Arc::make_mut(&mut self.games).retain_mut(|entry| {
+                let (game, stats) = Arc::make_mut(entry);
+                game.participants
+                    .retain(|p| self.sources.contains_key(&p.puuid));
+                stats.retain(|id, _| self.sources.contains_key(id));
+                !game.participants.is_empty()
+            });
         }
     }
     pub fn cooling_down(&self) -> bool {
-        self.summary_retry
-            .is_some_and(|end| end > std::time::Instant::now())
+        self.privacy.cooling_down()
+            || self
+                .summary_retry
+                .is_some_and(|end| end > std::time::Instant::now())
     }
     pub fn throttle(&mut self, error: &(dyn std::error::Error + 'static)) -> bool {
         if let Some(RetryAt(end)) = error.downcast_ref::<RetryAt>() {
@@ -189,6 +202,7 @@ pub(super) struct Job {
     pub player: String,
     pub count: usize,
     pub live: Option<u64>,
+    pub lease: Option<std::time::Instant>,
     pub persist: bool,
 }
 impl Job {
@@ -207,7 +221,10 @@ impl Job {
                         id == &self.session.puuid
                             && r == &self.session.platform_id
                             && (id == &self.player
-                                || state.privacy.public(&self.player) == Some(true)
+                                || !self.persist
+                                    && self.session.expires_at > now()
+                                    && self.lease.is_some()
+                                    && self.lease == state.privacy.history_lease(&self.player)
                                     && state.scope.as_ref().is_some_and(|(o, p, _, ids)| {
                                         o == id && p == r && ids.contains(&self.player)
                                     }))
@@ -228,27 +245,49 @@ impl Job {
             .map_err(|_| "invalid history match")?;
         let _guard = COMMIT.lock().unwrap();
         let cfg = AutomationConfig::load(db)?;
+        self.check_session(db)?;
         let mut state = state.lock().unwrap();
         if !self.allowed(&state, &cfg) {
             return Ok(None);
         }
-        if self.live.is_some() {
+        if self.live.is_some() && self.player == self.session.puuid {
             state.timeline.grant(&record, &self.player, raw);
         }
         if !self.persist || !cfg.archive {
-            if !state
-                .games
-                .iter()
-                .any(|m| m.0.platform_id == record.platform_id && m.0.game_id == record.game_id)
+            let mut record = record;
+            record.participants.retain(|p| p.puuid == self.player);
+            if record.participants.len() != 1
+                || (self.player != self.session.puuid
+                    && !profile_source::visible(
+                        riot_id_parts(&record.participants[0].riot_name, "").0,
+                    ))
             {
-                let mut stats = core_model::details(raw)?;
-                for row in stats.values_mut() {
-                    row.retain(|k, _| {
-                        matches!(k.as_str(), "win" | "kills" | "deaths" | "assists" | "kda")
-                    });
+                return Err("invalid history player".into());
+            }
+            let mut stats = core_model::details(raw)?;
+            stats.retain(|id, _| id == &self.player);
+            for row in stats.values_mut() {
+                row.retain(|k, _| {
+                    matches!(k.as_str(), "win" | "kills" | "deaths" | "assists" | "kda")
+                });
+            }
+            state.prune_games();
+            state.sources.insert(self.player.clone(), self.lease);
+            let games = Arc::make_mut(&mut state.games);
+            if let Some(entry) = games
+                .iter_mut()
+                .find(|m| m.0.game_id == record.game_id && m.0.platform_id == record.platform_id)
+            {
+                if entry.0.game_creation != record.game_creation {
+                    return Err("conflicting history match".into());
                 }
-                state.sources.insert(record.game_id, self.player.clone());
-                Arc::make_mut(&mut state.games).push(Arc::new((record, stats)));
+                if !entry.0.participants.iter().any(|p| p.puuid == self.player) {
+                    let (game, details) = Arc::make_mut(entry);
+                    game.participants.extend(record.participants);
+                    details.extend(stats);
+                }
+            } else {
+                games.push(Arc::new((record, stats)));
             }
             return Ok(None);
         }
@@ -257,6 +296,14 @@ impl Job {
         }
         db.upsert_match(&record, Some(raw))?;
         Ok(Some(record))
+    }
+    fn check_session(&self, db: &Storage) -> std::result::Result<(), &'static str> {
+        if self.player != self.session.puuid
+            && db.load_valid_session_cache(now()).ok().flatten().as_ref() != Some(&self.session)
+        {
+            return Err("登录会话已变更");
+        }
+        Ok(())
     }
     pub fn run(
         &self,
@@ -270,17 +317,13 @@ impl Job {
             if !self.allowed(&st, &cfg) {
                 return Ok(());
             }
-            if self.live.is_some()
-                && self.player != self.session.puuid
-                && !st.privacy.visible_public(&self.player)
-            {
-                return Err("已离开实时阵容");
-            }
         }
+        self.check_session(db)?;
+        let client = SgpClient::new(self.session.clone());
         if state.lock().unwrap().cooling_down() {
             return Err("战绩查询限频，请稍后重试");
         }
-        let games = SgpClient::new(self.session.clone())
+        let games = client
             .and_then(|c| c.fetch_match_history(&self.player, self.count))
             .map_err(|e| {
                 if state.lock().unwrap().throttle(e.as_ref()) {
@@ -304,6 +347,10 @@ impl Job {
                     "战绩请求失败"
                 }
             })?;
+        self.check_session(db)?;
+        if games.len() > self.count {
+            return Err("战绩数量异常");
+        }
         let mut result = Ok(());
         for game in games {
             match self.consume(db, state, game.get().as_bytes()) {
@@ -337,6 +384,7 @@ fn queued_and_inflight_permissions() -> Result<()> {
         },
         player: "p".into(),
         count: 10,
+        lease: None,
         live: Some(0),
         persist: true,
     };
@@ -430,6 +478,7 @@ fn archive_requires_current_owner_and_directory() {
             ..Default::default()
         },
         player: "mock".into(),
+        lease: None,
         live: None,
         persist: true,
         count: 1,

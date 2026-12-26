@@ -342,7 +342,7 @@ impl Dashboard {
             return PrivacyBadges::default();
         }
         PrivacyBadges::collect(m, self.verified_player(m), view, |account, p| {
-            let hidden = if matches!(view, BadgeView::Profile(_)) || worker.history_cooling_down() {
+            let hidden = if matches!(view, BadgeView::Profile(_)) {
                 worker.cached_profile_hidden(account, &m.platform_id, &p.puuid)
             } else if live {
                 worker.profile_hidden(account, &m.platform_id, &p.puuid, &p.riot_name)
@@ -1832,6 +1832,7 @@ impl Dashboard {
                                         {
                                             player = Some(p.clone());
                                         }
+                                        ui.text(self.recent_label(m, p, h.len())).text_size(12).muted();
                                         for line in 0..lines {
                                             tag_row(ui, |ui| {
                                                 for (label, color) in tags.iter().skip(line * 3).take(3) {
@@ -1880,8 +1881,7 @@ impl Dashboard {
                                                 self.icon(ui, "champion", id, 22);
                                             }
                                         });
-                                        for &(i, q) in recent.iter().take(8) {
-                                            let g = self.games.get(i).unwrap_or_else(|| &self.players.recent.games[i - self.games.len()]);
+                                        for &(i, q, g) in recent.iter().take(8) {
                                             let mode = match g.queue_id {
                                                 2400 => "海克斯".into(),
                                                 450 => "大乱斗".into(),
@@ -1892,35 +1892,44 @@ impl Dashboard {
                                                 Some(false) => t.danger,
                                                 None => t.border,
                                             };
-                                            if ui
+                                            let target = self.recent_detail(i, g, q);
+                                            let row = ui
                                                 .row()
                                                 .w_fill()
                                                 .p(4)
                                                 .rounded(5)
                                                 .items_center()
                                                 .gap(4)
-                                                .bg(color.alpha(0.13))
-                                                .hover(|s| s.bg(color.alpha(0.26)))
-                                                .children_with_response(|ui| {
-                                                    self.icon(ui, "champion", q.champion_id, 20);
-                                                    ui.column().gap(0).children(|ui| {
-                                                        let date = start_label(records.start(g), true);
-                                                        if !date.is_empty() {
-                                                            ui.text(date).text_size(11);
-                                                        }
+                                                .bg(color.alpha(0.13));
+                                            let contents = |ui: &mut Ui| {
+                                                self.icon(ui, "champion", q.champion_id, 20);
+                                                ui.column().gap(0).children(|ui| {
+                                                    let date = start_label(records.start(g), true);
+                                                    if !date.is_empty() {
+                                                        ui.text(date).text_size(11);
+                                                    }
+                                                    if target.is_some() {
                                                         ui.text(mode).text_size(11);
-                                                        ui.text(duration(g)).text_size(11).muted();
-                                                    });
-                                                    ui.spacer();
-                                                    ui.column().gap(0).children(|ui| {
-                                                        ui.text(records.score(q)).text_size(12).font_bold();
-                                                        records.draw_conversion(ui, q, 0);
-                                                    });
-                                                })
-                                                .1
-                                                .clicked()
-                                            {
-                                                game = Some((if i < self.games.len() { i } else { self.index }, q.puuid.clone()));
+                                                    } else {
+                                                        ui.text(format!("{mode} · 只读摘要")).text_size(11)
+                                                            .tooltip("暂无整局详情，点击卡头查看玩家战绩");
+                                                    }
+                                                    ui.text(duration(g)).text_size(11).muted();
+                                                });
+                                                ui.spacer();
+                                                ui.column().gap(0).children(|ui| {
+                                                    ui.text(records.score(q)).text_size(12).font_bold();
+                                                    records.draw_conversion(ui, q, 0);
+                                                });
+                                            };
+                                            if target.is_some() {
+                                                if row.hover(|s| s.bg(color.alpha(0.26)))
+                                                    .children_with_response(contents).1.clicked()
+                                                {
+                                                    game = target.map(|detail| (detail, q.puuid.clone()));
+                                                }
+                                            } else {
+                                                row.children(contents);
                                             }
                                         }
                                     });
@@ -1935,7 +1944,50 @@ impl Dashboard {
             self.choose(p);
         }
         if let Some((i, id)) = game {
-            self.inspect(i, id);
+            self.open_recent(i, id);
+        }
+    }
+    fn recent_detail(&self, i: usize, g: &MatchRecord, q: &P) -> Option<RecentDetail> {
+        if i < self.games.len() {
+            return linkable(g, q).then_some(RecentDetail::Local(i));
+        }
+        // Automatic rows contain only one participant. A matching manual tab
+        // may already hold the full game, even when the summary won deduplication.
+        let current = self.games.get(self.index)?;
+        let owner = self.recent_owner(current)?;
+        let p = current.participants.iter().find(|p| p.puuid == q.puuid)?;
+        if !recent_target(current, p, owner) || g.platform_id != current.platform_id {
+            return None;
+        }
+        let key = (g.platform_id.clone(), g.game_id);
+        if self.locate_game(&key).is_some() {
+            return None;
+        }
+        let tab = self.players.parked.iter().position(|v| {
+            v.lends(owner, current, &q.puuid, self.automation.archive)
+                && v.extra.iter().find(|m| m.game_id == g.game_id && m.platform_id == g.platform_id)
+                    .is_some_and(|m| m.participants.len() > 1 && m.participants.iter().any(|p| {
+                        p.puuid == q.puuid && linkable(m, p)
+                            && (p.platform_id.is_empty() || p.platform_id == m.platform_id)
+                    }))
+        })?;
+        Some(RecentDetail::Parked(tab, key))
+    }
+    fn open_recent(&mut self, target: RecentDetail, id: String) {
+        match target {
+            RecentDetail::Local(i) => self.inspect(i, id),
+            RecentDetail::Parked(tab, key) => {
+                let source = self.game_key(self.index);
+                self.activate(tab);
+                self.origin = source.as_ref().and_then(|k| self.locate_game(k));
+                self.page = 2;
+                if let Some(i) = self.locate_game(&key) {
+                    self.inspect(i, id);
+                } else {
+                    self.back();
+                    self.status = "该场详情已不可用".into();
+                }
+            }
         }
     }
     fn choose(&mut self, p: P) {
@@ -2037,6 +2089,53 @@ impl Dashboard {
         }
     }
 }
+enum RecentDetail {
+    Local(usize),
+    Parked(usize, GameKey),
+}
+
+#[test]
+fn versus_recent_detail() -> Result<()> {
+    let mut app = manual_selection_fixture()?;
+    app.games[0].source = "sgp".into();
+    app.games[0].game_creation = 100;
+    app.games[0].game_id = 100;
+    let mut older = app.games[0].clone();
+    older.game_id = 90;
+    older.game_creation = 90;
+    let mut summary = older.clone();
+    summary.participants.retain(|p| p.puuid == "test-1");
+    let mut buf = cpui::Offscreen::new(880., 800., 1.)?;
+    cpui::Context::new(Theme::light()).frame(&mut buf, &mut app);
+    let serial = app.players.pages.pending.as_ref().unwrap().serial;
+    app.complete_batch(serial, Ok(Batch {
+        records: vec![older.clone()], next_offset: 1, end: true, archived: false,
+    }));
+    app.back();
+    app.automation.history = true;
+    app.players.recent.games.push(summary);
+    let target = |app: &Dashboard| {
+        let rows = app.combined_recent(&app.games[0].participants[1]);
+        let &(i, q, g) = rows.iter().find(|r| r.2.game_id == 90).unwrap();
+        app.recent_detail(i, g, q)
+    };
+    app.account.push('x');
+    assert!(target(&app).is_none());
+    app.account.pop();
+    app.open_recent(target(&app).unwrap(), "test-1".into());
+    assert_eq!(app.games[app.index].game_id, 90);
+    assert_eq!(app.games[app.index].participants.len(), 10);
+    assert_eq!(app.selected.as_deref(), Some("test-1"));
+    app.back();
+    assert_eq!(app.games.len(), 1);
+    assert_eq!(app.games[app.index].game_id, 100);
+    app.players.parked.clear();
+    assert!(target(&app).is_none());
+    app.games.push(older);
+    assert!(matches!(target(&app), Some(RecentDetail::Local(1))));
+    Ok(())
+}
+
 #[test]
 fn drill_down_and_return() -> Result<()> {
     let mut app = Dashboard::demo_fixture()?;
@@ -2784,6 +2883,7 @@ fn versus_alignment() -> Result<()> {
             );
         }
         for prefix in ["旅人", "场) ·", "场均单杀", "常用", "大乱斗"] {
+            let mut mode_index = 0;
             let rows: Vec<_> = ctx
                 .accessibility()
                 .nodes
@@ -2791,7 +2891,18 @@ fn versus_alignment() -> Result<()> {
                 .filter_map(|(_, n)| {
                     let label = n.label().or(n.value())?;
                     let matched = if prefix == "大乱斗" {
-                        label == prefix
+                        if !matches!(label, "大乱斗" | "大乱斗 · 只读摘要") {
+                            return None;
+                        }
+                        // TEST rejects ID "0". Only the first player's three rows are read-only.
+                        let expected = if mode_index < 3 {
+                            "大乱斗 · 只读摘要"
+                        } else {
+                            "大乱斗"
+                        };
+                        assert_eq!(label, expected);
+                        mode_index += 1;
+                        true
                     } else {
                         label.contains(prefix)
                     };
@@ -2832,6 +2943,34 @@ fn versus_alignment() -> Result<()> {
             assert!(left(&ctx) < before);
             continue;
         }
+        fn click(
+            ctx: &mut cpui::Context,
+            buf: &mut cpui::Offscreen,
+            app: &mut View,
+            label: &str,
+            index: usize,
+        ) {
+            let target = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    (node.label().or(node.value()) == Some(label)).then(|| node.bounds().unwrap())
+                })
+                .nth(index)
+                .unwrap();
+            ctx.input.pointer = Some((target.x0 as f32 + 4., target.y0 as f32 + 4.));
+            ctx.input.down = true;
+            ctx.input.pressed = true;
+            ctx.frame(buf, app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(buf, app);
+        }
+        let before = app.0.selected.clone();
+        click(&mut ctx, &mut buf, &mut app, "大乱斗 · 只读摘要", 1);
+        assert_eq!(app.0.selected, before);
+        assert_eq!(app.0.index, 0);
         app.0.games.truncate(1);
         app.0.account.clear();
         for p in &mut app.0.games[0].participants {
@@ -2841,22 +2980,7 @@ fn versus_alignment() -> Result<()> {
             ctx.frame(&mut buf, &mut app);
         }
         assert!(team_gap(&ctx) < mixed_gap);
-        let target = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .filter_map(|(_, node)| {
-                (node.label().or(node.value()) == Some("伤转 125%")).then(|| node.bounds().unwrap())
-            })
-            .nth(1)
-            .unwrap();
-        ctx.input.pointer = Some((target.x0 as f32 + 4., target.y0 as f32 + 4.));
-        ctx.input.down = true;
-        ctx.input.pressed = true;
-        ctx.frame(&mut buf, &mut app);
-        ctx.input.down = false;
-        ctx.input.released = true;
-        ctx.frame(&mut buf, &mut app);
+        click(&mut ctx, &mut buf, &mut app, "伤转 125%", 1);
         assert_eq!(app.0.selected.as_deref(), Some("1"));
     }
     Ok(())

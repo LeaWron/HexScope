@@ -15,12 +15,12 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         0,
         "工具箱",
-        "自动化 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动提示 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 战绩 归档 同队 场次",
+        "自动化 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动提示 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 自动加载双方战绩 归档 同队 场次",
     ),
     (
         1,
         "客户端",
-        "游戏大厅 连接 重新检测 重检 游戏目录 自动识别 手动粘贴 主窗口关闭策略 最小化到托盘 退出应用 每次询问",
+        "游戏大厅 连接 重新检测 重检 游戏目录 自动识别 手动粘贴 主窗口关闭策略 关闭行为 点击右上角 标题栏 × 关闭到系统托盘 最小化到托盘 直接退出 退出应用 每次询问",
     ),
     (
         2,
@@ -72,9 +72,10 @@ impl Dashboard {
             .iter()
             .filter(|&&(id, name, words)| {
                 (!query.is_empty() || nav.group == id)
-                    && query
-                        .split_whitespace()
-                        .all(|word| name.contains(word) || words.contains(word))
+                    && query.split_whitespace().all(|word| {
+                        let word = if word == "x" { "×" } else { word };
+                        name.contains(word) || words.contains(word)
+                    })
             })
             .map(|g| g.0)
             .collect::<Vec<_>>();
@@ -127,6 +128,12 @@ impl Dashboard {
                                 }
                             });
                             return;
+                        }
+                        #[cfg(any(windows, test))]
+                        if id == 1 {
+                            ui.card().w_fill().p(14).gap(8).children(|ui| {
+                                self.tray.settings(ui, &self.db);
+                            });
                         }
                         ui.card().w_fill().p(14).gap(8).children(|ui| match id {
                             1 => self.client_settings(ui),
@@ -339,6 +346,11 @@ fn settings_navigation_offscreen() -> Result<()> {
         click!("关于与致谢");
         locate!("HexScope是独立产品，未获 Riot Games 背书。");
         click!("搜索设置");
+        ctx.input.text = "X".into();
+        settle!();
+        locate!("点击主窗口右上角 × 时");
+        locate!("每次询问");
+        app.settings_nav.query.clear();
         ctx.input.text = "代理".into();
         settle!();
         locate!("测试连接");

@@ -700,7 +700,8 @@ fn live_jobs(
         return Vec::new();
     }
     let st = shared.lock().unwrap();
-    if st.generation != generation
+    if st.cooling_down()
+        || st.generation != generation
         || st.connection != connection
         || st.scope.as_ref() != Some(&scope(&session.puuid, live))
         || live.platform_id != session.platform_id
@@ -723,15 +724,19 @@ fn live_jobs(
                 || !st
                     .privacy
                     .live_current(&live.platform_id, uid, &p.riot_name)
-                || (!own && !st.privacy.visible_public(uid))
             {
                 return None;
             }
             Some(history::Job {
+                lease: if own {
+                    None
+                } else {
+                    Some(st.privacy.history_lease(uid)?)
+                },
                 active: active.clone(),
                 session: session.clone(),
                 player: uid.clone(),
-                count: cfg.count.clamp(1, 30),
+                count: cfg.count.clamp(1, if own { 30 } else { 20 }),
                 connection,
                 live: Some(generation),
                 persist: cfg.archive && own,
@@ -983,7 +988,7 @@ impl BridgeWorker {
                     if let Some(g) = job.live
                         && !cache.lock().unwrap().denied.contains(&job.player)
                     {
-                        let _ = failed.send((g, job.player));
+                        let _ = failed.send((g, (job.player, job.lease)));
                     }
                 }
             }
@@ -1015,7 +1020,7 @@ impl BridgeWorker {
             let mut reconnect = Reconnect::default();
             loop {
                 for (g, uid) in retries.try_iter() {
-                    if shared.lock().unwrap().generation == g {
+                    if shared.lock().unwrap().generation == g && !retry_at.contains_key(&uid) {
                         seen.remove(&uid);
                         retry_at.insert(uid, now() + 15000);
                     }
@@ -1239,9 +1244,10 @@ impl BridgeWorker {
                         for job in
                             live_jobs(&shared, &cfg, &s, &live, &active, generation, connection)
                         {
-                            let uid = job.player.clone();
+                            let uid = (job.player.clone(), job.lease);
                             if !seen.contains(&uid)
                                 && retry_at.get(&uid).is_none_or(|t| now() >= *t)
+                                && !shared.lock().unwrap().cooling_down()
                                 && jobs.try_send(older::Work::Auto(job)).is_ok()
                             {
                                 seen.insert(uid);
@@ -1325,6 +1331,7 @@ impl BridgeWorker {
                         && account == s.puuid
                         && platform == s.platform_id
                         && now() >= sync
+                        && !shared.lock().unwrap().cooling_down()
                         && !shared.lock().unwrap().denied.contains(&s.puuid)
                         && jobs
                             .try_send(older::Work::Auto(history::Job {
@@ -1333,6 +1340,7 @@ impl BridgeWorker {
                                 player: s.puuid.clone(),
                                 count: 20,
                                 connection: shared.lock().unwrap().connection,
+                                lease: None,
                                 live: None,
                                 persist: true,
                             }))
@@ -1389,6 +1397,9 @@ impl BridgeWorker {
                                 retry_at.clear();
                                 sync = 0;
                                 emit(BridgeEvent::Live(Default::default()));
+                            }
+                            if v.history {
+                                shared.lock().unwrap().enabling = false;
                             }
                             cfg = v;
                         }

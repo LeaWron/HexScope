@@ -257,8 +257,6 @@ impl Dashboard {
         if !state.message.is_empty() {
             ui.text(state.message);
         }
-        #[cfg(any(windows, test))]
-        self.tray.settings(ui, &self.db);
         self.reset_client_view();
     }
 }
