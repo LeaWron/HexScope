@@ -33,7 +33,7 @@ $run = [bigint]$env:GITHUB_RUN_NUMBER
 $attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
 if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
 $seq = [uint64]($run * 1000000 + $attempt)
-if ($seq -le 27000001) { throw "Sequence must exceed v0.2.8-rc.7" }
+if ($seq -le 30000001) { throw "Sequence must exceed v0.2.8-rc.8" }
 $env:LOLHELPER_GH_SEQUENCE = "$seq"
 $nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 if (!(Test-Path $nsis)) {
@@ -76,7 +76,7 @@ try {
     New-Installer "$probe/previous setup.exe" '0.1.9' $oldSeq $probe -Diagnostic
     New-Installer "$probe/current setup.exe" '0.2.2' $seq $probe -Diagnostic
     $cases = '0.2.7','0.2.8-rc.1','0.2.8-rc.2','0.2.8-rc.8','0.2.8-rc.8.1','0.2.8-rc.8.2',
-        '0.2.8-rc.8.1','0.2.8-rc.8.10','0.2.8-rc.8.2','0.2.8-rc.9','0.2.8-rc.10','0.2.8-rc.2','0.2.8','0.2.8-rc.10','0.2.8'
+        '0.2.8-rc.8.1','0.2.8-rc.8.10','0.2.8-rc.8.2','0.2.8-rc.9','0.2.8-rc.10','0.2.8-rc.2','0.2.8','0.2.8-rc.10','0.2.8-rc.9','0.2.8'
     for ($i = 0; $i -lt $cases.Count; $i++) {
         New-Installer "$probe/order$i.exe" $cases[$i] (20000001 + $i) $probe -Diagnostic
     }
@@ -95,7 +95,7 @@ foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.i
 }
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.2.8-rc.8' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.2.8' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target)
 $appTarget = @('--target-dir',"$base/build")

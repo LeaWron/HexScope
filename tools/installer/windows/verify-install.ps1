@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.8-rc.8',
+    [string]$Version = '0.2.8',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
@@ -449,7 +449,7 @@ if ($Precheck) {
                 Set-ItemProperty $key DisplayVersion $OrderCases[$installed]
             }
         }
-        $reject = $i -in 6,8,11,13
+        $reject = $i -in 6,8,11,13,14
         Invoke-Setup "$InputDir/order$i.exe" $arguments $(if ($reject) { 3 } else { 0 }) "order-$i"
         if (!$i) { [IO.File]::WriteAllText($sentinel,'keep') }
         if (!$reject) { $installed = $i }
@@ -1619,6 +1619,34 @@ if ([uint64]$UpgradeSequence -gt 27000001) {
     Assert-Clean
     Assert-Absent $new
     Write-Output 'PASS official v0.2.8-rc.7 locked Update.exe in-place upgrade, repair and uninstall'
+}
+
+if ([uint64]$UpgradeSequence -gt 30000001) {
+    Install-PinnedRelease '0.2.8-rc.8' v028rc8 8981396 '3d5159727493c9eedcd1cae684a62fd32e67641f399f645256d09cba23de1d57'
+    Set-FixtureRoot $new
+    $entry028rc8 = Get-ItemProperty -LiteralPath $key
+    Assert-Condition ($entry028rc8.Owner -ceq 'LolHelper.Archive.1' -and $entry028rc8.InstallLocation -ceq $new -and
+        $entry028rc8.DisplayVersion -ceq '0.2.8-rc.8' -and $entry028rc8.BuildSeq -ceq '30000001' -and
+        $entry028rc8.UpdateSeq -ceq '30000001' -and $entry028rc8.FixedUpdateSeq -ceq '30000001' -and
+        !$entry028rc8.PendingUpdateSeq -and !$entry028rc8.PendingFixedSeq) 'Unexpected original v0.2.8-rc.8 registration'
+    $fixedHelper = Join-Path $root 'Update-30000001\Update.exe'
+    $originalHash = (Get-FileHash -LiteralPath $launcher).Hash
+    Assert-Condition ((Get-FileHash -LiteralPath $fixedHelper).Hash -eq $originalHash) 'Invalid v0.2.8-rc.8 helper'
+    $sentinel = Join-Path $root 'history.db'
+    Assert-Absent $sentinel
+    [IO.File]::WriteAllText($sentinel,'keep')
+    $lock = [IO.File]::Open($fixedHelper,'Open','Read','Read')
+    try {
+        Invoke-Setup $UpgradeSetup '/S' 0 locked-v028rc8-upgrade
+        Assert-Condition ((Get-ItemProperty $key).PendingFixedSeq -ceq '30000001') 'Lost locked v0.2.8-rc.8 helper'
+        Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence '30000001' $originalHash
+    } finally { $lock.Dispose() }
+    Invoke-Setup $UpgradeSetup '/S' 0 v028rc8-repair
+    Test-ReleaseLayout
+    Invoke-CheckedUninstall
+    Assert-Clean
+    Assert-Absent $new
+    Write-Output 'PASS official v0.2.8-rc.8 locked Update.exe in-place upgrade, repair and uninstall'
 }
 
 [IO.Directory]::Delete($migrationParent,$false)
