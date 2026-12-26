@@ -1,5 +1,6 @@
-# Before distribution, verify that your Visual Studio 2022 license permits redistribution of the bundled x64 CRT.
+# Before distribution, verify that your Visual Studio license permits redistribution of the bundled x64 CRT.
 # https://learn.microsoft.com/visualstudio/releases/2022/redistribution
+# https://learn.microsoft.com/visualstudio/releases/2026/redistribution
 # https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
 $crtFiles = @('msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll',
     'msvcp140_codecvt_ids.dll','vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll','concrt140.dll')
@@ -39,7 +40,12 @@ function Install-OcrPayload($Destination,$Archive) {
     if ((Get-Item "$Destination/onnxruntime.dll").VersionInfo.ProductVersion -cne '1.22.20250508.2.f217402') {
         throw 'Unexpected ONNX Runtime build'
     }
-    $redist = Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC143.CRT'
+    if ([string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) { throw 'Missing VCToolsRedistDir' }
+    $redist = foreach ($crt in 'Microsoft.VC145.CRT','Microsoft.VC143.CRT') {
+        $dir = Join-Path $env:VCToolsRedistDir "x64/$crt"
+        if (Test-Path -LiteralPath $dir -PathType Container) { $dir }
+    }
+    if (@($redist).Count -ne 1) { throw 'Expected one x64 VC143 or VC145 CRT directory' }
     foreach ($file in $crtFiles) {
         $path = Join-Path $redist $file
         $sig = Get-AuthenticodeSignature -LiteralPath $path

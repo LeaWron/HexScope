@@ -84,9 +84,13 @@ try {
     [IO.Directory]::Delete($probe,$true)
 }
 
-$vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+$vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -version '[17.0,19.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if ([string]::IsNullOrWhiteSpace($vs)) { throw 'Visual Studio 2022 or 2026 with x64 C++ tools required' }
+$devShell = Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll'
+if (!(Test-Path -LiteralPath $devShell -PathType Leaf)) { throw "Missing DevShell module $devShell" }
+Import-Module -Name $devShell -ErrorAction Stop
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+if ($env:VSCMD_ARG_HOST_ARCH -ne 'x64' -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'Expected x64 host and target' }
 Install-OcrPayload $payload "$base/ort.zip"
 Get-Command rc.exe -ErrorAction Stop | Out-Null
 foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.ico','tools/windows-launcher/github.rc','tools/windows-launcher/launcher.manifest') {
