@@ -119,6 +119,7 @@ impl IconStore {
         self.rx = Some(rx);
         let active = Arc::downgrade(&self.lifetime);
         let wake = ui.waker();
+        let portrait_version = portrait_version(patch);
         let patch = patch.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         std::thread::spawn(move || {
             let Some(root) = dirs::cache_dir() else {
@@ -136,6 +137,7 @@ impl IconStore {
                     version.clone(),
                 );
                 let active = active.clone();
+                let portrait_version = portrait_version.clone();
                 let dir = AssetCacheDir(root.join("lolhelper/icons").join(&patch));
                 std::thread::spawn(move || {
                     loop {
@@ -146,10 +148,18 @@ impl IconStore {
                         if active.upgrade().is_none() {
                             break;
                         }
+                        let pinned = portrait_version.as_ref().filter(|_| kind == "champion");
                         let image = dir.icon(kind, id).and_then(|path| {
+                            let path = if pinned.is_some() {
+                                dir.0.join("portrait").join(format!("{id}.png"))
+                            } else {
+                                path
+                            };
                             cached(&path, || {
                                 let client = client.as_ref()?;
-                                let link = if let Some(link) = remote {
+                                let link = if let Some(v) = pinned {
+                                    url("champion", id, "")?.replace("/latest/", &format!("/{v}/"))
+                                } else if let Some(link) = remote {
                                     link
                                 } else {
                                     let v = if matches!(kind, "item" | "spell") {
@@ -213,11 +223,13 @@ impl Dashboard {
         match stats_rows(&self.meta, band)
             .iter()
             .find(|h| h.id == hero)
-            .and_then(|h| h.augments.iter().find(|a| a.id == id && a.games > 0))
-        {
+            .and_then(|h| {
+                let mut entries = h.augments.iter().filter(|a| a.id == id);
+                let a = entries.next()?;
+                (entries.next().is_none() && a.games > 0 && a.games <= h.games).then_some(a)
+            }) {
             Some(a) => format!(
-                "{name} · {label} · 胜率 {:.2}% · {} 场{}",
-                a.win_rate,
+                "{name} · {label} · 结算持有 {} 场{}",
                 a.games,
                 if a.low_sample { " · 样本少" } else { "" }
             ),
@@ -312,6 +324,10 @@ impl Dashboard {
 }
 #[test]
 fn urls_and_cache() {
+    assert_eq!(portrait_version("16.24.1").as_deref(), Some("16.24"));
+    for v in ["", "16.24", "16.24.", "16.24.1/..", "演示"] {
+        assert!(portrait_version(v).is_none());
+    }
     assert_eq!(
         url("spell", 4, "15.24.1").unwrap(),
         "https://ddragon.leagueoflegends.com/cdn/15.24.1/img/spell/SummonerFlash.png"
@@ -560,6 +576,7 @@ fn scoped_augment_statistics() -> Result<()> {
     .into_iter()
     .enumerate()
     {
+        hero.games = 20000;
         hero.augments = vec![AugmentMeta {
             id: 1002,
             games,
@@ -575,10 +592,10 @@ fn scoped_augment_statistics() -> Result<()> {
         }
     }
     for (band, expected) in [
-        "全分段 · 胜率 45.94% · 15121 场",
-        "娱乐段 · 胜率 46.60% · 7086 场",
-        "中分段 · 胜率 45.47% · 5199 场",
-        "高分段 · 胜率 45.88% · 994 场 · 样本少",
+        "全分段 · 结算持有 15121 场",
+        "娱乐段 · 结算持有 7086 场",
+        "中分段 · 结算持有 5199 场",
+        "高分段 · 结算持有 994 场 · 样本少",
     ]
     .into_iter()
     .enumerate()
@@ -618,4 +635,297 @@ fn match_build_dictionary_refresh() -> Result<()> {
     app.dict.assets[0].name = "Item 1042".into();
     assert_eq!(app.item_name(1042), "短剑");
     Ok(())
+}
+
+// Same patch directory and PNG decoder as the gallery. Only explicit preparation
+// supplies a network client. Never derive a URL from captured or player data.
+pub(super) fn board_icons(
+    patch: &str,
+    assets: &[(i64, String)],
+    network: Option<meta_data::DataNetwork>,
+    active: impl Fn() -> bool,
+    mut progress: impl FnMut(usize, usize),
+) -> (overlay_ocr::scoreboard::Tracker, usize) {
+    let mut tracker = overlay_ocr::scoreboard::Tracker::default();
+    let parts = patch.split('.').collect::<Vec<_>>();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return (tracker, 0);
+    }
+    let Some(root) = dirs::cache_dir() else {
+        return (tracker, 0);
+    };
+    let dir = AssetCacheDir(root.join("lolhelper/icons").join(patch.replace('.', "_")));
+    let client = network.and_then(|n| n.client(Duration::from_secs(5)).ok());
+    let base = std::cell::OnceCell::new();
+    let mut count = 0;
+    for (i, (id, path)) in assets.iter().enumerate() {
+        if !active() {
+            break;
+        }
+        let Some(file) = dir.icon("augment", *id) else {
+            continue;
+        };
+        if let Some(b) = cached(&file, || {
+            let c = client.as_ref()?;
+            let path = path.strip_prefix("augment/")?;
+            if path.is_empty() || path.contains("..") || path.contains(['?', '#', '\\']) {
+                return None;
+            }
+            let cd = base
+                .get_or_init(|| {
+                    for version in [format!("{}.{}", parts[0], parts[1]), "latest".into()] {
+                        if !active() {
+                            break;
+                        }
+                        let root = format!("https://raw.communitydragon.org/{version}");
+                        let meta = c
+                            .get(format!("{root}/content-metadata.json"))
+                            .send()
+                            .and_then(|r| r.error_for_status()?.json::<serde_json::Value>())
+                            .ok();
+                        if meta
+                            .as_ref()
+                            .and_then(|m| m["version"].as_str())
+                            .and_then(|v| v.split('+').next())
+                            == Some(patch)
+                        {
+                            return Some(CD.replace("/latest/", &format!("/{version}/")));
+                        }
+                    }
+                    None
+                })
+                .as_ref()?;
+            if !active() {
+                return None;
+            }
+            let bytes = c
+                .get(format!("{cd}/{path}"))
+                .send()
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .bytes()
+                .ok()?;
+            active().then(|| bytes.to_vec())
+        }) {
+            let (w, h) = b.size();
+            count += tracker.add_icon(*id, w, h, b.rgba()) as usize;
+        }
+        progress(i + 1, count);
+    }
+    (tracker, count)
+}
+
+// Gallery thumbnails are never trusted for scoreboard matching.
+fn portrait_version(patch: &str) -> Option<String> {
+    let mut parts = patch.split('.');
+    let [a, b, c] = [parts.next()?, parts.next()?, parts.next()?];
+    (parts.next().is_none()
+        && [a, b, c]
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|v| v.is_ascii_digit())))
+    .then(|| format!("{a}.{b}"))
+}
+pub(super) fn portrait(
+    patch: &str,
+    hero: u32,
+    network: Option<meta_data::DataNetwork>,
+    active: impl Fn() -> bool,
+) -> Option<Bitmap> {
+    portrait_from(&dirs::cache_dir()?, patch, hero, network, active)
+}
+fn portrait_from(
+    root: &Path,
+    patch: &str,
+    hero: u32,
+    network: Option<meta_data::DataNetwork>,
+    active: impl Fn() -> bool,
+) -> Option<Bitmap> {
+    let client = std::cell::OnceCell::new();
+    portrait_at(root, patch, hero, active, |url| {
+        use std::io::Read;
+        let http = client
+            .get_or_init(|| network.as_ref()?.client(Duration::from_secs(5)).ok())
+            .as_ref()?;
+        let response = http.get(url).send().ok()?;
+        if response.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        response.take(1048577).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= 1048576).then_some(bytes)
+    })
+}
+
+fn portrait_at(
+    root: &Path,
+    patch: &str,
+    hero: u32,
+    active: impl Fn() -> bool,
+    mut get: impl FnMut(String) -> Option<Vec<u8>>,
+) -> Option<Bitmap> {
+    let parts = patch.split('.').collect::<Vec<_>>();
+    if hero == 0
+        || parts.len() != 3
+        || parts
+            .iter()
+            .any(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()))
+        || !active()
+    {
+        return None;
+    }
+    let version = format!("{}.{}", parts[0], parts[1]);
+    let path = root
+        .join("lolhelper/icons")
+        .join(patch.replace('.', "_"))
+        .join("portrait_verified")
+        .join(format!("{hero}.png"));
+    let decode = |bytes: &[u8]| {
+        if bytes.get(0..8)? != b"\x89PNG\r\n\x1a\n"
+            || bytes.get(16..24)? != [0, 0, 0, 128, 0, 0, 0, 128]
+        {
+            return None;
+        }
+        let bitmap = Bitmap::from_png(bytes).ok()?;
+        (bitmap.size() == (128, 128)).then_some(bitmap)
+    };
+    if let Ok(bytes) = fs::read(&path) {
+        return decode(&bytes).filter(|_| active());
+    }
+    let matches = |data: Option<Vec<u8>>| {
+        data.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|m| {
+                m["version"]
+                    .as_str()
+                    .map(|s| s.split('+').next() == Some(patch))
+            })
+            .unwrap_or(false)
+    };
+    // Select once. Never retry the image across builds.
+    let source = [version.as_str(), "latest"].into_iter().find(|v| {
+        active()
+            && matches(get(format!(
+                "https://raw.communitydragon.org/{v}/content-metadata.json"
+            )))
+    })?;
+    if !active() {
+        return None;
+    }
+    let cd = CD.replace("/latest/", &format!("/{source}/"));
+    let bytes = get(format!("{cd}/v1/champion-icons/{hero}.png"))?;
+    let bitmap = decode(&bytes)?;
+    if !active()
+        || !matches(get(format!(
+            "https://raw.communitydragon.org/{source}/content-metadata.json"
+        )))
+        || !active()
+    {
+        return None;
+    }
+    // Publish without replacing a concurrent writer.
+    fs::create_dir_all(path.parent()?).ok()?;
+    let tmp = path.with_extension(format!(
+        "{}-{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let mut file = fs::File::create_new(&tmp).ok()?;
+    let written = std::io::Write::write_all(&mut file, &bytes).is_ok();
+    drop(file);
+    let published = written
+        && active()
+        && (fs::hard_link(&tmp, &path).is_ok() || fs::read(&path).ok().as_ref() == Some(&bytes));
+    let _ = fs::remove_file(tmp);
+    (published && active()).then_some(bitmap)
+}
+
+#[test]
+fn portrait_sources() {
+    // Synthetic 128 x 128 grayscale PNG.
+    let png = vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 128, 0, 0, 0, 128,
+        8, 0, 0, 0, 0, 230, 85, 62, 23, 0, 0, 0, 38, 73, 68, 65, 84, 120, 156, 237, 193, 1, 1, 0,
+        0, 0, 130, 32, 255, 175, 110, 72, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 239,
+        6, 64, 128, 0, 1, 249, 199, 173, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let good = Some(br#"{"version":"16.24.3+test"}"#.to_vec());
+    let bad = Some(br#"{"version":"16.24.2"}"#.to_vec());
+    let base = std::env::temp_dir().join(format!("portrait-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    for (name, expected, success) in [
+        ("fixed", "FIF", true),
+        ("fallback", "FLIL", true),
+        ("offline_fixed", "FLIL", true),
+        ("wrong", "FL", false),
+        ("race", "FLIL", false),
+        ("offline", "FL", false),
+        ("conflict", "FIF", false),
+        ("invalid", "FI", false),
+        ("cancel", "F", false),
+        ("inactive", "", false),
+        ("image_error", "FI", false),
+    ] {
+        let root = base.join(name);
+        let path = root.join("lolhelper/icons/16_24_3/portrait_verified/1.png");
+        let mut calls = String::new();
+        let valid = std::cell::Cell::new(name != "inactive");
+        let b = portrait_at(
+            &root,
+            "16.24.3",
+            1,
+            || valid.get(),
+            |url| {
+                let fixed = url.starts_with("https://raw.communitydragon.org/16.24/");
+                assert!(fixed || url.starts_with("https://raw.communitydragon.org/latest/"));
+                if url.ends_with("/v1/champion-icons/1.png") {
+                    assert_eq!(fixed, expected.starts_with("FI"));
+                    calls.push('I');
+                    return match name {
+                        "invalid" => Some(vec![0]),
+                        "image_error" => None,
+                        _ => Some(png.clone()),
+                    };
+                }
+                assert!(url.ends_with("/content-metadata.json"));
+                calls.push(if fixed { 'F' } else { 'L' });
+                match name {
+                    "cancel" => {
+                        valid.set(false);
+                        good.clone()
+                    }
+                    "offline" => None,
+                    "offline_fixed" if fixed => None,
+                    "wrong" => bad.clone(),
+                    "race" if calls.ends_with("IL") => bad.clone(),
+                    "conflict" if calls.ends_with("IF") => {
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        fs::write(&path, b"other").unwrap();
+                        good.clone()
+                    }
+                    _ if fixed && expected.starts_with("FL") => bad.clone(),
+                    _ => good.clone(),
+                }
+            },
+        );
+        assert_eq!(calls, expected, "{name}");
+        assert_eq!(b.is_some(), success, "{name}");
+        if name == "conflict" {
+            assert_eq!(fs::read(path).unwrap(), b"other");
+        } else {
+            assert_eq!(path.exists(), success);
+        }
+    }
+    let root = base.join("fixed");
+    let legacy = root.join("lolhelper/icons/16_24_4/portrait");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("1.png"), &png).unwrap();
+    assert!(portrait_from(&root, "16.24.4", 1, None, || true).is_none());
+    assert!(portrait_at(&root, "16.24.3", 1, || true, |_| panic!()).is_some());
+    assert!(portrait_from(&base, "16.24.3", 1, None, || true).is_none());
+    assert!(portrait_at(&base, "16.24.3", 0, || true, |_| panic!()).is_none());
+    fs::remove_dir_all(base).unwrap();
 }

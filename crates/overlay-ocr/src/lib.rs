@@ -21,3 +21,20 @@ impl Overlay for NativeOverlay {
     }
     fn present(&mut self, _: &OverlayState) {}
 }
+pub mod companion;
+#[cfg(any(windows, test))]
+mod inference;
+pub mod observe;
+#[cfg(any(windows, test))]
+mod reader;
+pub mod scoreboard;
+pub mod screen;
+
+/// Recheck the exact foreground game before refreshing a game-only HUD.
+#[cfg(windows)]
+pub fn game_active(screen: &screen::Screen, hwnd: usize) -> bool {
+    screen.observe_active(hwnd)
+}
+
+#[cfg(test)]
+mod installed_smoke;

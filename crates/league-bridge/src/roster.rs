@@ -12,7 +12,7 @@ pub fn public_identity(id: &str, name: &str) -> bool {
     valid_id(id) && known_name(name)
 }
 
-fn ordinary_id(id: &str) -> bool {
+pub(super) fn ordinary_id(id: &str) -> bool {
     id.len() <= 128 && valid_id(id) && !placeholder(id)
 }
 

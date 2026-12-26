@@ -367,3 +367,84 @@ fn queued_actions_follow_observed_context() -> Result<()> {
     assert_eq!(*c.swaps.borrow(), [2]);
     Ok(())
 }
+
+#[test]
+fn bench_preserves_slots_without_expanding_actions() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let cfg = AutomationConfig {
+        bench_quick_swap: true,
+        grab: true,
+        pool: vec![0, -1],
+        ..Default::default()
+    };
+    let mut flow = Flow::default();
+    let mut c = Mock::default();
+    let mut next = vec![];
+    let ids = [8, 2, 11, 4, 1, 12, 7, 3, 9, 6, 5, 10];
+    for count in [10, 12] {
+        c.session = json!({"gameId":1,"localPlayerCellId":0,"myTeam":[{"cellId":0,"championId":31}],"benchChampions":ids[..count].iter().map(|id| json!({"championId":id,"isPriority":id%2==0})).collect::<Vec<_>>()});
+        flow.tick(
+            &c,
+            0,
+            &cfg,
+            "ChampSelect",
+            "me",
+            &db,
+            None,
+            &mut next,
+            &mut false,
+        )?;
+        assert_eq!(next, ids[..count]);
+    }
+    assert!(flow.confirm_bench(None).is_empty());
+    let mut latest = c.session.clone();
+    latest["benchChampions"] = json!([{"championId":12},null,{"championId":8}]);
+    assert_eq!(flow.confirm_bench(Some(&latest)), [12, 0, 8]);
+    latest["gameId"] = json!(2);
+    assert!(flow.confirm_bench(Some(&latest)).is_empty());
+    c.session["benchChampions"] = json!([{"championId":8},null,{},{"championId":0},{"championId":-1},{"championId":"1"},{"championId":8},{"championId":99999}]);
+    for swap in [None, Some(0), Some(-1)] {
+        flow.tick(
+            &c,
+            1,
+            &cfg,
+            "ChampSelect",
+            "me",
+            &db,
+            swap,
+            &mut next,
+            &mut false,
+        )?;
+        assert_eq!(next, [8, 0, 0, 0, 0, 0, 8, 99999]);
+    }
+    c.session = json!({"myTeam":[{"championId":8}],"benchChampions":[{"championId":2}]});
+    for _ in 0..2 {
+        flow.tick(
+            &c,
+            2,
+            &cfg,
+            "ChampSelect",
+            "me",
+            &db,
+            Some(2),
+            &mut next,
+            &mut false,
+        )?;
+    }
+    assert!(c.swaps.borrow().is_empty());
+    c.session["benchEnabled"] = json!(false);
+    flow.tick(
+        &c,
+        3,
+        &cfg,
+        "ChampSelect",
+        "me",
+        &db,
+        None,
+        &mut next,
+        &mut false,
+    )?;
+    assert!(next.is_empty());
+    assert!(bench_slots(&json!({"championIds":[1,2]})).is_empty());
+    Ok(())
+}

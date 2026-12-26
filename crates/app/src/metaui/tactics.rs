@@ -1,0 +1,776 @@
+use super::{score_choices, title};
+use core_model::{ChampionMeta, MetaSnapshot, Recommendation};
+
+pub(crate) struct Context {
+    hero: ChampionMeta,
+    dict: MetaSnapshot,
+    items: Vec<Recommendation>,
+    pub band: String,
+    pub source: String,
+    pub patch: String,
+    pub compatible: bool,
+}
+pub(crate) struct Advice {
+    pub picks: Vec<Pick>,
+    pub equipment: Vec<Gear>,
+}
+pub(crate) struct Pick {
+    pub id: i64,
+    pub label: &'static str,
+
+    pub games: u64,
+
+    pub reason: String,
+}
+pub(crate) struct Gear {
+    pub row: Recommendation,
+    pub reason: String,
+}
+
+// Symmetric pairs from the zh_CN kiwi entries in 海克斯复验.csv.
+fn supported(id: i64, name: &str, desc: &str) -> bool {
+    if desc.contains("待确认") || desc.contains('@') {
+        return false;
+    }
+    let expected = match name {
+        "关键暴击" => 1047,
+        "循环往复" => 1068,
+        "珠光护手" => 1048,
+        "急急小子" => 1098,
+        "无限循环往复" => 1388,
+        "回归基本功" => 1004,
+        "终极循环往复" => 3055,
+        "超凡邪恶" => 1390,
+        _ => id,
+    };
+    if id != expected {
+        return false;
+    }
+    match name {
+        "关键暴击" => desc.contains("暴击几率"),
+        "珠光护手" | "珠光手镯" | "易损" | "暴击律动" | "灵魂虹吸" | "双发快射" => {
+            desc.contains("暴击")
+        }
+        "循环往复" | "无限循环往复" | "单曲红人" => desc.contains("技能急速"),
+        "急急小子" => desc.contains("技能急速") && desc.contains("移动速度"),
+        "回归基本功" => desc.contains("封印") && desc.contains("终极"),
+        "终极循环往复" | "终极唤醒" | "和我一起困在这里" => {
+            desc.contains("终极技能")
+        }
+        "灵巧" => desc.contains("攻击速度"),
+        "纯粹主义者 - 术师" => desc.contains("攻击速度") && desc.contains("技能急速"),
+        "伤不过三" => desc.contains("攻击") && desc.contains("3"),
+        "超凡邪恶" => desc.contains("法术强度"),
+        "尤里卡" => desc.contains("法术强度") && desc.contains("技能急速"),
+        "升级：无尽之刃" => desc.contains("无尽之刃"),
+        _ => false,
+    }
+}
+fn pair(a: &str, b: &str) -> Option<(i8, &'static str)> {
+    for (x, y) in [(a, b), (b, a)] {
+        match (x, y) {
+            ("回归基本功", "终极循环往复" | "终极唤醒" | "和我一起困在这里") =>
+            {
+                return Some((-2, "大招被封印，无法发挥大招效果"));
+            }
+            ("关键暴击", "珠光护手" | "珠光手镯" | "易损") => {
+                return Some((1, "提高对应伤害的暴击机会"));
+            }
+            ("关键暴击", "灵魂虹吸" | "暴击律动" | "双发快射") => {
+                return Some((1, "暴击更易触发附加效果"));
+            }
+            ("循环往复" | "无限循环往复" | "尤里卡", "急急小子") => {
+                return Some((1, "技能急速还提供移速"));
+            }
+            ("循环往复" | "无限循环往复" | "尤里卡", "单曲红人") => {
+                return Some((1, "更易达到每百急速增伤门槛"));
+            }
+            ("灵巧", "纯粹主义者 - 术师") => return Some((1, "攻速可转技能急速")),
+            ("灵巧", "伤不过三") => return Some((1, "攻速有助连续三击")),
+            ("超凡邪恶", "尤里卡") => return Some((1, "叠加法强还能获得急速")),
+            _ => {}
+        }
+    }
+    None
+}
+
+// Require the sampled kiwi ID and title. New rules also require the synced
+// tooltip to corroborate the mechanism (海克斯复验.csv, 2026-12-24).
+fn timing(d: &MetaSnapshot, id: i64, name: &str, round: Option<u8>) -> (i8, &'static str) {
+    let Some(r @ 1..=4) = round else {
+        return (0, "");
+    };
+    let Some(a) = d
+        .assets
+        .iter()
+        .find(|a| a.id == id && a.icon.starts_with("augment/"))
+    else {
+        return (0, "");
+    };
+    let desc = &a.description;
+    let (early, late) = match (id, name) {
+        (1390, "超凡邪恶")
+            if desc.contains("永久获得") && desc.contains("法术强度") && desc.contains("技能") =>
+        {
+            if r == 2 {
+                return (0, "");
+            }
+            (
+                "早拿可多次靠技能伤害叠法强",
+                "末轮靠技能伤害叠法强的时间较少",
+            )
+        }
+        (1388, "无限循环往复") if desc.contains("每次参与击杀") && desc.contains("技能急速") => {
+            ("早拿可多次参与击杀叠急速", "末轮参与击杀叠急速的机会较少")
+        }
+        (1154, "海牛阿福的勇士") if desc.contains("任务：参与击杀") && desc.contains("金铲铲") => {
+            (
+                "早拿有更多时间参与击杀换金铲铲",
+                "末轮参与击杀任务可能来不及完成",
+            )
+        }
+        (1353, "坦克引擎")
+            if desc.contains("参与击杀")
+                && desc.contains("最大生命值")
+                && desc.contains("阵亡时损失") =>
+        {
+            (
+                "早拿可参与击杀叠生命，阵亡掉层",
+                "末轮叠生命机会少，阵亡还会掉层",
+            )
+        }
+        (1373, "缩小引擎")
+            if desc.contains("参与击杀")
+                && desc.contains("技能急速")
+                && desc.contains("移动速度")
+                && desc.contains("阵亡时损失") =>
+        {
+            (
+                "早拿可参与击杀叠急速和移速，阵亡掉层",
+                "末轮叠急速和移速机会少，阵亡还会掉层",
+            )
+        }
+        (3053, "热舞怪兽") if desc.contains("参与击杀") && desc.contains("永久提升") => {
+            (
+                "早拿可多次参与击杀永久强化技能效果",
+                "末轮参与击杀强化技能的机会较少",
+            )
+        }
+        (2100, "急速之追求") | (2116, "威能之追求") | (2055, "多重射击")
+            if desc.contains("任务：用") && desc.contains("命中敌方英雄") =>
+        {
+            (
+                "早拿可多次用指定技能命中英雄推进任务",
+                "末轮指定技能命中任务可能来不及完成",
+            )
+        }
+        _ => return (0, ""),
+    };
+    match r {
+        1 | 2 => (1, early),
+        4 => (-1, late),
+        _ => (0, ""),
+    }
+}
+fn affinity(name: &str, item: &str, summary: &str) -> Option<&'static str> {
+    match name {
+        "升级：无尽之刃" if item == "无尽之刃" => Some("装备后触发升级"),
+        "珠光护手" | "珠光手镯" | "易损" | "暴击律动" | "灵魂虹吸"
+            if summary.contains("暴击几率") =>
+        {
+            Some("补暴击几率")
+        }
+        "急急小子" | "单曲红人" if summary.contains("技能急速") => Some("补技能急速"),
+        "尤里卡" if summary.contains("法术强度") => Some("法强提供急速"),
+        "伤不过三" if summary.contains("攻击速度") => Some("攻速有助连续三击"),
+        _ => None,
+    }
+}
+impl Context {
+    // Build once per snapshot/hero/band. Only retain this hero and relevant assets.
+    pub fn new(h: &ChampionMeta, d: &MetaSnapshot, s: &MetaSnapshot) -> Self {
+        let patch = &s.patch_version;
+        let parts = patch.split('.').collect::<Vec<_>>();
+        let bands = std::iter::once(("", &s.champions))
+            .chain(s.bands.iter().map(|(k, v)| (k.as_str(), v)))
+            .filter(|(_, rows)| {
+                let mut matches = rows.iter().filter(|x| x.id == h.id);
+                let Some(row) = matches.next() else {
+                    return false;
+                };
+                matches.next().is_none()
+                    && (std::ptr::eq(row, h) || {
+                        let normalize = |x: &ChampionMeta| {
+                            let mut copy = x.clone();
+                            for a in &mut copy.augments {
+                                a.win_rate = 0.;
+                            }
+                            copy.augments.sort_by_key(|a| a.id);
+                            copy
+                        };
+                        normalize(row) == normalize(h)
+                    })
+            });
+        let band = bands
+            .max_by_key(|(_, rows)| rows.iter().any(|x| std::ptr::eq(x, h)))
+            .map(|(k, _)| k);
+        let compatible = band.is_some()
+            && h.id > 0
+            && parts.len() == 2
+            && parts.iter().all(|p| p.parse::<u32>().is_ok())
+            && (d.patch_version == *patch
+                || d.patch_version
+                    .strip_prefix(&format!("{patch}."))
+                    .is_some_and(|rest| rest.split('.').all(|p| p.parse::<u32>().is_ok())));
+        let mut items = s.equipment.get(&h.id).cloned().unwrap_or_default();
+        for item in &mut items {
+            if item.augment.is_some() {
+                item.win_rate = 0.;
+            }
+        }
+        let mut hero = h.clone();
+        for aug in &mut hero.augments {
+            aug.win_rate = 0.;
+        }
+        hero.augments.sort_by_key(|a| a.id);
+        let mut dict = MetaSnapshot {
+            patch_version: d.patch_version.clone(),
+            source: d.source.clone(),
+            dictionary_revision: d.dictionary_revision,
+            updated_at: d.updated_at,
+            bands: Default::default(),
+            champions: vec![],
+            equipment: Default::default(),
+            assets: vec![],
+        };
+        dict.assets.extend(
+            d.assets
+                .iter()
+                .filter(|a| a.icon.starts_with("augment/") || a.icon.starts_with("item/"))
+                .cloned(),
+        );
+        Self {
+            hero,
+            dict,
+            items,
+            band: band.unwrap_or("").into(),
+            source: s.source.clone(),
+            patch: patch.clone(),
+            compatible,
+        }
+    }
+    pub fn advise(
+        &self,
+        ids: &[i64],
+        held: &[i64],
+        round: Option<u8>,
+        owned: Option<&[i64]>,
+    ) -> Advice {
+        let d = &self.dict;
+        let h = &self.hero;
+        let known = held
+            .iter()
+            .copied()
+            .filter_map(|id| Some((id, title(d, id)?)))
+            .filter(|&(id, _)| id > 0 && held.iter().filter(|&&x| x == id).count() == 1)
+            .collect::<Vec<_>>();
+        let active = known
+            .iter()
+            .copied()
+            .filter(|&(id, n)| {
+                d.assets.iter().any(|a| {
+                    a.id == id && a.icon.starts_with("augment/") && supported(id, n, &a.description)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut picks = Vec::new();
+        for (&id, score) in ids.iter().zip(score_choices(h, d, ids)) {
+            let mut p = Pick {
+                id,
+                label: score.label,
+
+                games: 0,
+
+                reason: String::new(),
+            };
+            if !self.compatible {
+                p.label = "版本或分段不符";
+            } else if held.contains(&id) {
+                p.label = "已持有";
+            } else if id > 0 && ids.iter().filter(|&&x| x == id).count() == 1 {
+                if score.label != "暂无数据"
+                    && let Some(a) = h.augments.iter().find(|a| a.id == id)
+                {
+                    p.games = a.games;
+                }
+                if let Some(name) = title(d, id) {
+                    let mut reasons = vec![];
+                    let (phase, t) = timing(d, id, name, round);
+                    if !t.is_empty() {
+                        p.label = if phase > 0 {
+                            "早期成长"
+                        } else {
+                            "成长时间短"
+                        };
+                        reasons.push(t.to_owned());
+                    }
+                    if let Some(a) = d
+                        .assets
+                        .iter()
+                        .find(|a| a.id == id && a.icon.starts_with("augment/"))
+                    {
+                        if !a.description.trim().is_empty()
+                            && !a.description.contains("待确认")
+                            && !a.description.contains('@')
+                            && t.is_empty()
+                        {
+                            let desc = a.description.trim();
+                            if p.label == "可选" {
+                                p.label = if desc.contains("下一次普攻")
+                                    || desc.contains("普攻命中时")
+                                {
+                                    "普攻触发"
+                                } else if desc.contains("任务：") {
+                                    "任务奖励"
+                                } else if desc.contains("技能伤害可以暴击") {
+                                    "技能暴击"
+                                } else if desc.contains("获得暴击几率") {
+                                    "提高暴击"
+                                } else if desc.contains("获得技能急速") {
+                                    "技能急速"
+                                } else {
+                                    "可选"
+                                };
+                            }
+                            let mut short = desc.chars().take(32).collect::<String>();
+                            if desc.chars().count() > 32 {
+                                short.push('…');
+                            }
+                            reasons.push(short);
+                        }
+                        if supported(id, name, &a.description) {
+                            for &(_, b) in &active {
+                                if let Some((w, msg)) = pair(name, b) {
+                                    if w < 0 {
+                                        p.label = "机制冲突";
+                                        reasons.insert(
+                                            0,
+                                            format!("{b}：{msg}，重随会失去当前选项，新效果未知"),
+                                        );
+                                    } else {
+                                        if p.label != "机制冲突" {
+                                            p.label = "已选联动";
+                                        }
+                                        reasons.insert(0, format!("{b}：{msg}"));
+                                    }
+                                }
+                            }
+                            if let Some((item, why)) =
+                                owned.unwrap_or_default().iter().find_map(|&item| {
+                                    let mut entries = d
+                                        .assets
+                                        .iter()
+                                        .filter(|x| x.id == item && x.icon.starts_with("item/"));
+                                    let x = entries.next()?;
+                                    if entries.next().is_some() {
+                                        return None;
+                                    }
+                                    Some((&x.name, affinity(name, &x.name, &x.summary)?))
+                                })
+                            {
+                                reasons.insert(0, format!("已有{item}：{why}"));
+                                if !matches!(
+                                    p.label,
+                                    "机制冲突" | "已选联动" | "早期成长" | "成长时间短"
+                                ) {
+                                    p.label = "装备联动";
+                                }
+                            }
+                        }
+                    }
+                    if score.label == "低样本" && p.label != "低样本" {
+                        reasons.push("低样本".into());
+                    }
+                    p.reason = reasons.join(" · ");
+                }
+            }
+            picks.push(p);
+        }
+        let equipment = if self.compatible {
+            self.gear(&known, &active, owned.unwrap_or_default())
+        } else {
+            vec![]
+        };
+        Advice { picks, equipment }
+    }
+    fn gear(&self, known: &[(i64, &str)], active: &[(i64, &str)], owned: &[i64]) -> Vec<Gear> {
+        let mut rows = vec![];
+        for r in &self.items {
+            if r.games == 0
+                || (r.augment.is_none() && !(0.0..=100.).contains(&r.win_rate))
+                || (r.group == "海克斯专属出装" && r.augment.is_none())
+                || r.ids.is_empty()
+                || r.ids.iter().any(|id| *id <= 0)
+                || r.ids.iter().all(|id| owned.contains(id))
+            {
+                continue;
+            }
+            let (priority, reason) = if let Some(id) = r.augment {
+                let Some((_, name)) = known.iter().find(|x| x.0 == id) else {
+                    continue;
+                };
+                (0, format!("专属·{name}"))
+            } else {
+                let affinity = r
+                    .ids
+                    .iter()
+                    .filter(|id| !owned.contains(id))
+                    .find_map(|id| {
+                        let mut entries = self
+                            .dict
+                            .assets
+                            .iter()
+                            .filter(|a| a.id == *id && a.icon.starts_with("item/"));
+                        let a = entries.next()?;
+                        if entries.next().is_some() {
+                            return None;
+                        }
+                        active.iter().find_map(|(_, name)| {
+                            affinity(name, &a.name, &a.summary)
+                                .map(|why| format!("通用·机制·{name}：{why}"))
+                        })
+                    });
+                affinity.map_or((2, "通用".into()), |s| (1, s))
+            };
+            rows.push(((priority, r.low_sample), r, reason));
+        }
+        // Stable within each tier. Deduplicate by the missing items the shop
+        // actually displays, keeping the complete source row and its statistics.
+        rows.sort_by_key(|(key, r, _)| {
+            (
+                *key,
+                r.augment.map(|id| (std::cmp::Reverse(r.games), id, &r.ids)),
+            )
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        let mut depth = std::collections::BTreeMap::new();
+        let mut ranked = vec![];
+        for ((priority, _), r, reason) in rows {
+            let mut key = r
+                .ids
+                .iter()
+                .copied()
+                .filter(|id| !owned.contains(id))
+                .collect::<Vec<_>>();
+            key.sort_unstable();
+            if !seen.insert(key) {
+                continue;
+            }
+            // One representative per group before repeats in the six-row HUD.
+            let n = depth
+                .entry((r.augment.is_some(), r.group.as_str()))
+                .or_insert(0usize);
+            ranked.push((
+                (*n, priority),
+                Gear {
+                    row: r.clone(),
+                    reason,
+                },
+            ));
+            *n += 1;
+        }
+        ranked.sort_by_key(|x| x.0);
+        ranked.into_iter().map(|(_, g)| g).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn context() -> Context {
+        let mut d = meta_data::dictionary();
+        let mut s = meta_data::sample();
+        d.patch_version = "16.24.1".into();
+        s.patch_version = "16.24".into();
+        let h = &mut s.champions[0];
+        h.games = 10000;
+        h.win_rate = 50.;
+        h.augments.clear();
+        for (id, name, rate) in [
+            (1047, "关键暴击", 51.),
+            (1068, "循环往复", 51.5),
+            (1048, "珠光护手", 44.),
+            (1098, "急急小子", 43.),
+            (1388, "无限循环往复", 51.),
+            (1004, "回归基本功", 55.),
+            (3055, "终极循环往复", 55.),
+        ] {
+            let mut a = d.assets[0].clone();
+            a.description = match id {
+                1047 => "获得暴击几率",
+                1048 => "技能伤害可以暴击",
+                1068 => "技能急速",
+                1098 => "技能急速提供移动速度",
+                1388 => "每次参与击杀获得技能急速",
+                1004 => "封印终极技能",
+                _ => "终极技能",
+            }
+            .into();
+            a.id = id;
+            a.name = name.into();
+            a.icon = "augment/test".into();
+            d.assets.push(a);
+            h.augments.push(core_model::AugmentMeta {
+                id,
+                games: 900,
+                win_rate: rate,
+                low_sample: false,
+            });
+        }
+        let row = |id, augment| Recommendation {
+            ids: vec![id],
+            games: 300,
+            augment,
+            ..Default::default()
+        };
+        s.equipment.insert(
+            h.id,
+            vec![
+                row(3031, None),
+                row(3031, Some(1048)),
+                row(3158, Some(1098)),
+            ],
+        );
+        Context::new(&s.champions[0], &d, &s)
+    }
+    #[test]
+    fn stable_effects_and_inventory() {
+        let mut c = context();
+        let mut item = c.dict.assets[0].clone();
+        item.icon = "item/test".into();
+        item.name = "暴击装备".into();
+        item.id = 888888;
+        item.summary = "暴击几率".into();
+        c.dict.assets.push(item);
+        let view = |c: &Context| {
+            let a = c.advise(
+                &[1048, 1388, 1068, 999999],
+                &[1098],
+                Some(4),
+                Some(&[888888]),
+            );
+            (
+                a.picks
+                    .into_iter()
+                    .map(|p| (p.id, p.label, p.reason, p.games))
+                    .collect::<Vec<_>>(),
+                a.equipment
+                    .into_iter()
+                    .map(|g| (g.row.ids, g.reason))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before = view(&c);
+        assert!(before.0[0].2.contains("已有暴击装备"));
+        assert!(before.0[1].2.contains("末轮"));
+        assert!(before.0[2].2.contains("急急小子"));
+        assert_eq!(before.0[3].1, "暂无数据");
+        for v in [0., 100., f64::NAN] {
+            for a in &mut c.hero.augments {
+                a.win_rate = v;
+            }
+            c.hero.augments.reverse();
+            for r in &mut c.items {
+                if r.augment.is_some() {
+                    r.win_rate = v;
+                }
+            }
+            assert_eq!(before, view(&c));
+        }
+        c.dict
+            .assets
+            .iter_mut()
+            .find(|x| x.id == 1048 && x.icon.starts_with("augment/"))
+            .unwrap()
+            .description = "获得护甲".into();
+        assert!(!view(&c).0[0].2.contains("暴击装备"));
+    }
+    #[test]
+    fn swap() {
+        let c = context();
+        let get = |id| c.advise(&[1047, 1068], &[id], None, None);
+        let a = get(1048);
+        let b = get(1098);
+        assert_eq!(a.picks[0].label, "已选联动");
+        assert_eq!(b.picks[1].label, "已选联动");
+        assert_eq!(a.equipment.len(), 1);
+        assert_eq!(a.equipment[0].row.augment, Some(1048));
+        assert_eq!(b.equipment[0].row.ids, [3158]);
+        assert!(
+            c.advise(&[], &[1048], None, Some(&[3031]))
+                .equipment
+                .is_empty()
+        );
+    }
+    #[test]
+    fn round_and_conflict() {
+        let c = context();
+        let get = |r| c.advise(&[1388, 1068], &[], r, None);
+        assert_eq!(get(Some(1)).picks[0].label, "早期成长");
+        assert_eq!(get(Some(4)).picks[0].label, "成长时间短");
+        assert_eq!(get(None).picks[0].label, "技能急速");
+        assert_eq!(
+            c.advise(&[3055, 1068], &[1004], None, None).picks[0].label,
+            "机制冲突"
+        );
+    }
+    #[test]
+    fn generic_and_band() {
+        let c = context();
+        let mut s = meta_data::sample();
+        s.patch_version = c.patch.clone();
+        s.bands.insert("high".into(), vec![c.hero.clone()]);
+        s.champions[0] = c.hero.clone();
+        let mut d = c.dict;
+        d.assets.retain(|a| !a.icon.starts_with("item/"));
+        let mut item = d.assets[0].clone();
+        item.id = 3031;
+        item.icon = "item/test".into();
+        item.summary = "25%暴击几率".into();
+        d.assets.push(item);
+        s.equipment.insert(
+            c.hero.id,
+            vec![
+                Recommendation {
+                    ids: vec![3158],
+                    games: 100,
+                    ..Default::default()
+                },
+                c.items[0].clone(),
+            ],
+        );
+        let ctx = Context::new(&s.bands["high"][0], &d, &s);
+        assert_eq!(ctx.band, "high");
+        assert_eq!(ctx.source, s.source);
+        let a = ctx.advise(&[1047], &[1048], None, None);
+        assert_eq!(a.picks[0].id, 1047);
+        assert_eq!(a.equipment[0].row.ids, [3031]);
+        assert!(a.equipment[0].reason.contains("机制"));
+        assert_eq!(
+            ctx.advise(&[], &[], None, None).equipment[0].row.ids,
+            [3158]
+        );
+    }
+    #[test]
+    fn guardrails() {
+        let mut c = context();
+        let get = |c: &Context| c.advise(&[1048, 1098], &[], None, None);
+        let a = get(&c);
+        assert_eq!(a.picks[0].label, "技能暴击");
+        c.hero.augments[2].low_sample = true;
+        assert_eq!(get(&c).picks[0].games, 900);
+        assert_eq!(get(&c).picks[1].label, "可选");
+        assert_eq!(
+            c.advise(&[1068, 1068], &[], None, None).picks[0].label,
+            "暂无数据"
+        );
+        let mut s = meta_data::sample();
+        s.patch_version = "16.2".into();
+        s.champions[0] = c.hero.clone();
+        let bad = Context::new(&c.hero, &c.dict, &s);
+        assert!(!bad.compatible);
+        assert!(
+            get(&bad)
+                .picks
+                .iter()
+                .all(|p| p.label == "版本或分段不符" && p.reason.is_empty())
+        );
+    }
+    #[test]
+    fn visible_shop() {
+        let mut c = context();
+        c.items.clear();
+        assert!(c.advise(&[], &[], None, None).equipment.is_empty());
+        let add = |group: &str, ids: Vec<i64>, augment| Recommendation {
+            group: group.into(),
+            ids,
+            augment,
+            games: 501,
+            win_rate: 52.,
+            ..Default::default()
+        };
+        for i in 1..10 {
+            c.items.push(add("核心三件套", vec![100, 200, i], None));
+        }
+        for i in 11..20 {
+            c.items.push(add("海克斯专属出装", vec![i], Some(1048)));
+        }
+        for (group, id) in [
+            ("出门装", 21),
+            ("热门装备", 11),
+            ("热门装备", 22),
+            ("鞋子", 23),
+            ("核心装备", 24),
+            ("核心装备", 1),
+        ] {
+            c.items.push(add(group, vec![id], None));
+        }
+        c.items.push(add("海克斯专属出装", vec![30], Some(1098)));
+        let mut item = c.dict.assets[0].clone();
+        item.id = 24;
+        item.icon = "item/test".into();
+        item.summary = "暴击几率".into();
+        c.dict.assets.retain(|a| a.id != 24);
+        c.dict.assets.push(item);
+        let get = |id| c.advise(&[], &[id], None, Some(&[100, 200])).equipment;
+        let a = get(1048);
+        assert_eq!(
+            a.iter()
+                .take(6)
+                .map(|g| *g.row.ids.last().unwrap())
+                .collect::<Vec<_>>(),
+            [11, 24, 1, 21, 22, 23]
+        );
+        assert!(a[1].reason.contains("机制"));
+        assert_eq!(a[2].row.ids, [100, 200, 1]);
+        assert_eq!(a[2].row.games, 501);
+        assert_eq!(a[2].row.win_rate, 52.);
+        assert_eq!(a.iter().filter(|g| g.row.ids.ends_with(&[1])).count(), 1);
+        let b = get(1098);
+        assert_eq!(b[0].row.ids, [30]);
+        assert!(b[1..].iter().all(|g| g.reason == "通用"));
+        assert!(
+            c.advise(&[], &[1048], None, Some(&[11]))
+                .equipment
+                .iter()
+                .all(|g| g.row.ids != [11])
+        );
+    }
+    #[test]
+    fn timing_requires_matching_identity_and_effect() {
+        let mut c = context();
+        let mut a = c.dict.assets[0].clone();
+        a.id = 1154;
+        a.name = "海牛阿福的勇士".into();
+        a.icon = "augment/test".into();
+        a.description = "任务：参与击杀18次。奖励：获得金铲铲。".into();
+        c.dict.assets.push(a);
+        let mut stat = c.hero.augments[0].clone();
+        stat.id = 1154;
+        c.hero.augments.push(stat);
+        let get = |c: &Context, r| c.advise(&[1154, 1068], &[], r, None).picks;
+        for r in [1, 2] {
+            assert_eq!(get(&c, Some(r))[0].label, "早期成长");
+        }
+        for r in [None, Some(3), Some(0), Some(5)] {
+            let p = get(&c, r);
+            assert_eq!(p[0].label, "任务奖励");
+        }
+        let late = get(&c, Some(4));
+        assert!(late[0].reason.contains("来不及"));
+
+        assert_eq!(timing(&c.dict, 1388, "海牛阿福的勇士", Some(1)), (0, ""));
+        c.dict.assets.last_mut().unwrap().description = "参与击杀后获得移速".into();
+        assert_eq!(get(&c, Some(1))[0].label, "可选");
+    }
+}

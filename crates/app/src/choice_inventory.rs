@@ -1,0 +1,205 @@
+use super::*;
+use league_bridge::inventory::{self, Snapshot};
+
+// championName can be localized as either the title or the personal name.
+include!("hero_index.rs");
+type Reply = Result<Snapshot, &'static str>;
+#[derive(Default)]
+pub(super) struct Inventory {
+    manual: Option<Vec<i64>>,
+    pub(super) window: Option<Window>,
+    epoch: u64,
+    observed: Option<(Instant, Snapshot)>,
+    opening: bool,
+    clock: Option<f64>,
+    error: Option<&'static str>,
+    next: Option<Instant>,
+    failures: u32,
+}
+impl Inventory {
+    pub(super) fn set(&mut self, manual: Option<Vec<i64>>) {
+        self.manual = manual;
+        self.epoch += 1;
+        self.observed = None;
+        self.error = None;
+    }
+    pub(super) fn focus(&mut self, w: Option<Window>) {
+        if w != self.window {
+            self.window = w;
+            self.epoch += 1;
+            self.observed = None;
+            self.error = None;
+        }
+    }
+    pub(super) fn signal(&self, win: Window) -> Option<(u8, bool, bool)> {
+        let (at, v) = self.observed.as_ref()?;
+        if self.error.is_some()
+            || self.window != Some(win)
+            || at.elapsed() >= Duration::from_secs(4)
+        {
+            return None;
+        }
+        Some((v.level?, v.dead?, self.opening))
+    }
+    pub(super) fn view(&self, w: Option<Window>) -> (Option<&[i64]>, String) {
+        if let Some(ids) = &self.manual {
+            return (Some(ids), format!("手动已购 {} 件", ids.len()));
+        }
+        if w.is_none() || self.window != w {
+            return (None, "等待游戏前台".into());
+        }
+        if let Some((at, v)) = &self.observed
+            && at.elapsed() < Duration::from_secs(4)
+        {
+            return (
+                Some(&v.ids),
+                format!(
+                    "自动已购 {} 件{}",
+                    v.ids.len(),
+                    if self.error.is_some() {
+                        " · 重试中"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        (
+            None,
+            format!(
+                "已购未知 · {}",
+                self.error.unwrap_or(if self.observed.is_some() {
+                    "数据过期"
+                } else {
+                    "同步中"
+                })
+            ),
+        )
+    }
+    pub(super) fn finish(&mut self, epoch: u64, start: Instant, result: Reply) {
+        if self.epoch != epoch {
+            return;
+        }
+        let result = result.and_then(|v| {
+            if self.clock.is_some_and(|t| v.seconds < t) {
+                return Err("游戏时间回退");
+            }
+            if start.elapsed() > Duration::from_secs(2)
+                || self.clock.is_some_and(|t| v.seconds <= t)
+            {
+                Err("游戏时间未更新")
+            } else {
+                Ok(v)
+            }
+        });
+        match result {
+            Ok(v) => {
+                self.opening = v.level == Some(3)
+                    && v.seconds <= 60.
+                    && self.observed.as_ref().is_some_and(|(at, old)| {
+                        at.elapsed() < Duration::from_secs(4) && old.level == Some(3)
+                    });
+                self.clock = Some(v.seconds);
+                self.observed = Some((start, v));
+                self.error = None;
+                self.failures = 0;
+            }
+            Err(e) => {
+                if e != "局内连接中断" && e != "游戏时间未更新" {
+                    self.observed = None
+                }
+                self.error = Some(e);
+                self.failures = (self.failures + 1).min(4);
+                self.next = Some(Instant::now() + Duration::from_secs(1 << self.failures));
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Poll(Option<(u64, Instant, mpsc::Receiver<Reply>)>);
+impl Poll {
+    pub(super) fn tick(&mut self, work: &Work, w: Option<Window>) {
+        let mut s = work.session.lock().unwrap();
+        let inv = &mut s.inventory;
+        inv.focus(w);
+        if let Some((epoch, start, rx)) = &self.0 {
+            let result = match rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err("局内连接中断"),
+            };
+            inv.finish(*epoch, *start, result);
+            self.0 = None;
+        }
+        let Some(win) = w else { return };
+        if inv.next.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let start = Instant::now();
+        inv.next = Some(start + Duration::from_millis(1200));
+        let (tx, rx) = mpsc::channel();
+        let epoch = inv.epoch;
+        self.0 = Some((epoch, start, rx));
+        let weak = work.job.clone();
+        let hero = work.title.clone();
+        drop(s);
+        let _ = std::thread::Builder::new()
+            .name("inventory".into())
+            .spawn(move || {
+                let Some(job) = weak.upgrade() else { return };
+                if start.elapsed() > Duration::from_millis(500)
+                    || foreground(&Screen::new()) != Some(win)
+                    || job.session.lock().unwrap().inventory.epoch != epoch
+                    || !job.current()
+                {
+                    return;
+                }
+                let names = INDEX
+                    .iter()
+                    .find(|r| r.0 == job.lease.hero())
+                    .map(|r| [r.1, r.2])
+                    .unwrap_or([&hero, &hero]);
+                let result = inventory::fetch(&job.me, &names);
+                if foreground(&Screen::new()) == Some(win) && job.current() {
+                    let _ = tx.send(result);
+                }
+            });
+    }
+}
+
+#[test]
+fn inventory_lifecycle() {
+    let mut i = Inventory::default();
+    let w = Some((1, 800, 600));
+    let reply = |seconds| {
+        Ok(Snapshot {
+            ids: vec![1],
+            seconds,
+            level: None,
+            dead: None,
+        })
+    };
+    let now = Instant::now();
+    i.focus(w);
+    i.finish(1, now, reply(2.));
+    i.finish(1, now, Err("局内连接中断"));
+    assert_eq!(i.view(w).0, Some([1].as_slice()));
+    i.observed.as_mut().unwrap().0 -= Duration::from_secs(5);
+    assert!(i.view(w).0.is_none());
+    i.finish(1, now, reply(1.));
+    assert!(i.view(w).0.is_none());
+    i.set(Some(vec![]));
+    i.finish(1, now, reply(3.));
+    assert_eq!(i.view(w).0, Some([].as_slice()));
+    i.set(None);
+    i.finish(1, now, reply(4.));
+    assert!(i.view(w).0.is_none());
+    i.finish(3, now, reply(5.));
+    assert!(i.view(w).0.is_some());
+    i.focus(None);
+    i.focus(w);
+    i.finish(3, now, reply(6.));
+    i.finish(5, now - Duration::from_secs(3), reply(7.));
+    assert!(i.view(w).0.is_none());
+    assert!(Inventory::default().view(w).0.is_none());
+}

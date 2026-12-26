@@ -76,7 +76,7 @@ impl AutomationConfig {
         self.pool[..limit]
             .iter()
             .copied()
-            .find(|i| *i != current && bench.contains(i))
+            .find(|i| *i > 0 && *i != current && bench.contains(i))
     }
 }
 #[test]
@@ -200,6 +200,8 @@ impl Actions for LcuClient {
 }
 #[derive(Default)]
 pub(super) struct Flow {
+    pub(super) watch_draft: bool,
+    pub(super) draft_session: Option<Value>,
     pub(super) selection: Option<Selection>,
     pub(super) blocked: bool,
     ready: Option<ready::Pending>,
@@ -223,6 +225,19 @@ pub(super) struct Selection {
     cell: Value,
     team: Vec<(i64, i64, String)>,
 }
+// Array order only. A zero preserves the entry without making it actionable.
+pub(super) fn bench_slots(session: &Value) -> Vec<i64> {
+    if session["benchEnabled"] == false {
+        return vec![];
+    }
+    session["benchChampions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| p["championId"].as_i64().unwrap_or_default().max(0))
+        .collect()
+}
+
 impl Selection {
     fn from_session(s: &Value) -> Self {
         let mut team: Vec<_> = s["myTeam"]
@@ -249,6 +264,13 @@ impl Selection {
     }
 }
 impl Flow {
+    // A second, optional roster read must not attach another selection's bench.
+    pub(super) fn confirm_bench(&self, game: Option<&Value>) -> Vec<i64> {
+        game.filter(|g| Some(Selection::from_session(g)) == self.selection)
+            .map(bench_slots)
+            .unwrap_or_default()
+    }
+
     pub(super) fn enter(&mut self, phase: &str, time: i64) {
         if (self.in_gap && time - self.start > 4000) || self.reached_lobby {
             self.returned = None;
@@ -353,6 +375,7 @@ impl Flow {
                 }
             }
             "ChampSelect" => {
+                next.clear();
                 let session = c.read("/lol-champ-select/v1/session").inspect_err(|_| {
                     self.pending = None;
                     self.blocked = true;
@@ -372,7 +395,8 @@ impl Flow {
                     self.enter(phase, time);
                 }
                 self.selection = Some(selection);
-                let swap = swap.filter(|_| !changed && !self.blocked);
+                self.draft_session = self.watch_draft.then(|| session.clone());
+                let swap = swap.filter(|id| *id > 0 && !changed && !self.blocked);
                 if swap.is_some() && cfg.bench_quick_swap {
                     self.manual = true;
                     self.pending = None;
@@ -380,15 +404,17 @@ impl Flow {
                 let disabled = session["benchEnabled"] == false;
                 let blocked = disabled || session["timer"]["phase"] == "FINALIZATION";
                 self.blocked = blocked;
-                *next = session["benchChampions"]
+                *next = bench_slots(&session);
+                let local = session["localPlayerCellId"].as_i64().filter(|id| *id >= 0);
+                let mut matches = session["myTeam"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|p| p["championId"].as_i64())
-                    .collect();
-                if disabled {
-                    next.clear();
-                }
+                    .filter(|p| local.is_some() && p["cellId"].as_i64() == local);
+                let Some(player) = matches.next().filter(|_| matches.next().is_none()) else {
+                    self.pending = None;
+                    return Ok(());
+                };
                 if let Some(id) = swap.filter(|_| cfg.bench_quick_swap) {
                     if blocked {
                         return Err("当前阶段不可换入".into());
@@ -397,16 +423,10 @@ impl Flow {
                         return Err("目标已离席".into());
                     }
                     self.pending = None;
+                    self.draft_session = None;
                     return c.swap_bench_champion(id, me);
                 }
-                let Some(current) = session["myTeam"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|p| p["cellId"] == session["localPlayerCellId"])
-                    .and_then(|p| p["championId"].as_i64())
-                    .filter(|i| *i > 0)
-                else {
+                let Some(current) = player["championId"].as_i64().filter(|i| *i > 0) else {
                     self.pending = None;
                     return Ok(());
                 };
@@ -432,6 +452,7 @@ impl Flow {
                     }
                     if time - self.pending.unwrap().1 >= cfg.delay as i64 {
                         self.pending = None;
+                        self.draft_session = None;
                         c.swap_bench_champion(id, me)?;
                         self.grabbed = Some(id);
                         self.previous = Some(id);

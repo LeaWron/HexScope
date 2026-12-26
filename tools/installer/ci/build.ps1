@@ -33,7 +33,7 @@ $run = [bigint]$env:GITHUB_RUN_NUMBER
 $attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
 if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
 $seq = [uint64]($run * 1000000 + $attempt)
-if ($seq -le 26000001) { throw "Sequence must exceed v0.2.8-rc.6" }
+if ($seq -le 27000001) { throw "Sequence must exceed v0.2.8-rc.7" }
 $env:LOLHELPER_GH_SEQUENCE = "$seq"
 $nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 if (!(Test-Path $nsis)) {
@@ -62,13 +62,14 @@ function New-Installer([string]$Destination, [string]$PackageVersion, [uint64]$S
     if ($info.ProductVersion -cne $PackageVersion -or $info.FileVersion -cne "$PackageVersion (build $Sequence)" -or
         $info.ProductVersionRaw -ne $fixed -or $info.FileVersionRaw -ne $fixed) { throw 'Incorrect setup version resource' }
 }
+. "$PSScriptRoot/ocr.ps1"
 $oldSeq = [uint64]([bigint]$seq - 1)
 $probe = Join-Path $base ("probe-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $probe | Out-Null
 try {
     Write-Host 'Installer precheck before Rust build'
     # Non-executable text fixtures. Only silent setup and its uninstaller run.
-    foreach ($file in 'LolHelper.exe','app.exe') {
+    foreach ($file in (@('LolHelper.exe','app.exe') + $ocrFiles)) {
         [IO.File]::WriteAllText("$probe/$file","fixture $file")
     }
     New-Installer "$probe/previous setup.exe" '0.1.9' $oldSeq $probe -Diagnostic
@@ -83,16 +84,17 @@ try {
     [IO.Directory]::Delete($probe,$true)
 }
 
-$vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+Install-OcrPayload $payload "$base/ort.zip"
 Get-Command rc.exe -ErrorAction Stop | Out-Null
 foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.ico','tools/windows-launcher/github.rc','tools/windows-launcher/launcher.manifest') {
     if (!(Test-Path -LiteralPath $resource -PathType Leaf)) { throw "Missing Windows resource input $resource" }
 }
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.2.8-rc.7' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.3.0-rc.1' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target)
 $appTarget = @('--target-dir',"$base/build")
@@ -106,6 +108,19 @@ foreach ($required in 'launcher_layout','startup_limits','redirects','package','
 }
 cargo build @common @launcher --release
 cargo build @common @appTarget --release -p app --bin app
+# Keep the test binary outside payload and artifact. Select only this Cargo invocation.
+$messages = cargo test @common @appTarget --release -j3 -p overlay-ocr --lib --no-run --message-format=json |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq 'overlay_ocr' -and $_.profile.test -and $_.executable }
+if ($LASTEXITCODE -or @($messages).Count -ne 1) { throw 'Expected one OCR test executable' }
+$ocrHarness = $messages.executable
+$hudCase = 'companion::win::tests::hidden_hud'
+$hudLines = & $ocrHarness --exact $hudCase --format pretty --color never
+if ($LASTEXITCODE -or $hudLines -cnotcontains "test $hudCase ... ok" -or
+    !($hudLines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+    throw "HUD test failed ($hudCase) $hudLines"
+}
+"PASS $hudCase" | Tee-Object "$out/tests.txt" -Append
 # Reuse release dependencies. A successful cargo exit alone permits zero tests.
 function Invoke-TrayTest([string]$Case) {
     $filter = "tray::native::tests::$Case"
@@ -131,6 +146,8 @@ $release = "$base/build/$target/release"
 Copy-Item "$base/launcher/$target/release/lolhelper-launcher.exe" "$payload/LolHelper.exe"
 Copy-Item "$release/app.exe" $payload
 
+Test-OcrPayload $payload
+if ((Get-ChildItem $payload -File | Measure-Object Length -Sum).Sum -gt 536870912) { throw 'Payload exceeds 512 MiB' }
 New-Installer $setup $version $seq $payload
 $size = (Get-Item $setup).Length
 if ($size -lt 1 -or $size -gt 268435456) { throw 'Installer outside launcher size limit' }
@@ -139,7 +156,7 @@ $hash = (Get-FileHash $setup).Hash.ToLowerInvariant()
 $oldSetup = "$base/previous-$([guid]::NewGuid().ToString('N')).exe"
 try {
     New-Installer $oldSetup '0.1.9' $oldSeq $payload
-    & ./tools/installer/windows/verify-install.ps1 -Setup $oldSetup -InputDir $payload -Version '0.1.9' -Sequence "$oldSeq" `
+    & ./tools/installer/windows/verify-install.ps1 -OcrHarness $ocrHarness -Setup $oldSetup -InputDir $payload -Version '0.1.9' -Sequence "$oldSeq" `
         -UpgradeSetup $setup -UpgradeInputDir $payload -UpgradeVersion $version -UpgradeSequence "$seq" |
         Tee-Object "$out/verification.txt"
 } finally {
@@ -157,7 +174,7 @@ if ((Get-FileHash $setup).Hash -ne $hash) { throw 'Installer changed' }
     "version=$version"
     "sequence=$seq"
     "run=$env:GITHUB_RUN_ID attempt=$attempt"
-    foreach ($file in $setup,"$payload/LolHelper.exe","$payload/app.exe") {
+    foreach ($file in (@($setup) + @(Get-ChildItem $payload -File | Sort-Object Name | ForEach-Object FullName))) {
         "$((Get-FileHash $file).Hash.ToLowerInvariant())  $(Split-Path $file -Leaf)"
     }
 ) | Tee-Object "$out/build.txt"

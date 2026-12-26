@@ -364,6 +364,7 @@ impl Dashboard {
                     } else {
                         "中文字典已更新"
                     };
+                    self.assist.reset();
                     self.dict = dict;
                     self.icons = Default::default();
                     self.details.take();
@@ -384,6 +385,8 @@ impl Dashboard {
                                 .iter()
                                 .position(|h| Some(h.id) == selected)
                                 .unwrap_or(0);
+                            self.reset_comparison();
+                            self.assist.reset();
                             self.meta = meta;
                             self.sync_status = match dictionary_error {
                                 Some(e) => format!("统计已更新，字典沿用原数据 · {e}"),

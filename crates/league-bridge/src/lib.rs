@@ -362,12 +362,7 @@ impl LcuClient {
                 .map(|p| p.puuid)
                 .filter(|id| !id.is_empty())
                 .collect(),
-            bench: v["benchChampions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["championId"].as_i64())
-                .collect(),
+            bench: automation::bench_slots(&v),
         })
     }
     pub fn accept_ready_check(&self) -> Result<()> {
@@ -379,6 +374,9 @@ impl LcuClient {
         Ok(())
     }
     pub fn swap_bench_champion(&self, id: i64) -> Result<()> {
+        if id <= 0 {
+            return Err("无效的备选英雄".into());
+        }
         self.request(
             &format!("/lol-champ-select/v1/session/bench/swap/{id}"),
             true,
@@ -605,6 +603,7 @@ mod automation;
 mod game_names;
 mod game_roster;
 mod history;
+pub mod inventory;
 pub mod older;
 pub mod player_search;
 mod privacy;
@@ -758,20 +757,87 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+#[derive(Debug, PartialEq, Clone)]
+pub struct Draft {
+    pub game: i64,
+    pub current: i64,
+    pub bench: Vec<i64>,
+    pub cards: Vec<i64>,
+}
+pub type DraftListener = Arc<dyn Fn(Option<Draft>) + Send + Sync>;
+type DraftFeed = Arc<std::sync::Mutex<Option<DraftListener>>>;
+
+fn verified_draft(
+    s: &Value,
+    me: &str,
+    mut get: impl FnMut(&str) -> Option<Value>,
+) -> Option<Draft> {
+    let game = s["gameId"].as_i64().filter(|v| *v > 0)?;
+    let cell = s["localPlayerCellId"].as_i64().filter(|v| *v >= 0)?;
+    let mut players = s["myTeam"]
+        .as_array()?
+        .iter()
+        .filter(|p| p["cellId"] == cell);
+    let local = players.next()?;
+    if me.is_empty()
+        || players.next().is_some()
+        || local["puuid"] != me
+        || s["timer"]["phase"] == "FINALIZATION"
+    {
+        return None;
+    }
+    let flow = get("/lol-gameflow/v1/session")?;
+    if flow["phase"] != "ChampSelect"
+        || flow["gameData"]["gameId"] != game
+        || flow["gameData"]["queue"]["id"] != 2400
+    {
+        return None;
+    }
+    let inline = &s["inventoryDraft"]["subsetChampionIds"];
+    let list = if s["allowSubsetChampionPicks"] == false {
+        Value::Null
+    } else if inline.is_array() {
+        inline.clone()
+    } else {
+        get("/lol-lobby-team-builder/champ-select/v1/subset-champion-list").unwrap_or_default()
+    };
+    let cards = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|id| id.as_i64().unwrap_or_default().max(0))
+        .collect();
+    Some(Draft {
+        game,
+        current: local["championId"].as_i64().unwrap_or_default(),
+        bench: automation::bench_slots(s),
+        cards,
+    })
+}
 #[derive(Clone)]
 pub struct CommandSender {
+    draft: DraftFeed,
+    bench_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    picks: PickFeed,
     pages: Option<Arc<mpsc::SyncSender<older::Work>>>,
     ranks: ranks::Shared,
     tx: mpsc::Sender<(u64, Command)>,
     published: Arc<AtomicU64>,
 }
 impl CommandSender {
+    pub fn listen_draft(&self, listener: Option<DraftListener>) {
+        *self.draft.lock().unwrap() = listener;
+    }
+
     fn channel() -> (Self, mpsc::Receiver<(u64, Command)>) {
         let (tx, rx) = mpsc::channel();
         (
             Self {
                 tx,
                 pages: None,
+                draft: Default::default(),
+                bench_at: Default::default(),
+                picks: Default::default(),
                 published: Default::default(),
                 ranks: Default::default(),
             },
@@ -827,20 +893,494 @@ fn current_command(stamp: u64, epoch: u64, cmd: Command) -> Option<Command> {
 }
 #[cfg(all(test, not(windows)))]
 mod worker_tests;
+const BENCH_TTL: Duration = Duration::from_secs(5);
+
 pub struct BridgeWorker {
     control: SharedControl,
     state: history::Shared,
     pub commands: CommandSender,
     events: mpsc::Receiver<(Arc<std::sync::atomic::AtomicBool>, BridgeEvent)>,
 }
+
+// Connection, roster generation, game and own champion. Repeated polls
+// renew the lease without retaining player identity in the OCR worker.
+type PickKey = (u64, u64, i64, i64, bool);
+type PickFeed = Arc<std::sync::Mutex<Option<PickFrame>>>;
+struct PickFrame {
+    epoch: Arc<()>,
+    key: PickKey,
+    frame: u64,
+    at: std::time::Instant,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+#[derive(Clone)]
+pub struct PickLease {
+    epoch: Arc<()>,
+    feed: PickFeed,
+    key: PickKey,
+    state: history::Shared,
+}
+fn matches_pick_frame(state: &history::State, frame: u64) -> bool {
+    match &state.roster_view {
+        Some((n, _, _)) => frame != 0 && *n == frame,
+        None => frame == 0 && state.scope.is_none(),
+    }
+}
+// Retry short collisions only. Never wait for the history worker or reuse a stale answer.
+fn pick_guard<T>(lock: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    for _ in 0..16 {
+        match lock.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+impl PickLease {
+    pub fn unique_hero(&self) -> bool {
+        self.key.4
+    }
+    pub fn hero(&self) -> i64 {
+        self.key.3
+    }
+    pub fn current(&self) -> bool {
+        let Some(state) = pick_guard(&self.state) else {
+            return false;
+        };
+        let Some(feed) = pick_guard(&self.feed) else {
+            return false;
+        };
+        feed.as_ref().is_some_and(|f| {
+            Arc::ptr_eq(&self.epoch, &f.epoch)
+                && f.key == self.key
+                && f.active.load(Ordering::Acquire)
+                && f.at.elapsed() < Duration::from_secs(3)
+                && state.connection == f.key.0
+                && state.generation == f.key.1
+                && matches_pick_frame(&state, f.frame)
+        })
+    }
+}
+fn poll_live(
+    phase: &str,
+    session: Option<SessionCache>,
+    read: impl FnOnce(&str) -> Option<Value>,
+) -> (Option<SessionCache>, Option<Value>) {
+    let game = match phase {
+        "InProgress" => read("/lol-gameflow/v1/session"),
+        "ChampSelect" if session.is_some() => read("/lol-champ-select/v1/session"),
+        _ => None,
+    };
+    (session.filter(|s| s.expires_at > now()), game)
+}
+
+fn publish_pick(
+    picks: &PickFeed,
+    active: &Arc<std::sync::atomic::AtomicBool>,
+    pick_at: std::time::Instant,
+    (connection, generation, game_id): (u64, u64, i64),
+    frame: u64,
+    hero: Option<(i64, bool)>,
+) {
+    let mut feed = picks.lock().unwrap();
+    *feed = hero.map(|(hero, unique)| {
+        let key = (connection, generation, game_id, hero, unique);
+        let epoch = feed
+            .as_ref()
+            .filter(|old| {
+                old.key == key
+                    && old.at.elapsed() < Duration::from_secs(3)
+                    && Arc::ptr_eq(&old.active, active)
+            })
+            .map(|old| old.epoch.clone())
+            .unwrap_or_default();
+        PickFrame {
+            epoch,
+            key,
+            frame,
+            at: pick_at,
+            active: active.clone(),
+        }
+    });
+}
+
+struct LocalPick {
+    region: String,
+    game: i64,
+    hero: (i64, bool),
+}
+fn local_pick(phase: &str, game: &Value, me: &Value, region: &str) -> Option<LocalPick> {
+    Some(LocalPick {
+        hero: checked_pick(phase, game, me, region)?,
+        game: game["gameData"]["gameId"].as_i64()?,
+        region: region.into(),
+    })
+}
+fn local_frame(
+    state: &mut history::State,
+    picks: &PickFeed,
+    active: &Arc<std::sync::atomic::AtomicBool>,
+    at: std::time::Instant,
+    id: &str,
+    local: Option<LocalPick>,
+) -> (MatchRecord, u64) {
+    let local = local.filter(|m| {
+        active.load(Ordering::Acquire)
+            && at.elapsed() < Duration::from_secs(3)
+            && state
+                .owner
+                .as_ref()
+                .is_some_and(|(owner, r)| owner == id && r == &m.region)
+    });
+    if state.scope.is_some() || state.roster_view.is_some() || local.is_none() {
+        state.reset();
+    }
+    if let Some(m) = local {
+        publish_pick(
+            picks,
+            active,
+            at,
+            (state.connection, state.generation, m.game),
+            0,
+            Some(m.hero),
+        );
+    } else {
+        picks.lock().unwrap().take();
+    }
+    // Restore the original empty Live event. Frame zero never grants a roster.
+    Default::default()
+}
+fn checked_pick(phase: &str, game: &Value, me: &Value, region: &str) -> Option<(i64, bool)> {
+    let id = me["puuid"].as_str()?;
+    if !roster::consistent_ids(me, id)
+        || !roster::ordinary_id(region)
+        || ![me, game, &game["gameData"]]
+            .iter()
+            .all(|v| player_search::same_region(v, region))
+    {
+        return None;
+    }
+    let hero = pick_hero(phase, game, id, region)?;
+    let d = &game["gameData"];
+    let mut count = 0;
+    let complete = ["teamOne", "teamTwo"].iter().all(|k| {
+        d[*k].as_array().is_some_and(|rows| {
+            rows.len() == 5
+                && rows.iter().all(|r| {
+                    let Some(h) = r["championId"].as_i64().filter(|h| *h > 0) else {
+                        return false;
+                    };
+                    count += usize::from(h == hero);
+                    true
+                })
+        })
+    });
+    Some((hero, complete && count == 1))
+}
+fn pick_hero(phase: &str, game: &Value, id: &str, region: &str) -> Option<i64> {
+    let d = &game["gameData"];
+    if phase != "InProgress"
+        || game.get("phase").is_some_and(|p| p != phase)
+        || !roster::ordinary_id(id)
+        || d["gameId"].as_i64()? <= 0
+        || game.get("gameId").is_some_and(|v| v != &d["gameId"])
+        || d.get("queueId").is_some_and(|v| v != 2400)
+        || d["queue"].get("id").is_some_and(|v| v != 2400)
+        || d["queue"]["id"]
+            .as_i64()
+            .or_else(|| d["queueId"].as_i64())?
+            != 2400
+    {
+        return None;
+    }
+    let mut rows = d["teamOne"]
+        .as_array()?
+        .iter()
+        .chain(d["teamTwo"].as_array()?)
+        .filter(|r| {
+            ["puuid", "summonerPuuid", "playerPuuid", "obfuscatedPuuid"]
+                .iter()
+                .any(|key| r[*key] == id)
+        });
+    let row = rows.next()?;
+    if row["puuid"] != id
+        || !roster::consistent_ids(row, id)
+        || !player_search::same_region(row, region)
+    {
+        return None;
+    }
+    let h = row["championId"].as_i64()?;
+    (h > 0 && rows.next().is_none()).then_some(h)
+}
+#[test]
+fn pick_lease_revocation() {
+    let worker = BridgeWorker {
+        control: Arc::new(std::sync::Mutex::new(Control::new(None))),
+        state: Default::default(),
+        commands: CommandSender::channel().0,
+        events: mpsc::channel().1,
+    };
+    let m = MatchRecord {
+        game_id: 15,
+        platform_id: "HN1".into(),
+        queue_id: 2400,
+        ..Default::default()
+    };
+    let frame = {
+        let mut state = worker.state.lock().unwrap();
+        state.owner = Some(("me".into(), "HN1".into()));
+        state.publish_roster(&m, vec![])
+    };
+    let issue = || {
+        *worker.commands.picks.lock().unwrap() = Some(PickFrame {
+            epoch: Default::default(),
+            key: (0, 0, 15, 7, false),
+            frame,
+            at: std::time::Instant::now(),
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        worker.pick_lease("me", &m, frame).unwrap()
+    };
+    let first = issue();
+    assert_eq!(first.hero(), 7);
+    assert!(worker.pick_lease("other", &m, frame).is_none());
+    assert!(worker.pick_lease("me", &m, frame + 1).is_none());
+    worker
+        .commands
+        .picks
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .key
+        .2 += 1;
+    assert!(!first.current());
+    let second = issue();
+    assert!(!first.current());
+    worker.commands.picks.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(4);
+    assert!(!second.current());
+    let third = issue();
+    worker
+        .commands
+        .picks
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .active
+        .store(false, Ordering::Release);
+    assert!(!third.current());
+    let fourth = issue();
+    let mut state = worker.state.lock().unwrap();
+    state.owner = None;
+    state.reset();
+    drop(state);
+    assert!(!fourth.current());
+}
+#[test]
+fn local_pick_without_session() {
+    use serde_json::json;
+    let worker = BridgeWorker {
+        control: Arc::new(std::sync::Mutex::new(Control::new(None))),
+        state: Default::default(),
+        commands: CommandSender::channel().0,
+        events: mpsc::channel().1,
+    };
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    worker.state.lock().unwrap().owner = Some(("me".into(), "NA1".into()));
+    let me = json!({"puuid":"me"});
+    let mut g = json!({"phase":"InProgress","gameData":{"gameId":12,"queue":{"id":2400},"teamOne":[{"puuid":"me","championId":7}],"teamTwo":[{"puuid":"other","championId":99}]}});
+    let emit = |local| {
+        local_frame(
+            &mut worker.state.lock().unwrap(),
+            &worker.commands.picks,
+            &active,
+            std::time::Instant::now(),
+            "me",
+            local,
+        )
+    };
+    let pick = |game: &Value| local_pick("InProgress", game, &me, "NA1");
+    assert!(!pick(&g).unwrap().hero.1);
+    let mut full = g.clone();
+    for team in ["teamOne", "teamTwo"] {
+        for h in 1..5 {
+            full["gameData"][team]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"championId":h}));
+        }
+    }
+    emit(pick(&full));
+    let key = worker.local_pick_key("me").unwrap();
+    let proof = worker.pick_lease("me", &key, 0).unwrap();
+    assert!(proof.unique_hero() && key.participants.is_empty());
+    full["gameData"]["teamTwo"][2]["championId"] = 7.into();
+    emit(pick(&full));
+    assert!(!proof.current());
+    assert!(!worker.pick_lease("me", &key, 0).unwrap().unique_hero());
+    full["gameData"]["teamTwo"][2]["championId"] = 0.into();
+    assert!(!pick(&full).unwrap().hero.1);
+    full["gameData"]["teamOne"][0]["puuid"] = "other".into();
+    assert!(pick(&full).is_none());
+    full["gameData"]["teamOne"] = serde_json::json!([]);
+    assert!(pick(&full).is_none());
+    let expired = SessionCache {
+        platform_id: "NA1".into(),
+        puuid: "me".into(),
+        expires_at: now() - 1,
+        ..Default::default()
+    };
+    for history in [false, true] {
+        let cfg = AutomationConfig {
+            history,
+            ..Default::default()
+        };
+        for cache in [None, Some(expired.clone())] {
+            let (session, game) = poll_live("InProgress", cache, |path| {
+                assert_eq!(path, "/lol-gameflow/v1/session");
+                Some(g.clone())
+            });
+            assert!(session.is_none());
+            let (event, n) = emit(pick(&game.unwrap()));
+            assert_eq!(event, MatchRecord::default());
+            assert_eq!(n, 0);
+            assert!(worker.state.lock().unwrap().roster_view.is_none());
+            assert!(worker.local_pick_key("other").is_none());
+            let m = worker.local_pick_key("me").unwrap();
+            assert_eq!(m.game_id, 12);
+            assert!(m.participants.is_empty());
+            let lease = worker.pick_lease("me", &m, n).unwrap();
+            assert_eq!(lease.hero(), 7);
+            assert_eq!(emit(pick(&g)), Default::default());
+            assert!(lease.current());
+            let (gen_id, conn) = {
+                let st = worker.state.lock().unwrap();
+                assert!(st.scope.is_none());
+                (st.generation, st.connection)
+            };
+            assert!(live_jobs(&worker.state, &cfg, &expired, &m, &active, gen_id, conn).is_empty());
+            emit(None);
+            assert!(!lease.current());
+        }
+    }
+    let (_, n) = emit(pick(&g));
+    let m = worker.local_pick_key("me").unwrap();
+    let old = worker.pick_lease("me", &m, n).unwrap();
+    g["gameData"]["gameId"] = 13.into();
+    let (_, k) = emit(pick(&g));
+    let next = worker.local_pick_key("me").unwrap();
+    assert!(
+        !old.current() && next.game_id != m.game_id && worker.pick_lease("me", &m, k).is_none()
+    );
+    let lease = worker.pick_lease("me", &next, k).unwrap();
+    active.store(false, Ordering::Release);
+    assert!(!lease.current());
+    assert_eq!(emit(pick(&g)), Default::default());
+    assert!(worker.local_pick_key("me").is_none());
+    assert!(local_pick("EndOfGame", &g, &me, "NA1").is_none());
+    assert!(local_pick("InProgress", &g, &me, "TENCENT").is_none());
+    assert!(
+        local_pick(
+            "InProgress",
+            &g,
+            &json!({"puuid":"me","platformId":"HN1"}),
+            "NA1"
+        )
+        .is_none()
+    );
+    for (path, value) in [
+        ("/phase", json!("Lobby")),
+        ("/gameData/queue/id", json!(450)),
+        ("/gameData/gameId", json!(0)),
+        ("/gameData/teamOne/0/championId", json!(0)),
+        ("/gameData/teamTwo/0/puuid", json!("me")),
+    ] {
+        let mut bad = g.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(pick(&bad).is_none());
+    }
+    assert!(poll_live("ChampSelect", None, |_| panic!()).1.is_none());
+}
+#[test]
+fn own_pick_only() {
+    let mut g = serde_json::json!({"gameData":{"gameId":1,"queue":{"id":2400},"teamOne":[{"puuid":"me","championId":7}],"teamTwo":[{"puuid":"other","championId":8}]}});
+    assert_eq!(pick_hero("InProgress", &g, "me", "HN1"), Some(7));
+    assert_eq!(pick_hero("ChampSelect", &g, "me", "HN1"), None);
+    assert_eq!(pick_hero("InProgress", &g, "missing", "HN1"), None);
+    g["gameData"]["teamTwo"][0]["playerPuuid"] = "me".into();
+    assert_eq!(pick_hero("InProgress", &g, "me", "HN1"), None);
+    g["gameData"]["teamTwo"][0]["puuid"] = "me".into();
+    assert_eq!(pick_hero("InProgress", &g, "me", "HN1"), None);
+}
 impl BridgeWorker {
+    // Only the assist adapter uses this participant-free lookup key.
+    pub fn local_pick_key(&self, account: &str) -> Option<MatchRecord> {
+        let state = pick_guard(&self.state)?;
+        let (owner, region) = state.owner.as_ref()?;
+        let feed = pick_guard(&self.commands.picks)?;
+        let f = feed.as_ref()?;
+        (owner == account
+            && f.frame == 0
+            && matches_pick_frame(&state, 0)
+            && (state.connection, state.generation) == (f.key.0, f.key.1)
+            && f.active.load(Ordering::Acquire)
+            && f.at.elapsed() < Duration::from_secs(3))
+        .then(|| MatchRecord {
+            platform_id: region.clone(),
+            game_id: f.key.2,
+            queue_id: 2400,
+            ..Default::default()
+        })
+    }
+    pub fn pick_lease(&self, account: &str, m: &MatchRecord, frame: u64) -> Option<PickLease> {
+        let state = self.state.try_lock().ok()?;
+        let (owner, region) = state.owner.as_ref()?;
+        if owner != account || region != &m.platform_id || m.queue_id != 2400 {
+            return None;
+        }
+        let feed = self.commands.picks.try_lock().ok()?;
+        let f = feed.as_ref()?;
+        if f.frame != frame
+            || f.key.2 != m.game_id
+            || !matches_pick_frame(&state, frame)
+            || state
+                .roster_view
+                .as_ref()
+                .map_or(!m.participants.is_empty(), |(_, game, _)| game != m)
+        {
+            return None;
+        }
+        let lease = PickLease {
+            epoch: f.epoch.clone(),
+            feed: self.commands.picks.clone(),
+            key: f.key,
+            state: self.state.clone(),
+        };
+        drop(feed);
+        drop(state);
+        lease.current().then_some(lease)
+    }
+
     // Only a settings replacement invalidates this token. Ordinary disconnects
     // must leave queued identity changes intact, even across reconnects.
     pub fn pending_events(&self) -> impl Iterator<Item = BridgeEvent> + '_ {
-        self.events.try_iter().filter_map(|(active, event)| {
-            (matches!(event, BridgeEvent::Archived(_)) || active.load(Ordering::Acquire))
-                .then_some(event)
-        })
+        self.events
+            .try_iter()
+            .filter_map(|(active, event)| {
+                (matches!(event, BridgeEvent::Archived(_)) || active.load(Ordering::Acquire))
+                    .then_some(event)
+            })
+            .chain(std::iter::from_fn(|| {
+                // Check after draining, including frames where the worker is stalled.
+                let mut at = self.commands.bench_at.lock().unwrap();
+                if at.is_some_and(|t| t.elapsed() >= BENCH_TTL) {
+                    *at = None;
+                    return Some(BridgeEvent::Bench(vec![]));
+                }
+                None
+            }))
     }
     pub fn pending_connection_hint(&self) -> (&'static str, &'static str) {
         match self.control.lock().unwrap().stage {
@@ -999,6 +1539,9 @@ impl BridgeWorker {
         commands.pages = Some(Arc::new(jobs.clone()));
         privacy::start(&state);
         let shared = state.clone();
+        let draft = commands.draft.clone();
+        let bench_at = commands.bench_at.clone();
+        let picks = commands.picks.clone();
         let _worker_thread = thread::spawn(move || {
             #[cfg(all(test, not(windows)))]
             if let Some(d) = &driver {
@@ -1034,6 +1577,9 @@ impl BridgeWorker {
                 let dir = {
                     let current = settings.lock().unwrap();
                     if !active.load(Ordering::Acquire) {
+                        if let Some(cb) = draft.lock().unwrap().as_ref() {
+                            cb(None);
+                        }
                         discovery::reset_pending();
                         active = current.active.clone();
                         reconnect = Reconnect::default();
@@ -1075,6 +1621,7 @@ impl BridgeWorker {
                     };
                     (pool, stage)
                 };
+                let pick_at = std::time::Instant::now();
                 let (ready, stage, _incomplete) = discovery::probe(pool, initial, |c| {
                     c.active = active.clone();
                     let phase = c
@@ -1109,6 +1656,16 @@ impl BridgeWorker {
                 }
                 let mut next = vec![];
                 let mut online = false;
+                let mut draft_live = false;
+                let listener = draft.lock().unwrap().clone();
+                if !matches!(&ready,Some((_,phase,_)) if phase=="ChampSelect") {
+                    if let Some(cb) = &listener {
+                        cb(None);
+                    }
+                }
+                if !matches!(&ready,Some((_,phase,_)) if phase=="InProgress") {
+                    picks.lock().unwrap().take();
+                }
                 if let Some((connected, phase, me)) = ready {
                     discovery::clear_ready();
                     client = Some(connected);
@@ -1118,6 +1675,10 @@ impl BridgeWorker {
                     // Revoke old work before platform discovery can block on LCU.
                     let changed = change_account(&mut account, &id, &mut bench, &mut swap);
                     if changed {
+                        if let Some(cb) = &listener {
+                            cb(None);
+                        }
+                        picks.lock().unwrap().take();
                         let mut old = shared.lock().unwrap();
                         old.owner = None;
                         old.reset();
@@ -1138,6 +1699,7 @@ impl BridgeWorker {
                     }
                     c.c.platform_id = region.clone();
                     if changed || platform != region || !was_ready {
+                        picks.lock().unwrap().take();
                         if !changed && platform != region {
                             let mut old = shared.lock().unwrap();
                             old.owner = None;
@@ -1160,6 +1722,10 @@ impl BridgeWorker {
                     };
                     emit(BridgeEvent::Connected(region.clone(), display));
                     if phase != last {
+                        if !bench.is_empty() {
+                            bench.clear();
+                            emit(BridgeEvent::Bench(vec![]));
+                        }
                         swap = None;
                         acted = false;
                         if phase == "EndOfGame" {
@@ -1179,6 +1745,10 @@ impl BridgeWorker {
                     }
 
                     shared.lock().unwrap().privacy.bind(c);
+                    let bench_read = std::time::Instant::now();
+                    flow.watch_draft = listener.is_some();
+                    flow.draft_session = None;
+                    let previous_selection = flow.selection.clone();
                     if flow
                         .tick(
                             &*c,
@@ -1198,20 +1768,49 @@ impl BridgeWorker {
                             .unwrap()
                             .warn("自动化请求失败或推荐数据不可用");
                     }
-                    if matches!(phase.as_str(), "ChampSelect" | "InProgress")
-                        && let Ok(Some(s)) = db.load_valid_session_cache(now())
-                        && s.puuid == id
-                        && s.platform_id == region
-                        && let Ok(game) = c.read(if phase == "ChampSelect" {
-                            "/lol-champ-select/v1/session"
-                        } else {
-                            "/lol-gameflow/v1/session"
-                        })
-                        && s.expires_at > now()
+                    let select = phase == "ChampSelect";
+                    if select && let Some(cb) = &listener {
+                        let valid = || {
+                            active.load(Ordering::Acquire)
+                                && bench_read.elapsed() < Duration::from_millis(450)
+                                && draft
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .is_some_and(|v| Arc::ptr_eq(v, cb))
+                        };
+                        let data =
+                            flow.draft_session.take().and_then(|s| {
+                                verified_draft(&s, &id, |path| {
+                                    if valid() { c.read(path).ok() } else { None }
+                                })
+                            });
+                        let data = data.filter(|_| valid());
+                        draft_live = data.is_some();
+                        cb(data);
+                    }
+                    flow.draft_session = None;
+                    let session = (select || phase == "InProgress")
+                        .then(|| db.load_valid_session_cache(now()).ok().flatten())
+                        .flatten()
+                        .filter(|s| s.puuid == id && s.platform_id == region);
+                    if select
+                        && previous_selection.is_some()
+                        && previous_selection != flow.selection
+                    {
+                        bench.clear();
+                        emit(BridgeEvent::Bench(vec![]));
+                    }
+                    let reread = select && session.is_some();
+                    let (session, game) = poll_live(&phase, session, |path| c.read(path).ok());
+                    if reread && !next.is_empty() {
+                        next = flow.confirm_bench(game.as_ref());
+                    }
+                    if let Some(s) = session
+                        && let Some(game) = game.as_ref()
                         && active.load(Ordering::Acquire)
                     {
-                        let select = phase == "ChampSelect";
-                        let (live, seats) = roster::parse_live(&region, &game, select, Some(&me));
+                        let (live, seats) = roster::parse_live(&region, game, select, Some(&me));
                         let (generation, connection, frame) = {
                             let mut state = shared.lock().unwrap();
                             let key = scope(&id, &live);
@@ -1236,11 +1835,19 @@ impl BridgeWorker {
                                 &phase,
                                 &me,
                                 &s,
-                                &game,
+                                game,
                             );
                             game_roster::tick(&shared, &mut state, panel_key);
                             (state.generation, state.connection, frame)
                         };
+                        publish_pick(
+                            &picks,
+                            &active,
+                            pick_at,
+                            (connection, generation, live.game_id),
+                            frame,
+                            checked_pick(&phase, game, &me, &region),
+                        );
                         if cfg.history {
                             ranks.tick(c, &shared, generation, &live);
                         }
@@ -1258,14 +1865,36 @@ impl BridgeWorker {
                         }
                         emit(BridgeEvent::Live((live, frame)));
                     } else if matches!(phase.as_str(), "ChampSelect" | "InProgress") {
-                        shared.lock().unwrap().reset();
+                        let local = game
+                            .as_ref()
+                            .and_then(|g| local_pick(&phase, g, &me, &region));
+                        let event = local_frame(
+                            &mut shared.lock().unwrap(),
+                            &picks,
+                            &active,
+                            pick_at,
+                            &id,
+                            local,
+                        );
                         seen.clear();
                         retry_at.clear();
                         shared
                             .lock()
                             .unwrap()
                             .warn("实时阵容暂不可用，请检查连接与缓存状态");
-                        emit(BridgeEvent::Live(Default::default()));
+                        emit(BridgeEvent::Live(event));
+                    }
+                    if select {
+                        let mut at = bench_at.lock().unwrap();
+                        if bench_read.elapsed() >= BENCH_TTL {
+                            next.clear();
+                        }
+                        // A stalled worker may have lost its lease even if IDs are unchanged.
+                        if bench != next || (at.is_none() && !next.is_empty()) {
+                            bench.clone_from(&next);
+                            emit(BridgeEvent::Bench(bench.clone()));
+                        }
+                        *at = (!next.is_empty()).then_some(bench_read);
                     }
                     if now() >= refresh {
                         refresh = now() + 15000;
@@ -1360,6 +1989,8 @@ impl BridgeWorker {
                 let start = std::time::Instant::now();
                 let wait = Duration::from_millis(if online && cfg.grab && last == "ChampSelect" {
                     100
+                } else if online && draft_live && last == "ChampSelect" {
+                    250
                 } else if online {
                     750
                 } else {
@@ -1555,6 +2186,11 @@ fn queued_events_follow_detection_generation_even_when_ready() {
         commands: CommandSender::channel().0,
         events,
     };
+    *worker.commands.bench_at.lock().unwrap() = Some(std::time::Instant::now() - BENCH_TTL);
+    assert!(
+        matches!(worker.pending_events().next(), Some(BridgeEvent::Bench(ids)) if ids.is_empty())
+    );
+    assert!(worker.pending_events().next().is_none());
     let token = || worker.control.lock().unwrap().active.clone();
     let connected = |name: &str| BridgeEvent::Connected("R".into(), name.into());
     let first = token();
@@ -1794,4 +2430,42 @@ fn history_respects_name_visibility() {
             ("F", "001")
         ]
     );
+}
+
+#[test]
+fn draft_sources_and_revocation() {
+    use serde_json::json;
+    let mut s = json!({"localPlayerCellId":0,"gameId":91,"myTeam":[{"cellId":0,"puuid":"me","championId":11}],"benchChampions":[{"championId":3},null,{"championId":3}]});
+    let flow = json!({"phase":"ChampSelect","gameData":{"gameId":91,"queue":{"id":2400}}});
+    let d = verified_draft(&s, "me", |p| match p {
+        "/lol-gameflow/v1/session" => Some(flow.clone()),
+        "/lol-lobby-team-builder/champ-select/v1/subset-champion-list" => Some(json!([8, 9])),
+        _ => panic!(),
+    })
+    .unwrap();
+    assert_eq!(
+        (d.current, d.bench, d.cards),
+        (11, vec![3, 0, 3], vec![8, 9])
+    );
+    s["inventoryDraft"] = json!({"subsetChampionIds":[5,7,9]});
+    assert_eq!(
+        verified_draft(&s, "me", |p| {
+            assert_eq!(p, "/lol-gameflow/v1/session");
+            Some(flow.clone())
+        })
+        .unwrap()
+        .cards,
+        [5, 7, 9]
+    );
+    assert!(verified_draft(&s, "other", |_| panic!()).is_none());
+    for (key, val) in [
+        ("/phase", json!("InProgress")),
+        ("/gameData/gameId", json!(92)),
+        ("/gameData/queue/id", json!(450)),
+    ] {
+        let mut invalid = flow.clone();
+        *invalid.pointer_mut(key).unwrap() = val;
+        assert!(verified_draft(&s, "me", |_| Some(invalid.clone())).is_none());
+    }
+    assert!(verified_draft(&s, "me", |_| None).is_none());
 }

@@ -93,6 +93,8 @@ Var oldPublisher
 Var oldVersion
 Var oldSeq
 Var ownsNotice
+Var oldRuntime
+Var objectId
 
 Var root64
 Var registered
@@ -329,10 +331,12 @@ Function ${prefix}Registration
   StrCpy $reason "无法读取安装登记，请检查注册表权限。"
   StrCpy $registered ""
   StrCpy $ownsNotice ""
+  StrCpy $oldRuntime ""
   System::Call 'advapi32::RegOpenKeyExW(p 0x80000002, w "${KEY}", i 0, i 0x20119, *p .r1) i.r0'
   StrCmp $0 2 ok
   StrCmp $0 0 0 bad
   System::Call 'advapi32::RegCloseKey(p r1)'
+  ReadRegStr $oldRuntime HKLM "${KEY}" "OcrFileIds"
   ReadRegStr $ownsNotice HKLM "${KEY}" "NoticeOwned"
   ClearErrors
   ReadRegStr $registered HKLM "${KEY}" "InstallLocation"
@@ -888,6 +892,75 @@ Var restoreFailed
     !insertmacro restore "$INSTDIR\.lh-stage\${file}.old" "$previous\${file}"
   ${EndIf}
 !macroend
+
+; A fixed 24-character slot binds each owned file to volume and file ID.
+; Append only. Missing files may be repaired, replacements are never adopted.
+Var newRuntime
+Var savedMoved
+!macro runtimeFile action file count offset
+!if "${action}" == "declare"
+  Var backed${count}
+!else if "${action}" == "extract"
+  File "${INPUT_DIR}\${file}"
+!else if "${action}" == "normalize"
+  !insertmacro secure "$INSTDIR\.lh-stage\${file}" 0 1 failed
+  StrCpy $newRuntime "$newRuntime$objectId"
+!else if "${action}" == "backup"
+  !insertmacro step 4${count}
+  StrCpy $backed${count} 0
+  StrCpy $R3 "$previous\${file}"
+  System::Call 'kernel32::GetFileAttributesW(w "$R3") i.r0 ?e'
+  Pop $1
+  ${If} $0 == -1
+    StrCmp $1 2 0 failed
+  ${Else}
+    StrCpy $securityKind 0
+    StrCpy $repairOwner 0
+!ifdef UNINSTALL_BACKUP
+    Call un.SecureObject
+!else
+    Call SecureObject
+!endif
+    IfErrors failed
+    StrCpy $0 $oldRuntime 24 ${offset}
+    StrCmpS $0 $objectId 0 failed
+    StrCpy $savedMoved $moved
+    !insertmacro backup "${file}" ${count}
+    StrCpy $moved $savedMoved
+    StrCpy $backed${count} 1
+  ${EndIf}
+!else if "${action}" == "rollback"
+  ${If} $placed >= ${count}
+    ClearErrors
+    Delete "$INSTDIR\${file}"
+    IfErrors 0 +2
+    StrCpy $restoreFailed 1
+  ${EndIf}
+  ${If} $backed${count} == 1
+    !insertmacro restore "$INSTDIR\.lh-stage\${file}.old" "$previous\${file}"
+  ${EndIf}
+!else if "${action}" != "inspectOriginal"
+  !insertmacro ${action} "${file}" ${count}
+!endif
+!macroend
+!macro runtimeFiles action
+  !insertmacro runtimeFile "${action}" "onnxruntime.dll" 6 0
+  !insertmacro runtimeFile "${action}" "ORT-LICENSE.txt" 7 24
+  !insertmacro runtimeFile "${action}" "ORT-ThirdPartyNotices.txt" 8 48
+  !insertmacro runtimeFile "${action}" "msvcp140.dll" 9 72
+  !insertmacro runtimeFile "${action}" "msvcp140_1.dll" 10 96
+  !insertmacro runtimeFile "${action}" "msvcp140_2.dll" 11 120
+  !insertmacro runtimeFile "${action}" "msvcp140_atomic_wait.dll" 12 144
+  !insertmacro runtimeFile "${action}" "msvcp140_codecvt_ids.dll" 13 168
+  !insertmacro runtimeFile "${action}" "vcruntime140.dll" 14 192
+  !insertmacro runtimeFile "${action}" "vcruntime140_1.dll" 15 216
+  !insertmacro runtimeFile "${action}" "vcruntime140_threads.dll" 16 240
+  !insertmacro runtimeFile "${action}" "concrt140.dll" 17 264
+  !insertmacro runtimeFile "${action}" "PP-OCRv5-LICENSE" 18 288
+  !insertmacro runtimeFile "${action}" "PP-OCRv5-MODEL_LICENSES.md" 19 312
+  !insertmacro runtimeFile "${action}" "PP-OCRv5-SOURCES.txt" 20 336
+!macroend
+!insertmacro runtimeFiles declare
 !macro files action
   !insertmacro ${action} "LolHelper.exe" 1
   !insertmacro ${action} "app.exe" 2
@@ -912,6 +985,7 @@ Var restoreFailed
 !else
   !insertmacro ${action} "NOTICE.txt" 5
 !endif
+  !insertmacro runtimeFiles "${action}"
 !macroend
 !macro clean file count
   Delete "$INSTDIR\.lh-stage\${file}"
@@ -1293,7 +1367,15 @@ Function ${prefix}SecureObject
   Pop $6
   StrCmp $6 0 closeObject
   System::Call 'kernel32::GetFileInformationByHandle(p r8,p r6) i.r9'
-  System::Call '*$6(i .r0,i,i,i,i,i,i,i,i,i,i .r3)'
+  Push $4
+  Push $7
+  System::Call '*$6(i .r0,i,i,i,i,i,i,i .r4,i,i,i .r3,i .r5,i .r7)'
+  IntFmt $4 "%08X" $4
+  IntFmt $5 "%08X" $5
+  IntFmt $7 "%08X" $7
+  StrCpy $objectId "$4$5$7"
+  Pop $7
+  Pop $4
   System::Free $6
   StrCmp $9 1 0 closeObject
   IntOp $0 $0 & 0x410
@@ -1450,6 +1532,7 @@ accepted:
   File "${INPUT_DIR}\LolHelper.exe"
   File /oname=Update-${BUILD_SEQ}.exe "${INPUT_DIR}\LolHelper.exe"
   File "${INPUT_DIR}\app.exe"
+  !insertmacro runtimeFiles extract
   File "LolHelper.ico"
   File "..\..\..\NOTICE.txt"
   !insertmacro step 28
@@ -1457,6 +1540,8 @@ accepted:
   IfErrors failed
   !insertmacro step 29
   !insertmacro secure "$INSTDIR\.lh-stage\app.exe" 0 1 failed
+  StrCpy $newRuntime ""
+  !insertmacro runtimeFiles normalize
   !insertmacro step 30
   !insertmacro secure "$INSTDIR\.lh-stage\LolHelper.exe" 0 1 failed
   !insertmacro step 31
@@ -1532,6 +1617,8 @@ accepted:
   WriteRegStr HKLM "${KEY}" "FixedUpdateSeq" "${BUILD_SEQ}"
   WriteRegStr HKLM "${KEY}" "PendingFixedSeq" "$keepFixed"
   IfErrors regFailed
+  WriteRegStr HKLM "${KEY}" "OcrFileIds" "$newRuntime"
+  IfErrors regFailed
   WriteRegStr HKLM "${KEY}" "NoticeOwned" "1"
   IfErrors regFailed
   !insertmacro finishLink Desktop "$DESKTOP" 0
@@ -1560,6 +1647,7 @@ regFailed:
       WriteRegStr HKLM "${KEY}" "UninstallString" '"$previous\Uninstall.exe"'
       WriteRegStr HKLM "${KEY}" "QuietUninstallString" "$oldQuiet"
     ${EndIf}
+    WriteRegStr HKLM "${KEY}" "OcrFileIds" "$oldRuntime"
     WriteRegStr HKLM "${KEY}" "DisplayName" "$oldName"
     WriteRegStr HKLM "${KEY}" "Publisher" "$oldPublisher"
     WriteRegStr HKLM "${KEY}" "DesktopStamp" "$DesktopOld"

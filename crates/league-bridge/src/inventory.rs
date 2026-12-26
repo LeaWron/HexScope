@@ -1,0 +1,220 @@
+//! Match the loopback trust policy in game_names. Keep all other rows local.
+//! Only accept a full active Riot ID and one matching roster entry.
+use reqwest::{Certificate, StatusCode, blocking::Client, redirect::Policy};
+use serde_json::Value;
+use std::{collections::HashSet, io::Read, time::Duration};
+const URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
+const LIMIT: u64 = 2 * 1024 * 1024;
+
+fn client() -> Option<Client> {
+    let ca = Certificate::from_pem(include_bytes!("riotgames.pem")).ok()?;
+    Client::builder()
+        .https_only(true)
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .no_proxy()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(1500))
+        .build()
+        .ok()
+}
+
+pub struct Snapshot {
+    pub ids: Vec<i64>,
+    pub seconds: f64,
+    pub level: Option<u8>,
+    pub dead: Option<bool>,
+}
+type Result = std::result::Result<Snapshot, &'static str>;
+const ID: &str = "本人身份未核实";
+const DATA: &str = "装备数据不完整";
+const OFF: &str = "局内连接中断";
+
+fn full(s: &str) -> bool {
+    s.split_once('#').is_some_and(|(n, t)| {
+        super::roster::known_name(n)
+            && n.chars().any(char::is_alphanumeric)
+            && !n
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '*' | '?' | '？' | '•' | '＊'))
+            && n.trim() == n
+            && !t.is_empty()
+            && t.chars().all(char::is_alphanumeric)
+    })
+}
+
+fn identity(row: &Value) -> Option<String> {
+    let (n, t) = super::public_name(row, true);
+    let id = format!("{n}#{t}");
+    if !full(&id) || !super::roster::name_visible(row) {
+        return None;
+    }
+    for (key, v) in row.as_object()? {
+        match key.as_str() {
+            "riotId" if v == &id => (),
+            "riotIdGameName" if v == n => (),
+            "riotIdTagline" | "riotIdTagLine" if v == t => (),
+            "summonerName" if v.is_null() || v == "" || v == n || v == &id => (),
+            "abilities" | "championStats" | "currentGold" | "fullRunes" | "level"
+            | "championName" | "isBot" | "isDead" | "items" | "position" | "rawChampionName"
+            | "respawnTimer" | "runes" | "scores" | "skinID" | "skinName" | "rawSkinName"
+            | "summonerSpells" | "team" => (),
+            _ => return None,
+        }
+    }
+    Some(id)
+}
+
+fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
+    if identity(&v["activePlayer"]).as_deref() != Some(me)
+        || !v.as_object().is_some_and(|o| {
+            o.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "activePlayer" | "allPlayers" | "events" | "gameData"
+                )
+            })
+        })
+        || !v["gameData"].as_object().is_some_and(|o| {
+            o.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "gameTime" | "gameMode" | "mapName" | "mapNumber" | "mapTerrain"
+                )
+            })
+        })
+    {
+        return Err(ID);
+    }
+    let rows = v["allPlayers"]
+        .as_array()
+        .filter(|r| r.len() == 10)
+        .ok_or(ID)?;
+    let mut mine = None;
+    let mut seen = HashSet::new();
+    for row in rows {
+        let who = identity(row).ok_or(ID)?;
+        if !seen.insert(who.to_lowercase()) {
+            return Err(ID);
+        }
+        if who == me {
+            mine = Some(row)
+        }
+    }
+    let row = mine.ok_or(ID)?;
+    if row["isBot"] != false
+        || !row["championName"]
+            .as_str()
+            .is_some_and(|n| !n.is_empty() && heroes.contains(&n))
+    {
+        return Err("本人英雄未核实");
+    }
+    let seconds = v["gameData"]["gameTime"]
+        .as_f64()
+        .filter(|x| x.is_finite() && *x >= 0.)
+        .ok_or("缺少游戏时间")?;
+    let mut ids = vec![];
+    let mut slots = HashSet::new();
+    for item in row["items"].as_array().ok_or(DATA)? {
+        if !slots.insert(item["slot"].as_u64().filter(|n| *n <= 6).ok_or(DATA)?) {
+            return Err(DATA);
+        }
+        ids.push(item["itemID"].as_i64().filter(|n| *n > 0).ok_or(DATA)?);
+    }
+    let level = row["level"]
+        .as_u64()
+        .filter(|n| *n > 0 && row["level"] == v["activePlayer"]["level"])
+        .and_then(|n| n.try_into().ok());
+    Ok(Snapshot {
+        ids,
+        seconds,
+        level,
+        dead: row["isDead"].as_bool(),
+    })
+}
+fn read(mut response: reqwest::blocking::Response, me: &str, heroes: &[&str]) -> Result {
+    if response.status() != StatusCode::OK || response.content_length().is_some_and(|n| n > LIMIT) {
+        return Err(OFF);
+    }
+    let mut bytes = vec![];
+    (&mut response)
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| OFF)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(DATA);
+    }
+    parse(
+        &serde_json::from_slice(&bytes).map_err(|_| DATA)?,
+        me,
+        heroes,
+    )
+}
+pub fn fetch(me: &str, heroes: &[&str]) -> Result {
+    if !full(me) {
+        return Err(ID);
+    }
+    read(
+        client().ok_or(OFF)?.get(URL).send().map_err(|_| OFF)?,
+        me,
+        heroes,
+    )
+}
+
+#[test]
+fn inventory_http() {
+    use serde_json::json;
+    use std::{io::Write, net::TcpListener};
+    let me = "旅人#001";
+    let rows=(0..10).map(|i|json!({"riotId":format!("旅人#{:03}",i),"isBot":false,"championName":"安妮","level":3,"items":[{"slot":0,"itemID":1000+i}]})).collect::<Vec<_>>();
+    let mut v = json!({"gameData":{"gameTime":32.5},"activePlayer":{"riotId":me,"level":3},"allPlayers":rows});
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = v.to_string();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut buf = [0; 2048];
+        let n = conn.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+        assert!(req.starts_with("get /liveclientdata/allgamedata "));
+        assert!(!req.contains("authorization"));
+        write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let response = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/liveclientdata/allgamedata"))
+        .send()
+        .unwrap();
+    let s = read(response, me, &["安妮"]).unwrap();
+    server.join().unwrap();
+    assert_eq!((s.ids, s.level, s.seconds), (vec![1001], Some(3), 32.5));
+    assert_eq!(s.dead, None);
+    v["allPlayers"][1]["isDead"] = json!(true);
+    assert_eq!(parse(&v, me, &["安妮"]).unwrap().dead, Some(true));
+    assert!(parse(&v, me, &["其他"]).is_err());
+    assert!(parse(&v, "旅人#002", &["安妮"]).is_err());
+    for (path, value) in [
+        ("/activePlayer", json!({"summonerName":"旅人"})),
+        ("/activePlayer", Value::Null),
+        ("/allPlayers/1/items", Value::Null),
+        ("/allPlayers/0/riotId", json!(me)),
+        ("/allPlayers/1/items/0/itemID", json!(0)),
+    ] {
+        let mut bad = v.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(parse(&bad, me, &["安妮"]).is_err());
+    }
+    v["allPlayers"][1]["items"] = json!([]);
+    assert!(parse(&v, me, &["安妮"]).unwrap().ids.is_empty());
+}

@@ -70,6 +70,8 @@ fn region_labels() {
     }
 }
 
+mod bench;
+mod draft_assist;
 mod release;
 mod selection_tips;
 mod settings;
@@ -201,8 +203,11 @@ mod client {
         }
     }
 }
+mod choice_assist;
+mod choice_vision;
 mod metaui;
 mod network;
+mod pairs;
 mod sync;
 const BAND_NAMES: [&str; 4] = ["全分段", "娱乐段", "中分段", "高分段"];
 fn stats_rows(meta: &MetaSnapshot, band: usize) -> &[ChampionMeta] {
@@ -285,6 +290,9 @@ struct Dashboard {
     tab: usize,
     replay: replay::Panel,
     account: String,
+    draft: draft_assist::Assist,
+    assist: choice_assist::Assist,
+    comparison: metaui::Comparison,
     paging: AugmentPager,
     queries: [String; 2],
     page: usize,
@@ -401,6 +409,9 @@ impl Dashboard {
             tab: 0,
             replay: Default::default(),
             account: session.map(|s| s.puuid).unwrap_or_default(),
+            draft: Default::default(),
+            assist: Default::default(),
+            comparison: Default::default(),
             paging: AugmentPager {
                 size_index: cfg.size.min(3),
                 ..Default::default()
@@ -419,6 +430,7 @@ impl Dashboard {
         Ok(app)
     }
     fn refresh_archive(&mut self, restore: impl FnOnce(&mut Self)) {
+        self.comparison.history = Default::default();
         let leaving_demo =
             self.games.iter().any(is_sample) && self.games.iter().any(|g| !is_sample(g));
         self.games.retain(|g| !is_sample(g));
@@ -547,9 +559,11 @@ impl Dashboard {
     fn apply_events(&mut self, events: impl IntoIterator<Item = BridgeEvent>) {
         let mut restore = None;
         for event in events {
+            self.comparison.history.observe(&event);
             match event {
                 BridgeEvent::Account(id) => {
                     if id.trim().is_empty() {
+                        self.clear_bench();
                         if !self.sidebar_verified {
                             continue;
                         }
@@ -638,6 +652,7 @@ impl Dashboard {
                     if matches!(event, BridgeEvent::Offline) {
                         self.cache = None;
                     }
+                    self.clear_bench();
                     if self.connected.is_none() && self.live.is_none() {
                         continue;
                     }
@@ -646,11 +661,16 @@ impl Dashboard {
                     self.replay.connect("");
                     self.connected = None;
                     self.live = None;
-                    self.bench.clear();
                     self.pinned = None;
                 }
                 BridgeEvent::Cached(region, exp) => self.cache = Some((region, exp)),
-                BridgeEvent::Bench(ids) => self.bench = ids,
+                BridgeEvent::Bench(ids) => {
+                    if ids.is_empty() || self.region_pending || self.account.is_empty() {
+                        self.clear_bench();
+                    } else {
+                        self.bench = ids;
+                    }
+                }
                 BridgeEvent::Live((m, frame)) => {
                     self.live_frame = frame;
                     if m.participants.is_empty() {
@@ -676,6 +696,20 @@ impl Dashboard {
     }
 }
 impl Dashboard {
+    // The existing assist callbacks accept their lookup key via live. Scope the
+    // empty key to those calls only, never to navigation, events or roster rendering.
+    fn with_pick_key(&mut self, run: impl FnOnce(&mut Self)) {
+        if self.live.is_some() || self.live_frame != 0 {
+            run(self);
+            return;
+        }
+        self.live = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.local_pick_key(&self.account));
+        run(self);
+        self.live = None;
+    }
     fn settings_saved(&self) -> bool {
         !self.client.pending()
             && !self.network.pending()
@@ -692,15 +726,20 @@ impl App for Dashboard {
     #[cfg(windows)]
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         if app.windows().is_empty() {
+            self.stop_draft();
+            self.assist.reset();
             app.quit();
             return;
         }
         if self.tray.update(app) {
+            self.stop_draft();
+            self.assist.reset();
             return;
         }
         self.release.updates.tick(std::time::Instant::now());
         if !app.is_window_visible(cpui::Window::MAIN) || app.is_window_minimized(cpui::Window::MAIN)
         {
+            self.comparison.history = Default::default();
             self.reset_client_view();
             self.poll_sync();
             self.poll_picker();
@@ -709,7 +748,11 @@ impl App for Dashboard {
                 let events = worker.pending_events().collect::<Vec<_>>();
                 self.apply_events(events);
             }
+            self.tick_draft();
+            self.with_pick_key(Self::tick_assist);
             if self.release.updates.poll_exit(self.settings_saved()) {
+                self.stop_draft();
+                self.assist.reset();
                 tray::quit(app);
             }
         }
@@ -738,7 +781,12 @@ impl App for Dashboard {
             let events = w.pending_events().collect::<Vec<_>>();
             self.apply_events(events);
         }
+        self.tick_draft();
+        self.with_pick_key(Self::tick_assist);
         self.poll_pages();
+        if !self.hero_detail || self.page != 0 || !self.comparison.history.current(self) {
+            self.comparison.history = Default::default();
+        }
         self.prepare_tips(ui);
         let (state, detail) = if self.connected.is_some() {
             (self.client_hint().0, String::new())
@@ -844,9 +892,8 @@ impl App for Dashboard {
                         ui.text(msg).text_color(t.danger);
                     }
                     if self.page != 1
-                        && self.automation.bench_quick_swap
                         && !self.bench.is_empty()
-                        && ui.button("查看备战席与换人").clicked()
+                        && ui.button("查看备选席与英雄比较").clicked()
                     {
                         if self.page == 2 {
                             self.leave_players();
@@ -861,6 +908,11 @@ impl App for Dashboard {
                     self.data_reminder(ui);
                     if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
                         self.release.banner(ui);
+                    }
+                    if self.page == 1 {
+                        self.draft_panel(ui);
+                        self.bench_panel(ui, content_width - 28.);
+                        self.with_pick_key(|app| app.assist_panel(ui));
                     }
                     // Disable immediately, but never queue from an unsaved enable click.
                     let mut enable = false;
@@ -954,29 +1006,39 @@ impl Dashboard {
         (left > 0).then(|| (region.as_str(), (left + 59999) / 60000))
     }
     fn recommendation(&self, ui: &mut Ui, hero: i64, r: &Recommendation, kind: &'static str) {
-        ui.row().items_center().gap(6).w_fill().children(|ui| {
-            if let Some(id) = r.augment {
+        let special = r.augment.is_some() || r.group == "海克斯专属出装" || kind == "augment";
+        if let Some(id) = r.augment {
+            ui.row().items_center().gap(6).children(|ui| {
                 self.scoped_icon(0, ui, "augment", id, 28, Some(hero));
-                ui.text(self.names("augment", &[id]));
-            }
+                metaui::name(ui, &self.names("augment", &[id]));
+            });
+        }
+        ui.row().items_center().gap(6).w_fill().children(|ui| {
             for &id in &r.ids {
                 self.icon(ui, kind, id, 28);
-            }
-            if r.ids.len() == 1 {
-                ui.text(self.names(kind, &r.ids));
             }
             ui.spacer();
             if r.low_sample {
                 ui.text("样本少").muted();
             }
-            ui.text(format!("胜率 {:.2}%", r.win_rate)).font_bold();
+            if special {
+                return;
+            }
+            if r.games > 0 && (0.0..=100.).contains(&r.win_rate) {
+                ui.text(format!("胜率 {:.2}%", r.win_rate)).font_bold();
+            }
         });
-        if r.ids.len() > 1 {
-            ui.text(self.names(kind, &r.ids));
-        }
+        metaui::name(ui, &self.names(kind, &r.ids));
         ui.row().gap(8).children(|ui| {
-            ui.text(games_label(r.games)).muted();
-            if let Some(p) = r.pick_rate {
+            if r.games > 0 {
+                ui.text(games_label(r.games)).muted();
+            } else {
+                ui.text("暂无样本").muted();
+            }
+            if special {
+                return;
+            }
+            if let Some(p) = r.pick_rate.filter(|v| r.games > 0 && v.is_finite()) {
                 let metric = match r.group.as_str() {
                     "出门装" | "鞋子" => "结算持有率",
                     "核心装备" | "热门装备" => "推荐样本持有率",
@@ -985,9 +1047,6 @@ impl Dashboard {
                 ui.text(format!("{metric} {p:.2}%")).muted();
             }
         });
-        if r.augment.is_some() {
-            ui.text(metaui::differences(r)).muted();
-        }
     }
     fn band_rows(&self) -> &[ChampionMeta] {
         stats_rows(&self.meta, self.band)
@@ -1025,6 +1084,7 @@ impl Dashboard {
             )
             .changed()
         {
+            self.reset_comparison();
             self.hero = self
                 .band_rows()
                 .iter()
@@ -1053,6 +1113,7 @@ impl Dashboard {
             self.hero = *i;
         }
         let mut hero = self.hero;
+        let mut comparison = std::mem::take(&mut self.comparison);
         let mut paging = self.paging;
         let mut rarity = self.rarity;
         let compact = width < 1040.;
@@ -1147,11 +1208,15 @@ impl Dashboard {
                         }
                     }
                 });
-                if compact {
-                    return;
-                }
             }
             let h = &champions[hero];
+            if comparison.bind(h.id, self.band) {
+                rarity = 0;
+                paging.page = 0;
+            }
+            if compact && !detail {
+                return;
+            }
             ui.scroll().fill().gap(12).children(|ui| {
                 ui.card().w_fill().p(14).gap(8).children(|ui| {
                     ui.row().items_center().gap(10).children(|ui| {
@@ -1194,52 +1259,15 @@ impl Dashboard {
                         }
                     });
                 }
-                if let Some(rows) = self.meta.equipment.get(&h.id) {
-                    if rows
-                        .iter()
-                        .any(|r| r.group == "核心三件套" && r.core_band.is_none())
-                    {
-                        ui.text("统计不完整，请同步最新数据").muted();
-                    }
-                    ui.text("单件装备 · 全分段").muted();
-                    for group in [
-                        "核心三件套",
-                        "出门装",
-                        "鞋子",
-                        "核心装备",
-                        "热门装备",
-                        "海克斯专属出装",
-                    ] {
-                        let mut group_rows = rows.iter().filter(|r| r.group == group).peekable();
-                        if group_rows.peek().is_some() {
-                            ui.card().w_fill().p(12).gap(6).children(|ui| {
-                                ui.heading(group);
-                                if group == "核心三件套" {
-                                    if let Some(r) = group_rows.peek() {
-                                        ui.text(metaui::route(r)).muted();
-                                    }
-                                }
-                                if group == "海克斯专属出装"
-                                    && group_rows.clone().any(|r| r.baseline_lift.is_none())
-                                {
-                                    ui.text("缺少英雄总体基准，请手动同步最新数据").muted();
-                                }
-                                for r in group_rows.take(3) {
-                                    self.recommendation(ui, h.id, r, "item");
-                                }
-                            });
-                        }
-                    }
-                }
+                comparison.equipment(self, ui, h);
                 ui.card().w_fill().p(12).gap(8).children(|ui| {
-                    ui.heading("海克斯胜率");
+                    ui.heading("海克斯 · 按结算持有场次");
                     ui.tabs(
                         &mut rarity,
                         &[(0, "全部"), (1, "棱彩"), (2, "黄金"), (3, "白银")],
                     );
-                    let filtered: Vec<_> = h
-                        .augments
-                        .iter()
+                    let filtered: Vec<_> = metaui::ordered(h)
+                        .into_iter()
                         .filter(|a| {
                             rarity == 0
                                 || self.dict.assets.iter().any(|x| {
@@ -1268,9 +1296,12 @@ impl Dashboard {
                             paging.page = (page + 1).min(pages - 1);
                         }
                     });
+                    comparison.summary(self, ui, h);
+                    if filtered.is_empty() {
+                        ui.text("当前条件下暂无海克斯数据").muted();
+                    }
                     for a in filtered.into_iter().skip(paging.page * count).take(count) {
-                        self.augment_row(ui, h, a);
-                        ui.progress(a.win_rate / 100.).w_fill();
+                        comparison.row(self, ui, h, a, false);
                     }
                 });
                 if !h.build.is_empty() {
@@ -1286,6 +1317,7 @@ impl Dashboard {
         });
         self.hero = hero;
         self.hero_detail = next_detail;
+        self.comparison = comparison;
         self.paging = paging;
         self.rarity = rarity;
     }
@@ -1621,5 +1653,39 @@ fn clean_first_frame() -> Result<()> {
         }
     }
     assert_eq!(app.db.db_stats()?.0, 0);
+    Ok(())
+}
+
+#[test]
+fn pick_context_preserves_archive_route() -> Result<()> {
+    let mut app = Dashboard::demo_fixture()?;
+    app.page = 1;
+    let roster = app.games[0].clone();
+    let mut old = MatchRecord::default();
+    old.participants.push(ParticipantRecord {
+        champion_id: 7,
+        ..Default::default()
+    });
+    app.apply_events([BridgeEvent::Live((old, 1))]);
+    assert!(app.live.is_some());
+    app.apply_events([BridgeEvent::Live(Default::default())]);
+    app.with_pick_key(Dashboard::tick_assist);
+    assert!(app.live.is_none() && app.bench.is_empty());
+    let mut ctx = cpui::Context::new(palette(false));
+    let mut buf = cpui::Offscreen::new(960., 720., 1.)?;
+    for _ in 0..3 {
+        ctx.frame(&mut buf, &mut app);
+    }
+    let id = format!("#{}", app.games[app.index].game_id);
+    assert!(
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(&id)))
+    );
+    app.apply_events([BridgeEvent::Live((roster.clone(), 2))]);
+    app.with_pick_key(Dashboard::tick_assist);
+    assert_eq!(app.live, Some(roster));
+    assert_eq!(app.live_frame, 2);
     Ok(())
 }

@@ -136,28 +136,32 @@ impl Dashboard {
                     }
                     let rows = self.band_rows();
                     let hero = |x| rows.iter().find(|h| h.id == x);
-                    ui.text("按胜率展示 · 每项至少 100 场").muted();
-                    ui.heading("高胜海克斯 · 单项统计");
-                    let mut augs = hero(id)
+                    ui.heading("常见海克斯 · 结算持有场次");
+                    let augs = hero(id)
                         .into_iter()
-                        .flat_map(|h| h.recommended_augments())
-                        .filter(|a| a.games >= MIN && valid(a.win_rate))
+                        .flat_map(metaui::ordered)
+                        .filter(|a| {
+                            !a.low_sample
+                                && a.games >= MIN
+                                && hero(id).is_some_and(|h| a.games <= h.games)
+                        })
                         .collect::<Vec<_>>();
-                    augs.sort_by(|a, b| {
-                        b.win_rate
-                            .total_cmp(&a.win_rate)
-                            .then(b.games.cmp(&a.games))
-                    });
                     if augs.is_empty() {
                         ui.text("该分段缺数据或强化样本不足");
                     }
-                    for a in augs.into_iter().take(3) {
+                    let augment_ids = augs.iter().take(3).map(|a| a.id).collect::<Vec<_>>();
+                    let picks = hero(id)
+                        .map(|h| self.choice_advice(h, &augment_ids, false).picks)
+                        .unwrap_or_default();
+                    for (a, pick) in augs.into_iter().zip(picks) {
                         ui.row().items_center().gap(6).children(|ui| {
-                            self.scoped_icon(0, ui, "augment", a.id, 24, Some(id));
+                            self.scoped_icon(self.band, ui, "augment", a.id, 24, Some(id));
                             ui.text(self.names("augment", &[a.id]));
                         });
-                        ui.text(format!("{:.2}% · {} 场", a.win_rate, a.games))
-                            .muted();
+                        ui.text(format!("{} 场 · {}", a.games, pick.label)).muted();
+                        if !pick.reason.is_empty() {
+                            ui.text(pick.reason).muted();
+                        }
                     }
                     ui.heading("核心三件套");
                     let best = self
@@ -172,6 +176,7 @@ impl Dashboard {
                                 && matches!(r.core_band.as_deref(), Some("all" | "high"))
                                 && !r.low_sample
                                 && r.games >= MIN
+                                && r.augment.is_none()
                                 && valid(r.win_rate)
                         })
                         .max_by(|a, b| a.win_rate.total_cmp(&b.win_rate));
@@ -240,7 +245,8 @@ fn selection_sheet_clicks() -> Result<()> {
             ..Default::default()
         });
         app.bench = vec![2, 2];
-        app.meta.patch_version = "合成测试".into();
+        app.meta.patch_version = "16.24".into();
+        app.dict.patch_version = "16.24.1".into();
         let mut h = app.meta.champions[0].clone();
         h.id = 1;
         h.games = 3200;
@@ -268,7 +274,7 @@ fn selection_sheet_clicks() -> Result<()> {
             app.dict.assets.insert(
                 0,
                 serde_json::from_value(
-                    serde_json::json!({"id":id,"name":name,"icon":kind,"description":""}),
+                    serde_json::json!({"id":id,"name":name,"icon":format!("{kind}/test"),"description":"技能伤害可以暴击"}),
                 )?,
             );
         }
@@ -313,21 +319,25 @@ fn selection_sheet_clicks() -> Result<()> {
         app.tips = Tips::load(&app.db)?;
         draw!();
         let labels = draw!();
-        for token in ["关闭提示", "备战席 · 奥拉夫", "高胜海克斯"] {
+        for token in ["关闭提示", "备战席 · 奥拉夫", "常见海克斯"] {
             let r = ctx
                 .accessibility()
                 .nodes
                 .iter()
                 .find(|(_, n)| n.label().or(n.value()).is_some_and(|v| v.contains(token)))
                 .and_then(|(_, n)| n.bounds())
-                .unwrap();
+                .unwrap_or_else(|| panic!("{token} {labels}"));
             assert!(
                 r.x0 >= 0. && r.x1 <= width as f64 && r.y0 >= 0. && r.y1 <= 800.,
                 "{token} {r:?}"
             );
         }
         assert!(
-            labels.contains("56.00%") && labels.contains("54.30%") && labels.contains("样本不足"),
+            labels.contains("250 场 · 技能暴击")
+                && labels.contains("技能伤害可以暴击")
+                && !labels.contains("56.00%")
+                && labels.contains("54.30%")
+                && labels.contains("样本不足"),
             "{labels}"
         );
         if let Ok(dir) = std::env::var("TIPS_PREVIEW") {

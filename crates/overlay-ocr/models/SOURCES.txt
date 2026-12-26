@@ -1,0 +1,14 @@
+ppocr_v5.onnx = ch_PP-OCRv5_rec_mobile.onnx (RapidOCR v3.10.0, renamed, bytes unchanged)
+SHA256 5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5
+https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile.onnx
+https://raw.githubusercontent.com/RapidAI/RapidOCR/main/python/rapidocr/default_models.yaml
+https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec
+../src/ppocr_v5.txt = ONNX metadata "character" (extracted verbatim, UTF-8)
+SHA256 17665d27ed39f0deb82007859992d626d3105d0ee4578c120b7c72138dc04d05
+
+Converted from an official PaddleOCR model to ONNX and packaged for use
+with RapidOCR. The upstream model weights are copyright Baidu and/or
+the applicable PaddleOCR rights holders and are licensed under the
+Apache License, Version 2.0.
+LICENSE https://www.apache.org/licenses/LICENSE-2.0.txt
+MODEL_LICENSES.md https://raw.githubusercontent.com/RapidAI/RapidOCR/main/python/MODEL_LICENSES.md

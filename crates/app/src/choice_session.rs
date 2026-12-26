@@ -1,0 +1,2101 @@
+use super::*;
+use overlay_ocr::scoreboard::AlliedColumn;
+use overlay_ocr::{
+    companion::{Frame, Hud, Mode, Rect, Row, Tone},
+    observe::{Layout, Observer, Rect as Crop, Snapshot},
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[path = "choice_inventory.rs"]
+mod inventory;
+#[path = "choice_round.rs"]
+mod rounds;
+type Window = (usize, i32, i32);
+#[cfg(windows)]
+pub(super) fn foreground(screen: &Screen) -> Option<Window> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetClientRect(hwnd: isize, rect: *mut i32) -> i32;
+        fn SetThreadDpiAwarenessContext(value: isize) -> isize;
+    }
+    // Match the physical client coordinates used by both capture and Hud.
+    unsafe {
+        let old = SetThreadDpiAwarenessContext(-4);
+        if old == 0 {
+            return None;
+        }
+        let win = GetForegroundWindow();
+        let mut r = [0; 4];
+        let valid = win != 0
+            && overlay_ocr::game_active(screen, win as usize)
+            && GetClientRect(win, r.as_mut_ptr()) != 0;
+        SetThreadDpiAwarenessContext(old);
+        valid.then_some((win as usize, r[2], r[3]))
+    }
+}
+#[cfg(not(windows))]
+pub(super) fn foreground(_: &Screen) -> Option<Window> {
+    None
+}
+
+fn window_exists(win: Window) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindow(hwnd: isize) -> i32;
+        }
+        unsafe { IsWindow(win.0 as isize) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        win.0 != 0
+    }
+}
+
+fn resolve(d: &MetaSnapshot, value: &str) -> Option<i64> {
+    let key = value.trim();
+    let mut matches = d.assets.iter().filter(|a| {
+        a.icon.starts_with("augment/")
+            && a.id > 0
+            && !a.name.trim().is_empty()
+            && (a.name == key || key.parse::<i64>() == Ok(a.id))
+    });
+    let id = matches.next()?.id;
+    (matches.next().is_none()
+        && d.assets
+            .iter()
+            .filter(|a| a.id == id && a.icon.starts_with("augment/"))
+            .count()
+            == 1)
+        .then_some(id)
+}
+fn name(d: &MetaSnapshot, id: i64) -> String {
+    d.assets
+        .iter()
+        .find(|a| a.id == id && a.icon.starts_with("augment/"))
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| format!("#{id}"))
+}
+fn names(d: &MetaSnapshot, ids: &[i64]) -> Vec<String> {
+    ids.iter().map(|&id| name(d, id)).collect()
+}
+#[derive(Clone, Default)]
+struct Progress {
+    held: Vec<i64>,
+    round: Option<u8>,
+}
+struct Change {
+    before: Progress,
+    detail: String,
+    cause: &'static str,
+    swap: bool,
+    hint: Option<String>,
+    markable: bool,
+}
+#[derive(Default)]
+pub(super) struct Session {
+    auto: rounds::Rounds,
+    current: Progress,
+    history: Vec<Change>,
+    pub(super) revision: u64,
+    window: Option<Window>,
+    paused: bool,
+    board: Board,
+    manual_shop: bool,
+    inventory: inventory::Inventory,
+    layout: Layout,
+    shop: Option<(Instant, Window)>,
+    // Manual input only. Never feed this back into live, rounds or board.offer.
+    recall: Option<(Window, Vec<i64>, Vec<String>)>,
+    pub(super) live: Option<(Instant, Window, Vec<i64>)>,
+}
+impl Session {
+    pub(super) fn advice(
+        &self,
+        ctx: &metaui::tactics::Context,
+        ids: &[i64],
+    ) -> metaui::tactics::Advice {
+        let p = self.progress(self.window, ids);
+        ctx.advise(ids, &p.held, p.round, self.inventory.view(self.window).0)
+    }
+
+    fn change(&mut self, next: Progress, detail: String, swap: bool, manual: bool) {
+        let markable = swap || next.held.len() > self.current.held.len();
+        self.history.push(Change {
+            markable,
+            before: std::mem::replace(&mut self.current, next),
+            detail,
+            cause: "",
+            hint: None,
+            swap,
+        });
+
+        if manual {
+            self.pause()
+        }
+    }
+    fn pause(&mut self) {
+        self.revision += 1;
+        self.paused = true;
+        self.board.stop("手动纠正优先，恢复自动需重新校准");
+
+        self.live = None
+    }
+    fn undo(&mut self) {
+        if let Some(c) = self.history.pop() {
+            let changed = self.current.held != c.before.held;
+            self.current = c.before;
+            if changed {
+                self.auto.invalidate();
+                self.pause()
+            } else {
+                self.revision += 1;
+                self.live = None;
+            }
+        }
+    }
+    fn apply(&mut self, d: &MetaSnapshot, held: Vec<i64>, manual: bool) -> bool {
+        let old = &self.current.held;
+        if held.len() > 4
+            || held == *old
+            || held
+                .iter()
+                .enumerate()
+                .any(|(i, id)| held[..i].contains(id) || resolve(d, &id.to_string()) != Some(*id))
+        {
+            return false;
+        }
+        // A retained ID must stay in its original slot. Never infer a move.
+        if (!manual || !held.is_empty())
+            && (held.len() < old.len()
+                || held
+                    .iter()
+                    .enumerate()
+                    .any(|(i, id)| old.contains(id) && old.get(i) != Some(id)))
+        {
+            return false;
+        }
+        let mut parts = Vec::new();
+        let mut swap = false;
+        for (i, &id) in held.iter().enumerate() {
+            match old.get(i) {
+                Some(&prev) if prev != id => {
+                    swap = true;
+                    parts.push(format!("槽{} {}→{}", i + 1, name(d, prev), name(d, id)));
+                }
+                None => parts.push(format!("槽{}新增 {}", i + 1, name(d, id))),
+                _ => {}
+            }
+        }
+        let detail = if held.is_empty() {
+            "清空已选".into()
+        } else {
+            parts.join(" · ")
+        };
+        let hint = if manual {
+            None
+        } else {
+            self.board.offer.take().and_then(|(at, ids)| {
+                (at.elapsed() < Duration::from_secs(10))
+                    .then(|| possible(d, old, &held, &ids))
+                    .flatten()
+            })
+        };
+        let verified = self.board.bound == self.window
+            && self.window.and_then(|w| self.inventory.signal(w)).is_some();
+        self.auto
+            .acquire(&held, old.len(), manual || swap || !verified);
+        let round = self.current.round.filter(|_| !held.is_empty());
+        self.change(Progress { held, round }, detail, swap, manual);
+        self.history.last_mut().unwrap().hint = hint;
+        true
+    }
+    fn accept(&mut self, s: Snapshot, at: Instant, win: Window, version: u64) {
+        if self.revision == version && at.elapsed() < Duration::from_millis(800) {
+            if s.shop_open && !self.shop_open(win) {
+                // Invalidate even a capture spanning an entire shop visit.
+                self.revision += 1;
+                self.live = None;
+            }
+            self.shop = s.shop_open.then_some((at, win));
+        }
+    }
+    fn gear(&self, win: Window) -> bool {
+        self.manual_shop || self.shop_open(win)
+    }
+    pub(super) fn shop_open(&self, win: Window) -> bool {
+        self.shop
+            .is_some_and(|(t, w)| win == w && t.elapsed() < Duration::from_millis(1100))
+    }
+    fn ids(&self, win: Window) -> &[i64] {
+        self.live
+            .as_ref()
+            .filter(|(t, w, _)| win == *w && t.elapsed() < Duration::from_millis(640))
+            .map_or(&[], |(_, _, v)| v)
+    }
+    pub(super) fn snapshot(&mut self, d: &MetaSnapshot) {
+        let Some((at, win, ids)) = &self.live else {
+            return;
+        };
+        if self.window == Some(*win)
+            && at.elapsed() < Duration::from_millis(640)
+            && (3..=4).contains(&ids.len())
+            && ids
+                .iter()
+                .enumerate()
+                .all(|(i, id)| !ids[..i].contains(id) && resolve(d, &id.to_string()) == Some(*id))
+        {
+            self.recall = Some((*win, ids.clone(), names(d, ids)));
+        }
+    }
+    pub(super) fn recalled(&mut self, d: &MetaSnapshot) -> &[i64] {
+        self.validate_window();
+        self.matching_ids(d)
+    }
+    fn validate_window(&mut self) {
+        if self
+            .recall
+            .as_ref()
+            .is_some_and(|(w, _, _)| !window_exists(*w))
+        {
+            self.recall = None;
+        }
+    }
+    fn matching_ids(&mut self, d: &MetaSnapshot) -> &[i64] {
+        if self.recall.as_ref().is_some_and(|(_, ids, titles)| {
+            ids.iter().zip(titles).any(|(id, title)| {
+                resolve(d, &id.to_string()) != Some(*id) || name(d, *id) != *title
+            })
+        }) {
+            self.recall = None;
+        }
+        self.recall.as_ref().map_or(&[], |(_, ids, _)| ids)
+    }
+    pub(super) fn remember(&mut self) {
+        let Some((t, w, ids)) = &self.live else {
+            return;
+        };
+        if t.elapsed() >= Duration::from_millis(640) {
+            return;
+        }
+        let round = self.estimate(*w, ids);
+        self.auto.observe(*t, ids, round);
+        let b = &mut self.board;
+        if b.enabled
+            && !self.paused
+            && b.bound == Some(*w)
+            && b.baseline.is_some_and(|at| *t > at)
+            && t.elapsed() < Duration::from_millis(640)
+        {
+            b.offer = Some((*t, ids.clone()));
+        }
+    }
+    fn last(&self) -> String {
+        self.history
+            .last()
+            .map(|c| format!("{} {}", c.label(), c.detail))
+            .unwrap_or_default()
+    }
+}
+fn regions(l: &Layout) -> [Crop; 7] {
+    [
+        l.tabs[0], l.tabs[1], l.header, l.slots[0], l.slots[1], l.slots[2], l.slots[3],
+    ]
+}
+fn layout(r: [Crop; 7]) -> Layout {
+    Layout {
+        tabs: [r[0], r[1]],
+        header: r[2],
+        slots: [r[3], r[4], r[5], r[6]],
+    }
+}
+fn reserved(l: &Layout, (_, w, h): Window) -> Vec<Rect> {
+    regions(l)
+        .into_iter()
+        .map(|Crop(x, y, a, b)| Rect {
+            x: w / 2 + x * h / 1080 - 2,
+            y: y * h / 1080 - 2,
+            w: a * h / 1080 + 4,
+            h: b * h / 1080 + 4,
+        })
+        .collect()
+}
+fn wait(work: &Work, start: Instant, ms: u64) {
+    while start.elapsed() < Duration::from_millis(ms) && work.valid() {
+        std::thread::sleep(Duration::from_millis(40))
+    }
+}
+impl Work {
+    pub(super) fn observe(&self) {
+        let mut screen = Screen::new();
+        let mut o = Observer::default();
+        let mut previous = None;
+
+        while self.valid() {
+            let start = Instant::now();
+            let window = foreground(&screen);
+            if window != previous {
+                o.poll(&mut screen, None, &[]);
+                let mut s = self.session.lock().unwrap();
+
+                s.shop = None;
+                previous = window;
+            }
+            if let Some(win) = window {
+                let v = {
+                    let s = self.session.lock().unwrap();
+                    o.layout.tabs = s.layout.tabs;
+                    // Invalid header short-circuits Rect::pixels before any owned-list capture.
+                    o.layout.header = Crop(0, 0, 0, 0);
+                    s.revision
+                };
+                if !self.valid() {
+                    break;
+                }
+                let snap = o.poll(&mut screen, Some("current"), &[]);
+                if self.valid() && foreground(&screen) == window {
+                    self.session.lock().unwrap().accept(snap, start, win, v);
+                }
+            }
+            wait(self, start, 600)
+        }
+        o.poll(&mut screen, None, &[]);
+    }
+    pub(super) fn bars(&self, cards: &[Choice]) -> Vec<Hint> {
+        let ids = cards.iter().map(|c| c.id).collect::<Vec<_>>();
+        let s = self.session.lock().unwrap();
+        let result = s.advice(&self.context, &ids);
+        drop(s);
+        Self::format_bars(cards, result)
+    }
+    pub(super) fn format_bars(cards: &[Choice], result: metaui::tactics::Advice) -> Vec<Hint> {
+        cards
+            .iter()
+            .zip(result.picks)
+            .map(|(c, p)| Hint {
+                x: c.x + c.width / 2.,
+                y: 0.18,
+                preferred: false,
+                text: p.label.into(),
+            })
+            .collect()
+    }
+    pub(super) fn heartbeat(&self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let context = NEXT.fetch_add(2, Ordering::Relaxed);
+        let hud = Hud::default();
+        let mut poll = inventory::Poll::default();
+        let screen = Screen::new();
+        while self.valid() {
+            let start = Instant::now();
+            let window = foreground(&screen);
+            poll.tick(self, window);
+            {
+                let mut s = self.session.lock().unwrap();
+                s.transition(window);
+                if window.is_none() {
+                    s.validate_window();
+                }
+                if window.is_none() && s.board.bound.is_some_and(|w| !window_exists(w)) {
+                    s.board.stop("游戏窗口已关闭，请重新校准");
+                }
+
+                if !s.paused
+                    && window.is_some()
+                    && s.board.focus(window)
+                    && self.valid()
+                    && let Some(win) = window
+                {
+                    let held = s.current.held.clone();
+                    let hero = self
+                        .job
+                        .upgrade()
+                        .and_then(|j| u32::try_from(j.lease.hero()).ok());
+                    let slots = s.board.poll((context, win.0), hero, &held);
+                    let after = foreground(&screen);
+                    if !self.valid() {
+                        s.board.stop("本局已结束");
+                    } else if after != window {
+                        s.transition(after);
+                        if after.is_some() {
+                            s.board.focus(after);
+                        }
+                        hud.clear();
+                        continue;
+                    } else {
+                        s.review(&self.dict, slots);
+                    }
+                }
+            }
+            if let Some(win) = window {
+                let frame = self.frame(win, context);
+                if self.valid() && foreground(&screen) == Some(win) {
+                    hud.update(frame)
+                } else {
+                    hud.clear();
+                }
+            } else {
+                hud.clear();
+            }
+            while hud.poll().is_some() {}
+            wait(self, start, 240)
+        }
+        hud.clear();
+        let mut s = self.session.lock().unwrap();
+        s.close();
+    }
+    fn frame(&self, win: Window, context: u64) -> Frame {
+        let s = self.session.lock().unwrap();
+        let gear = s.gear(win);
+        let ids = s.ids(win).to_vec();
+        let p = s.progress(Some(win), &ids);
+        let (ids_owned, inventory_status) = s.inventory.view(Some(win));
+        let owned = ids_owned.map(|v| v.to_vec());
+        let last = s.last();
+        let status = s.board.enabled.then(|| s.board.status.clone());
+        let mut f = Frame {
+            mode: Mode::Game,
+            context: context + gear as u64,
+            title: format!(
+                "{} · {} · {}",
+                self.title,
+                if gear { "出装" } else { "选卡" },
+                s.round_label(p.round)
+            ),
+            reserved: reserved(&s.layout, win),
+            ..Default::default()
+        };
+        drop(s);
+        let a = self
+            .context
+            .advise(&ids, &p.held, p.round, owned.as_deref());
+        let owned = owned.unwrap_or_default();
+        let mut row = |text: String, tone| {
+            // Keep each line within the HUD's 28-em body.
+            let chars = text.chars().collect::<Vec<_>>();
+            for chunk in chars.chunks(25) {
+                f.rows.push(Row {
+                    text: chunk.iter().collect(),
+                    tone,
+                })
+            }
+        };
+        if let Some(msg) = status {
+            row(msg, Tone::Reference)
+        }
+        if !self.context.compatible {
+            row("版本或分段不符，请同步统计和词典".into(), Tone::LowSample)
+        } else if gear {
+            row(inventory_status, Tone::Reference);
+            if a.equipment.is_empty() {
+                row("暂无适用装备数据或已购齐".into(), Tone::Reference)
+            }
+            for g in a.equipment.iter().take(6) {
+                let items = g
+                    .row
+                    .ids
+                    .iter()
+                    .filter(|id| !owned.contains(id))
+                    .map(|id| {
+                        self.items
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("#{id}"))
+                    })
+                    .collect::<Vec<_>>();
+                row(
+                    format!(
+                        "{} {}{}",
+                        g.row.group,
+                        if items.len() < g.row.ids.len() {
+                            "套装还缺 "
+                        } else {
+                            ""
+                        },
+                        items.join("、")
+                    ),
+                    Tone::Normal,
+                );
+                row(
+                    format!(
+                        "{} {}{}",
+                        g.reason,
+                        if g.row.augment.is_none() && g.row.ids.len() > 1 {
+                            format!("整套 {:.1}% · {}局 ", g.row.win_rate, g.row.games)
+                        } else {
+                            String::new()
+                        },
+                        if g.row.low_sample { "低样本" } else { "" }
+                    ),
+                    Tone::Reference,
+                )
+            }
+        } else {
+            if ids.is_empty() {
+                row("等待候选 · 对局页可手动补录".into(), Tone::Reference);
+            }
+            for (i, p) in a.picks.iter().enumerate() {
+                row(
+                    format!("{} {} {}", i + 1, name(&self.dict, p.id), p.label),
+                    match p.label {
+                        "低样本" => Tone::LowSample,
+                        _ => Tone::Normal,
+                    },
+                );
+            }
+            for (i, p) in a.picks.iter().enumerate() {
+                if !p.reason.is_empty() {
+                    row(format!("{} {}", i + 1, p.reason), Tone::Reference)
+                }
+            }
+        }
+        row(
+            if p.held.is_empty() {
+                "已选未确认 · 对局页可补录".into()
+            } else {
+                format!("已选 {}", names(&self.dict, &p.held).join("、"))
+            },
+            Tone::Normal,
+        );
+        row(last, Tone::Reference);
+        if gear || !ids.is_empty() {
+            row(
+                format!(
+                    "{} · {} · {}",
+                    self.context.patch,
+                    if self.context.band.is_empty() {
+                        "全分段"
+                    } else {
+                        &self.context.band
+                    },
+                    self.context.source
+                ),
+                Tone::Reference,
+            );
+        }
+        f
+    }
+}
+#[derive(Default)]
+pub(super) struct Controls {
+    slot: Option<usize>,
+    draft: String,
+    message: String,
+    show: bool,
+    calibrate: bool,
+    area: usize,
+    coords: String,
+    items: String,
+    history: bool,
+}
+fn parse_crop(text: &str) -> Option<Crop> {
+    let nums = text
+        .split_whitespace()
+        .map(str::parse::<i32>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let [x, y, w, h] = nums.try_into().ok()?;
+    ((-570..=540).contains(&x)
+        && (72..=650).contains(&y)
+        && (48..=340).contains(&w)
+        && (20..=55).contains(&h)
+        && x + w <= 570)
+        .then_some(Crop(x, y, w, h))
+}
+impl Controls {
+    fn round_controls(&mut self, ui: &mut Ui, s: &mut Session, d: &MetaSnapshot) {
+        let r = s.window.and_then(|w| s.estimate(w, s.ids(w)));
+        ui.text(s.round_label(s.current.round.or(r))).muted();
+        ui.row().gap(5).children(|ui| {
+            ui.text("选卡轮次");
+            for r in 0..=4 {
+                let value = (r != 0).then_some(r);
+                let label = if r == 0 {
+                    "恢复自动".into()
+                } else {
+                    r.to_string()
+                };
+                if ui
+                    .button(format!(
+                        "{}{label}",
+                        if s.current.round == value { "✓" } else { "" }
+                    ))
+                    .clicked()
+                {
+                    s.lock_round(value);
+                }
+            }
+            if ui.button("撤回").clicked() {
+                s.undo();
+                self.slot = None
+            }
+            if ui.button("清除已选").clicked() {
+                s.recall = None;
+                s.apply(d, vec![], true);
+                self.slot = None
+            }
+        });
+    }
+
+    pub(super) fn panel(
+        &mut self,
+        ui: &mut Ui,
+        job: &Arc<Job>,
+        network: Option<meta_data::DataNetwork>,
+        d: &MetaSnapshot,
+        last: &[i64],
+    ) {
+        let mut s = job.session.lock().unwrap();
+        s.board_panel(ui, job, d, network);
+        ui.row().gap(6).children(|ui| {
+            ui.switch(&mut self.show, "本局纠正");
+            ui.switch(&mut s.manual_shop, "常看出装");
+            ui.text(if s.paused {
+                "已选自动更新暂停"
+            } else {
+                "手动补录或纠正"
+            });
+        });
+        ui.text(format!(
+            "已选 {}  ·  {}",
+            if s.current.held.is_empty() {
+                "未确认".into()
+            } else {
+                names(d, &s.current.held).join("、")
+            },
+            s.last()
+        ));
+        if !self.show {
+            return;
+        }
+        self.round_controls(ui, &mut s, d);
+        ui.row().gap(6).children(|ui| {
+            if ui.button("新增").clicked() {
+                self.slot = None
+            }
+            for (i, id) in s.current.held.iter().enumerate() {
+                if ui.button(format!("换{} {}", i + 1, name(d, *id))).clicked() {
+                    self.slot = Some(i)
+                }
+            }
+        });
+        let mut chosen = None;
+        ui.row().gap(6).children(|ui| {
+            ui.text(
+                self.slot
+                    .map_or("确认新增".into(), |i| format!("替换槽{}", i + 1)),
+            );
+            ui.text_input(&mut self.draft)
+                .placeholder("强化全名或 ID")
+                .w(150);
+            if ui.button("确认").clicked() {
+                chosen = resolve(d, &self.draft);
+                self.message = "名称缺失或重名，请核对 ID".into()
+            }
+        });
+        if !last.is_empty() && s.recalled(d) == last {
+            ui.row().gap(5).children(|ui| {
+                ui.text("从上次候选确认");
+                for (i, id) in last.iter().enumerate() {
+                    if ui.button(format!("{} {}", i + 1, name(d, *id))).clicked() {
+                        chosen = Some(*id)
+                    }
+                }
+            });
+        }
+        if let Some(id) = chosen
+            && job.current()
+        {
+            let mut held = s.current.held.clone();
+            if let Some(i) = self.slot {
+                if let Some(slot) = held.get_mut(i) {
+                    *slot = id
+                }
+            } else {
+                held.push(id)
+            }
+            self.message = if s.apply(d, held, true) {
+                self.slot = None;
+                "已更新，核对后可恢复自动追踪".into()
+            } else {
+                "已满、重复或无效，请核对槽位和 ID".into()
+            };
+        }
+        if !self.history
+            && let Some(c) = s.history.iter_mut().rev().find(|c| c.markable)
+        {
+            ui.text(format!("最近变化 {} {}", c.label(), c.detail));
+            c.mark(ui);
+        }
+        ui.row().gap(6).children(|ui| {
+            ui.switch(&mut self.history, "变化记录");
+            ui.switch(&mut self.calibrate, "商店区域");
+            ui.text_input(&mut self.items)
+                .w(165)
+                .placeholder("已购装备 ID 空格分隔");
+            if ui.button("更新已购").clicked() {
+                let ids = self
+                    .items
+                    .split_whitespace()
+                    .map(str::parse::<i64>)
+                    .collect::<Result<Vec<_>, _>>();
+                match ids {
+                    Ok(ids)
+                        if ids.len() <= 7
+                            && ids.iter().all(|id| {
+                                *id > 0
+                                    && d.assets
+                                        .iter()
+                                        .any(|a| a.id == *id && a.icon.starts_with("item/"))
+                            }) =>
+                    {
+                        s.inventory.set(Some(ids));
+                        self.message = "已更新装备排除列表".into()
+                    }
+                    _ => self.message = "请核对装备 ID".into(),
+                }
+            }
+        });
+        ui.row().gap(6).children(|ui| {
+            ui.text(s.inventory.view(s.inventory.window).1);
+            if ui.button("恢复自动已购").clicked() {
+                s.inventory.set(None);
+                self.items.clear();
+                self.message.clear();
+            }
+        });
+        if !self.message.is_empty() {
+            ui.text(&self.message);
+        }
+        if self.history {
+            for (i, c) in s.history.iter_mut().enumerate().rev() {
+                ui.text(format!("{} {} {}", i + 1, c.label(), c.detail));
+                if c.markable {
+                    c.mark(ui);
+                }
+            }
+        }
+        if self.calibrate {
+            ui.text(
+                "按游戏高度折算至1080。输入左边距（中心为0）、顶距、宽、高，空格分隔。仅本局。",
+            );
+            let mut r = regions(&s.layout);
+            ui.row().gap(5).children(|ui| {
+                for (i, label) in ["推荐", "所有物品"].iter().enumerate() {
+                    if ui.button(*label).clicked() {
+                        self.area = i;
+                        self.coords.clear()
+                    }
+                }
+            });
+            let Crop(x, y, w, h) = r[self.area];
+            ui.row().gap(5).children(|ui| {
+                ui.text(format!("区域{} · {x} {y} {w} {h}", self.area + 1));
+                ui.text_input(&mut self.coords).w(155);
+                if ui.button("应用校准").clicked() {
+                    if let Some(c) = parse_crop(&self.coords) {
+                        r[self.area] = c;
+                        s.layout = layout(r);
+                        s.revision += 1;
+                        s.shop = None;
+                        self.message = "已应用校准".into();
+                    } else {
+                        self.message = "横向限±570，顶距72–650，宽48–340，高20–55".into()
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl Change {
+    fn mark(&mut self, ui: &mut Ui) {
+        ui.row().gap(5).children(|ui| {
+            ui.text("手动标记");
+            for reason in ["质变", "潘朵拉", "更正", "原因未知"] {
+                if ui.button(reason).clicked() {
+                    self.cause = reason
+                }
+            }
+        });
+    }
+
+    fn label(&self) -> String {
+        if !self.cause.is_empty() {
+            format!("手动标记·{}", self.cause)
+        } else if let Some(h) = &self.hint {
+            h.clone()
+        } else if self.swap {
+            "已替换".into()
+        } else {
+            String::new()
+        }
+    }
+}
+// AramHex IDs, not the shorter Arena IDs. Chaos has no discriminating target tier.
+fn possible(d: &MetaSnapshot, old: &[i64], next: &[i64], cards: &[i64]) -> Option<String> {
+    let tier = |id: i64| {
+        let a = d
+            .assets
+            .iter()
+            .find(|a| a.id == id && a.icon.starts_with("augment/"))?;
+        if resolve(d, &a.name) != Some(id) {
+            return None;
+        }
+        a.rarity.as_deref()
+    };
+    if old.is_empty()
+        || !matches!(cards.len(), 3 | 4)
+        || cards.iter().enumerate().any(|(i, id)| {
+            cards[..i].contains(id) || tier(*id).is_none() || old.contains(id) || next.contains(id)
+        })
+        || old
+            .iter()
+            .chain(next)
+            .any(|&id| !matches!(tier(id), Some("gold" | "prismatic" | "silver")))
+    {
+        return None;
+    }
+    let mut sources = cards
+        .iter()
+        .copied()
+        .filter(|id| matches!(id, 1237 | 1238 | 1243 | 12317));
+    let id = sources.next()?;
+    if sources.next().is_some() {
+        return None;
+    }
+    let (title, source, target, label) = match id {
+        1237 => ("质变：黄金阶", "silver", "gold", "新增黄金"),
+        1238 => ("质变：棱彩阶", "gold", "prismatic", "新增棱彩"),
+        12317 => ("潘朵拉的盒子", "prismatic", "prismatic", "全槽变棱彩"),
+        _ => return None,
+    };
+    if name(d, id) != title || cards.iter().any(|&x| tier(x) != Some(source)) {
+        return None;
+    }
+    if id == 12317 {
+        if next.len() < old.len()
+            || next.len() > old.len() + 1
+            || next
+                .iter()
+                .any(|x| old.contains(x) || tier(*x) != Some(target))
+        {
+            return None;
+        }
+    } else if !next.starts_with(old)
+        || next.len() != old.len() + 1
+        || tier(*next.last()?) != Some(target)
+    {
+        return None;
+    }
+    Some(format!("可能是{title}（近期候选，{label}）"))
+}
+#[derive(Default)]
+struct Board {
+    column: Option<AlliedColumn>,
+    portrait: Option<(u32, cpui::Bitmap)>,
+    face_error: bool,
+    baseline: Option<Instant>,
+    offer: Option<(Instant, Vec<i64>)>,
+    enabled: bool,
+    generation: u64,
+    tracker: overlay_ocr::scoreboard::Tracker,
+    loading: bool,
+    count: usize,
+    total: usize,
+    armed: bool,
+    bound: Option<Window>,
+    status: String,
+}
+impl Board {
+    fn poll(&mut self, binding: (u64, usize), hero: Option<u32>, held: &[i64]) -> [Option<i64>; 4] {
+        let Some(col) = self.column else {
+            return self.tracker.poll_with_held(Some(binding), held);
+        };
+        if let Some((id, b)) = self.portrait.take() {
+            if hero != Some(id)
+                || !self
+                    .tracker
+                    .enable_auto(binding, id, col, b.size().0, b.rgba())
+            {
+                self.stop("头像不可用，请改用两点校准");
+                return [None; 4];
+            }
+        }
+        self.tracker
+            .poll_auto(hero.map(|id| (binding, id, col)), held)
+    }
+    fn locate(&mut self, j: &Arc<Job>, col: AlliedColumn, network: Option<meta_data::DataNetwork>) {
+        self.stop(if network.is_some() {
+            "正在准备本人头像"
+        } else {
+            "正在读取本人头像"
+        });
+        if !j.unique_hero || !j.current() {
+            self.status = "本人英雄未确认或重复，请用两点校准".into();
+            return;
+        }
+        let Ok(hero) = u32::try_from(j.lease.hero()) else {
+            return;
+        };
+        self.column = Some(col);
+
+        let token = self.generation;
+        let patch = j.patch.clone();
+        let weak = Arc::downgrade(j);
+        std::thread::spawn(move || {
+            let active = || {
+                weak.upgrade().is_some_and(|j| {
+                    j.current() && j.session.lock().unwrap().board.generation == token
+                })
+            };
+            let face = crate::icons::portrait(&patch, hero, network.clone(), active);
+            if let Some(j) = weak.upgrade().filter(|j| j.current()) {
+                let mut s = j.session.lock().unwrap();
+                let b = &mut s.board;
+                if b.generation != token {
+                    return;
+                }
+
+                b.portrait = face.map(|f| (hero, f));
+                b.armed = b.portrait.is_some();
+                b.face_error = !b.armed;
+                b.status = if b.armed {
+                    "切回游戏，按住 Tab 定位本人"
+                } else {
+                    if network.is_some() {
+                        "头像下载或版本校验失败，请重试或用两点校准"
+                    } else {
+                        "未找到本版头像，请准备头像或用两点校准"
+                    }
+                }
+                .into();
+                if b.armed {
+                    s.paused = false;
+                }
+            }
+        });
+    }
+
+    fn stop(&mut self, reason: &str) {
+        self.baseline = None;
+        self.offer = None;
+        self.armed = false;
+        self.bound = None;
+        self.generation += 1;
+        self.loading = false;
+        self.face_error = false;
+        self.column = None;
+        self.portrait = None;
+        self.tracker.cancel();
+        self.status = reason.into();
+    }
+    fn focus(&mut self, win: Option<Window>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.bound.is_some() && win.is_none() {
+            self.baseline = None;
+            self.offer = None;
+            self.tracker.suspend();
+            self.status = self.tracker.status().into();
+            return false;
+        }
+        if self.bound.is_some() && win != self.bound {
+            self.stop("窗口变化，请重新校准");
+        }
+        if self.armed && win.is_some() {
+            self.armed = false;
+            self.bound = win;
+            if self.column.is_none() {
+                self.tracker.begin_calibration();
+            }
+        }
+        self.bound.is_some()
+    }
+    fn prepare(
+        &mut self,
+        job: &Arc<Job>,
+        d: &MetaSnapshot,
+        network: Option<meta_data::DataNetwork>,
+    ) {
+        self.stop("正在读取本版图标");
+        let token = self.generation;
+        let weak = Arc::downgrade(job);
+        let patch = d.patch_version.clone();
+        let assets = d
+            .assets
+            .iter()
+            .filter(|a| a.icon.starts_with("augment/"))
+            .map(|a| (a.id, a.icon.clone()))
+            .collect::<Vec<_>>();
+        self.total = assets.len();
+        self.loading = true;
+        let _ = std::thread::spawn(move || {
+            let active = || {
+                weak.upgrade().is_some_and(|j| {
+                    j.current() && j.session.lock().unwrap().board.generation == token
+                })
+            };
+            let (tracker, n) =
+                crate::icons::board_icons(&patch, &assets, network, active, |i, n| {
+                    if let Some(j) = weak.upgrade() {
+                        let mut s = j.session.lock().unwrap();
+                        if s.board.generation == token {
+                            s.board.status = format!("准备图标 {i}/{} · 可用 {n}", assets.len())
+                        }
+                    }
+                });
+            if let Some(j) = weak.upgrade().filter(|j| j.current()) {
+                let mut s = j.session.lock().unwrap();
+                let b = &mut s.board;
+                if b.generation == token {
+                    b.tracker = tracker;
+                    b.count = n;
+                    b.loading = false;
+                    b.status = if n < 2 {
+                        "图标不足，请联网准备或手动补录"
+                    } else {
+                        "待校准，缺图请联网准备或手动补录"
+                    }
+                    .into();
+                }
+            }
+        });
+    }
+}
+impl Session {
+    pub(super) fn close(&mut self) {
+        self.recall = None;
+        self.transition(None);
+        self.auto.invalidate();
+        self.current.round = None;
+        self.history.clear();
+        self.board.stop("本局已结束");
+    }
+    pub(super) fn transition(&mut self, window: Option<Window>) {
+        if self
+            .recall
+            .as_ref()
+            .is_some_and(|(w, _, _)| window.is_some_and(|next| next != *w))
+        {
+            self.recall = None;
+        }
+        if self.window != window {
+            self.window = window;
+            if window.is_none() {
+                self.board.focus(None);
+            }
+            self.revision += 1;
+            self.auto.focus(window);
+            self.inventory.focus(window);
+            self.live = None;
+            self.shop = None;
+        }
+    }
+    fn review(&mut self, d: &MetaSnapshot, slots: [Option<i64>; 4]) {
+        use overlay_ocr::scoreboard::Phase;
+        let b = &mut self.board;
+        if b.bound.is_none() {
+            return;
+        }
+        if !b.tracker.active() {
+            let reason = if b.tracker.phase() == Phase::Manual {
+                b.tracker.status()
+            } else {
+                "窗口或校准失效，请重新校准"
+            };
+            b.stop(reason);
+            return;
+        }
+        b.status = b.tracker.status().into();
+        match b.tracker.phase() {
+            Phase::Confirmed if slots.iter().any(Option::is_some) => self.slots(d, slots),
+            Phase::Manual => {
+                b.baseline = None;
+                b.offer = None;
+            }
+            _ => {}
+        }
+    }
+    fn slots(&mut self, d: &MetaSnapshot, slots: [Option<i64>; 4]) {
+        if self.paused || !self.board.enabled || self.board.bound.is_none() {
+            return;
+        }
+        let ids = slots.into_iter().map_while(|x| x).collect::<Vec<_>>();
+        if ids.len() < self.current.held.len() || slots[ids.len()..].iter().any(Option::is_some) {
+            self.board.offer = None;
+            self.board.baseline = None;
+            self.board.status = "缺格或尚未稳定，保留原已选".into();
+        } else if !ids.is_empty() {
+            let n = ids.len();
+            self.board.status = if ids == self.current.held || self.apply(d, ids, false) {
+                self.board.baseline = Some(Instant::now());
+                if n == 4 {
+                    "已核对全部四格".into()
+                } else {
+                    format!("已核对前 {n} 格 · 其余未确认")
+                }
+            } else {
+                self.board.offer = None;
+                self.board.baseline = None;
+                "槽位冲突，请手动核对".into()
+            };
+        }
+    }
+    fn board_panel(
+        &mut self,
+        ui: &mut Ui,
+        j: &Arc<Job>,
+        d: &MetaSnapshot,
+        net: Option<meta_data::DataNetwork>,
+    ) {
+        let b = &mut self.board;
+        let before = b.enabled;
+        ui.switch(&mut b.enabled, "按 Tab 识别我的已选（本局）");
+        if !b.enabled {
+            if before {
+                *b = Board {
+                    generation: b.generation + 1,
+                    ..Default::default()
+                }
+            }
+            return;
+        }
+        if !before {
+            b.prepare(j, d, None)
+        }
+        if !b.loading && b.count >= 2 && j.unique_hero {
+            ui.text("自动定位 · 请选择我方所在列").muted();
+            ui.row().gap(5).children(|ui| {
+                for (col, name) in [
+                    (AlliedColumn::Left, "左列"),
+                    (AlliedColumn::LeftMirrored, "左列（镜像）"),
+                    (AlliedColumn::Right, "右列"),
+                ] {
+                    if b.column == Some(col) {
+                        ui.text(format!("我方在{name}"));
+                    } else if ui
+                        .button(format!(
+                            "{}我方在{name}",
+                            if self.paused {
+                                "恢复并确认"
+                            } else {
+                                "确认"
+                            }
+                        ))
+                        .clicked()
+                    {
+                        b.locate(j, col, None);
+                    }
+                }
+            });
+            if let Some(col) = b.column
+                && b.face_error
+            {
+                if net.is_none() {
+                    ui.text("请先配置数据网络");
+                } else if ui.button("联网准备本人头像").clicked() {
+                    b.locate(j, col, net.clone())
+                }
+            }
+        }
+        if !j.unique_hero {
+            ui.text("无法确认唯一头像，请用两点校准。");
+        }
+        if b.column.is_none() {
+            ui.text(
+                "两点校准 · 回到游戏按住 Tab，在本人首格和正下方第四格中心各停 1 秒，再移开鼠标。",
+            )
+            .muted();
+        }
+        ui.row().gap(5).children(|ui| {
+            if !b.loading {
+                if net.is_none() && b.count < 2 {
+                    ui.text("请先配置数据网络");
+                }
+                if net.is_some() && ui.button("联网准备强化图标").clicked() {
+                    b.prepare(j, d, net)
+                } else if ui.button("重读缓存").clicked() {
+                    b.prepare(j, d, None)
+                } else if b.count >= 2
+                    && ui
+                        .button(if self.paused {
+                            "恢复自动并两点校准"
+                        } else {
+                            "两点校准"
+                        })
+                        .clicked()
+                {
+                    self.paused = false;
+                    b.stop("等待切回游戏后开始校准");
+                    b.armed = true;
+                }
+            }
+            if ui.button("取消并关闭").clicked() {
+                *b = Board {
+                    generation: b.generation + 1,
+                    ..Default::default()
+                }
+            }
+        });
+        if b.enabled {
+            ui.text(format!("图标 {}/{} · {}", b.count, b.total, b.status));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const WIN: Window = (1, 1920, 1080);
+    #[test]
+    fn shop_interrupts_only_live_cards() {
+        for n in [3, 4] {
+            let mut s = Session::default();
+            s.transition(Some(WIN));
+            s.current.held = vec![1048];
+            s.current.round = Some(2);
+            s.board.bound = Some(WIN);
+            s.manual_shop = true;
+            s.live = Some((Instant::now(), WIN, (1..=n).collect()));
+            assert!(s.gear(WIN) && !s.shop_open(WIN));
+            assert!(!s.ids(WIN).is_empty());
+            let old = s.revision;
+            let open = Snapshot {
+                shop_open: true,
+                ..Default::default()
+            };
+            s.accept(open, Instant::now(), WIN, old);
+            assert!(s.live.is_none());
+            assert_ne!(old, s.revision);
+            s.accept(Snapshot::default(), Instant::now(), WIN, old);
+            assert!(s.shop_open(WIN));
+            s.accept(Snapshot::default(), Instant::now(), WIN, s.revision);
+            assert!(s.gear(WIN) && !s.shop_open(WIN));
+            assert!(s.live.is_none() && s.history.is_empty());
+            assert_eq!(s.current.held, [1048]);
+            assert_eq!(s.current.round, Some(2));
+            assert_eq!(s.board.bound, Some(WIN));
+        }
+    }
+    #[test]
+    fn recall_is_manual_and_session_local() {
+        let mut d = fixture().dict.clone();
+        for ids in [vec![1047, 1068, 1388], vec![1047, 1068, 1388, 1048]] {
+            let mut s = Session::default();
+            s.transition(Some(WIN));
+            for invalid in [
+                vec![1047, 1068],
+                vec![1047, 1047, 1388],
+                vec![1047, 1068, 99999],
+            ] {
+                s.live = Some((Instant::now(), WIN, invalid));
+                s.snapshot(&d);
+                assert!(s.matching_ids(&d).is_empty());
+            }
+            s.live = Some((Instant::now(), WIN, ids.clone()));
+            s.snapshot(&d);
+            s.live = Some((
+                Instant::now() - Duration::from_secs(1),
+                WIN,
+                vec![1098, 1068, 1047],
+            ));
+            s.snapshot(&d);
+            assert_eq!(s.matching_ids(&d), ids);
+            s.accept(
+                Snapshot {
+                    shop_open: true,
+                    ..Default::default()
+                },
+                Instant::now(),
+                WIN,
+                s.revision,
+            );
+            s.transition(None);
+            assert_eq!(s.matching_ids(&d), ids);
+            assert!(s.ids(WIN).is_empty() && s.board.offer.is_none() && s.history.is_empty());
+            assert!(s.current.held.is_empty() && s.current.round.is_none());
+            s.lock_round(Some(2));
+            assert!(s.apply(&d, vec![1047], true));
+            assert!(!s.apply(&d, vec![1047, 1047], true));
+            s.undo();
+            assert!(s.current.held.is_empty());
+            assert_eq!(s.current.round, Some(2));
+            s.transition(Some(WIN));
+            assert!(s.live.is_none());
+            s.transition(Some((2, 1920, 1080)));
+            assert!(s.matching_ids(&d).is_empty());
+            s.transition(Some(WIN));
+            s.live = Some((Instant::now(), WIN, ids));
+            s.snapshot(&d);
+            d.assets[0].name.push('甲');
+            assert!(s.matching_ids(&d).is_empty());
+            s.snapshot(&d);
+            s.close();
+            assert!(s.recall.is_none());
+        }
+    }
+    fn fixture() -> Work {
+        scored_fixture(None)
+    }
+    fn scored_fixture(rate: Option<f64>) -> Work {
+        let mut dict = meta_data::dictionary();
+        let mut stats = meta_data::sample();
+        dict.patch_version = "16.24.1".into();
+        stats.patch_version = "16.24".into();
+        let hero = &mut stats.champions[0];
+        hero.games = 10000;
+        hero.win_rate = 50.;
+        hero.augments.clear();
+        let template = dict.assets[0].clone();
+        dict.assets.clear();
+        for (id, title, win_rate) in [
+            (1047, "关键暴击", 51.),
+            (1068, "循环往复", 51.5),
+            (1048, "珠光护手", 44.),
+            (1098, "急急小子", 43.),
+            (1388, "无限循环往复", rate.unwrap_or(40.)),
+        ] {
+            dict.assets.push(core_model::Asset {
+                id,
+                name: title.into(),
+                description: match id {
+                    1047 => "获得暴击几率",
+                    1048 => "技能伤害可以暴击",
+                    1068 => "技能急速",
+                    1098 => "技能急速提供移动速度",
+                    1388 if rate.is_some() => "每次参与击杀获得技能急速",
+                    _ => "",
+                }
+                .into(),
+                icon: "augment/test".into(),
+                ..template.clone()
+            });
+            hero.augments.push(core_model::AugmentMeta {
+                id,
+                games: 900,
+                win_rate,
+                low_sample: false,
+            })
+        }
+        if let Some(rate) = rate {
+            hero.augments[0].win_rate = 100. - rate;
+        }
+        stats.equipment.insert(
+            hero.id,
+            [(3031, 1048), (3158, 1098)]
+                .map(|(item, id)| core_model::Recommendation {
+                    group: "核心".into(),
+                    ids: vec![item],
+                    augment: Some(id),
+                    games: 300,
+                    ..Default::default()
+                })
+                .to_vec(),
+        );
+        Work {
+            job: Weak::new(),
+            session: Default::default(),
+            title: "测试".into(),
+            context: metaui::tactics::Context::new(&stats.champions[0], &dict, &stats),
+            dict,
+            items: [(3031, "无尽".into()), (3158, "鞋子".into())].into(),
+        }
+    }
+    fn pulse(work: &Work, epoch: u64, seconds: f64, level: u8, dead: bool) {
+        let mut s = work.session.lock().unwrap();
+        s.transition(Some(WIN));
+        s.inventory.finish(
+            epoch,
+            Instant::now(),
+            Ok(league_bridge::inventory::Snapshot {
+                level: Some(level),
+                dead: Some(dead),
+                seconds,
+                ids: vec![3158],
+            }),
+        );
+    }
+    fn present(work: &Work, ids: [i64; 3], expected: Option<u8>) -> Vec<Hint> {
+        let cards = ids.map(|id| Choice {
+            id,
+            x: 0.3,
+            y: 0.4,
+            width: 0.1,
+            height: 0.03,
+        });
+        let mut tracker = Tracker::default();
+        assert!(
+            tracker
+                .update(Duration::ZERO, Some(cards.to_vec()))
+                .is_none()
+        );
+        let stable = tracker
+            .update(Duration::from_millis(240), Some(cards.to_vec()))
+            .unwrap();
+        let bars = work.bars(stable);
+        {
+            let mut s = work.session.lock().unwrap();
+            assert_eq!(s.progress(Some(WIN), &ids).round, expected);
+            s.live = Some((Instant::now(), WIN, ids.to_vec()));
+            s.remember();
+        }
+        let frame = work.frame(WIN, 0);
+        println!(
+            "{ids:?} {} preferred={:?}",
+            frame.title,
+            bars.iter().position(|b| b.preferred)
+        );
+        assert!(
+            frame
+                .title
+                .contains(&expected.map_or("待确认".into(), |n| format!("第{n}轮")))
+        );
+        assert!(bars.iter().all(|b| !b.preferred));
+        bars
+    }
+    #[test]
+    fn round_queue_replay() {
+        let mut work = fixture();
+        let mut template = work.dict.assets[0].clone();
+        for id in 2000..2010 {
+            template.id = id;
+            template.name = format!("测试{id}");
+            work.dict.assets.push(template.clone());
+        }
+        let first = [1047, 1068, 1388];
+        pulse(&work, 1, 1., 3, false);
+        present(&work, first, None);
+        pulse(&work, 1, 3., 3, false);
+        present(&work, first, Some(1));
+        present(&work, [1047, 1068, 1048], Some(1));
+        present(&work, [2000, 2001, 2002], Some(1));
+        present(&work, first, Some(1));
+        pulse(&work, 1, 60., 15, true);
+        present(&work, first, Some(1));
+        let mut slots = [None; 4];
+        for (i, id) in [1047, 2000, 2003, 2006].into_iter().enumerate() {
+            slots[i] = Some(id);
+            {
+                let mut s = work.session.lock().unwrap();
+                s.board.enabled = true;
+                s.board.bound = Some(WIN);
+                s.slots(&work.dict, slots);
+                s.slots(&work.dict, slots);
+                assert_eq!(s.current.held.len(), i + 1);
+            }
+            let n = 2000 + 3 * i as i64;
+            present(&work, [n, n + 1, n + 2], (i < 3).then_some(i as u8 + 2));
+        }
+        let mut s = work.session.lock().unwrap();
+        s.undo();
+        assert_eq!(s.estimate(WIN, &[2006, 2007, 2008]), None);
+    }
+    #[test]
+    fn round_delay_and_extras() {
+        let w = fixture();
+        let ids = [1047, 1068, 1388];
+        pulse(&w, 1, 1., 3, false);
+        pulse(&w, 1, 3., 3, false);
+        present(&w, ids, Some(1));
+        {
+            let mut s = w.session.lock().unwrap();
+            s.board.enabled = true;
+            s.board.bound = Some(WIN);
+            s.slots(&w.dict, [Some(1047), None, None, None]);
+        }
+        let next = [1048, 1098, 1388];
+        pulse(&w, 1, 4., 6, true);
+        present(&w, next, None);
+        pulse(&w, 1, 5., 7, false);
+        present(&w, next, None);
+        pulse(&w, 1, 6., 7, true);
+        present(&w, next, Some(2));
+        {
+            let mut s = w.session.lock().unwrap();
+            s.slots(&w.dict, [Some(1098), Some(1048), None, None]);
+            s.slots(&w.dict, [Some(1068), Some(1388), None, None]);
+            s.slots(&w.dict, [Some(1047), Some(1098), None, None]);
+        }
+        pulse(&w, 1, 7., 15, true);
+        present(&w, [1048, 1068, 1388], None);
+        let mut s = w.session.lock().unwrap();
+        s.lock_round(Some(3));
+        s.close();
+        s.undo();
+        assert_eq!(s.current.round, None);
+        assert!(s.live.is_none());
+    }
+    #[test]
+    fn round_controls_ui() -> crate::Result<()> {
+        struct Panel(Controls, Work);
+        impl cpui::App for Panel {
+            fn ui(&mut self, ui: &mut Ui) {
+                self.0
+                    .round_controls(ui, &mut self.1.session.lock().unwrap(), &self.1.dict);
+            }
+        }
+        let mut panel = Panel(Controls::default(), fixture());
+        let mut ctx = cpui::Context::new(crate::palette(false));
+        let mut buf = cpui::Offscreen::new(650., 220., 1.)?;
+        for (r, state) in [
+            (None, "轮次待确认"),
+            (Some(3), "锁定第3轮"),
+            (None, "轮次待确认"),
+        ] {
+            panel.1.session.lock().unwrap().lock_round(r);
+            for _ in 0..3 {
+                ctx.frame(&mut buf, &mut panel);
+            }
+            let text = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().or(n.value()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("{text}");
+            for expected in [state, "恢复自动", "撤回", "清除已选"] {
+                assert!(text.contains(expected), "{text}");
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_band_to_bars() {
+        let w = fixture();
+        let wide = 2304. / 4505.;
+        let mut frames = [
+            (1., 4),
+            (1., 4),
+            (wide, 4),
+            (wide, 4),
+            (wide, 3),
+            (wide, 3),
+            (wide, 4),
+            (wide, 4),
+        ]
+        .into_iter();
+        let mut shown = vec![];
+        let active = std::cell::Cell::new(true);
+        let mut count = 0;
+        poll(
+            &mut shown,
+            Reader {
+                matcher: Matcher::new(w.dict.assets.iter().map(|a| (a.id, a.name.as_str()))),
+                tracker: Tracker::default(),
+                view: View::default(),
+            },
+            |cards| w.bars(cards),
+            || active.get(),
+            |_| {
+                let (scale, n) = frames.next().unwrap();
+                let lines = w
+                    .dict
+                    .assets
+                    .iter()
+                    .take(n)
+                    .enumerate()
+                    .map(|(i, a)| OcrLine {
+                        text: a.name.clone(),
+                        x: 0.48 + 0.19 * scale * (i as f32 - 1.5),
+                        y: 0.44,
+                        width: 0.04,
+                        height: 0.03,
+                    })
+                    .collect();
+                Ok((lines, scale))
+            },
+            |out, bars| {
+                out.push(bars.map(|b| b.iter().map(|h| h.x).collect::<Vec<_>>()));
+                true
+            },
+            |_| {
+                count += 1;
+                active.set(count < 8);
+            },
+        );
+        assert_eq!(
+            shown.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [false, true, false, true, false, false, false, true, false]
+        );
+        for (i, scale) in [(1, 1.), (3, wide), (7, wide)] {
+            let bars = shown[i].as_ref().unwrap();
+            assert_eq!(bars.len(), 4);
+            for (j, x) in bars.iter().enumerate() {
+                assert!((x - (0.5 + 0.19 * scale * (j as f32 - 1.5))).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn round_worker() {
+        let mut baseline = None;
+        for rate in [0.1, 99.9] {
+            let w = scored_fixture(Some(rate));
+            pulse(&w, 1, 1., 3, false);
+            pulse(&w, 1, 3., 3, false);
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let alive = std::cell::Cell::new(true);
+                        let mut out = vec![];
+                        let mut published = 0;
+                        let mut rendered = String::new();
+                        poll(
+                            &mut out,
+                            Reader {
+                                matcher: Matcher::new(
+                                    w.dict.assets.iter().map(|a| (a.id, a.name.as_str())),
+                                ),
+                                tracker: Tracker::default(),
+                                view: View::default(),
+                            },
+                            |cards| w.bars(cards),
+                            || alive.get(),
+                            |_| {
+                                Ok((
+                                    ["关键暴击", "循环往复", "无限循环往复"]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, n)| OcrLine {
+                                            text: n.into(),
+                                            x: 0.29 + 0.19 * i as f32,
+                                            y: 0.44,
+                                            width: 0.08,
+                                            height: 0.03,
+                                        })
+                                        .collect(),
+                                    1.,
+                                ))
+                            },
+                            |out, bars| {
+                                out.push(bars.map(|v| {
+                                    assert!(v.iter().all(|b| !b.preferred));
+                                    v.iter().map(|b| b.text.clone()).collect::<Vec<_>>()
+                                }));
+                                true
+                            },
+                            |v| {
+                                published += 1;
+                                if !v.last_ids.is_empty() {
+                                    let mut s = w.session.lock().unwrap();
+                                    s.live = Some((Instant::now(), WIN, v.last_ids.clone()));
+                                    s.remember();
+                                    drop(s);
+                                    let frame = w.frame(WIN, 0);
+                                    assert!(frame.title.contains("推定第1轮"));
+                                    let rows = frame
+                                        .rows
+                                        .iter()
+                                        .map(|r| r.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    assert!(
+                                        rows.contains("无限循环往复 早期成长")
+                                            && !rows.contains('%'),
+                                        "{rows}"
+                                    );
+                                    rendered = format!("{} {rows}", frame.title);
+                                    println!("{rendered}");
+                                }
+                                if published >= 2 {
+                                    alive.set(false);
+                                }
+                            },
+                        );
+                        assert_eq!(out.len(), 3);
+                        assert!(out[0].is_none() && out[2].is_none());
+                        let bars = out[1].as_ref().unwrap();
+                        assert_eq!(bars.len(), 3);
+                        assert_eq!(bars[2], "早期成长");
+                        assert!(!rendered.is_empty());
+                        let output = (out, rendered);
+                        if let Some(previous) = baseline.as_ref() {
+                            assert_eq!(&output, previous);
+                        }
+                        baseline = Some(output);
+                    })
+                    .join()
+                    .unwrap()
+            });
+        }
+    }
+    #[test]
+    fn round_scoring() {
+        let w = scored_fixture(Some(51.2));
+        let ids = [1047, 1068, 1388];
+        pulse(&w, 1, 1., 3, false);
+        assert_eq!(present(&w, ids, None)[2].text, "技能急速");
+        pulse(&w, 1, 3., 3, false);
+        assert_eq!(present(&w, ids, Some(1))[2].text, "早期成长");
+        w.session.lock().unwrap().lock_round(Some(4));
+        assert_eq!(present(&w, ids, Some(4))[2].text, "成长时间短");
+        w.session.lock().unwrap().lock_round(None);
+        assert_eq!(present(&w, ids, Some(1))[2].text, "早期成长");
+        w.session.lock().unwrap().undo();
+        assert_eq!(present(&w, ids, Some(4))[2].text, "成长时间短");
+    }
+    #[test]
+    fn round_epochs_and_controls() {
+        let w = fixture();
+        let ids = [1047, 1068, 1388];
+        pulse(&w, 1, 2., 11, true);
+        present(&w, ids, None);
+        {
+            let mut s = w.session.lock().unwrap();
+            s.lock_round(Some(4));
+            s.inventory.set(Some(vec![3031]));
+        }
+        present(&w, ids, Some(4));
+        w.session.lock().unwrap().lock_round(None);
+        present(&w, ids, None);
+        let w = fixture();
+        w.session.lock().unwrap().inventory.set(Some(vec![3031]));
+        pulse(&w, 2, 1., 3, false);
+        pulse(&w, 2, 3., 3, false);
+        present(&w, ids, Some(1));
+        w.session.lock().unwrap().transition(None);
+        pulse(&w, 2, 4., 3, false);
+        present(&w, ids, None);
+        pulse(&w, 4, 5., 3, false);
+        present(&w, [1048, 1098, 1388], None);
+        present(&w, ids, Some(1));
+        pulse(&w, 4, 5., 3, false);
+        present(&w, ids, None);
+        pulse(&w, 4, 6., 3, false);
+        present(&w, ids, Some(1));
+        let mut s = w.session.lock().unwrap();
+        assert!(s.apply(&w.dict, vec![1047], true));
+        s.undo();
+        assert_eq!(s.estimate(WIN, &ids), None);
+    }
+    #[test]
+    fn confirmed_slot_drives_bars_and_shop() {
+        let work = fixture();
+        assert!(!work.session.lock().unwrap().board.enabled);
+        assert!(
+            work.frame(WIN, 2)
+                .rows
+                .iter()
+                .any(|r| r.text.contains("等待候选"))
+        );
+        let cards = [1047, 1068, 1388].map(|id| Choice {
+            id,
+            x: 0.3,
+            y: 0.4,
+            width: 0.1,
+            height: 0.03,
+        });
+        let seen = |n: &str, shop_open| Snapshot {
+            held: vec![n.into()],
+            shop_open,
+            ..Default::default()
+        };
+        let read = |n: &str, shop| {
+            let mut s = work.session.lock().unwrap();
+            let version = s.revision;
+            s.accept(seen(n, shop), Instant::now(), WIN, version);
+            s.board.enabled = true;
+            s.board.bound = Some(WIN);
+            s.slots(&work.dict, [resolve(&work.dict, n), None, None, None]);
+        };
+        let display = || {
+            let frame = work.frame(WIN, 2);
+            let text = frame
+                .rows
+                .into_iter()
+                .map(|r| r.text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("{} {text}", frame.title);
+            text
+        };
+        {
+            let mut s = work.session.lock().unwrap();
+            s.current.round = Some(2);
+            s.live = Some((Instant::now(), WIN, vec![1047, 1068, 1388]));
+            assert!(s.current.held.is_empty());
+        }
+        read("珠光护手", false);
+        assert_eq!(work.bars(&cards)[0].text, "已选联动");
+        assert!(!work.bars(&cards)[2].text.contains("重随"));
+        assert!(display().contains("关键暴击 已选联动"));
+        read("珠光护手", true);
+        assert!(display().contains("核心 无尽"));
+        assert!(!work.frame((2, 1920, 1080), 2).title.contains("出装"));
+        read("急急小子", true);
+        assert!(display().contains("核心 鞋子"));
+        assert!(work.bars(&cards)[1].text == "已选联动");
+        let update = |seconds, ids| {
+            let mut s = work.session.lock().unwrap();
+            s.inventory.focus(Some(WIN));
+            s.inventory.finish(
+                1,
+                Instant::now(),
+                Ok(league_bridge::inventory::Snapshot {
+                    ids,
+                    seconds,
+                    level: Some(7),
+                    dead: Some(true),
+                }),
+            );
+        };
+        assert!(display().contains("等待游戏前台"));
+        update(1., vec![3158]);
+        assert!(display().contains("已购齐"));
+        update(2., vec![]);
+        assert!(display().contains("核心 鞋子"));
+        update(3., vec![3158]);
+        assert!(display().contains("已购齐"));
+        update(4., vec![3031]);
+        assert!(display().contains("核心 鞋子"));
+        work.session.lock().unwrap().inventory.set(Some(vec![3158]));
+        assert!(display().contains("已购齐"));
+        read("急急小子", false);
+        assert!(!work.frame(WIN, 2).title.contains("出装"));
+        read("珠光护手", false);
+        let mut s = work.session.lock().unwrap();
+        assert_eq!(s.history.len(), 3);
+        assert_eq!(s.current.round, Some(2));
+        assert!(s.last().contains("已替换"));
+        s.undo();
+        assert_eq!(s.current.held, [1098]);
+        s.accept(seen("珠光护手", true), Instant::now(), WIN, 0);
+        assert_eq!(s.current.held, [1098]);
+        assert!(!s.gear(WIN));
+        assert!(!s.apply(&work.dict, vec![1098, 1098], true));
+        s.shop = Some((Instant::now() - Duration::from_secs(2), WIN));
+        assert!(!s.gear(WIN));
+        s.manual_shop = true;
+        assert!(s.gear(WIN));
+        assert!(Session::default().current.held.is_empty());
+    }
+    #[test]
+    fn batch_refreshes_gear_and_recommendation() {
+        let w = fixture();
+        let cards = [1047, 1068, 1388].map(|id| Choice {
+            id,
+            x: 0.3,
+            y: 0.4,
+            width: 0.1,
+            height: 0.03,
+        });
+        let gear = || {
+            w.frame(WIN, 1)
+                .rows
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>()
+        };
+        let mut d = w.dict.clone();
+        for id in 1..=3 {
+            d.assets.push(core_model::Asset {
+                id,
+                name: format!("强化{id}"),
+                ..d.assets[0].clone()
+            });
+        }
+        {
+            let mut s = w.session.lock().unwrap();
+            s.board.enabled = true;
+            s.board.bound = Some(WIN);
+            s.manual_shop = true;
+            s.slots(&d, [Some(1048), Some(1), None, None]);
+        }
+        assert!(gear().contains("核心 无尽") && w.bars(&cards)[0].text == "已选联动");
+        w.session
+            .lock()
+            .unwrap()
+            .slots(&d, [Some(1098), Some(2), Some(3), None]);
+        assert!(gear().contains("核心 鞋子") && w.bars(&cards)[1].text == "已选联动");
+        w.session.lock().unwrap().undo();
+        assert!(gear().contains("核心 无尽") && w.bars(&cards)[0].text == "已选联动");
+    }
+    #[test]
+    fn atomic_batches_and_undo() {
+        let mut d = fixture().dict.clone();
+        for id in 1..=12 {
+            d.assets.push(core_model::Asset {
+                id,
+                name: format!("强化{id}"),
+                ..d.assets[0].clone()
+            });
+        }
+        let mut s = Session::default();
+        s.board.enabled = true;
+        s.board.bound = Some(WIN);
+        s.current.round = Some(2);
+        s.slots(&d, [Some(1), Some(2), None, None]);
+        for invalid in [
+            [Some(3), None, Some(5), None],
+            [Some(2), Some(1), None, None],
+            [Some(3), Some(3), None, None],
+            [Some(3), Some(88), None, None],
+            [Some(3), Some(4), Some(1), None],
+        ] {
+            s.slots(&d, invalid);
+            assert_eq!(s.current.held, [1, 2]);
+        }
+        s.slots(&d, [Some(3), Some(4), Some(5), None]);
+        assert!(s.last().contains("槽3新增"));
+        for batch in [[6, 7, 8, 9], [1, 2, 3, 4], [9, 10, 11, 12]] {
+            s.slots(&d, batch.map(Some));
+            s.slots(&d, batch.map(Some));
+            assert_eq!(s.current.held, batch);
+            assert_eq!(s.current.round, Some(2));
+        }
+        assert_eq!(s.history.len(), 5);
+        assert_eq!(s.last().matches('→').count(), 4);
+        s.undo();
+        s.slots(&d, [9, 10, 11, 12].map(Some));
+        assert_eq!(s.current.held, [1, 2, 3, 4]);
+        assert!(s.apply(&d, vec![], true));
+        assert_eq!(s.current.round, None);
+        s.undo();
+        assert_eq!(s.current.held, [1, 2, 3, 4]);
+        assert_eq!(s.current.round, Some(2));
+    }
+    #[test]
+    fn offer_requires_bound_fresh_unique_typed_evidence() {
+        let mut d = fixture().dict.clone();
+        for a in &mut d.assets {
+            a.rarity = Some("prismatic".into())
+        }
+        for (id, title, tier) in [
+            (12317, "潘朵拉的盒子", "prismatic"),
+            (1237, "质变：黄金阶", "silver"),
+            (1238, "质变：棱彩阶", "gold"),
+            (1243, "质变：混沌", "prismatic"),
+            (1, "甲甲", "gold"),
+            (2, "乙乙", "gold"),
+            (3, "丙丙", "silver"),
+            (4, "丁丁", "silver"),
+        ] {
+            d.assets.push(core_model::Asset {
+                id,
+                name: title.into(),
+                rarity: Some(tier.into()),
+                ..d.assets[0].clone()
+            });
+        }
+        let cards = [12317, 1047, 1068];
+        let orig = [1, 2];
+        let after = [1048, 1098, 1388];
+        assert!(possible(&d, &orig, &after, &cards).is_some());
+        for bad in [[1, 1098, 1388], [1048, 1098, 3], [1047, 1098, 1388]] {
+            assert!(possible(&d, &orig, &bad, &cards).is_none());
+        }
+        assert!(possible(&d, &orig, &after, &[1243, 1047, 1068]).is_none());
+        assert!(possible(&d, &[1047], &[1047, 1], &[1237, 3, 4]).is_some());
+        assert!(possible(&d, &[1047], &[1047, 1048], &[1238, 1, 2]).is_some());
+        assert!(possible(&d, &[1047], &[1047, 1], &[1238, 1, 2]).is_none());
+        let mut s = Session::default();
+        s.board.enabled = true;
+        s.board.bound = Some(WIN);
+        s.slots(&d, [Some(1), Some(2), None, None]);
+        s.live = Some((
+            Instant::now() - Duration::from_secs(12),
+            WIN,
+            cards.to_vec(),
+        ));
+        s.remember();
+        assert!(s.board.offer.is_none());
+        s.live = Some((Instant::now(), WIN, cards.to_vec()));
+        s.remember();
+        s.slots(&d, [Some(1048), Some(1098), Some(1388), None]);
+        assert!(s.last().contains("可能是潘朵拉"));
+        assert!(s.board.offer.is_none());
+        s.history.last_mut().unwrap().cause = "更正";
+        assert!(s.last().contains("手动标记·更正") && !s.last().contains("可能"));
+        d.assets[0].rarity = None;
+        assert!(possible(&d, &orig, &after, &cards).is_none());
+        d.assets[0].rarity = Some("prismatic".into());
+        d.assets[0].name = "潘朵拉的盒子".into();
+        assert!(possible(&d, &orig, &after, &cards).is_none());
+    }
+    #[test]
+    fn tab_lifecycle() {
+        let d = fixture().dict.clone();
+        let mut s = Session::default();
+        s.accept(
+            Snapshot {
+                held: vec!["珠光护手".into()],
+                ..Default::default()
+            },
+            Instant::now(),
+            WIN,
+            0,
+        );
+        assert!(s.current.held.is_empty());
+        s.board.enabled = true;
+        s.board.armed = true;
+        assert!(!s.board.focus(None));
+        assert!(s.board.armed);
+        assert!(s.board.focus(Some(WIN)));
+        assert!(s.board.tracker.active());
+        s.slots(&d, [Some(1047), None, Some(1048), None]);
+        assert!(s.current.held.is_empty());
+        s.slots(&d, [1047, 1068, 1048, 1098].map(Some));
+        assert_eq!(s.current.held.len(), 4);
+        s.slots(&d, [Some(1388), None, None, None]);
+        assert_eq!(s.current.held, [1047, 1068, 1048, 1098]);
+        s.current.round = Some(4);
+        s.slots(&d, [1388, 1068, 1048, 1098].map(Some));
+        s.slots(&d, [1047, 1068, 1048, 1098].map(Some));
+        assert_eq!(s.history.iter().filter(|c| c.swap).count(), 2);
+        assert_eq!(s.current.round, Some(4));
+        assert!(!s.board.focus(None));
+        assert!(s.board.baseline.is_none() && s.board.offer.is_none());
+        assert_eq!(
+            s.board.tracker.phase(),
+            overlay_ocr::scoreboard::Phase::Waiting
+        );
+        assert!(s.board.focus(Some(WIN)));
+        assert!(!s.board.focus(Some((2, WIN.1, WIN.2))));
+        assert!(!s.board.focus(Some(WIN)));
+        assert!(!s.board.tracker.active());
+        assert!(s.apply(&d, vec![1388, 1068, 1048, 1098], true));
+        s.slots(&d, [1047, 1068, 1048, 1098].map(Some));
+        assert_eq!(s.current.held[0], 1388);
+    }
+    #[test]
+    fn resume_invalidates_transient_evidence() {
+        let mut s = Session::default();
+        s.transition(Some(WIN));
+        let version = s.revision;
+        let at = Instant::now();
+        s.live = Some((at, WIN, vec![1, 2, 3]));
+        s.shop = Some((at, WIN));
+        s.board.enabled = true;
+        s.board.armed = true;
+        assert!(s.board.focus(Some(WIN)));
+        s.board.baseline = Some(at);
+        s.board.offer = Some((at, vec![1, 2, 3]));
+        s.transition(None);
+        for _ in 0..50 {
+            assert!(!s.board.focus(None));
+        }
+        assert!(s.live.is_none() && s.shop.is_none());
+        assert!(s.board.baseline.is_none() && s.board.offer.is_none());
+        s.transition(Some(WIN));
+        assert_ne!(s.revision, version);
+        assert!(s.board.focus(Some(WIN)));
+        assert!(!s.board.focus(Some((WIN.0, 1280, 720))));
+        assert!(!s.board.tracker.active());
+    }
+    #[test]
+    fn ambiguous_names_and_layout() {
+        let mut w = fixture();
+        w.dict.assets[1].name = "关键暴击".into();
+        assert_eq!(resolve(&w.dict, "关键暴击"), None);
+        assert_eq!(resolve(&w.dict, "1047"), Some(1047));
+        let mut l = Layout::default();
+        l.header = parse_crop("-155 80 310 36").unwrap();
+        assert_eq!(reserved(&l, WIN)[2].y, 78);
+        assert!(parse_crop("0 0 1920 1080").is_none());
+    }
+}

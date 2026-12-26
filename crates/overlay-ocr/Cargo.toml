@@ -4,3 +4,13 @@ version="0.1.0"
 edition.workspace=true
 [dependencies]
 core-model={path="../core-model"}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_Graphics_Gdi","Win32_System_Threading","Win32_UI_HiDpi","Win32_UI_WindowsAndMessaging"] }
+ort-sys={version="=2.0.0-rc.10",default-features=false,features=["load-dynamic"]}
+libloading="=0.8.9"
+sha2="=0.10.9"
+[dev-dependencies]
+ort-sys={version="=2.0.0-rc.10",default-features=false,features=["load-dynamic"]}
+libloading="=0.8.9"
+sha2="=0.10.9"

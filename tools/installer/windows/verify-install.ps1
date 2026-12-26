@@ -2,13 +2,14 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.2.8-rc.7',
+    [string]$Version = '0.3.0-rc.1',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
     [string]$Sequence,
     [string]$UpgradeSequence,
     [string]$V024Setup,
+    [string]$OcrHarness,
     [string[]]$OrderCases,
     [switch]$Precheck
 )
@@ -165,6 +166,24 @@ public static class ProductIcons {
 }
 '@
 }
+function Invoke-InstalledOcr([string]$Stage, [string]$Case = 'installed_cpu') {
+    if ($Precheck) { return }
+    $filter = "installed_smoke::$Case"
+    $probeExe = Join-Path $root ("ocr-" + [guid]::NewGuid().ToString('N') + ".exe")
+    [IO.File]::Copy($OcrHarness,$probeExe,$false)
+    try {
+        Assert-Digest $probeExe (Get-FileHash -LiteralPath $OcrHarness).Hash
+        Push-Location -LiteralPath $root
+        try {
+            $lines = & $probeExe --ignored --exact $filter --format pretty
+            if ($LASTEXITCODE -or $lines -cnotcontains "test $filter ... ok" -or
+                !($lines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+                throw "OCR $Stage failed ($filter) $lines"
+            }
+        } finally { Pop-Location }
+    } finally { [IO.File]::Delete($probeExe) }
+    Write-Output "PASS installed OCR $Stage $filter"
+}
 function Test-ProductIcons {
     foreach ($file in $launcher,$app) {
         [ProductIcons]::Verify($file,"$PSScriptRoot\LolHelper.ico")
@@ -172,6 +191,7 @@ function Test-ProductIcons {
     }
 }
 $linkMask = 3
+. "$PSScriptRoot/../ci/ocr.ps1"
 function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = '', [string]$PendingHash = '') {
     $entry = Get-ItemProperty $key
     Assert-Condition ($entry.BuildSeq -cmatch '^[0-9]+$' -and (!$ExpectedSeq -or $entry.BuildSeq -ceq $ExpectedSeq)) 'Unexpected sequence'
@@ -232,6 +252,11 @@ function Test-Installation($Source, $Expected, $ExpectedSeq, [string]$Pending = 
         Assert-Condition ($item.IsLink -and $destination -eq $launcher) "Invalid link $link -> $destination (expected $launcher)"
     }
     Assert-Condition ($entry.NoticeOwned -eq '1' -and (Get-FileHash $notice).Hash -eq $noticeHash) 'NOTICE mismatch'
+    Assert-Condition ($entry.OcrFileIds.Length -eq 24*$ocrFiles.Count) 'Incomplete OCR ownership'
+    foreach ($file in $ocrFiles) {
+        Assert-Condition ((Get-FileHash -LiteralPath "$root\$file").Hash -eq
+            (Get-FileHash -LiteralPath "$Source\$file").Hash) "OCR mismatch $file"
+    }
     foreach ($exe in $launcher,$app) {
         $original = Join-Path $Source (Split-Path $exe -Leaf)
         Assert-Condition ((Get-FileHash $exe).Hash -eq (Get-FileHash $original).Hash) "Payload mismatch $exe"
@@ -273,6 +298,7 @@ Assert-Condition (!(Test-Path $root)) 'Unsafe path accepted'
 Invoke-Setup $Setup $arguments 0 first-install
 [IO.File]::WriteAllText($sentinel,'keep')
 Test-Installation $InputDir $Version $Sequence
+Invoke-InstalledOcr first-install
 $Sequence = (Get-ItemProperty $key).BuildSeq
 $fixed = "$root\Update-$Sequence"
 $refusal = if ($Precheck) { 39 } else { 1 }
@@ -298,10 +324,41 @@ $held = [IO.File]::Open("$fixed\Update.exe",'Open','Read','Read')
 try { Invoke-Setup $Setup $arguments $refusal locked-fixed-repair } finally { $held.Dispose() }
 Test-Installation $InputDir $Version $Sequence
 [IO.File]::WriteAllText("$fixed\Update.exe",'damaged')
+[IO.File]::Delete("$root\ORT-LICENSE.txt")
+if (!$Precheck) {
+    # Overwrite in place to preserve the installer-owned file ID.
+    [IO.File]::WriteAllBytes("$root\onnxruntime.dll",[IO.File]::ReadAllBytes("$root\msvcp140.dll"))
+    Invoke-InstalledOcr wrong-library damaged_runtime
+}
+[IO.File]::WriteAllText("$root\onnxruntime.dll",'damaged')
+Invoke-InstalledOcr damaged damaged_runtime
 # Prove that a same-build repair actually replaces a damaged file.
 [IO.File]::WriteAllText($notice,'damaged')
 [IO.File]::WriteAllText($launcher,'damaged')
 Invoke-Setup $Setup $arguments 0 repair
+Test-Installation $InputDir $Version $Sequence
+Invoke-InstalledOcr repair
+$before = (Get-FileHash $uninstaller).Hash
+$lock = [IO.File]::Open("$root\msvcp140.dll",'Open','Read','None')
+try { Invoke-Setup $UpgradeSetup $arguments $(if ($Precheck) { 49 } else { 1 }) locked-crt } finally { $lock.Dispose() }
+Test-Installation $InputDir $Version $Sequence
+Invoke-InstalledOcr locked-rollback
+# A replacement with the same name must survive rollback.
+[IO.File]::Move("$root\onnxruntime.dll","$root\parked.dll")
+[IO.File]::Copy("$InputDir\onnxruntime.dll","$root\onnxruntime.dll")
+Invoke-Setup $Setup $arguments $(if ($Precheck) { 46 } else { 1 }) replaced-ort
+Assert-Condition ((Get-FileHash "$root\onnxruntime.dll").Hash -eq (Get-FileHash "$root\parked.dll").Hash) 'Replacement changed'
+[IO.File]::Delete("$root\onnxruntime.dll")
+[IO.File]::Move("$root\parked.dll","$root\onnxruntime.dll")
+Test-Installation $InputDir $Version $Sequence
+# Simulate an installation predating OCR with an unrelated DLL.
+foreach ($file in $ocrFiles) { [IO.File]::Delete("$root\$file") }
+Remove-ItemProperty -LiteralPath $key -Name OcrFileIds
+[IO.File]::WriteAllText("$root\onnxruntime.dll",'keep')
+Invoke-Setup $UpgradeSetup $arguments $(if ($Precheck) { 46 } else { 1 }) foreign-ort
+Assert-Condition ([IO.File]::ReadAllText("$root\onnxruntime.dll") -ceq 'keep') 'Foreign DLL changed'
+[IO.File]::Delete("$root\onnxruntime.dll")
+Invoke-Setup $Setup $arguments 0 legacy-runtime-repair
 Test-Installation $InputDir $Version $Sequence
 $before = (Get-FileHash $uninstaller).Hash
 # The launcher has already been moved when backup of app.exe fails.
@@ -334,6 +391,7 @@ if ($UpgradeSequence -and [uint64]$UpgradeSequence -gt [uint64]$Sequence) {
 }
 Invoke-Setup $UpgradeSetup $arguments 0 upgrade
 Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence
+Invoke-InstalledOcr upgrade
 $UpgradeSequence = (Get-ItemProperty $key).BuildSeq
 if (!$Precheck) { Test-ProductIcons }
 Write-Output "PASS Update-$UpgradeSequence.exe hash and cleanup"
@@ -365,6 +423,7 @@ function Invoke-CheckedUninstall {
         }
         throw
     } finally { [IO.File]::Delete($copy) }
+    foreach ($file in $ocrFiles) { Assert-Absent "$root\$file" }
     foreach ($item in (@($key,$notice,$launcher,$app,$uninstaller,"$root\LolHelper.ico","$root\.lh-stage") + $links)) {
         Assert-Condition (!(Test-Path $item)) "Uninstall residue $item"
     }
@@ -1080,6 +1139,7 @@ Invoke-Setup $UpgradeSetup '/S' 0 "custom-repair"
 Assert-Outside
 Assert-PlainDirectory $root
 Test-Installation $UpgradeInputDir $UpgradeVersion $registration.BuildSeq
+Invoke-InstalledOcr unicode-repair
 Assert-Condition ((Get-ItemProperty $key).Owner -ceq $registration.Owner) 'Repair changed owner'
 Invoke-CheckedUninstall
 Assert-Clean
@@ -1574,6 +1634,34 @@ if ([uint64]$UpgradeSequence -gt 26000001) {
     Assert-Clean
     Assert-Absent $new
     Write-Output 'PASS official v0.2.8-rc.6 locked Update.exe in-place upgrade, repair and uninstall'
+}
+
+if ([uint64]$UpgradeSequence -gt 27000001) {
+    Install-PinnedRelease '0.2.8-rc.7' v028rc7 8963109 'ac2baef71e83ff30158008bbfa59cf27e1fd69bcb74805a1dcd4026e74c6b2a2'
+    Set-FixtureRoot $new
+    $entry028rc7 = Get-ItemProperty -LiteralPath $key
+    Assert-Condition ($entry028rc7.Owner -ceq 'LolHelper.Archive.1' -and $entry028rc7.InstallLocation -ceq $new -and
+        $entry028rc7.DisplayVersion -ceq '0.2.8-rc.7' -and $entry028rc7.BuildSeq -ceq '27000001' -and
+        $entry028rc7.UpdateSeq -ceq '27000001' -and $entry028rc7.FixedUpdateSeq -ceq '27000001' -and
+        !$entry028rc7.PendingUpdateSeq -and !$entry028rc7.PendingFixedSeq) 'Unexpected original v0.2.8-rc.7 registration'
+    $fixedHelper = Join-Path $root 'Update-27000001\Update.exe'
+    $originalHash = (Get-FileHash -LiteralPath $launcher).Hash
+    Assert-Condition ((Get-FileHash -LiteralPath $fixedHelper).Hash -eq $originalHash) 'Invalid v0.2.8-rc.7 helper'
+    $sentinel = Join-Path $root 'history.db'
+    Assert-Absent $sentinel
+    [IO.File]::WriteAllText($sentinel,'keep')
+    $lock = [IO.File]::Open($fixedHelper,'Open','Read','Read')
+    try {
+        Invoke-Setup $UpgradeSetup '/S' 0 locked-v028rc7-upgrade
+        Assert-Condition ((Get-ItemProperty $key).PendingFixedSeq -ceq '27000001') 'Lost locked v0.2.8-rc.7 helper'
+        Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence '27000001' $originalHash
+    } finally { $lock.Dispose() }
+    Invoke-Setup $UpgradeSetup '/S' 0 v028rc7-repair
+    Test-ReleaseLayout
+    Invoke-CheckedUninstall
+    Assert-Clean
+    Assert-Absent $new
+    Write-Output 'PASS official v0.2.8-rc.7 locked Update.exe in-place upgrade, repair and uninstall'
 }
 
 [IO.Directory]::Delete($migrationParent,$false)

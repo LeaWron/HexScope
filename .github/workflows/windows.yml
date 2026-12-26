@@ -20,6 +20,12 @@ jobs:
             /Cargo.toml
             /Cargo.lock
             /crates/*/Cargo.toml
+            /crates/overlay-ocr/src/ppocr_v5.txt
+            /crates/overlay-ocr/models/ppocr_v5.onnx
+            /crates/overlay-ocr/models/LICENSE
+            /crates/overlay-ocr/models/SOURCES.txt
+            /crates/overlay-ocr/models/MODEL_LICENSES.md
+            /tools/installer/ci/ocr.ps1
             /crates/app/build.rs
             /crates/*/src/**/*.rs
             /crates/league-bridge/src/riotgames.pem
