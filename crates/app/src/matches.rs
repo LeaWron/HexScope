@@ -342,7 +342,9 @@ impl Dashboard {
             return PrivacyBadges::default();
         }
         PrivacyBadges::collect(m, self.verified_player(m), view, |account, p| {
-            let hidden = if live {
+            let hidden = if matches!(view, BadgeView::Profile(_)) || worker.history_cooling_down() {
+                worker.cached_profile_hidden(account, &m.platform_id, &p.puuid)
+            } else if live {
                 worker.profile_hidden(account, &m.platform_id, &p.puuid, &p.riot_name)
             } else {
                 worker.archived_profile_hidden(account, m, &p.puuid, &p.riot_name)

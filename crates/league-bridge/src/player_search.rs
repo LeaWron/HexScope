@@ -6,13 +6,13 @@ use std::{collections::HashSet, io::Read, time::Instant};
 type Outcome<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    IdentityUnavailable,
     Invalid,
     Stale,
     Busy,
     Unauthorized,
     Forbidden,
     Hidden,
-    Unverified,
     FriendsUnavailable,
     RateLimited,
     Timeout,
@@ -43,6 +43,10 @@ pub struct Results {
 pub(super) struct Gate {
     #[cfg(test)]
     friend_requests: usize,
+    #[cfg(test)]
+    history_requests: usize,
+    #[cfg(test)]
+    profile_requests: usize,
     busy: bool,
     retry: Option<Instant>,
     last: Option<(Instant, bool)>,
@@ -75,6 +79,7 @@ struct Batch {
     end: bool,
 }
 pub struct History {
+    terminal: Option<Error>,
     batches: HashSet<Vec<i64>>,
     job: Job<Batch>,
     player: Player,
@@ -163,6 +168,10 @@ impl Session {
         })
     }
     fn read(&self, path: &str, query: Option<(&str, &str)>) -> Outcome<Value> {
+        self.read_route(path, query)?.ok_or(Unavailable)
+    }
+    // None is reserved for an explicit missing route, never a transport failure.
+    fn read_route(&self, path: &str, query: Option<(&str, &str)>) -> Outcome<Option<Value>> {
         if !self.valid() {
             return Err(Stale);
         }
@@ -188,14 +197,17 @@ impl Session {
             401 => return Err(Unauthorized),
             403 => return Err(Forbidden),
             429 => {
-                let seconds = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(60)
-                    .clamp(30, 86400);
-                self.state.lock().unwrap().search.retry =
-                    Some(Instant::now() + Duration::from_secs(seconds));
+                let mut state = self.state.lock().unwrap();
+                let end = history::retry_at(&response);
+                if path.starts_with("/lol-match-history/") {
+                    state.summary_retry = state.summary_retry.max(Some(end));
+                    state.search.retry = state.search.retry.max(Some(end));
+                } else {
+                    state.search.retry = state.search.retry.max(Some(end.clamp(
+                        Instant::now() + Duration::from_secs(30),
+                        Instant::now() + Duration::from_secs(86400),
+                    )));
+                }
                 return Err(RateLimited);
             }
             404 => (),
@@ -211,19 +223,26 @@ impl Session {
         }
         let body = serde_json::from_slice::<Value>(&bytes);
         if status == 404 {
-            let route_missing = body.as_ref().is_ok_and(|v| {
+            return if body.is_ok_and(|v| {
                 v["errorCode"] == "ROUTE_NOT_FOUND"
-                    || v["message"]
-                        .as_str()
-                        .is_some_and(|m| m.to_ascii_lowercase().contains("no route"))
-            });
-            return Err(if route_missing { Unavailable } else { NotFound });
+                    || (query.is_some()
+                        && v["message"]
+                            .as_str()
+                            .is_some_and(|m| m.to_ascii_lowercase().contains("no route")))
+            }) {
+                Ok(None)
+            } else {
+                Err(NotFound)
+            };
         }
-        body.map_err(|_| Malformed)
+        body.map(Some).map_err(|_| Malformed)
     }
     fn me(&self) -> Outcome<Value> {
         let me = self.read("/lol-summoner/v1/current-summoner", None)?;
-        if me["puuid"] != self.owner || !same_region(&me, &self.client.c.platform_id) {
+        if me["puuid"] != self.owner
+            || !roster::consistent_ids(&me, &self.owner)
+            || !same_region(&me, &self.client.c.platform_id)
+        {
             return Err(Stale);
         }
         Ok(me)
@@ -245,14 +264,34 @@ impl<T> Job<T> {
         Some(result)
     }
 }
+// Keep aliases aligned with app::platform_code, restricted to named CN regions.
+fn cn_region(raw: &str) -> Option<String> {
+    let id = raw.trim().to_ascii_uppercase();
+    let code = ["TENCENT_", "TENCENT-", "CN_", "CN-"]
+        .iter()
+        .find_map(|prefix| id.strip_prefix(prefix))
+        .unwrap_or(&id);
+    match code {
+        "NJ100" | "GZ100" | "CQ100" | "TJ100" | "TJ101" | "HN1" | "HN10" | "HN2" | "BGP1"
+        | "BGP2" => Some(code.to_owned()),
+        _ => None,
+    }
+}
+
+pub(super) fn same_platform(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) && a.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return !a.is_empty() && !a.eq_ignore_ascii_case("TENCENT");
+    }
+    cn_region(a).is_some_and(|code| cn_region(b).as_ref() == Some(&code))
+}
+
 pub(super) fn same_region(v: &Value, r: &str) -> bool {
-    !r.is_empty()
-        && !r.eq_ignore_ascii_case("TENCENT")
+    same_platform(r, r)
         && ["platformId", "currentPlatformId"].iter().all(|k| {
             v.get(*k).is_none_or(|x| {
                 x.as_str().is_some_and(|p| {
                     p.is_empty()
-                        || p.eq_ignore_ascii_case(r)
+                        || same_platform(p, r)
                         || (p.eq_ignore_ascii_case("TENCENT") && sgp_base_url(r).is_some())
                 })
             })
@@ -308,9 +347,10 @@ fn candidate(v: &Value, r: &str, source: Source, n: &str, t: &str) -> Option<Pla
                 .get("platformId")
                 .unwrap_or(&v["region"])
                 .as_str()
-                .is_some_and(|x| x.eq_ignore_ascii_case(r)))
-        || v["unnamed"] == true
+                .is_some_and(|x| same_platform(x, r)))
+        || !roster::consistent_ids(v, id)
         || !roster::name_visible(v)
+        || !profile_source::visible(name)
         || !public_identity(id, name)
         || !input(name, tag)
         || (tag.is_empty() && (friend || !t.is_empty()))
@@ -366,7 +406,7 @@ impl BridgeWorker {
         let s = self.state.lock().unwrap();
         if rows.next().is_some()
             || !public_identity(id, &p.riot_name)
-            || (!p.platform_id.is_empty() && p.platform_id != game.platform_id)
+            || (!p.platform_id.is_empty() && !same_platform(&p.platform_id, &game.platform_id))
             || s.scope.as_ref() != Some(&scope(account, game))
             || !s.privacy.live_current(&game.platform_id, id, &p.riot_name)
         {
@@ -404,6 +444,7 @@ impl BridgeWorker {
             id: id.into(),
             offset: 0,
             ended: false,
+            terminal: None,
             batches: Default::default(),
             seen: Default::default(),
         })
@@ -534,6 +575,7 @@ impl Search {
             player: player.clone(),
             offset: 0,
             ended: false,
+            terminal: None,
             batches: Default::default(),
             seen: Default::default(),
         })
@@ -552,68 +594,29 @@ impl Session {
         if s.privacy.revoked_since(id, self.attempt) {
             return Err(Hidden);
         }
-        match s.privacy.access(id) {
+        if s.cooling_down() || s.search.retry.is_some_and(|t| t > Instant::now()) {
+            return Err(RateLimited);
+        }
+        match s.privacy.manual_access(id) {
             Err(older::Error::Hidden) => Err(Hidden),
             Err(older::Error::Refused | older::Error::Forbidden) => Err(Forbidden),
             Err(older::Error::LoginExpired) => Err(Unauthorized),
-            _ => Ok(()),
+            Err(older::Error::RateLimited) => Err(RateLimited),
+            Err(_) => Err(Stale),
+            Ok(()) => Ok(()),
         }
     }
+    fn verify_owner(&self) -> Outcome<()> {
+        self.me().map(|_| ()).map_err(|e| match e {
+            Stale | Unauthorized | Forbidden | RateLimited => e,
+            _ => IdentityUnavailable,
+        })
+    }
     fn matches(&self, p: &Player, start: usize) -> Outcome<Batch> {
-        self.me()?;
         self.allowed(&p.puuid)?;
-        let profile = self
-            .read(
-                &format!("/lol-summoner/v2/summoners/puuid/{}", p.puuid),
-                None,
-            )
-            .inspect_err(|e| {
-                if matches!(e, Forbidden | Unauthorized) {
-                    let mut st = self.state.lock().unwrap();
-                    if self.check(&st).is_ok() {
-                        st.deny(&p.puuid, if *e == Unauthorized { 401 } else { 403 }, 0);
-                    }
-                }
-            })?;
-        if !profile["puuid"].is_string() {
-            return Err(Unverified);
-        }
-        if profile["puuid"] != p.puuid || !same_region(&profile, &p.platform) {
-            return Err(Stale);
-        }
-        if profile["privacy"] == "PRIVATE"
-            || profile["profilePrivacy"] == "PRIVATE"
-            || profile["isPrivate"] == true
-        {
-            self.me()?;
-            let mut st = self.state.lock().unwrap();
-            self.check(&st)?;
-            st.privacy.hide(&self.client, &p.puuid);
-            st.prune_games();
-            return Err(Hidden);
-        }
-        if profile["unnamed"] == true || !roster::name_visible(&profile) {
-            return Err(Hidden);
-        }
-        if profile["privacy"] != "PUBLIC" || !roster::profile_allowed(&profile) {
-            return Err(Unverified);
-        }
-        // The PUUID endpoint may omit one or both Riot ID fields.
-        let (name, tag) = p.riot_name.split_once('#').unwrap_or((&p.riot_name, ""));
-        for (key, expected) in [("gameName", name), ("tagLine", tag)] {
-            if let Some(value) = profile.get(key) {
-                let actual = value.as_str().ok_or(Malformed)?.trim();
-                if !actual.is_empty()
-                    && !expected.is_empty()
-                    && actual.to_lowercase() != expected.to_lowercase()
-                {
-                    return Err(Stale);
-                }
-            }
-        }
-        self.me()?;
+        self.verify_owner()?;
         self.allowed(&p.puuid)?;
-        let result = self.read(
+        let result = self.read_route(
             &format!(
                 "/lol-match-history/v1/products/lol/{}/matches?begIndex={start}&endIndex={}",
                 p.puuid,
@@ -634,13 +637,13 @@ impl Session {
                 0,
             );
         }
-        // Only an explicitly public, revalidated profile may use SUMMARY when
-        // the LCU history route is unavailable. Permission errors never retry.
-        if matches!(result, Err(Unavailable))
+        // SUMMARY retains its independent, explicit public-profile requirement.
+        if matches!(result, Ok(None))
+            && self.state.lock().unwrap().privacy.public(&p.puuid) == Some(true)
             && sgp_base_url(&p.platform).is_some()
             && let Some(queue) = self.queue.upgrade()
         {
-            self.me()?;
+            self.verify_owner()?;
             self.allowed(&p.puuid)?;
             let (tx, rx) = mpsc::channel();
             queue
@@ -654,12 +657,12 @@ impl Session {
             let result = rx
                 .recv_timeout(Duration::from_secs(15))
                 .map_err(|_| Timeout)??;
-            self.me()?;
+            self.verify_owner()?;
             self.allowed(&p.puuid)?;
             return Ok(result);
         }
-        let data = result?;
-        self.me()?;
+        let data = result?.ok_or(Unavailable)?;
+        self.verify_owner()?;
         self.allowed(&p.puuid)?;
         let raw = data["games"]["games"].as_array().ok_or(Malformed)?;
         if raw.len() > 20
@@ -701,8 +704,8 @@ impl Summary {
         }
         let expiry = cache.expires_at;
         ctx.allowed(&self.id)?;
-        if ctx.state.lock().unwrap().cooling_down() {
-            return Err(RateLimited);
+        if ctx.state.lock().unwrap().privacy.public(&self.id) != Some(true) {
+            return Err(Unavailable);
         }
         let (games, end) = SgpClient::new(cache)
             .map_err(|_| Unavailable)?
@@ -753,15 +756,21 @@ impl History {
         self.access().is_ok()
     }
     pub fn access(&self) -> Outcome<()> {
+        if let Some(e) = self.terminal {
+            return Err(e);
+        }
         self.job.session.allowed(&self.id)
     }
     pub fn poll(&mut self) -> Option<Outcome<Vec<MatchRecord>>> {
         let result = self.job.poll()?;
+        if let Err(e @ (IdentityUnavailable | Unauthorized | Forbidden | Hidden | Stale)) = result {
+            self.terminal = Some(e);
+        }
         Some(result.and_then(|Batch { mut rows, ids, end }| {
             self.job.session.allowed(&self.id)?;
             rows.retain(|m| self.seen.insert(m.game_id));
             self.offset += ids.len();
-            self.ended = end || !self.batches.insert(ids);
+            self.ended = ids.is_empty() || end || !self.batches.insert(ids);
             Ok(rows)
         }))
     }
@@ -775,31 +784,27 @@ impl History {
         if self.pending() || self.ended {
             return Err(Busy);
         }
-        let mut session = self.job.session.clone();
-        let restart = matches!(session.allowed(&self.id), Err(Hidden));
-        if restart {
-            session.attempt = Instant::now();
-        }
-        session.allowed(&self.id)?;
+        self.access()?;
+        let session = self.job.session.clone();
         let p = self.player.clone();
-        let start = if restart { 0 } else { self.offset };
+        let start = self.offset;
         self.job = session.launch(false, move |s| s.matches(&p, start))?;
-        if restart {
-            self.offset = 0;
-            self.seen.clear();
-            self.batches.clear();
-        }
         Ok(())
     }
 }
 fn parse_matches(data: &Value, p: &Player) -> Outcome<Vec<MatchRecord>> {
-    if !same_region(data, &p.platform) {
+    if !same_region(data, &p.platform)
+        || !same_region(&data["games"], &p.platform)
+        || [data, &data["games"]]
+            .iter()
+            .any(|v| !roster::name_visible(v) || v.get("puuid").is_some_and(|x| x != &p.puuid))
+    {
         return Err(Stale);
     }
     let rows = data["games"]["games"].as_array().ok_or(Malformed)?;
     let mut out = vec![];
     for game in rows.iter().take(20) {
-        if !same_region(game, &p.platform) {
+        if !same_region(game, &p.platform) || !roster::name_visible(game) {
             continue;
         }
         if game["participantIdentities"].as_array().is_none_or(|ids| {
@@ -821,13 +826,14 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<Vec<MatchRecord>> {
             ["platformId", "currentPlatformId"].iter().any(|key| {
                 v[*key]
                     .as_str()
-                    .is_some_and(|r| r.eq_ignore_ascii_case(&p.platform))
+                    .is_some_and(|r| same_platform(r, &p.platform))
             })
         }) || !same_region(player, &p.platform)
             || !roster::name_visible(player)
+            || !roster::consistent_ids(player, &p.puuid)
             || player["gameName"]
                 .as_str()
-                .is_some_and(|n| !roster::known_name(n))
+                .is_some_and(|n| !profile_source::visible(n))
             || !roster::name_visible(identity)
         {
             continue;
@@ -842,6 +848,7 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<Vec<MatchRecord>> {
             continue;
         };
         if row.get("puuid").is_some_and(|id| id != &p.puuid)
+            || !same_region(row, &p.platform)
             || !roster::name_visible(row)
             || !row["stats"]["win"].is_boolean()
             || num(row, "championId") <= 0
@@ -898,6 +905,43 @@ mod tests {
             json!({"puuid":"owner","gameName":"Local","tagLine":"001"}),
         )
     }
+    #[test]
+    fn concrete_platform_aliases() {
+        for code in [
+            "NJ100", "GZ100", "CQ100", "TJ100", "TJ101", "HN1", "HN10", "HN2", "BGP1", "BGP2",
+        ] {
+            for prefix in ["Tencent_", "tencent-", "CN_", "cn-"] {
+                let alias = format!("{prefix}{}", code.to_ascii_lowercase());
+                assert!(same_platform(code, &alias));
+                assert!(same_platform(&alias, code));
+            }
+        }
+        for bad in [
+            "OTHER_GZ100",
+            "CN_CN-GZ100",
+            "Tencent_UNKNOWN",
+            "GZ100x",
+            "CN-HN1",
+            "TENCENT",
+        ] {
+            assert!(!same_platform(bad, "GZ100"));
+        }
+        assert!(!same_platform("UNKNOWN", "Tencent_UNKNOWN"));
+        assert!(!same_platform("TENCENT", "TENCENT"));
+        assert!(same_platform("na1", "NA1"));
+        assert!(same_region(&json!({"platformId":""}), "GZ100"));
+        assert!(same_region(
+            &json!({"platformId":"Tencent_Gz100","currentPlatformId":"cn-GZ100"}),
+            "GZ100"
+        ));
+        for other in [json!("CN-NJ100"), json!("fake_GZ100"), Value::Null] {
+            assert!(!same_region(
+                &json!({"platformId":"Tencent_Gz100","currentPlatformId":other}),
+                "GZ100"
+            ));
+        }
+    }
+
     fn other() -> Value {
         json!({"puuid":"other","gameName":"New User","tagLine":"00X","privacy":"PUBLIC"})
     }
@@ -905,6 +949,13 @@ mod tests {
         regional_server("LAB", script)
     }
     fn regional_server(region: &str, script: Vec<(&'static str, u16, Value)>) -> history::Shared {
+        scripted_server(region, script, |_| {})
+    }
+    fn scripted_server(
+        region: &str,
+        script: Vec<(&'static str, u16, Value)>,
+        on_history: impl Fn(&mut history::State) + Send + 'static,
+    ) -> history::Shared {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let c = LcuClient::new(LcuConfig {
             port: listener.local_addr().unwrap().port(),
@@ -933,6 +984,12 @@ mod tests {
                     }
                 }
                 let req = String::from_utf8(bytes).unwrap();
+                if req.starts_with("GET /lol-match-history/") {
+                    counts.lock().unwrap().search.history_requests += 1;
+                }
+                if req.starts_with(&format!("GET {PROFILE} ")) {
+                    counts.lock().unwrap().search.profile_requests += 1;
+                }
                 if req.starts_with(&format!("GET {FRIENDS} ")) {
                     counts.lock().unwrap().search.friend_requests += 1;
                 }
@@ -947,6 +1004,9 @@ mod tests {
                         json!([{"gameName":"New User","tagLine":"00X"}])
                     )
                 }
+                if path == GAMES {
+                    on_history(&mut counts.lock().unwrap());
+                }
                 if status == 408 {
                     thread::sleep(Duration::from_millis(4100));
                     continue;
@@ -954,7 +1014,7 @@ mod tests {
                 let b = body.to_string();
                 write!(
                     socket,
-                    "HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    "HTTP/1.1 {status} test\r\nRetry-After: 75\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
                     b.len()
                 )
                 .unwrap();
@@ -986,12 +1046,6 @@ mod tests {
                         json!({"gameName":"测试！","puuid":"other","platformId":"TENCENT"}),
                     ),
                     me(),
-                    me(),
-                    (
-                        PROFILE,
-                        200,
-                        json!({"puuid":"other","privacy":"PUBLIC","tagLine":"00X"}),
-                    ),
                     me(),
                     (GAMES, 200, json!({"games":{"games":[]}})),
                     me(),
@@ -1074,91 +1128,6 @@ mod tests {
         }
     }
     #[test]
-    fn private_revokes_cached_and_pending_access() {
-        for switched in [false, true] {
-            let mut last = me();
-            if switched {
-                last.2["puuid"] = "changed".into();
-            }
-            let (mut worker, _rx) = older::tests::fixture();
-            worker.state = regional_server(
-                "HN1",
-                vec![
-                    me(),
-                    (ALIAS, 200, json!([other()])),
-                    me(),
-                    me(),
-                    (
-                        PROFILE,
-                        200,
-                        json!({"puuid":"other","privacy":"PRIVATE","platformId":"TENCENT"}),
-                    ),
-                    last,
-                ],
-            );
-            let game = parse_sgp_match_json(
-                "HN1",
-                br#"{"gameId":42,"participants":[{"puuid":"other","riotIdGameName":"Player"}]}"#,
-            )
-            .unwrap();
-            {
-                let mut st = worker.state.lock().unwrap();
-                st.privacy.seed_public("other");
-                st.privacy.seed_public("ally");
-                st.scope = Some(scope("owner", &game));
-            }
-            let mut cursor = worker.older_history("owner", "HN1", "other").unwrap();
-            cursor.request(1).unwrap();
-            let mut q = submit(&worker.state, "owner", "HN1", "New User", "00X").unwrap();
-            let p = wait(|| q.poll()).unwrap().players.remove(0);
-            let mut h = q.history(&p).unwrap();
-            assert_eq!(
-                wait(|| h.poll()).err(),
-                Some(if switched { Stale } else { Hidden })
-            );
-            assert_eq!(cursor.valid(), switched);
-            if !switched {
-                assert_eq!(h.access(), Err(Hidden));
-                assert_eq!(h.more(), Err(Hidden));
-                assert_eq!(cursor.poll().unwrap().1.err(), Some(older::Error::Hidden));
-            }
-            let st = worker.state.lock().unwrap();
-            assert_eq!(st.privacy.public("other"), Some(switched));
-            assert_eq!(st.privacy.public("ally"), Some(true));
-            assert!(st.denied.is_empty());
-        }
-    }
-    #[test]
-    fn private_retry_rechecks_identity() {
-        let state = server(vec![
-            me(),
-            (ALIAS, 200, json!([other()])),
-            me(),
-            me(),
-            (PROFILE, 200, json!({"puuid":"other","privacy":"PRIVATE"})),
-            me(),
-            me(),
-            (PROFILE, 200, other()),
-            me(),
-            (GAMES, 200, json!({"games":{"games":[]}})),
-            me(),
-        ]);
-        let mut q = submit(&state, "owner", "LAB", "New User", "00X").unwrap();
-        let p = wait(|| q.poll()).unwrap().players.remove(0);
-        let mut h = q.history(&p).unwrap();
-        assert_eq!(wait(|| h.poll()).err(), Some(Hidden));
-        {
-            let mut st = state.lock().unwrap();
-            st.privacy.seed_public("other");
-            st.search.last = None;
-        }
-        assert_eq!(h.access(), Err(Hidden));
-        h.offset = 20;
-        h.more().unwrap();
-        assert!(wait(|| h.poll()).unwrap().is_empty());
-        assert!(h.valid());
-    }
-    #[test]
     fn fallback_denials() {
         for (status, error) in [(401, Unauthorized), (403, Forbidden), (429, RateLimited)] {
             let state = server(vec![
@@ -1177,26 +1146,6 @@ mod tests {
             assert_eq!(wait(|| q.poll()).err(), Some(error));
             assert_eq!(state.lock().unwrap().search.friend_requests, 1);
         }
-    }
-    #[test]
-    fn unknown_then_retry_and_deny() {
-        let state = server(vec![
-            me(),
-            (ALIAS, 200, json!([other()])),
-            me(),
-            me(),
-            (PROFILE, 200, json!({"puuid":"other","privacy":"UNKNOWN"})),
-            me(),
-            (PROFILE, 403, Value::Null),
-        ]);
-        let mut search = submit(&state, "owner", "LAB", "New User", "00X").unwrap();
-        let p = wait(|| search.poll()).unwrap().players.remove(0);
-        let mut history = search.history(&p).unwrap();
-        assert_eq!(wait(|| history.poll()).err(), Some(Unverified));
-        state.lock().unwrap().search.last = None;
-        history.more().unwrap();
-        assert_eq!(wait(|| history.poll()).err(), Some(Forbidden));
-        assert_eq!(history.more(), Err(Forbidden));
     }
     #[test]
     fn visible_filters() {
@@ -1227,6 +1176,17 @@ mod tests {
             s.lock().unwrap().owner = None;
             assert!(!q.valid());
             assert!(matches!(q.history(&rows[0]), Err(Stale)));
+        }
+        for (key, val) in [
+            ("isMasked", json!(true)),
+            ("unnamed", json!(true)),
+            ("summonerPuuid", json!("different")),
+            ("platformId", json!("OTHER")),
+            ("gameName", json!("Anonymous 123")),
+        ] {
+            let mut masked = other();
+            masked[key] = val;
+            assert!(candidate(&masked, "LAB", Source::Name, "", "00X").is_none());
         }
         let legacy = json!({"puuid":"other","gameName":"","displayName":"测试！"});
         assert_eq!(
@@ -1287,16 +1247,15 @@ mod tests {
             if source == Source::Name {
                 script.push(("/lol-summoner/v1/summoners?name=New+User", 200, other()))
             }
-            let (name, tag, profile_path, history_path, mut profile) = match source {
+            let (name, tag, history_path, mut profile) = match source {
                 Source::Current => (
                     "",
                     "001",
-                    "/lol-summoner/v2/summoners/puuid/owner",
                     "/lol-match-history/v1/products/lol/owner/matches?begIndex=0&endIndex=19",
                     me().2,
                 ),
-                Source::Name => ("New User", "", PROFILE, GAMES, other()),
-                _ => ("", "00x", PROFILE, GAMES, other()),
+                Source::Name => ("New User", "", GAMES, other()),
+                _ => ("", "00x", GAMES, other()),
             };
             profile["privacy"] = "PUBLIC".into();
             let id = profile["puuid"].as_str().unwrap().to_owned();
@@ -1306,8 +1265,6 @@ mod tests {
             }
             script.extend([
                 me(),
-                me(),
-                (profile_path, 200, profile),
                 me(),
                 (
                     history_path,
@@ -1341,12 +1298,8 @@ mod tests {
             "HN1",
             vec![
                 me(),
-                (PROFILE, 200, other()),
-                me(),
                 (GAMES, 200, json!({"games":{"gameCount":1,"games":[row]}})),
                 me(),
-                me(),
-                (PROFILE, 200, other()),
                 me(),
                 (
                     "/lol-match-history/v1/products/lol/other/matches?begIndex=1&endIndex=20",
@@ -1369,12 +1322,25 @@ mod tests {
         h.more().unwrap();
         assert!(wait(|| h.poll()).unwrap().is_empty());
         assert!(h.ended());
+        {
+            let st = worker.state.lock().unwrap();
+            assert_eq!(
+                (st.search.history_requests, st.search.profile_requests),
+                (2, 0)
+            );
+            assert_ne!(st.privacy.public("other"), Some(true));
+        }
         worker.state.lock().unwrap().reset();
         assert!(!h.valid());
     }
     #[test]
     fn denied_history_never_queues_summary() {
-        for (status, error) in [(401, Unauthorized), (403, Forbidden)] {
+        for (status, error) in [
+            (401, Unauthorized),
+            (403, Forbidden),
+            (429, RateLimited),
+            (503, Unavailable),
+        ] {
             let (mut worker, rx) = older::tests::fixture();
             worker.state = regional_server(
                 "HN1",
@@ -1383,11 +1349,10 @@ mod tests {
                     (ALIAS, 200, json!([other()])),
                     me(),
                     me(),
-                    (PROFILE, 200, other()),
-                    me(),
                     (GAMES, status, Value::Null),
                 ],
             );
+            worker.state.lock().unwrap().privacy.seed_public("other");
             let mut search = worker
                 .search_players("owner", "HN1", "New User", "00X")
                 .unwrap();
@@ -1395,7 +1360,9 @@ mod tests {
             let mut job = search.history(&player).unwrap();
             assert_eq!(wait(|| job.poll()).err(), Some(error));
             assert!(rx.try_recv().is_err());
-            assert!(!job.valid());
+            if status != 503 {
+                assert!(!job.valid());
+            }
         }
     }
     #[test]
@@ -1407,14 +1374,13 @@ mod tests {
                 (ALIAS, 200, json!([other()])),
                 me(),
                 me(),
-                (PROFILE, 200, other()),
-                me(),
                 (GAMES, 404, json!({"errorCode":"ROUTE_NOT_FOUND"})),
                 me(),
                 me(),
             ],
         );
         let (mut worker, rx) = older::tests::fixture();
+        state.lock().unwrap().privacy.seed_public("other");
         worker.state = state;
         let mut search = worker
             .search_players("owner", "HN1", "New User", "00X")
@@ -1475,8 +1441,6 @@ mod tests {
                 "participants":[{"participantId":2,"championId":11,"stats":{"kills":9,"win":true}}]})).collect();
             script.extend([
                 me(),
-                (PROFILE, 200, other()),
-                me(),
                 (
                     path,
                     status,
@@ -1516,8 +1480,6 @@ mod tests {
             (ALIAS, 200, json!([other()])),
             me(),
             me(),
-            (PROFILE, 200, other()),
-            me(),
             (GAMES, 200, games),
             me(),
         ]);
@@ -1536,6 +1498,151 @@ mod tests {
         assert!(!q.valid());
     }
     #[test]
+    fn guard_cross_cooldown() {
+        let (mut worker, rx) = older::tests::fixture();
+        worker.state = regional_server(
+            "HN1",
+            vec![
+                me(),
+                (ALIAS, 200, json!([other()])),
+                me(),
+                me(),
+                (GAMES, 429, Value::Null),
+                me(),
+                (GAMES, 200, json!({"games":{"games":[]}})),
+                me(),
+            ],
+        );
+        let game=parse_sgp_match_json("HN1",br#"{"gameId":1,"participants":[{"puuid":"other","riotIdGameName":"New User","riotIdTagline":"00X"}]}"#).unwrap();
+        {
+            let mut st = worker.state.lock().unwrap();
+            st.scope = Some(scope("owner", &game));
+            st.privacy.roster(&game);
+        }
+        let mut q = worker
+            .search_players("owner", "HN1", "New User", "00X")
+            .unwrap();
+        let p = wait(|| q.poll()).unwrap().players.remove(0);
+        let mut existing = worker.selected_history("owner", &game, "other").unwrap();
+        let mut h = q.history(&p).unwrap();
+        assert_eq!(wait(|| h.poll()).err(), Some(RateLimited));
+        assert_eq!(existing.request(1), Err(older::Error::RateLimited));
+        assert!(worker.history_cooling_down());
+        assert!(matches!(
+            worker.selected_history("owner", &game, "other"),
+            Err(older::Error::RateLimited)
+        ));
+        assert!(matches!(
+            worker.live_history("owner", &game, "other"),
+            Err(RateLimited)
+        ));
+        assert!(rx.try_recv().is_err());
+        {
+            let mut st = worker.state.lock().unwrap();
+            assert!(st.summary_retry.unwrap() > Instant::now() + Duration::from_secs(70));
+            st.search.retry = None;
+            st.search.last = None;
+        }
+        assert_eq!(h.more(), Err(RateLimited));
+        worker.state.lock().unwrap().summary_retry = None;
+        h.more().unwrap();
+        assert!(wait(|| h.poll()).unwrap().is_empty());
+        h.job.session.start -= Duration::from_secs(91);
+        assert_eq!(h.access(), Err(Stale));
+        let st = worker.state.lock().unwrap();
+        assert_eq!(
+            (st.search.history_requests, st.search.profile_requests),
+            (2, 0)
+        );
+    }
+    #[test]
+    fn guard_summary_cooldown() -> Result<()> {
+        let (mut worker, rx) = older::tests::fixture();
+        worker.state = regional_server("HN1", vec![me(), (ALIAS, 200, json!([other()])), me()]);
+        let game=parse_sgp_match_json("HN1",br#"{"gameId":1,"participants":[{"puuid":"other","riotIdGameName":"New User","riotIdTagline":"00X"}]}"#)?;
+        {
+            let mut st = worker.state.lock().unwrap();
+            st.scope = Some(scope("owner", &game));
+            st.privacy.roster(&game);
+        }
+        let mut q = worker
+            .search_players("owner", "HN1", "New User", "00X")
+            .unwrap();
+        let p = wait(|| q.poll()).unwrap().players.remove(0);
+        let mut cursor = worker.selected_history("owner", &game, "other").unwrap();
+        cursor.request(1).unwrap();
+        let older::Work::Page(req) = rx.try_recv()? else {
+            panic!()
+        };
+        let mut db = Storage::open(":memory:")?;
+        AutomationConfig::default().save(&db)?;
+        db.save_session_cache(&SessionCache {
+            platform_id: "HN1".into(),
+            puuid: "owner".into(),
+            sgp_token: "synthetic".into(),
+            expires_at: now() + 60000,
+            updated_at: now(),
+        })?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        SUMMARY_PORT.set(listener.local_addr()?.port());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0; 2048];
+            let n = socket.read(&mut buf).unwrap();
+            assert!(
+                std::str::from_utf8(&buf[..n])
+                    .unwrap()
+                    .contains("/other/SUMMARY?startIndex=0&count=20")
+            );
+            write!(socket,"HTTP/1.1 429 Limited\r\nRetry-After: 140\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        req.run(&mut db, &worker.state);
+        SUMMARY_PORT.set(0);
+        assert_eq!(
+            cursor.poll().unwrap().1.err(),
+            Some(older::Error::RateLimited)
+        );
+        server.join().unwrap();
+        let mut st = worker.state.lock().unwrap();
+        let deadline = st.summary_retry.unwrap();
+        assert!(deadline > Instant::now() + Duration::from_secs(135));
+        st.throttle(&history::RetryAt(Instant::now() + Duration::from_secs(5)));
+        assert_eq!(st.summary_retry, Some(deadline));
+        drop(st);
+        assert!(matches!(q.history(&p), Err(RateLimited)));
+        assert!(matches!(
+            worker.live_history("owner", &game, "other"),
+            Err(RateLimited)
+        ));
+        assert_eq!(cursor.request(2), Err(older::Error::RateLimited));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(worker.state.lock().unwrap().search.history_requests, 0);
+        Ok(())
+    }
+    #[test]
+    fn guard_refresh() {
+        let page = json!({"platformId":"LAB","games":{"games":[{"gameId":7,"gameDuration":300,"gameCreation":1000,"participantIdentities":[{"player":{"puuid":"other"},"participantId":2}],"participants":[{"participantId":2,"championId":11,"stats":{"win":true}}]}]}});
+        let s = server(vec![
+            me(),
+            (ALIAS, 200, json!([other()])),
+            me(),
+            me(),
+            (GAMES, 200, page),
+            me(),
+            (ME, 503, Value::Null),
+        ]);
+        let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
+        let p = wait(|| q.poll()).unwrap().players.remove(0);
+        let mut h = q.history(&p).unwrap();
+        assert_eq!(wait(|| h.poll()).unwrap().len(), 1);
+        s.lock().unwrap().search.last = None;
+        h.more().unwrap();
+        assert_eq!(wait(|| h.poll()).err(), Some(IdentityUnavailable));
+        assert!(!h.valid() && q.valid());
+        assert!(h.more().is_err());
+        assert_eq!(s.lock().unwrap().search.history_requests, 1);
+    }
+    #[test]
     fn status_and_denial() {
         for (status, error) in [
             (401, Unauthorized),
@@ -1549,8 +1656,6 @@ mod tests {
                 (ALIAS, 200, json!([other()])),
                 me(),
                 me(),
-                (PROFILE, 200, other()),
-                me(),
                 (GAMES, status, Value::Null),
             ]);
             let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
@@ -1562,6 +1667,9 @@ mod tests {
                 matches!(status, 401 | 403)
             );
             if matches!(status, 401 | 403) {
+                assert_eq!(h.more(), Err(error));
+                assert!(q.history(&p).is_err());
+                assert_eq!(s.lock().unwrap().search.history_requests, 1);
                 assert!(q.valid() && !h.valid());
                 s.lock().unwrap().owner = None;
                 assert!(!q.valid());
@@ -1576,65 +1684,99 @@ mod tests {
     }
 
     #[test]
-    fn public_profile_conflicts_block_history() {
-        let mut errors = Vec::new();
-        for (field, value) in [
-            ("isPrivate", json!(true)),
-            ("profilePrivacy", json!("PRIVATE")),
-            ("isHidden", json!(true)),
-            ("profilePrivacy", json!("UNKNOWN")),
-        ] {
-            let mut profile = other();
-            profile[field] = value;
-            let state = server(vec![
-                me(),
-                (ALIAS, 200, json!([other()])),
-                me(),
-                me(),
-                (PROFILE, 200, profile),
-                me(),
-                (GAMES, 403, Value::Null),
-            ]);
-            let mut search = submit(&state, "owner", "LAB", "New User", "00X").unwrap();
-            let player = wait(|| search.poll()).unwrap().players.remove(0);
-            let mut job = search.history(&player).unwrap();
-            errors.push(wait(|| job.poll()).unwrap_err());
-        }
-        assert_eq!(errors, [Hidden, Hidden, Hidden, Unverified]);
-    }
-    #[test]
-    fn fail_closed() {
-        for (field, value, error) in [
-            ("privacy", "PRIVATE", Hidden),
-            ("privacy", "UNKNOWN", Unverified),
-            ("platformId", "OTHER", Stale),
-            ("puuid", "different", Stale),
-            ("gameName", "Different", Stale),
-            ("tagLine", "XX", Stale),
-        ] {
-            let mut profile = other();
-            profile[field] = value.into();
-            let mut script = vec![
-                me(),
-                (ALIAS, 200, json!([other()])),
-                me(),
-                me(),
-                (PROFILE, 200, profile),
-            ];
-            if error == Hidden {
-                script.push(me());
+    fn manual_pages_ignore_profile_labels_and_stop_on_repeat() {
+        for label in [None, Some("UNKNOWN"), Some("PRIVATE")] {
+            let mut hit = other();
+            hit.as_object_mut().unwrap().remove("privacy");
+            if let Some(label) = label {
+                hit["privacy"] = label.into();
             }
-            let s = server(script);
+            let page = json!({"platformId":"LAB","games":{"games":[{"gameId":7,"gameDuration":300,"gameCreation":1000,"participantIdentities":[{"player":{"puuid":"other"},"participantId":2}],"participants":[{"participantId":2,"championId":11,"stats":{"win":true}}]}]}});
+            let mut next = page.clone();
+            next["games"]["games"][0]["gameId"] = json!(8);
+            let s = server(vec![
+                me(),
+                (ALIAS, 200, json!([hit])),
+                me(),
+                me(),
+                (GAMES, 200, page),
+                me(),
+                me(),
+                (
+                    "/lol-match-history/v1/products/lol/other/matches?begIndex=1&endIndex=20",
+                    200,
+                    next.clone(),
+                ),
+                me(),
+                me(),
+                (
+                    "/lol-match-history/v1/products/lol/other/matches?begIndex=2&endIndex=21",
+                    200,
+                    next,
+                ),
+                me(),
+            ]);
             let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
-            assert!(matches!(
-                submit(&s, "owner", "LAB", "New User", "00X"),
-                Err(Busy)
-            ));
             let p = wait(|| q.poll()).unwrap().players.remove(0);
             let mut h = q.history(&p).unwrap();
-            assert_eq!(wait(|| h.poll()).err(), Some(error));
-            s.lock().unwrap().privacy.invalidate();
-            assert!(!q.valid());
+            assert_eq!(wait(|| h.poll()).unwrap().len(), 1);
+            s.lock().unwrap().search.last = None;
+            h.more().unwrap();
+            assert_eq!(wait(|| h.poll()).unwrap()[0].game_id, 8);
+            s.lock().unwrap().search.last = None;
+            h.more().unwrap();
+            assert!(wait(|| h.poll()).unwrap().is_empty());
+            assert!(h.ended());
+            let st = s.lock().unwrap();
+            assert_eq!(st.search.history_requests, 3);
+            assert_eq!(st.search.profile_requests, 0);
+            assert_ne!(st.privacy.public("other"), Some(true));
+        }
+    }
+
+    #[test]
+    fn local_revocation_blocks_new_selection() {
+        let s = server(vec![me(), (ALIAS, 200, json!([other()])), me()]);
+        let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
+        let p = wait(|| q.poll()).unwrap().players.remove(0);
+        {
+            let mut st = s.lock().unwrap();
+            let client = st.privacy.current().unwrap().clone();
+            st.privacy.hide(&client, "other");
+        }
+        assert!(matches!(q.history(&p), Err(Hidden)));
+        assert_eq!(s.lock().unwrap().search.history_requests, 0);
+    }
+    #[test]
+    fn revoked_or_switched_during_history() {
+        for switch in [false, true] {
+            let s = scripted_server(
+                "LAB",
+                vec![
+                    me(),
+                    (ALIAS, 200, json!([other()])),
+                    me(),
+                    me(),
+                    (GAMES, 200, json!({"games":{"games":[]}})),
+                    me(),
+                ],
+                move |st| {
+                    if switch {
+                        st.owner = None;
+                    } else {
+                        st.deny("other", 403, 0);
+                    }
+                },
+            );
+            let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
+            let p = wait(|| q.poll()).unwrap().players.remove(0);
+            let mut h = q.history(&p).unwrap();
+            assert_eq!(
+                wait(|| h.poll()).err(),
+                Some(if switch { Stale } else { Forbidden })
+            );
+            assert!(!h.valid());
+            assert!(h.more().is_err());
         }
     }
 }

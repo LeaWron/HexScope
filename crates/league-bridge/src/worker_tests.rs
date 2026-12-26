@@ -254,9 +254,12 @@ fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
         Reset,
         Disconnect,
         DeniedDuring,
+        Cross,
+        Response(200),
         Response(401),
         Response(403),
         Response(429),
+        Response(404),
         Response(503),
     ] {
         check_live_profile(case)?;
@@ -266,6 +269,7 @@ fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
 
 #[derive(Clone, Copy, Debug)]
 enum ProfileCase {
+    Cross,
     Response(u16),
     DeniedBefore,
     Allowed,
@@ -338,21 +342,31 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
     match case {
         Response(code) => {
             use older::Error::*;
+            let initial = if code == 200 { r#"{"puuid":"p"}"# } else { "" };
             write!(
                 stream,
-                "HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{initial}",
+                initial.len()
             )?;
             while Arc::strong_count(&worker.state) > 1 {
                 assert!(std::time::Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(5));
             }
             let expected = match code {
+                200 => Unverified,
                 401 => LoginExpired,
                 403 => Refused,
                 429 => RateLimited,
-                _ => Unverified,
+                503 => ProfileRetrying,
+                _ => ProfileUnavailable,
             };
             for _ in 0..40 {
+                if matches!(code, 401 | 403 | 429) {
+                    assert_eq!(
+                        worker.selected_history("me", &game, "p").err(),
+                        Some(expected)
+                    );
+                }
                 assert_eq!(page().err(), Some(expected));
                 assert_eq!(worker.older_history("me", "HN1", "p").err(), Some(expected));
             }
@@ -369,7 +383,7 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                 };
                 retry.set_nonblocking(false)?;
                 assert_get(&mut retry, PROFILE, deadline);
-                let body = r#"{"puuid":"p","privacy":"PUBLIC","platformId":"TENCENT"}"#;
+                let body = r#"{"puuid":"p","privacy":"PUBLIC","platformId":"TENCENT","profilePrivacy":null,"isPrivate":null}"#;
                 write!(
                     retry,
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -379,8 +393,57 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                     assert!(std::time::Instant::now() < deadline);
                     thread::sleep(Duration::from_millis(5));
                 }
-                page().unwrap().request(1).unwrap();
-                assert!(matches!(rx.try_recv(), Ok(older::Work::Page(_))));
+                let mut cursor = page().unwrap();
+                cursor.request(1).unwrap();
+                let Ok(older::Work::Page(req)) = rx.try_recv() else {
+                    panic!()
+                };
+                let mut db = super::Storage::open(":memory:")?;
+                AutomationConfig::default().save(&db)?;
+                db.save_session_cache(&SessionCache {
+                    platform_id: "HN1".into(),
+                    puuid: "me".into(),
+                    sgp_token: "synthetic".into(),
+                    expires_at: now() + 60000,
+                    updated_at: now(),
+                })?;
+                SUMMARY_PORT.set(port);
+                let server = thread::spawn(move || {
+                    let mut socket = loop {
+                        assert!(std::time::Instant::now() < deadline);
+                        if let Ok((s, _)) = listener.accept() {
+                            break s;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    };
+                    socket.set_nonblocking(false).unwrap();
+                    assert_get(
+                        &mut socket,
+                        "/match-history-query/v1/products/lol/player/p/SUMMARY?startIndex=0&count=20",
+                        deadline,
+                    );
+                    let games:Vec<_>=(1..=20).map(|i|serde_json::json!({"json":{"gameId":i,"platformId":"HN1","participants":[{"puuid":"p","riotIdGameName":"Player"}]}})).collect();
+                    let body = serde_json::json!({"totalCount":20,"games":games}).to_string();
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                });
+                req.run(&mut db, &worker.state);
+                server.join().unwrap();
+                SUMMARY_PORT.set(0);
+                assert_eq!(cursor.poll().unwrap().1.unwrap().records.len(), 20);
+            } else if code != 404 {
+                if matches!(code, 401 | 403 | 429) {
+                    assert_eq!(
+                        worker.selected_history("me", &game, "p").err(),
+                        Some(expected)
+                    );
+                }
+                assert_eq!(page().err(), Some(expected));
+                assert!(listener.accept().is_err());
             }
             client.active.store(false, Ordering::Release);
             return Ok(());
@@ -393,9 +456,13 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
         }
         Disconnect => client.active.store(false, Ordering::Release),
         DeniedDuring => worker.state.lock().unwrap().deny("p", 403, now() + 30000),
-        Allowed | DeniedBefore => {}
+        Cross | Allowed | DeniedBefore => {}
     }
-    let body = format!(r#"{{"puuid":"{id}","privacy":"PRIVATE","currentPlatformId":"TENCENT"}}"#);
+    let body = if matches!(case, Cross) {
+        r#"{"puuid":"p","privacy":"PUBLIC","platformId":"HN2"}"#.into()
+    } else {
+        format!(r#"{{"puuid":"{id}","privacy":"PRIVATE","currentPlatformId":"TENCENT"}}"#)
+    };
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -406,7 +473,16 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
         assert!(std::time::Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
+    if matches!(case, Cross) {
+        assert_eq!(
+            worker.selected_history("me", &game, "p").err(),
+            Some(older::Error::CrossRegion)
+        );
+        assert_eq!(page().err(), Some(older::Error::CrossRegion));
+        assert!(rx.try_recv().is_err());
+    }
     if matches!(case, Allowed) {
+        assert!(worker.selected_history("me", &game, "p").is_ok());
         assert_eq!(page().err(), Some(older::Error::Hidden));
         assert_eq!(
             worker.older_history("me", "HN1", "p").err(),

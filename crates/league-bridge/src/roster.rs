@@ -43,6 +43,14 @@ pub(super) fn name_visible(p: &Value) -> bool {
     .iter()
     .all(|k| p.get(*k).is_none_or(|x| x == "VISIBLE"))
         && [
+            "unnamed",
+            "isMasked",
+            "masked",
+            "isNameMasked",
+            "isNameObfuscated",
+            "isPseudonym",
+            "isPseudonymized",
+            "isRestricted",
             "isAnonymous",
             "isHidden",
             "isNameHidden",
@@ -84,9 +92,7 @@ pub(super) fn profile_allowed(p: &Value) -> bool {
         && ["privacy", "profilePrivacy"]
             .iter()
             .all(|k| p.get(*k).is_none_or(|v| v == "PUBLIC"))
-        && ["unnamed", "isPrivate"]
-            .iter()
-            .all(|k| p.get(*k).is_none_or(|v| v == false))
+        && p.get("isPrivate").is_none_or(|v| v == false)
 }
 
 fn placeholder(s: &str) -> bool {
@@ -182,6 +188,21 @@ fn checked_name(p: &Value, current: bool) -> Option<(&str, &str)> {
         return None;
     }
     Some(chosen)
+}
+
+pub(super) fn consistent_ids(p: &Value, id: &str) -> bool {
+    ["playerPuuid", "summonerPuuid", "obfuscatedPuuid"]
+        .iter()
+        .all(|key| {
+            let value = &p[*key];
+            value.is_null()
+                || value.as_str().is_some_and(|v| {
+                    v.trim().is_empty()
+                        || v == "00000000-0000-0000-0000-000000000000"
+                        || v == "0"
+                        || (*key != "obfuscatedPuuid" && v == id)
+                })
+        })
 }
 
 pub(super) fn parse_live(
@@ -281,7 +302,11 @@ pub(super) fn parse_live(
                 .any(|k| p[*k].as_str().is_some_and(|s| !s.trim().is_empty()));
             if valid
                 && p.is_object()
-                && allowed(p, region)
+                && consistent_ids(p, &id)
+                // Profile labels cannot supply a missing identity or enable roster recovery.
+                && (allowed(p, region) || (unique && ordinary
+                    && player_search::same_region(p, region) && name_visible(p)
+                    && p.get("isPrivate").is_none_or(|v| v == false)))
                 && (missing || unique)
                 && let Some((mut bare, mut tag)) = checked_name(p, false)
             {
@@ -565,8 +590,14 @@ mod live_tests {
                 is_self: true
             }
         );
+        for label in ["PRIVATE", "UNKNOWN"] {
+            let mut visible = v.clone();
+            visible["myTeam"][0]["gameName"] = json!("Local");
+            visible["myTeam"][0]["privacy"] = json!(label);
+            assert_eq!(check(&visible)[0].identity, Public);
+            assert!(!profile_allowed(&visible["myTeam"][0]));
+        }
         for (key, value) in [
-            ("privacy", json!("PRIVATE")),
             ("obfuscated", json!(true)),
             ("anonymized", json!(true)),
             ("nameVisibilityType", json!("HIDDEN")),
@@ -590,5 +621,33 @@ mod live_tests {
         v["myTeam"][0] = json!({"cellId":0,"puuid":"mine"});
         v["platformId"] = json!("HN2");
         assert_eq!(check(&v)[0].identity, Hidden);
+    }
+}
+
+#[test]
+fn guard_visible_seats() {
+    use serde_json::json;
+    let good = json!({"puuid":"alpha","gameName":"Alpha","privacy":"PRIVATE","playerPuuid":null,"summonerPuuid":"","obfuscatedPuuid":"00000000-0000-0000-0000-000000000000"});
+    let parse = |row: Value| {
+        parse_live(
+            "HN1",
+            &json!({"platformId":"CN_HN1","myTeam":[row],"theirTeam":[{"puuid":"beta","gameName":"Beta"}]}),
+            true,
+            None,
+        )
+    };
+    assert!(
+        parse(good.clone())
+            .1
+            .iter()
+            .all(|s| s.identity == SeatIdentity::Public)
+    );
+    for key in ["playerPuuid", "summonerPuuid", "obfuscatedPuuid"] {
+        let mut bad = good.clone();
+        bad[key] = json!("different");
+        let (game, seats) = parse(bad);
+        assert_eq!(seats[0].identity, SeatIdentity::Hidden, "{key}");
+        assert!(game.participants[0].puuid.is_empty());
+        assert_eq!(seats[1].identity, SeatIdentity::Public);
     }
 }

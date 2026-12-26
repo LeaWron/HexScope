@@ -1,0 +1,125 @@
+//! Static validation shared by badge and identity lookups.
+use super::{player_search, roster};
+use serde_json::Value;
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum Error {
+    Private,
+    Hidden,
+    Ambiguous,
+    Content,
+    MissingPrivacy,
+}
+use Error::*;
+type Check<T = ()> = Result<T, Error>;
+
+pub(super) fn identity(id: &str) -> bool {
+    id.len() <= 128 && roster::public_identity(id, id) && visible(id)
+}
+pub(super) fn visible(s: &str) -> bool {
+    let base = s
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | '-' | '_'));
+    roster::known_name(s)
+        && !s.chars().any(char::is_control)
+        && !matches!(
+            base.to_lowercase().as_str(),
+            "召唤师"
+                | "private"
+                | "anonymized"
+                | "匿名"
+                | "隐藏"
+                | "unknown"
+                | "anonymous"
+                | "obfuscated"
+                | "redacted"
+                | "hidden"
+                | "summoner"
+        )
+        && !s
+            .chars()
+            .all(|c| c.is_whitespace() || "0-_*?？•".contains(c))
+}
+
+// Reject duplicate top-level fields before serde_json can overwrite a denial.
+pub(super) struct Row(pub(super) Value);
+impl<'de> serde::Deserialize<'de> for Row {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Row;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("profile")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Row, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                    if fields.insert(k, v).is_some() {
+                        return Err(serde::de::Error::custom("duplicate field"));
+                    }
+                }
+                Ok(Row(Value::Object(fields)))
+            }
+        }
+        d.deserialize_map(Visitor)
+    }
+}
+
+pub(super) fn local_region(v: &Value, region: &str) -> bool {
+    player_search::same_region(v, region)
+        && !["region", "rsoPlatformId"].iter().any(|k| {
+            v.get(*k).is_some_and(|x| {
+                !x.as_str()
+                    .is_some_and(|r| player_search::same_platform(r, region))
+            })
+        })
+}
+
+pub(super) fn disclosure(v: &Value, id: &str) -> Check {
+    if !identity(id) {
+        return Err(Ambiguous);
+    }
+    if v["puuid"] != id
+        || ["playerPuuid", "summonerPuuid", "obfuscatedPuuid"]
+            .iter()
+            .any(|k| {
+                v.get(*k)
+                    .is_some_and(|x| *k == "obfuscatedPuuid" || x != id)
+            })
+    {
+        return Err(Ambiguous);
+    }
+    if !roster::name_visible(v)
+        || v["unnamed"] == true
+        || [
+            "name",
+            "displayName",
+            "gameName",
+            "internalName",
+            "summonerName",
+            "riotIdGameName",
+        ]
+        .iter()
+        .any(|k| {
+            v.get(*k)
+                .is_some_and(|x| !x.as_str().is_some_and(|s| s.is_empty() || visible(s)))
+        })
+    {
+        return Err(Hidden);
+    }
+    if v["privacy"] == "PRIVATE" || v["profilePrivacy"] == "PRIVATE" || v["isPrivate"] == true {
+        return Err(Private);
+    }
+    if v.get("unnamed").is_some() && v["unnamed"] != false
+        || !v["profilePrivacy"].is_null() && v["profilePrivacy"] != "PUBLIC"
+        || !v["isPrivate"].is_null() && v["isPrivate"] != false
+    {
+        return Err(Content);
+    }
+    if v["privacy"].is_null() {
+        return Err(MissingPrivacy);
+    }
+    if v["privacy"] != "PUBLIC" {
+        return Err(Content);
+    }
+    Ok(())
+}

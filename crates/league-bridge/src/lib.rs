@@ -366,7 +366,15 @@ pub fn parse_sgp_match_json(platform_id: &str, raw: &[u8]) -> Result<MatchRecord
         .filter(|v| !v.is_empty())
         .ok_or("missing participants")?
     {
-        let (name, tag) = public_name(p, false);
+        let (name, tag) = if roster::name_visible(p)
+            && p["unnamed"] != true
+            && roster::consistent_ids(p, p["puuid"].as_str().unwrap_or_default())
+            && profile_source::local_region(p, platform_id)
+        {
+            public_name(p, false)
+        } else {
+            ("", "")
+        };
         participants.push(ParticipantRecord {
             game_id,
             platform_id: platform_id.into(),
@@ -514,14 +522,16 @@ impl SgpClient {
             games: Vec<Box<serde_json::value::RawValue>>,
         }
         let url = format!("{base}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY");
-        let history = self
+        let response = self
             .http
             .get(url)
             .query(&older::params(start, count))
             .bearer_auth(&s.sgp_token)
-            .send()?
-            .error_for_status()?
-            .json::<History>()?;
+            .send()?;
+        if response.status().as_u16() == 429 {
+            return Err(history::RetryAt(history::retry_at(&response)).into());
+        }
+        let history = response.error_for_status()?.json::<History>()?;
         let end = history.meta.ended(start, history.games.len());
         Ok((history.games, end))
     }
@@ -535,6 +545,7 @@ mod history;
 pub mod older;
 pub mod player_search;
 mod privacy;
+mod profile_source;
 mod ranks;
 pub use game_names::InGamePlayer;
 mod roster;
@@ -1196,6 +1207,7 @@ impl BridgeWorker {
                                 if active.load(Ordering::Acquire)
                                     && db.save_session_cache(&s).is_ok()
                                 {
+                                    shared.lock().unwrap().session_revision += 1;
                                     refresh = std::cmp::min(exp - 30000, now() + 300000)
                                         .max(now() + 15000);
                                 }

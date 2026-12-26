@@ -1,6 +1,32 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug)]
+pub(super) struct RetryAt(pub std::time::Instant);
+impl std::fmt::Display for RetryAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("history rate limited")
+    }
+}
+impl std::error::Error for RetryAt {}
+pub(super) fn retry_at(response: &reqwest::blocking::Response) -> std::time::Instant {
+    let seconds = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.parse::<u64>().ok().or_else(|| {
+                let date = chrono::DateTime::parse_from_rfc2822(v).ok()?;
+                Some((date.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
+            })
+        })
+        .unwrap_or(60)
+        .max(1);
+    let now = std::time::Instant::now();
+    now.checked_add(Duration::from_secs(seconds))
+        .unwrap_or_else(|| now + Duration::from_secs(3153600000))
+}
+
 // Serialize a settings commit with the last permission check and one match transaction.
 pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
@@ -16,6 +42,7 @@ pub(super) struct State {
     pub rank_denied: std::collections::HashSet<String>,
     pub timeline: timeline::Gate,
     pub paging: bool,
+    pub session_revision: u64,
     pub summary_retry: Option<std::time::Instant>,
     pub generation: u64,
     pub owner: Option<(String, String)>,
@@ -46,6 +73,7 @@ impl State {
     pub fn reset(&mut self) {
         if self.owner.is_none() {
             self.connection += 1;
+            self.privacy.disconnect();
             self.denied.clear();
             self.expired.clear();
             self.rank_denied.clear();
@@ -95,12 +123,18 @@ impl State {
             .is_some_and(|end| end > std::time::Instant::now())
     }
     pub fn throttle(&mut self, error: &(dyn std::error::Error + 'static)) -> bool {
+        if let Some(RetryAt(end)) = error.downcast_ref::<RetryAt>() {
+            self.summary_retry = self.summary_retry.max(Some(*end));
+            return true;
+        }
         if error
             .downcast_ref::<reqwest::Error>()
             .and_then(|e| e.status())
             .is_some_and(|s| s.as_u16() == 429)
         {
-            self.summary_retry = Some(std::time::Instant::now() + Duration::from_secs(60));
+            self.summary_retry = self
+                .summary_retry
+                .max(Some(std::time::Instant::now() + Duration::from_secs(60)));
             return true;
         }
         false

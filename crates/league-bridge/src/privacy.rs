@@ -1,4 +1,5 @@
 use super::*;
+use older::Error as Failure;
 use std::{
     collections::{HashMap, VecDeque},
     io::Read,
@@ -16,14 +17,26 @@ pub(super) struct Cache {
     revoked: HashMap<String, Instant>,
     results: HashMap<String, (Outcome, Instant)>,
     retry: Option<Instant>,
+    // Connection-scoped stops survive phase changes, unlike badge results.
+    failures: HashMap<String, (Failure, u8, Option<Instant>)>,
 }
 
 impl Cache {
     pub fn invalidate(&mut self) {
         *self = Self {
             retry: self.retry,
+            revoked: std::mem::take(&mut self.revoked),
+            failures: std::mem::take(&mut self.failures),
             ..Default::default()
         };
+    }
+    pub(super) fn disconnect(&mut self) {
+        self.revoked.clear();
+        self.failures.clear();
+    }
+    fn failure(&self, id: &str, now: Instant) -> Option<Failure> {
+        let &(error, _, until) = self.failures.get(id)?;
+        until.is_none_or(|end| now < end).then_some(error)
     }
     pub fn bind(&mut self, c: &LcuClient) {
         if let Some((old, t)) = &mut self.client
@@ -66,15 +79,34 @@ impl Cache {
                 t.elapsed() < LEASE && rows.get(id).is_some_and(|n| n == name)
             })
     }
+    // A profile badge never grants history access. The selected request must
+    // still pass the caller's owner, region, session and denial checks.
+    pub(super) fn manual_access(&self, id: &str) -> std::result::Result<(), older::Error> {
+        self.current().ok_or(Failure::Unavailable)?;
+        if !profile_source::identity(id) || self.revoked.contains_key(id) {
+            return Err(Failure::Hidden);
+        }
+        let now = Instant::now();
+        if self.retry.is_some_and(|t| t > now) {
+            return Err(Failure::RateLimited);
+        }
+        if let Some(e @ (Failure::CrossRegion | Failure::ProfileMismatch)) = self.failure(id, now) {
+            return Err(e);
+        }
+        Ok(())
+    }
     pub(super) fn access(&self, id: &str) -> std::result::Result<(), older::Error> {
         use older::Error::*;
         self.current().ok_or(Unavailable)?;
         let now = Instant::now();
+        if self.revoked.contains_key(id) {
+            return Err(Hidden);
+        }
         match self.results.get(id).filter(|v| v.1 > now).map(|v| v.0) {
             Some(Outcome::Known(false)) => Ok(()),
             Some(Outcome::Known(true)) => Err(Hidden),
             _ if self.retry.is_some_and(|end| end > now) => Err(RateLimited),
-            Some(Outcome::Unknown) => Err(Unverified),
+            _ if let Some(error) = self.failure(id, now) => Err(error),
             _ => Err(Busy),
         }
     }
@@ -102,12 +134,18 @@ impl Cache {
     }
     #[cfg(all(test, not(windows)))]
     pub(super) fn expire_unknown(&mut self, id: &str) {
-        let entry = self.results.get_mut(id).unwrap();
-        assert_eq!(entry.0, Outcome::Unknown);
-        entry.1 = Instant::now();
+        let entry = self.failures.get_mut(id).unwrap();
+        assert_eq!(entry.0, Failure::ProfileRetrying);
+        entry.2 = Some(Instant::now());
     }
     fn demand(&mut self, id: &str) -> bool {
         let now = Instant::now();
+        if self.revoked.contains_key(id) {
+            return true;
+        }
+        if self.failure(id, now).is_some() {
+            return false;
+        }
         if let Some(&(result, end)) = self.results.get(id)
             && now < end
             && (result != Outcome::Known(false) || end > now + Duration::from_secs(10))
@@ -138,8 +176,9 @@ impl Cache {
     pub(super) fn revoked_since(&self, id: &str, start: Instant) -> bool {
         self.revoked.get(id).is_some_and(|t| *t >= start)
     }
+    #[cfg(test)]
     pub(super) fn hide(&mut self, c: &Arc<LcuClient>, id: &str) {
-        self.finish(c, id.into(), Outcome::Known(true));
+        self.finish(c, id.into(), Outcome::Hidden);
     }
     fn finish(&mut self, c: &Arc<LcuClient>, id: String, result: Outcome) {
         if !self.current().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
@@ -147,9 +186,19 @@ impl Cache {
         }
         self.queue.retain(|(p, _)| p != &id);
         let now = Instant::now();
-        if result == Outcome::Known(true) {
+        let result = if result == Outcome::Hidden {
             self.revoked.insert(id.clone(), now);
-        } else if self.public(&id) == Some(false) {
+            Outcome::Known(true)
+        } else {
+            result
+        };
+        if result != Outcome::Known(true)
+            && self.public(&id) == Some(false)
+            && !matches!(
+                result,
+                Outcome::Failure(Failure::CrossRegion | Failure::ProfileMismatch)
+            )
+        {
             if result == Outcome::Limited {
                 self.retry = Some(now + Duration::from_secs(60));
                 self.queue.clear();
@@ -157,6 +206,7 @@ impl Cache {
             return;
         }
         let ttl = match result {
+            Outcome::Hidden => unreachable!(),
             Outcome::Limited => {
                 self.retry = Some(now + Duration::from_secs(60));
                 self.queue.clear();
@@ -167,9 +217,23 @@ impl Cache {
                 self.results.remove(&id);
                 return;
             }
-            Outcome::Unknown => 5,
+            Outcome::Failure(mut error) => {
+                self.results.remove(&id);
+                let count = self.failures.get(&id).map_or(1, |v| v.1.saturating_add(1));
+                let until = if error == Failure::ProfileRetrying && count <= 2 {
+                    Some(now + Duration::from_secs(if count == 1 { 5 } else { 15 }))
+                } else {
+                    if error == Failure::ProfileRetrying {
+                        error = Failure::ProfileUnavailable;
+                    }
+                    None
+                };
+                self.failures.insert(id, (error, count, until));
+                return;
+            }
             Outcome::Known(_) => 60,
         };
+        self.failures.remove(&id);
         self.results.retain(|_, (_, end)| *end > now);
         if self.results.len() >= 128
             && let Some(key) = self
@@ -194,6 +258,14 @@ impl BridgeWorker {
         }
     }
 
+    /// Read the badge without scheduling profile work from the selected tab.
+    pub fn cached_profile_hidden(&self, account: &str, platform: &str, id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.owner
+            .as_ref()
+            .is_some_and(|(a, r)| a == account && r == platform)
+            && st.privacy.public(id) == Some(false)
+    }
     /// Call only for visible live rows. False includes unknown and pending.
     pub fn profile_hidden(
         &self,
@@ -263,21 +335,20 @@ impl BridgeWorker {
 #[derive(Debug, PartialEq, Copy, Clone)]
 enum Outcome {
     Known(bool),
-    Unknown,
+    Hidden,
+    Failure(Failure),
     Denied(u16),
     Limited,
 }
 fn parse(id: &str, v: &Value) -> Outcome {
-    if v["puuid"].as_str() != Some(id) {
-        return Outcome::Unknown;
-    }
-    if v["privacy"] == "PRIVATE" || v["profilePrivacy"] == "PRIVATE" || v["isPrivate"] == true {
-        return Outcome::Known(true);
-    }
-    if v["privacy"] == "PUBLIC" && roster::profile_allowed(v) {
-        Outcome::Known(false)
-    } else {
-        Outcome::Unknown
+    use profile_source::Error::*;
+    match profile_source::disclosure(v, id) {
+        Ok(()) => Outcome::Known(false),
+        Err(Private) => Outcome::Known(true),
+        Err(Hidden) => Outcome::Hidden,
+        Err(Ambiguous) => Outcome::Failure(Failure::ProfileMismatch),
+        Err(MissingPrivacy) => Outcome::Failure(Failure::Unverified),
+        Err(_) => Outcome::Failure(Failure::ProfileInvalid),
     }
 }
 fn fetch(c: &LcuClient, id: &str) -> Outcome {
@@ -294,23 +365,36 @@ fn fetch(c: &LcuClient, id: &str) -> Outcome {
                 {
                     Outcome::Limited
                 }
-                _ => Outcome::Unknown,
+                _ => match e.downcast_ref::<reqwest::Error>() {
+                    Some(err)
+                        if err.is_connect()
+                            || err.is_timeout()
+                            || err
+                                .status()
+                                .is_some_and(|s| s.is_server_error() || s.as_u16() == 408) =>
+                    {
+                        Outcome::Failure(Failure::ProfileRetrying)
+                    }
+                    _ => Outcome::Failure(Failure::ProfileUnavailable),
+                },
             };
         }
-        _ => return Outcome::Unknown,
+        _ => return Outcome::Failure(Failure::ProfileInvalid),
     };
     let mut data = Vec::new();
-    if response.take(65537).read_to_end(&mut data).is_err() || data.len() > 65536 {
-        return Outcome::Unknown;
+    if response.take(65537).read_to_end(&mut data).is_err() {
+        return Outcome::Failure(Failure::ProfileRetrying);
     }
-    serde_json::from_slice(&data)
-        .map(|v: Value| {
-            if !player_search::same_region(&v, &c.c.platform_id) {
-                return Outcome::Unknown;
-            }
-            parse(id, &v)
-        })
-        .unwrap_or(Outcome::Unknown)
+    if data.len() > 65536 {
+        return Outcome::Failure(Failure::ProfileInvalid);
+    }
+    match serde_json::from_slice::<profile_source::Row>(&data) {
+        Ok(profile_source::Row(v)) if !profile_source::local_region(&v, &c.c.platform_id) => {
+            Outcome::Failure(Failure::CrossRegion)
+        }
+        Ok(profile_source::Row(v)) => parse(id, &v),
+        Err(_) => Outcome::Failure(Failure::ProfileInvalid),
+    }
 }
 
 pub(super) fn start(state: &history::Shared) {
@@ -336,15 +420,19 @@ pub(super) fn start(state: &history::Shared) {
                 if st.connection != connection || st.owner != owner {
                     continue;
                 }
-                if let Outcome::Denied(code) = result
-                    && st
-                        .privacy
-                        .current()
-                        .is_some_and(|c| Arc::ptr_eq(c, &client))
+                if !st
+                    .privacy
+                    .current()
+                    .is_some_and(|c| Arc::ptr_eq(c, &client))
                 {
-                    st.deny(&id, code, 0);
+                    continue;
                 }
-                if !matches!(result, Outcome::Known(false) | Outcome::Unknown)
+                if let Outcome::Denied(code) = result {
+                    st.deny(&id, code, 0);
+                } else if result == Outcome::Limited {
+                    st.summary_retry = Some(Instant::now() + Duration::from_secs(60));
+                }
+                if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
                     || !st.privacy.revoked_since(&id, started)
                 {
                     st.privacy.finish(&client, id, result);
@@ -482,7 +570,7 @@ mod tests {
                 st.privacy.bind(&client);
                 let c = st.privacy.current().unwrap().clone();
                 for outcome in [
-                    Outcome::Unknown,
+                    Outcome::Failure(Failure::Unverified),
                     Outcome::Known(true),
                     Outcome::Known(false),
                 ] {
@@ -671,6 +759,8 @@ mod tests {
         assert_eq!(cache.public(&id), Some(false));
         cache.invalidate();
         cache.bind(&c);
+        assert_eq!(cache.manual_access(&id), Err(Failure::Hidden));
+        cache.disconnect();
         cache.hide(&client, &id);
         assert_eq!(cache.public(&id), None);
         let generic = json!({"platformId":"TENCENT"});
@@ -686,6 +776,13 @@ mod tests {
     fn conflicting_public_flags() {
         let mut v = json!({"puuid":"p","privacy":"PUBLIC"});
         assert_eq!(parse("p", &v), Outcome::Known(false));
+        assert_eq!(
+            parse(
+                "p",
+                &json!({"puuid":"p","privacy":"PUBLIC","profilePrivacy":null,"isPrivate":null})
+            ),
+            Outcome::Known(false)
+        );
         for (key, value) in [
             ("isPrivate", json!(true)),
             ("profilePrivacy", json!("PRIVATE")),
@@ -699,14 +796,52 @@ mod tests {
         }
     }
     #[test]
+    fn bounded_profile_attempts() {
+        let (w, c, _) = fixture();
+        let mut st = w.state.lock().unwrap();
+        st.owner = Some(("me".into(), "HN1".into()));
+        for delay in [5, 15, 0] {
+            st.reset();
+            let cache = &mut st.privacy;
+            cache.bind(&c);
+            cache.demand("p");
+            let (client, id) = cache.next().unwrap();
+            let before = Instant::now();
+            cache.finish(&client, id, Outcome::Failure(Failure::ProfileRetrying));
+            for _ in 0..100 {
+                cache.demand("p");
+            }
+            assert!(cache.next().is_none());
+            if delay > 0 {
+                let end = cache.failures["p"].2.unwrap();
+                assert!((before..=Instant::now()).contains(&(end - Duration::from_secs(delay))));
+                cache.failures.get_mut("p").unwrap().2 = Some(Instant::now());
+            }
+        }
+        st.reset();
+        st.privacy.bind(&c);
+        assert_eq!(st.privacy.access("p"), Err(Failure::ProfileUnavailable));
+        st.privacy.demand("p");
+        assert!(st.privacy.next().is_none());
+        st.owner = None;
+        st.reset();
+        assert!(st.privacy.failures.is_empty());
+    }
+    #[test]
     fn stale_denial_and_backoff() {
         for v in [
-            json!({"puuid":"p"}),
             json!({"puuid":"q","privacy":"PRIVATE"}),
             json!({"puuid":"p","privacy":"private"}),
             json!({"data":{"puuid":"p","privacy":"PRIVATE"}}),
         ] {
-            assert_eq!(parse("p", &v), Outcome::Unknown);
+            assert_eq!(
+                parse("p", &v),
+                Outcome::Failure(if v["puuid"] == "p" {
+                    Failure::ProfileInvalid
+                } else {
+                    Failure::ProfileMismatch
+                })
+            );
         }
         let (w, c, _) = fixture();
         let mut st = w.state.lock().unwrap();
@@ -728,7 +863,10 @@ mod tests {
             *time -= VISIBLE;
         }
         assert!(cache.next().is_none());
-        for (target, result) in [("q", Outcome::Unknown), ("s", Outcome::Limited)] {
+        for (target, result) in [
+            ("q", Outcome::Failure(Failure::Unverified)),
+            ("s", Outcome::Limited),
+        ] {
             cache.retry = None;
             cache.demand(target);
             let (client, id) = cache.next().unwrap();
@@ -739,5 +877,185 @@ mod tests {
         assert_eq!(cache.public("q"), None);
         c.active.store(false, Ordering::Release);
         assert!(cache.current().is_none());
+    }
+    fn selected_fixture() -> Result<(
+        BridgeWorker,
+        mpsc::Receiver<older::Work>,
+        MatchRecord,
+        Storage,
+    )> {
+        let (w, rx) = older::tests::fixture();
+        let (_, client, m) = fixture();
+        let db = Storage::open(":memory:")?;
+        db.save_session_cache(&SessionCache {
+            puuid: "me".into(),
+            platform_id: "HN1".into(),
+            sgp_token: "synthetic".into(),
+            updated_at: now(),
+            expires_at: now() + 120000,
+        })?;
+        w.state.lock().unwrap().privacy.bind(&client);
+        Ok((w, rx, m, db))
+    }
+    fn primary(w: &BridgeWorker, v: Value) {
+        let mut st = w.state.lock().unwrap();
+        let c = st.privacy.current().unwrap().clone();
+        st.privacy.finish(&c, "p".into(), parse("p", &v));
+    }
+    #[test]
+    fn manual_pages_without_disclosure() -> Result<()> {
+        use std::io::Write;
+        for profile in [
+            None,
+            Some(Value::Null),
+            Some(json!({"puuid":"p"})),
+            Some(json!({"puuid":"p","privacy":"UNKNOWN"})),
+            Some(json!({"puuid":"p","privacy":"PRIVATE"})),
+        ] {
+            let (w, rx, m, mut db) = selected_fixture()?;
+            if let Some(v) = profile {
+                if v.is_null() {
+                    let mut st = w.state.lock().unwrap();
+                    let c = st.privacy.current().unwrap().clone();
+                    st.privacy
+                        .finish(&c, "p".into(), Outcome::Failure(Failure::ProfileRetrying));
+                } else {
+                    primary(&w, v)
+                }
+            }
+            let mut cursor = w.selected_history("me", &m, "p").unwrap();
+            let badge = w.cached_profile_hidden("me", "HN1", "p");
+            assert_eq!(
+                badge,
+                w.state.lock().unwrap().privacy.public("p") == Some(false)
+            );
+            assert!(w.state.lock().unwrap().privacy.queue.is_empty());
+            assert!(w.visible_history("me", &m, "p").is_err());
+            for offset in [0, 20, 40] {
+                cursor.request(1).unwrap();
+                let older::Work::Page(req) = rx.try_recv()? else {
+                    panic!()
+                };
+                assert!(rx.try_recv().is_err());
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                SUMMARY_PORT.set(listener.local_addr()?.port());
+                let server = thread::spawn(move || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut buf = [0; 2048];
+                    let n = socket.read(&mut buf).unwrap();
+                    assert!(
+                        std::str::from_utf8(&buf[..n])
+                            .unwrap()
+                            .contains(&format!("/p/SUMMARY?startIndex={offset}&count=20 "))
+                    );
+                    let games:Vec<_>=(offset+1..=40.min(offset+20)).map(|i|json!({"gameId":i,"participants":[{"puuid":"p","riotIdGameName":"Player"}]})).collect();
+                    let body = json!({"games":games}).to_string();
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                });
+                req.run(&mut db, &w.state);
+                SUMMARY_PORT.set(0);
+                let page = cursor.poll().unwrap().1.unwrap();
+                assert!(!page.archived);
+                assert_eq!(page.records.len(), if offset == 40 { 0 } else { 20 });
+                assert_eq!(page.end, offset == 40);
+                server.join().unwrap();
+                assert!(db.list_matches()?.is_empty());
+                assert!(w.visible_history("me", &m, "p").is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_waits_for_session_revision() -> Result<()> {
+        let (w, rx, m, _) = selected_fixture()?;
+        let mut db = Storage::open(":memory:")?;
+        let mut cursor = w.selected_history("me", &m, "p").unwrap();
+        cursor.request(1).unwrap();
+        let older::Work::Page(req) = rx.try_recv()? else {
+            panic!()
+        };
+        req.run(&mut db, &w.state);
+        assert_eq!(
+            cursor.poll().unwrap().1.err(),
+            Some(Failure::SessionMissing)
+        );
+        assert!(!cursor.session_updated());
+        w.state.lock().unwrap().session_revision += 1;
+        assert!(cursor.session_updated());
+        cursor.request(2).unwrap();
+        assert!(!cursor.session_updated());
+        assert!(matches!(rx.try_recv(), Ok(older::Work::Page(_))));
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+    #[test]
+    fn selected_denial_is_terminal() -> Result<()> {
+        use std::io::Write;
+        for (code, error) in [
+            (401, Failure::LoginExpired),
+            (403, Failure::Refused),
+            (429, Failure::RateLimited),
+        ] {
+            let (w, rx, m, mut db) = selected_fixture()?;
+            primary(&w, json!({"puuid":"p","privacy":"PRIVATE"}));
+            let mut cursor = w.selected_history("me", &m, "p").unwrap();
+            cursor.request(1).unwrap();
+            let older::Work::Page(req) = rx.try_recv()? else {
+                panic!()
+            };
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            SUMMARY_PORT.set(listener.local_addr()?.port());
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).unwrap();
+                assert!(
+                    std::str::from_utf8(&buf[..n])
+                        .unwrap()
+                        .contains("/p/SUMMARY?startIndex=0&count=20 ")
+                );
+                write!(
+                    socket,
+                    "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                listener
+            });
+            req.run(&mut db, &w.state);
+            let listener = server.join().unwrap();
+            listener.set_nonblocking(true)?;
+            assert_eq!(cursor.poll().unwrap().1.err(), Some(error));
+            for _ in 0..20 {
+                assert_eq!(cursor.request(2), Err(error));
+                assert_eq!(w.selected_history("me", &m, "p").err(), Some(error));
+            }
+            assert!(listener.accept().is_err());
+            assert!(rx.try_recv().is_err());
+            assert!(db.list_matches()?.is_empty());
+            SUMMARY_PORT.set(0);
+        }
+        Ok(())
+    }
+    #[test]
+    fn selected_identity_revoked() -> Result<()> {
+        for flag in [
+            json!({"puuid":"p","privacy":"PRIVATE","isAnonymous":true}),
+            json!({"puuid":"different"}),
+        ] {
+            let (w, rx, m, _) = selected_fixture()?;
+            let mut c = w.selected_history("me", &m, "p").unwrap();
+            primary(&w, flag);
+            assert!(!c.valid());
+            assert!(c.request(1).is_err());
+            assert!(w.selected_history("me", &m, "p").is_err());
+            assert!(rx.try_recv().is_err());
+        }
+        Ok(())
     }
 }

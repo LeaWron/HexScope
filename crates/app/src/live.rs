@@ -703,7 +703,7 @@ impl Dashboard {
                                     ui.card().w_fill().p(12).gap(6).children(|ui| {
                                         if disclosed(&live, p)
                                             && self.worker.is_some()
-                                            && ui.button("查询公开战绩").clicked()
+                                            && ui.button("查询可见战绩").clicked()
                                         {
                                             public_player = Some(p.clone());
                                         }
@@ -934,7 +934,7 @@ mod live_tests {
                 "{text}"
             );
             assert!(
-                !text.contains("查询公开战绩")
+                !text.contains("查询可见战绩")
                     && !text.contains("已收到")
                     && !text.contains("仅有英雄")
             );

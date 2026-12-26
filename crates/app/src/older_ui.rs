@@ -5,6 +5,7 @@ struct Paging {
     cursor: Option<Cursor>,
     manual: bool,
     attempted: bool,
+    waiting_session: bool,
     retry_after: Option<std::time::Instant>,
     forward: Option<usize>,
     follow: u8,
@@ -19,6 +20,7 @@ struct Paging {
 }
 impl Paging {
     fn error(&mut self, e: PageError) {
+        self.waiting_session = e == PageError::SessionMissing && self.offset == 0;
         self.follow = 0;
         self.forward = None;
         use PageError::*;
@@ -27,8 +29,12 @@ impl Paging {
             End => "已到末页",
             Repeated => "批次重复，已停止",
             Forbidden => "身份未获授权，无权加载更多",
-            Hidden => "生涯隐藏，仅显示已有同场记录",
-            Unverified => "暂未确认生涯状态，稍后自动重试",
+            Hidden => "身份已隐藏，仅显示已有同场记录",
+            Unverified => "暂未确认公开标记",
+            ProfileRetrying => "资料接口暂不可用，将自动重试",
+            ProfileUnavailable => "资料接口不可用",
+            ProfileMismatch => "资料身份不一致，已停止",
+            ProfileInvalid => "资料内容异常",
             LoginExpired => "登录失效（401），请重新登录客户端",
             Refused => "服务拒绝访问（403），仅显示已有记录",
             SessionMissing => "战绩会话不可用，请重新登录后重试",
@@ -154,8 +160,13 @@ impl Dashboard {
                     .games
                     .get(self.index)
                     .is_some_and(|m| self.verified_player(m).is_some());
+            let attempted =
+                self.players.pages.attempted && self.players.pages.scope == self.page_scope();
             self.detach();
-            self.players.pages = Paging::default();
+            self.players.pages = Paging {
+                attempted,
+                ..Default::default()
+            };
             if was_owner
                 && !self
                     .games
@@ -243,6 +254,10 @@ impl Dashboard {
         if self.players.pages.follow == 0 {
             self.players.pages.forward = None;
         }
+        if page.end && page.next_offset == 0 {
+            self.players.pages.note = "战绩服务未返回记录".into();
+            return;
+        }
         self.players.pages.note = format!(
             "核对 {checked} 场 · 新增 {added} 场{}",
             if page.end {
@@ -269,27 +284,33 @@ impl Dashboard {
                         if owner == player {
                             w.older_history(owner, region, player)
                         } else {
-                            w.visible_history(owner, &self.games[self.index], player)
+                            w.selected_history(owner, &self.games[self.index], player)
                         }
                     }) {
                     Ok(c) => {
                         pages.manual = true;
                         pages.cursor = Some(c);
-                        pages.scope = scope;
+                        pages.scope = scope.clone();
                         pages.note.clear();
                     }
-                    Err(PageError::Busy) => reason = Some("正在核验公开资料"),
-                    Err(e) => pages.error(e),
+                    Err(e) => {
+                        if e == PageError::RateLimited {
+                            pages.attempted = true;
+                        }
+                        pages.error(e)
+                    }
                 }
             }
         } else {
-            reason = Some("仅限当前区服已公开玩家")
+            reason = Some("仅限当前区服可识别玩家")
         }
         let loading = pages.pending.is_some();
         let disabled = reason.is_some() || loading || pages.stopped || !pages.available();
         let selected_other = pages.scope.as_ref().is_some_and(|s| s.0 != s.2);
         let auto = selected_other
-            && !pages.attempted
+            && (!pages.attempted
+                || (pages.waiting_session
+                    && pages.cursor.as_ref().is_some_and(Cursor::session_updated)))
             && pages
                 .retry_after
                 .is_none_or(|t| std::time::Instant::now() >= t)
@@ -337,6 +358,7 @@ impl Dashboard {
     fn request_page(&mut self) {
         if let Some(req) = self.begin_older_page() {
             let pages = &mut self.players.pages;
+            pages.waiting_session = false;
             pages.attempted = true;
             pages.note.clear();
             #[cfg(test)]
@@ -431,6 +453,78 @@ fn recent_cutoff() -> Result<()> {
 }
 
 #[test]
+fn manual_selection_loads_once() -> Result<()> {
+    let mut app = Dashboard::demo_fixture()?;
+    app.games.truncate(1);
+    let g = &mut app.games[0];
+    g.platform_id = "HN1".into();
+    for (i, p) in g.participants.iter_mut().enumerate() {
+        p.platform_id = "HN1".into();
+        p.puuid = format!("test-{i}");
+    }
+    app.apply_events([
+        BridgeEvent::Account("test-0".into()),
+        BridgeEvent::Connected("HN1".into(), "测试".into()),
+    ]);
+    app.automation.history = false;
+    app.automation.archive = true;
+    app.page = 1;
+    app.inspect(0, "test-1".into());
+    app.players.pages.scope = app.page_scope();
+    app.players.pages.simulated = true;
+
+    app.players.pages.manual = true;
+    let mut buf = cpui::Offscreen::new(1080., 800., 1.)?;
+    let mut ctx = cpui::Context::new(Theme::light());
+    ctx.frame(&mut buf, &mut app);
+    let serial = app.players.pages.pending.as_ref().unwrap().serial;
+    let records = (1..=20)
+        .map(|i| {
+            let mut g = app.games[0].clone();
+            g.game_id = 100000 + i;
+            g
+        })
+        .collect();
+    app.complete_batch(
+        serial,
+        Ok(Batch {
+            records,
+            next_offset: 20,
+            end: false,
+            archived: false,
+        }),
+    );
+    for _ in 0..4 {
+        ctx.frame(&mut buf, &mut app);
+    }
+    assert_eq!(app.players.pages.temporary.len(), 20);
+    assert_eq!(
+        app.games.iter().filter(|m| app.focus(m).is_some()).count(),
+        21
+    );
+    assert!(app.players.pages.pending.is_none());
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
+        n.label()
+            .or(n.value())
+            .is_some_and(|v| v.contains("新增 20"))
+    }));
+    app.request_page();
+    let serial = app.players.pages.pending.as_ref().unwrap().serial;
+    app.complete_batch(
+        serial,
+        Ok(Batch {
+            records: vec![],
+            next_offset: 20,
+            end: true,
+            archived: false,
+        }),
+    );
+    assert!(app.players.pages.stopped);
+    assert_eq!(app.detach().len(), 20);
+    assert_eq!(app.games.len(), 1);
+    Ok(())
+}
+#[test]
 fn member_page_navigation() -> Result<()> {
     let mut app = Dashboard::demo_fixture()?;
     app.games.truncate(1);
@@ -515,8 +609,12 @@ fn member_page_navigation() -> Result<()> {
         std::fs::write(std::path::Path::new(&dir).join("member.ppm"), bytes)?;
     }
     for (err, label) in [
-        (PageError::Hidden, "生涯隐藏"),
+        (PageError::Hidden, "身份已隐藏"),
         (PageError::Unverified, "暂未确认"),
+        (PageError::ProfileRetrying, "自动重试"),
+        (PageError::ProfileMismatch, "身份不一致"),
+        (PageError::ProfileUnavailable, "接口不可用"),
+        (PageError::ProfileInvalid, "内容异常"),
         (PageError::LoginExpired, "401"),
         (PageError::Refused, "403"),
         (PageError::RateLimited, "查询频繁"),

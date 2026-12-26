@@ -10,7 +10,9 @@ struct Lookup {
     note: &'static str,
     chosen: Option<Hit>,
     history: Option<lookup::History>,
-    saved: std::collections::HashMap<String, (lookup::History, Vec<MatchRecord>, &'static str)>,
+    suspended: bool,
+    saved:
+        std::collections::HashMap<String, (lookup::History, Vec<MatchRecord>, &'static str, bool)>,
     records: Vec<MatchRecord>,
     expanded: Option<usize>,
     offset: usize,
@@ -27,6 +29,7 @@ struct Hit {
 fn lookup_error(e: lookup::Error) -> &'static str {
     use lookup::Error::*;
     match e {
+        IdentityUnavailable => "暂时无法确认当前账号，请重新搜索",
         Invalid => "请检查玩家名字和编号",
         Stale => "连接已变化，请重新搜索",
         Busy => "查询繁忙，请稍后重试",
@@ -35,7 +38,6 @@ fn lookup_error(e: lookup::Error) -> &'static str {
         Malformed => "客户端返回的数据格式异常",
         FriendsUnavailable => "暂无匹配，好友服务不可用",
         Hidden => "玩家已隐藏战绩",
-        Unverified => "公开状态未知，请重试",
         Forbidden => "访问受限，当前无权查看",
         RateLimited => "查询频繁，请稍后再试",
         Timeout => "查询超时，请重试",
@@ -98,6 +100,7 @@ impl Lookup {
             match reply {
                 Err(e) => self.history_error(e),
                 Ok(games) => {
+                    self.suspended = false;
                     let first = self.records.len();
                     self.message = if games.is_empty() && first == 0 {
                         "暂无可见战绩"
@@ -114,9 +117,13 @@ impl Lookup {
         // The worker can register a denial just before delivering the exact HTTP error.
         // Pending requests have no records. Only re-check cached successes here.
         if !self.records.is_empty()
-            && let Some(e) = self.history.as_ref().and_then(|h| h.access().err())
+            && let Some(h) = &self.history
         {
-            self.history_error(e);
+            match h.access() {
+                Err(e) => self.history_error(e),
+                Ok(()) if h.ended() => self.suspended = false,
+                _ => (),
+            }
         }
     }
     fn expire(&mut self) {
@@ -138,10 +145,15 @@ impl Lookup {
             return;
         }
 
+        if e == lookup::Error::RateLimited {
+            // Keep the selected cursor for an explicit retry, without rendering cached rows.
+            self.suspended = true;
+            self.expanded = None;
+        }
         if matches!(
             e,
             lookup::Error::Hidden
-                | lookup::Error::Unverified
+                | lookup::Error::IdentityUnavailable
                 | lookup::Error::Forbidden
                 | lookup::Error::Unauthorized
         ) {
@@ -151,8 +163,6 @@ impl Lookup {
             if let Some(h) = &self.chosen {
                 self.saved.remove(&h.id);
             }
-        }
-        if matches!(e, lookup::Error::Forbidden | lookup::Error::Unauthorized) {
             self.history = None;
         }
         self.message = lookup_error(e);
@@ -313,28 +323,23 @@ impl Dashboard {
                     .iter()
                     .any(|p| p.puuid == h.id && linkable(m, p))
         });
-        if local.is_none()
-            && h.online.is_none()
-            && let Some(game) = self.live.clone()
-            && let Some(p) = game
-                .participants
-                .iter()
-                .find(|p| p.puuid == h.id && linkable(&game, p))
-        {
-            self.open_live_history(&game, p);
-            return;
-        }
-        if let Some(i) = local {
-            if let Some(n) = self.existing(i, &h.id) {
-                let lookup = std::mem::take(&mut self.players.lookup);
-                let query = self.queries[1].clone();
-                self.activate(n);
-                if h.online.is_none() {
+        // An online selection must not open a separate cached player page.
+        if h.online.is_none() {
+            if let Some(game) = self.live.clone()
+                && platform_code(&game.platform_id) == platform_code(&h.region)
+                && let Some(p) = game
+                    .participants
+                    .iter()
+                    .find(|p| p.puuid == h.id && linkable(&game, p) && name(p) == h.label)
+            {
+                self.open_live_history(&game, p);
+                return;
+            }
+            if let Some(i) = local {
+                if let Some(n) = self.existing(i, &h.id) {
+                    self.activate(n);
                     return;
                 }
-                self.players.lookup = lookup;
-                self.queries[1] = query;
-            } else {
                 let query = self.queries[1].clone();
                 self.inspect(i, h.id.clone());
                 self.queries[1] = query;
@@ -345,18 +350,25 @@ impl Dashboard {
         l.expanded = None;
         l.offset = 0;
         l.history = None;
-        l.message = if local.is_none() {
+        l.suspended = false;
+        l.message = if h.online.is_none() && local.is_none() {
             "暂无本地战绩"
         } else {
             ""
         };
-        if let Some((job, records, message)) = l.saved.remove(&h.id) {
+        if h.online.is_some()
+            && let Some((job, records, message, suspended)) = l.saved.remove(&h.id)
+        {
             let access = job.access();
             l.history = Some(job);
+            l.records = records;
+            l.suspended = suspended;
             if let Err(e) = access {
                 l.history_error(e);
+                if e == lookup::Error::Stale {
+                    return;
+                }
             } else {
-                l.records = records;
                 l.message = message;
             }
         } else if let (Some(s), Some(p)) = (&mut l.search, &h.online) {
@@ -404,10 +416,10 @@ impl Dashboard {
                             })
                             .clicked()
                     {
-                        l.message = match job.more() {
-                            Ok(()) => "正在加载可见战绩…",
-                            Err(e) => lookup_error(e),
-                        };
+                        match job.more() {
+                            Ok(()) => l.message = "正在加载可见战绩…",
+                            Err(e) => l.history_error(e),
+                        }
                     }
                 }
                 if !l.message.is_empty() {
@@ -419,8 +431,10 @@ impl Dashboard {
             }
             if back {
                 if let Some(job) = l.history.take() {
-                    l.saved
-                        .insert(h.id, (job, std::mem::take(&mut l.records), l.message));
+                    l.saved.insert(
+                        h.id,
+                        (job, std::mem::take(&mut l.records), l.message, l.suspended),
+                    );
                 }
                 self.queries[1] = if l.tag.is_empty() {
                     l.name.clone()
@@ -434,7 +448,7 @@ impl Dashboard {
                 self.players.pages = Paging::default();
                 return true;
             }
-            if !l.records.is_empty() {
+            if !l.records.is_empty() && !l.suspended {
                 let total = l.records.len();
                 ui.row().gap(8).items_center().children(|ui| {
                     ui.text(format!("可见战绩 · {} 场", total));
@@ -628,8 +642,9 @@ fn player_lookup_remote_view() -> Result<()> {
     assert_eq!(v.0.players.lookup.chosen.as_ref().unwrap().id, "never-met");
     assert!(v.0.games.is_empty() && v.0.profile.is_none());
     for (error, label) in [
+        (lookup::Error::IdentityUnavailable, "无法确认当前账号"),
         (lookup::Error::Hidden, "已隐藏"),
-        (lookup::Error::Unverified, "公开状态未知"),
+        (lookup::Error::RateLimited, "查询频繁"),
         (lookup::Error::Timeout, "查询超时"),
         (lookup::Error::Unauthorized, "未授权"),
         (lookup::Error::Forbidden, "访问受限"),
@@ -665,6 +680,15 @@ fn player_lookup_remote_view() -> Result<()> {
         };
         20
     ];
+    v.0.players.lookup.history_error(lookup::Error::RateLimited);
+    draw!();
+    assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| {
+        n.label()
+            .or(n.value())
+            .is_some_and(|v| v.contains("下一组"))
+    }));
+    assert_eq!(v.0.players.lookup.records.len(), 20);
+    v.0.players.lookup.suspended = false;
     v.0.players.lookup.message = "";
     click!("下一组");
     assert_eq!(v.0.players.lookup.offset, 5);
@@ -685,6 +709,13 @@ fn player_lookup_remote_view() -> Result<()> {
     v.0.leave_players();
     v.0.resume_players();
     assert_eq!(v.0.players.lookup.records.len(), 20);
+    v.0.players.lookup.history_error(lookup::Error::Timeout);
+    assert_eq!(v.0.players.lookup.records.len(), 20);
+    v.0.players
+        .lookup
+        .history_error(lookup::Error::IdentityUnavailable);
+    draw!();
+    assert!(v.0.players.lookup.records.is_empty() && v.0.players.lookup.expanded.is_none());
     v.0.players.lookup.history_error(lookup::Error::Forbidden);
     assert!(v.0.players.lookup.records.is_empty() && v.0.players.lookup.expanded.is_none());
     v.0.players.lookup.history_error(lookup::Error::Stale);

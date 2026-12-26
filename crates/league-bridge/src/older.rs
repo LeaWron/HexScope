@@ -13,6 +13,10 @@ pub enum Error {
     Forbidden,
     Hidden,
     Unverified,
+    ProfileMismatch,
+    ProfileInvalid,
+    ProfileUnavailable,
+    ProfileRetrying,
     LoginExpired,
     Refused,
     SessionMissing,
@@ -42,6 +46,8 @@ pub(super) enum Work {
 struct Target {
     started: std::time::Instant,
     selected: Arc<std::sync::atomic::AtomicBool>,
+    manual: bool,
+    expires: Arc<std::sync::OnceLock<i64>>,
     visible: bool,
     client: Option<std::sync::Weak<LcuClient>>,
     owner: String,
@@ -111,7 +117,21 @@ impl Target {
             });
         }
         if self.player != *owner || self.visible {
-            state.privacy.access(&self.player)?;
+            if self.manual {
+                if self.expires.get().is_some_and(|t| *t <= now()) {
+                    return Err(Error::SessionMissing);
+                }
+                if state
+                    .privacy
+                    .current()
+                    .is_some_and(|c| c.c.platform_id != self.region)
+                {
+                    return Err(Error::CrossRegion);
+                }
+                state.privacy.manual_access(&self.player)?;
+            } else {
+                state.privacy.access(&self.player)?;
+            }
             if state.privacy.revoked_since(&self.player, self.started) {
                 return Err(Error::Hidden);
             }
@@ -127,6 +147,7 @@ pub struct Cursor {
     state: history::Shared,
     queue: std::sync::Weak<mpsc::SyncSender<Work>>,
     pending: Option<(u64, mpsc::Receiver<Outcome<Page>>)>,
+    revision: u64,
     offset: usize,
     end: bool,
     repeated: bool,
@@ -134,30 +155,62 @@ pub struct Cursor {
     batches: HashSet<Vec<i64>>,
 }
 impl BridgeWorker {
+    pub fn history_cooling_down(&self) -> bool {
+        self.state.lock().unwrap().cooling_down()
+    }
+
     pub fn older_history(&self, account: &str, platform: &str, puuid: &str) -> Outcome<Cursor> {
-        self.cursor(account, platform, puuid, false)
+        self.cursor(account, platform, puuid, false, false)
     }
     pub fn visible_history(&self, account: &str, m: &MatchRecord, id: &str) -> Outcome<Cursor> {
+        self.participant(account, m, id, false)
+    }
+    pub fn selected_history(&self, account: &str, m: &MatchRecord, id: &str) -> Outcome<Cursor> {
+        self.participant(account, m, id, true)
+    }
+    fn participant(
+        &self,
+        account: &str,
+        m: &MatchRecord,
+        id: &str,
+        selected: bool,
+    ) -> Outcome<Cursor> {
         let mut rows = m.participants.iter().filter(|p| p.puuid == id);
         let p = rows.next().ok_or(Error::Forbidden)?;
         if rows.next().is_some()
             || m.source != "sgp"
             || m.game_id <= 0
+            || id.len() > 128
             || !public_identity(id, &p.riot_name)
-            || (!p.platform_id.is_empty() && !p.platform_id.eq_ignore_ascii_case(&m.platform_id))
+            || (!p.platform_id.is_empty()
+                && !player_search::same_platform(&p.platform_id, &m.platform_id))
         {
             return Err(Error::Forbidden);
         }
         if account == id {
             return Err(Error::Forbidden);
         }
-        self.archived_profile_hidden(account, m, id, &p.riot_name);
-        self.cursor(account, &m.platform_id, id, true)
+        if !profile_source::visible(riot_id_parts(&p.riot_name, "").0) {
+            return Err(Error::Forbidden);
+        }
+        if !selected {
+            self.archived_profile_hidden(account, m, id, &p.riot_name);
+        }
+        self.cursor(account, &m.platform_id, id, true, selected)
     }
-    fn cursor(&self, account: &str, platform: &str, puuid: &str, visible: bool) -> Outcome<Cursor> {
+    fn cursor(
+        &self,
+        account: &str,
+        platform: &str,
+        puuid: &str,
+        visible: bool,
+        selected: bool,
+    ) -> Outcome<Cursor> {
         let active = self.control.lock().unwrap().active.clone();
         let state = self.state.lock().unwrap();
         let target = Target {
+            manual: selected,
+            expires: Default::default(),
             started: std::time::Instant::now(),
             selected: Arc::new(true.into()),
             visible,
@@ -168,12 +221,16 @@ impl BridgeWorker {
             generation: state.generation,
             active,
         };
+        if selected && state.cooling_down() {
+            return Err(Error::RateLimited);
+        }
         target.check(&state)?;
         Ok(Cursor {
             target,
             state: self.state.clone(),
             queue: Arc::downgrade(self.commands.pages.as_ref().ok_or(Error::Unavailable)?),
             pending: None,
+            revision: state.session_revision,
             offset: 0,
             end: false,
             repeated: false,
@@ -188,6 +245,9 @@ impl Drop for Cursor {
     }
 }
 impl Cursor {
+    pub fn session_updated(&self) -> bool {
+        self.state.lock().unwrap().session_revision != self.revision
+    }
     pub fn retryable(&self) -> bool {
         self.pending.is_none() && self.offset == 0 && !self.end && !self.repeated
     }
@@ -222,6 +282,7 @@ impl Cursor {
                 mpsc::TrySendError::Full(_) => Error::Busy,
                 _ => Error::Unavailable,
             })?;
+        self.revision = state.session_revision;
         state.paging = true;
         self.pending = Some((id, rx));
         Ok(())
@@ -257,7 +318,9 @@ pub(super) fn checked_match(region: &str, player: &str, raw: &[u8]) -> Outcome<M
     for info in [&v, &v["json"], &v["info"], &v["metadata"]] {
         for field in ["platformId", "platformID", "platform_id"] {
             if let Some(p) = info.get(field)
-                && !p.as_str().is_some_and(|id| id.eq_ignore_ascii_case(region))
+                && !p
+                    .as_str()
+                    .is_some_and(|id| player_search::same_platform(id, region))
             {
                 return Err(Error::CrossRegion);
             }
@@ -288,6 +351,9 @@ impl Request {
         if s.puuid != self.target.owner || s.platform_id != self.target.region {
             return Err(Error::Stale);
         }
+        if self.target.manual && *self.target.expires.get_or_init(|| s.expires_at) != s.expires_at {
+            return Err(Error::Stale);
+        }
         self.target.check(&state.lock().unwrap())?;
         Ok((s, cfg.archive && self.target.owner == self.target.player))
     }
@@ -304,10 +370,10 @@ impl Request {
                     .participants
                     .iter()
                     .filter(|p| p.puuid == self.target.player);
-                if !rows
-                    .next()
-                    .is_some_and(|p| public_identity(&p.puuid, &p.riot_name))
-                    || rows.next().is_some()
+                if !rows.next().is_some_and(|p| {
+                    public_identity(&p.puuid, &p.riot_name)
+                        && profile_source::visible(riot_id_parts(&p.riot_name, "").0)
+                }) || rows.next().is_some()
                 {
                     return Err(Error::Invalid);
                 }
@@ -350,7 +416,8 @@ impl Request {
                 _ => Error::Failed,
             })?;
         let page = self.decode(&games, archive, end)?;
-        if self.session(db, state)?.1 != archive {
+        let (current, archive_now) = self.session(db, state)?;
+        if archive_now != archive || (self.target.manual && current != client.session) {
             return Err(Error::Stale);
         }
         if archive {
@@ -373,9 +440,11 @@ impl Request {
         }
         let mut st = state.lock().unwrap();
         self.target.check(&st)?;
-        for (game, raw) in page.records.iter().zip(&games) {
-            st.timeline
-                .grant(game, &self.target.player, raw.get().as_bytes());
+        if !self.target.manual {
+            for (game, raw) in page.records.iter().zip(&games) {
+                st.timeline
+                    .grant(game, &self.target.player, raw.get().as_bytes());
+            }
         }
         Ok(page)
     }
@@ -492,8 +561,18 @@ pub(crate) mod tests {
             let cursor = w.older_history("me", "HN1", "p").unwrap();
             assert_eq!(w.state.lock().unwrap().throttle(&err), code == 429);
             if code == 429 {
+                assert!(w.history_cooling_down());
                 let mut owner = w.older_history("me", "HN1", "me").unwrap();
                 assert_eq!(owner.request(1), Err(Error::RateLimited));
+                let mut member = w.older_history("me", "HN1", "p").unwrap();
+                for _ in 0..20 {
+                    assert_eq!(member.request(2), Err(Error::RateLimited));
+                }
+                assert!(_rx.try_recv().is_err());
+                w.state.lock().unwrap().summary_retry = Some(std::time::Instant::now());
+                assert!(!w.history_cooling_down());
+                member.request(3).unwrap();
+                assert!(matches!(_rx.try_recv(), Ok(Work::Page(_))));
             }
             if let Some(status) = history::denial(&err) {
                 cursor.target.deny(&w.state, status, now() + 30000);
@@ -622,6 +701,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn selected_survives_badge_ttl() {
+        let (w, _rx) = fixture();
+        let m = parse_sgp_match_json(
+            "HN1",
+            br#"{"gameId":1,"participants":[{"puuid":"p","riotIdGameName":"Player"}]}"#,
+        )
+        .unwrap();
+        let mut c = w.selected_history("me", &m, "p").unwrap();
+        c.target.started -= Duration::from_secs(61);
+        assert!(c.valid());
+        w.state.lock().unwrap().reset();
+        assert!(!c.valid());
+    }
+    #[test]
     fn expired_self_session() -> Result<()> {
         let (w, rx) = fixture();
         let mut cursor = w.older_history("me", "HN1", "me").unwrap();
@@ -663,7 +756,19 @@ pub(crate) mod tests {
             req.session(&db, &w.state).err(),
             Some(Error::SessionMissing)
         );
+        let alias = serde_json::json!({"platformId":"Tencent_HN1","gameId":2,"participants":[{"puuid":"p"}]});
+        assert_eq!(
+            req.decode(&[serde_json::value::to_raw_value(&alias)?], false, false)
+                .unwrap()
+                .records
+                .len(),
+            1
+        );
         for (row, expected) in [
+            (
+                serde_json::json!({"platformId":"CN_HN2"}),
+                Error::CrossRegion,
+            ),
             (
                 serde_json::json!({"gameId":2,"participants":[{"puuid":"other"}]}),
                 Error::Invalid,
