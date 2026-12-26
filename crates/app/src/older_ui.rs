@@ -6,10 +6,11 @@ struct Paging {
     manual: bool,
     attempted: bool,
     waiting_session: bool,
-    busy_retries: u8,
     retry_after: Option<std::time::Instant>,
     forward: Option<usize>,
-    follow: u8,
+    follow: bool,
+    #[cfg(test)]
+    simulated_secs: u64,
     #[cfg(test)]
     simulated: bool,
     pending: Option<OlderPage>,
@@ -19,11 +20,25 @@ struct Paging {
     stopped: bool,
     offset: usize,
 }
+fn countdown(ui: &mut Ui, secs: u64) -> String {
+    ui.request_repaint_after(std::time::Duration::from_secs(1));
+    format!("查询频繁，还需等待{secs}秒")
+}
+fn queue_retry() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_millis(100)
+}
 impl Paging {
+    fn cancel_forward(&mut self) {
+        if self.retry_after.take().is_some() {
+            self.note.clear();
+        }
+        self.follow = false;
+        self.forward = None;
+    }
+
     fn error(&mut self, e: PageError) {
         self.waiting_session = e == PageError::SessionMissing && self.offset == 0;
-        self.follow = 0;
-        self.forward = None;
+        self.cancel_forward();
         use PageError::*;
         self.stopped = matches!(e, End | Repeated);
         self.note = match e {
@@ -41,7 +56,7 @@ impl Paging {
             SessionMissing => "战绩会话不可用，请重新登录后重试",
             CrossRegion => "仅支持当前区服",
             Busy => "正在处理其他请求，请稍后重试",
-            RateLimited => "查询频繁，请稍后重试",
+            RateLimited => "上次查询频繁，可重试",
             Stale => "会话已变更",
             Unavailable => "连接不可用，请检查客户端",
             Storage => "归档失败，请重试",
@@ -49,18 +64,13 @@ impl Paging {
         }
         .into();
     }
-    fn submission_failed(&mut self, e: PageError, other: bool) {
+    fn submission_failed(&mut self, e: PageError) {
         self.pending = None;
-        self.error(e);
-        if e == PageError::Busy && self.offset == 0 && other && self.manual {
-            if self.busy_retries >= 2 {
-                self.note = "查询繁忙，请稍后手动重试".into();
-                return;
-            }
-            self.busy_retries += 1;
-            self.attempted = false;
-            self.retry_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
-            self.note = "请求繁忙，稍后自动重试".into();
+        if e == PageError::Busy {
+            self.retry_after = Some(queue_retry());
+            self.note = "排队中…".into();
+        } else {
+            self.error(e);
         }
     }
     fn available(&self) -> bool {
@@ -256,7 +266,7 @@ impl Dashboard {
         let page = match result {
             Ok(p) => p,
             Err(e) => {
-                self.players.pages.error(e);
+                self.players.pages.submission_failed(e);
                 return;
             }
         };
@@ -305,12 +315,17 @@ impl Dashboard {
             self.timeline.take();
             self.analyze();
             self.players.pages.forward = None;
+            self.players.pages.follow = false;
         }
-        if page.end || (added > 0 && self.players.pages.forward.is_none()) {
-            self.players.pages.follow = 0;
-        }
-        if self.players.pages.follow == 0 {
-            self.players.pages.forward = None;
+        let pages = &mut self.players.pages;
+        // Only scan overlapping batches while the requested row is still ahead.
+        pages.follow = !page.end
+            && checked > 0
+            && pages.forward.map_or(pages.follow && added == 0, |target| {
+                page.next_offset <= target
+            });
+        if !pages.follow {
+            pages.forward = None;
         }
         if page.end && page.next_offset == 0 {
             self.players.pages.note = "战绩服务未返回记录".into();
@@ -332,9 +347,18 @@ impl Dashboard {
         let result = self.history_scope();
         let reason = result.as_ref().err().cloned();
         let scope = result.ok();
+        let secs = self
+            .worker
+            .as_ref()
+            .map_or(0, |w| w.history_cooldown_secs());
         let pages = &mut self.players.pages;
+        #[cfg(test)]
+        let secs = secs.max(pages.simulated_secs);
+        if secs > 0 && pages.pending.is_none() && (pages.retry_after.is_some() || pages.follow) {
+            pages.error(PageError::RateLimited);
+        }
         if let Some((owner, region, player, _)) = &scope {
-            if pages.scope.is_none() && !pages.available() {
+            if secs == 0 && pages.scope.is_none() && !pages.available() {
                 match self
                     .worker
                     .as_ref()
@@ -362,15 +386,21 @@ impl Dashboard {
             }
         }
         let loading = pages.pending.is_some();
-        let disabled = reason.is_some() || loading || pages.stopped || !pages.available();
+        let queued = pages.retry_after.is_some();
+        if queued {
+            ui.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let disabled = secs > 0
+            || queued
+            || reason.is_some()
+            || loading
+            || pages.stopped
+            || !pages.available();
         let selected_other = pages.scope.as_ref().is_some_and(|s| s.0 != s.2);
         let auto = selected_other
             && (!pages.attempted
                 || (pages.waiting_session
                     && pages.cursor.as_ref().is_some_and(Cursor::session_updated)))
-            && pages
-                .retry_after
-                .is_none_or(|t| std::time::Instant::now() >= t)
             && pages.manual
             && !disabled
             && self.players.lookup.history.is_none();
@@ -398,34 +428,45 @@ impl Dashboard {
         if !self.automation.archive || selected_other {
             ui.text("临时显示，不存入战绩库").muted().text_size(12);
         }
-        let note = reason.as_deref().unwrap_or(&pages.note);
+        let wait = (secs > 0 && !loading && !pages.stopped).then(|| countdown(ui, secs));
+        let note = reason.as_deref().or(wait.as_deref()).unwrap_or(&pages.note);
         if !note.is_empty() {
             ui.text(note).muted().text_size(12);
         }
-        if request || auto || (pages.follow > 0 && !disabled) {
+        if pages
+            .retry_after
+            .is_some_and(|t| t <= std::time::Instant::now())
+            && reason.is_none()
+            && pages.available()
+            && !loading
+            && secs == 0
+        {
+            pages.retry_after = None;
+            self.request_page();
+        } else if request || auto || (pages.follow && !disabled) {
             if request {
-                pages.busy_retries = 0;
-                pages.follow = u8::from(
-                    pages.offset == 0
-                        && pages.scope.as_ref().is_some_and(|(_, region, id, _)| {
-                            self.games
-                                .iter()
-                                .filter(|m| {
-                                    &m.platform_id == region
-                                        && m.participants.iter().any(|p| &p.puuid == id)
-                                })
-                                .take(21)
-                                .count()
-                                == 20
-                        }),
-                );
+                pages.follow = pages.offset == 0
+                    && pages.scope.as_ref().is_some_and(|(_, region, id, _)| {
+                        self.games
+                            .iter()
+                            .filter(|m| {
+                                &m.platform_id == region
+                                    && m.participants.iter().any(|p| &p.puuid == id)
+                            })
+                            .take(21)
+                            .count()
+                            == 20
+                    });
             } else if !auto {
-                pages.follow -= 1;
+                pages.follow = false;
             }
             self.request_page();
         }
     }
     fn request_page(&mut self) {
+        if self.players.pages.retry_after.is_some() {
+            return;
+        }
         if let Some(req) = self.begin_older_page() {
             let pages = &mut self.players.pages;
             pages.retry_after = None;
@@ -437,7 +478,7 @@ impl Dashboard {
                 return;
             }
             if let Err(e) = pages.cursor.as_mut().unwrap().request(req.serial) {
-                pages.submission_failed(e, req.account != req.player);
+                pages.submission_failed(e);
             }
         }
     }
@@ -536,54 +577,27 @@ fn manual_selection_fixture() -> Result<Dashboard> {
     Ok(app)
 }
 #[test]
-fn first_page_busy_limit() -> Result<()> {
+fn busy_page_resumes_once() -> Result<()> {
     let mut app = manual_selection_fixture()?;
     let mut buf = cpui::Offscreen::new(1080., 800., 1.)?;
     let mut ctx = cpui::Context::new(Theme::light());
     ctx.frame(&mut buf, &mut app);
-    for attempt in 0..3 {
-        assert!(app.players.pages.pending.is_some());
-        app.players.pages.submission_failed(PageError::Busy, true);
-        if attempt < 2 {
-            app.players.pages.retry_after =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-            ctx.frame(&mut buf, &mut app);
-            assert!(app.players.pages.pending.is_none());
-            app.players.pages.retry_after = Some(std::time::Instant::now());
-        }
-        for _ in 0..3 {
-            ctx.frame(&mut buf, &mut app);
-        }
+    for offset in [0, 20, 40] {
+        app.players.pages.offset = offset;
+        app.players.pages.forward = Some(50);
+        app.players.pages.submission_failed(PageError::Busy);
+        app.request_page();
+        assert!(app.players.pages.pending.is_none());
+        assert_eq!(app.players.pages.forward, Some(50));
+        app.players.pages.retry_after = Some(std::time::Instant::now());
+        ctx.frame(&mut buf, &mut app);
     }
-    assert!(app.players.pages.attempted);
-    assert!(app.players.pages.retry_after.is_none());
-    assert_eq!(app.games.len(), 1);
-    let tree = ctx.accessibility();
-    assert!(tree.nodes.iter().any(|(_, n)| {
-        n.label()
-            .or(n.value())
-            .is_some_and(|v| v.contains("稍后手动重试"))
-    }));
-    let r = tree
-        .nodes
-        .iter()
-        .find(|(_, n)| n.label().or(n.value()) == Some("加载更早战绩"))
-        .and_then(|(_, n)| n.bounds())
-        .unwrap();
-    ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
-    ctx.frame(&mut buf, &mut app);
-    ctx.input.down = true;
-    ctx.input.pressed = true;
-    ctx.frame(&mut buf, &mut app);
-    ctx.input.down = false;
-    ctx.input.released = true;
-    ctx.frame(&mut buf, &mut app);
     let serial = app.players.pages.pending.as_ref().unwrap().serial;
     for _ in 0..3 {
         ctx.frame(&mut buf, &mut app);
         assert_eq!(app.players.pages.pending.as_ref().unwrap().serial, serial);
     }
-    assert_eq!(app.players.pages.busy_retries, 0);
+    assert!(app.players.pages.retry_after.is_none());
     for e in [
         PageError::LoginExpired,
         PageError::Refused,
@@ -592,23 +606,23 @@ fn first_page_busy_limit() -> Result<()> {
         PageError::Forbidden,
         PageError::CrossRegion,
     ] {
-        app.players.pages.submission_failed(e, true);
+        app.players.pages.submission_failed(e);
         ctx.frame(&mut buf, &mut app);
         assert!(app.players.pages.pending.is_none());
         assert!(app.players.pages.retry_after.is_none());
     }
-    app.players.pages.busy_retries = 2;
+    app.players.pages.retry_after = Some(queue_retry());
     app.inspect(0, "test-2".into());
     assert_eq!(app.selected.as_deref(), Some("test-2"));
     app.poll_pages();
-    assert_eq!(app.players.pages.busy_retries, 0);
+    assert!(app.players.pages.retry_after.is_none());
     assert!(!app.players.pages.attempted);
     app.players.pages.scope = app.page_scope();
     app.players.pages.simulated = true;
     app.players.pages.manual = true;
     ctx.frame(&mut buf, &mut app);
     assert!(app.players.pages.pending.is_some());
-    app.players.pages.submission_failed(PageError::Busy, true);
+    app.players.pages.submission_failed(PageError::Busy);
     app.players.pages.retry_after = Some(std::time::Instant::now());
     ctx.frame(&mut buf, &mut app);
     let serial = app.players.pages.pending.as_ref().unwrap().serial;
@@ -794,7 +808,7 @@ fn member_page_navigation() -> Result<()> {
 #[derive(Default)]
 struct Recent {
     key: Option<(String, GameKey)>,
-    next: Option<std::time::Instant>,
+
     jobs: std::collections::HashMap<String, Cursor>,
     games: Vec<MatchRecord>,
     errors: std::collections::HashMap<String, PageError>,
@@ -829,12 +843,30 @@ impl PlayerView {
     }
 }
 impl Recent {
+    fn transient(e: &PageError) -> bool {
+        matches!(
+            e,
+            PageError::Busy
+                | PageError::RateLimited
+                | PageError::Unavailable
+                | PageError::Failed
+                | PageError::SessionMissing
+        )
+    }
+    fn error_label(e: &PageError, secs: u64) -> String {
+        match e {
+            PageError::Refused => "服务拒绝",
+            PageError::LoginExpired => "登录失效",
+            PageError::Busy => "查询繁忙",
+            PageError::RateLimited if secs > 0 => return format!("还需等待{secs}秒"),
+            PageError::RateLimited => "可手动重试",
+            _ => "未能加载",
+        }
+        .into()
+    }
     fn fail(&mut self, id: String, error: PageError) {
-        if error == PageError::RateLimited {
-            self.next = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-            if self.limited.insert(id.clone()) {
-                return;
-            }
+        if error == PageError::RateLimited && self.limited.insert(id.clone()) {
+            return;
         }
         self.errors.insert(id, error);
     }
@@ -871,7 +903,7 @@ impl Dashboard {
         if cache.key != key {
             *cache = Recent {
                 key,
-                next: cache.next,
+
                 ..Default::default()
             };
         }
@@ -926,25 +958,18 @@ impl Dashboard {
             false
         });
         let Some(w) = &self.worker else { return };
-        let now = std::time::Instant::now();
+
         if cache.pending.is_some() || !w.recent_ready() {
             ui.request_repaint_after(std::time::Duration::from_millis(150));
             return;
         }
-        if w.history_cooling_down() || cache.next.is_some_and(|t| t > now) {
+        if w.history_cooldown_secs() > 0 {
+            ui.request_repaint_after(std::time::Duration::from_secs(1));
             return;
         }
-        let transient = |e: &PageError| {
-            matches!(
-                e,
-                PageError::Busy
-                    | PageError::Unavailable
-                    | PageError::Failed
-                    | PageError::SessionMissing
-            )
-        };
-        if cache.errors.values().any(transient) && ui.button("重试未加载的战绩").clicked() {
-            cache.errors.retain(|_, e| !transient(e));
+        if cache.errors.values().any(Recent::transient) && ui.button("重试未加载的战绩").clicked()
+        {
+            cache.errors.retain(|_, e| !Recent::transient(e));
         }
         if let Some(p) = m
             .participants
@@ -960,7 +985,6 @@ impl Dashboard {
             })
             .min_by_key(|p| cache.retried.contains_key(&p.puuid))
         {
-            cache.next = Some(now + std::time::Duration::from_secs(1));
             let id = p.puuid.clone();
             match w.visible_history(&owner, m, &id).and_then(|mut c| {
                 if cache
@@ -977,6 +1001,9 @@ impl Dashboard {
                     cache.jobs.insert(id.clone(), c);
                     cache.pending = Some(id);
                     ui.request_repaint_after(std::time::Duration::from_millis(150));
+                }
+                Err(PageError::Busy) => {
+                    ui.request_repaint_after(std::time::Duration::from_millis(150))
                 }
                 Err(e) => cache.fail(id, e),
             }
@@ -997,13 +1024,11 @@ impl Dashboard {
         {
             "临时显示"
         } else if let Some(e) = cache.errors.get(id) {
-            match e {
-                PageError::Refused => "服务拒绝",
-                PageError::LoginExpired => "登录失效",
-                PageError::Busy => "查询繁忙",
-                PageError::RateLimited => "查询频繁",
-                _ => "未能加载",
-            }
+            let secs = self
+                .worker
+                .as_ref()
+                .map_or(0, |w| w.history_cooldown_secs());
+            return format!("{base} · {}", Recent::error_label(e, secs));
         } else if cache.pending.as_ref() == Some(id) {
             "加载中"
         } else if cache.jobs.contains_key(id) {
@@ -1012,12 +1037,13 @@ impl Dashboard {
             } else {
                 return base;
             }
-        } else if self
+        } else if let Some(secs) = self
             .worker
             .as_ref()
-            .is_some_and(|w| w.history_cooling_down())
+            .map(|w| w.history_cooldown_secs())
+            .filter(|n| *n > 0)
         {
-            "限流等待"
+            return format!("{base} · 还需等待{secs}秒");
         } else if self.worker.is_none() {
             "未连接"
         } else {
@@ -1247,11 +1273,37 @@ fn recent_queue_skips_failures_and_waits_on_limit() -> Result<()> {
     }
     assert_eq!(ids.len(), 9);
     assert!(!cache.queued(&ids[0]));
-    let now = std::time::Instant::now();
     cache.fail("limited".into(), PageError::RateLimited);
-    assert!(cache.next.unwrap() >= now + std::time::Duration::from_secs(60));
+
     assert!(cache.queued("limited"));
     cache.fail("limited".into(), PageError::RateLimited);
     assert!(!cache.queued("limited"));
     Ok(())
+}
+
+#[test]
+fn edge_second_limit_requires_manual_retry() {
+    let mut cache = Recent::default();
+    let id = "limited";
+    let mut requests = 0;
+    for secs in [0, 5, 1, 0, 4, 1, 0, 0] {
+        if secs == 0 && cache.queued(id) {
+            requests += 1;
+            cache.fail(id.into(), PageError::RateLimited);
+        }
+        if requests == 2 && secs > 0 {
+            assert_eq!(
+                Recent::error_label(&cache.errors[id], secs),
+                format!("还需等待{secs}秒")
+            );
+        }
+    }
+    assert_eq!(requests, 2);
+    assert_eq!(Recent::error_label(&cache.errors[id], 0), "可手动重试");
+    cache.errors.retain(|_, e| !Recent::transient(e));
+    assert!(cache.queued(id));
+    requests += 1;
+    cache.fail(id.into(), PageError::RateLimited);
+    assert!(!cache.queued(id));
+    assert_eq!(requests, 3);
 }

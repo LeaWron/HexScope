@@ -48,12 +48,13 @@ pub(super) struct Gate {
     #[cfg(test)]
     profile_requests: usize,
     busy: bool,
-    retry: Option<Instant>,
-    last: Option<(Instant, bool)>,
+    pub(super) retry: Option<Instant>,
+    last: Option<Instant>,
     serial: u64,
 }
 #[derive(Clone)]
 struct Session {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
     queue: std::sync::Weak<mpsc::SyncSender<older::Work>>,
     state: history::Shared,
     client: Arc<LcuClient>,
@@ -67,6 +68,11 @@ struct Session {
 struct Job<T> {
     session: Session,
     rx: Option<mpsc::Receiver<Outcome<T>>>,
+}
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) {
+        self.session.cancelled.store(true, Ordering::Release);
+    }
 }
 pub struct Search {
     job: Job<Results>,
@@ -90,6 +96,14 @@ pub struct History {
 }
 impl Session {
     fn check(&self, s: &history::State) -> Outcome<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(Stale);
+        }
+        self.check_scope(s)
+    }
+    // Dropping a page cancels data delivery, but in-flight denials and limits
+    // still apply within the original session.
+    fn check_scope(&self, s: &history::State) -> Outcome<()> {
         if self.start.elapsed() >= Duration::from_secs(90)
             || self.live.as_ref().is_some_and(|(generation, id, name)| {
                 s.generation != *generation
@@ -124,22 +138,20 @@ impl Session {
         if g.retry.is_some_and(|t| t > Instant::now()) {
             return Err(RateLimited);
         }
-        if g.busy
-            || g.last.is_some_and(|(t, previous)| {
-                (new || !previous) && t.elapsed() < Duration::from_secs(2)
-            })
-        {
+        if g.busy || (new && g.last.is_some_and(|t| t.elapsed() < Duration::from_secs(2))) {
             return Err(Busy);
         }
         if new {
             g.serial += 1;
             self.serial = g.serial;
-            g.last = Some((Instant::now(), true))
+            g.last = Some(Instant::now())
         } else {
             g.last = None
         }
         g.busy = true;
         drop(s);
+        // Each page owns its cancellation flag, independent of the previous job.
+        self.cancelled = Default::default();
         let ctx = self.clone();
         let (tx, rx) = mpsc::channel();
         if thread::Builder::new()
@@ -147,12 +159,15 @@ impl Session {
             .spawn(move || {
                 let result = f(&ctx);
                 let mut state = ctx.state.lock().unwrap();
-                if matches!(result, Err(Stale)) && state.search.serial == ctx.serial {
+                if matches!(result, Err(Stale))
+                    && !ctx.cancelled.load(Ordering::Acquire)
+                    && state.search.serial == ctx.serial
+                {
                     state.search.serial += 1;
                 }
                 state.search.busy = false;
                 if !new {
-                    state.search.last = Some((Instant::now(), false))
+                    state.search.last = Some(Instant::now())
                 }
                 drop(state);
                 let _ = tx.send(result);
@@ -198,16 +213,12 @@ impl Session {
             403 => return Err(Forbidden),
             429 => {
                 let mut state = self.state.lock().unwrap();
+                self.check_scope(&state)?;
                 let end = history::retry_at(&response);
                 if path.starts_with("/lol-match-history/") {
                     state.summary_retry = state.summary_retry.max(Some(end));
-                    state.search.retry = state.search.retry.max(Some(end));
-                } else {
-                    state.search.retry = state.search.retry.max(Some(end.clamp(
-                        Instant::now() + Duration::from_secs(30),
-                        Instant::now() + Duration::from_secs(86400),
-                    )));
                 }
+                state.search.retry = state.search.retry.max(Some(end));
                 return Err(RateLimited);
             }
             404 => (),
@@ -413,6 +424,7 @@ impl BridgeWorker {
             return Err(Forbidden);
         }
         let session = Session {
+            cancelled: Default::default(),
             state: self.state.clone(),
             client: s.privacy.current().ok_or(Stale)?.clone(),
             owner: account.into(),
@@ -470,6 +482,7 @@ fn submit(
         return Err(Stale);
     }
     let session = Session {
+        cancelled: Default::default(),
         queue: Default::default(),
         state: state.clone(),
         client,
@@ -626,7 +639,7 @@ impl Session {
         );
         if matches!(result, Err(Forbidden | Unauthorized)) {
             let mut s = self.state.lock().unwrap();
-            self.check(&s)?;
+            self.check_scope(&s)?;
             s.deny(
                 &p.puuid,
                 if matches!(result, Err(Forbidden)) {
@@ -644,18 +657,32 @@ impl Session {
             && let Some(queue) = self.queue.upgrade()
         {
             self.verify_owner()?;
-            self.allowed(&p.puuid)?;
             let (tx, rx) = mpsc::channel();
-            queue
-                .try_send(older::Work::Lookup(Summary {
-                    session: self.clone(),
-                    id: p.puuid.clone(),
-                    start,
-                    tx,
-                }))
-                .map_err(|_| Busy)?;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut work = older::Work::Lookup(Summary {
+                session: self.clone(),
+                id: p.puuid.clone(),
+                start,
+                deadline,
+                tx,
+            });
+            // Retry only the unsent SUMMARY. Returning Busy would replay LCU.
+            loop {
+                self.allowed(&p.puuid)?;
+                if Instant::now() >= deadline {
+                    return Err(Timeout);
+                }
+                match queue.try_send(work) {
+                    Ok(()) => break,
+                    Err(mpsc::TrySendError::Disconnected(_)) => return Err(Unavailable),
+                    Err(mpsc::TrySendError::Full(pending)) => {
+                        work = pending;
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
             let result = rx
-                .recv_timeout(Duration::from_secs(15))
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|_| Timeout)??;
             self.verify_owner()?;
             self.allowed(&p.puuid)?;
@@ -683,6 +710,7 @@ impl Session {
     }
 }
 pub(super) struct Summary {
+    deadline: Instant,
     session: Session,
     id: String,
     start: usize,
@@ -694,6 +722,7 @@ impl Summary {
     }
     fn fetch(&self, db: &Storage) -> Outcome<Batch> {
         let ctx = &self.session;
+        ctx.check(&ctx.state.lock().unwrap())?;
         let region = &ctx.client.c.platform_id;
         let cache = db
             .load_valid_session_cache(now())
@@ -707,18 +736,22 @@ impl Summary {
         if ctx.state.lock().unwrap().privacy.public(&self.id) != Some(true) {
             return Err(Unavailable);
         }
-        let (games, end) = SgpClient::new(cache)
-            .map_err(|_| Unavailable)?
+        let client = SgpClient::new(cache).map_err(|_| Unavailable)?;
+        if Instant::now() >= self.deadline {
+            return Err(Timeout);
+        }
+        let (games, end) = client
             .fetch_range(&self.id, self.start, 20)
             .map_err(|err| {
-                if ctx.state.lock().unwrap().throttle(err.as_ref()) {
+                let mut st = ctx.state.lock().unwrap();
+                if ctx.check_scope(&st).is_err() {
+                    return Stale;
+                }
+                if st.throttle(err.as_ref()) {
                     return RateLimited;
                 }
                 if let Some(status) = history::denial(err.as_ref()) {
-                    let mut st = ctx.state.lock().unwrap();
-                    if ctx.check(&st).is_ok() {
-                        st.deny(&self.id, status, expiry);
-                    }
+                    st.deny(&self.id, status, expiry);
                     if status == 401 {
                         Unauthorized
                     } else {
@@ -781,7 +814,10 @@ impl History {
         self.job.rx.is_some()
     }
     pub fn more(&mut self) -> Outcome<()> {
-        if self.pending() || self.ended {
+        if self.ended {
+            return Err(Invalid);
+        }
+        if self.pending() {
             return Err(Busy);
         }
         self.access()?;
@@ -1012,9 +1048,10 @@ mod tests {
                     continue;
                 }
                 let b = body.to_string();
+                let retry = if path == FRIENDS { 3 } else { 75 };
                 write!(
                     socket,
-                    "HTTP/1.1 {status} test\r\nRetry-After: 75\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    "HTTP/1.1 {status} test\r\nRetry-After: {retry}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
                     b.len()
                 )
                 .unwrap();
@@ -1145,6 +1182,15 @@ mod tests {
             let mut q = submit(&state, "owner", "LAB", "", "00X").unwrap();
             assert_eq!(wait(|| q.poll()).err(), Some(error));
             assert_eq!(state.lock().unwrap().search.friend_requests, 1);
+            if status == 429 {
+                let (mut worker, _) = older::tests::fixture();
+                worker.state = state;
+                assert_eq!(worker.history_cooldown_secs(), 0);
+                assert_eq!(worker.search_cooldown_secs(), 3);
+                worker.state.lock().unwrap().summary_retry =
+                    Some(Instant::now() + Duration::from_secs(8));
+                assert_eq!(worker.search_cooldown_secs(), 8);
+            }
         }
     }
     #[test]
@@ -1366,6 +1412,34 @@ mod tests {
         }
     }
     #[test]
+    fn dropped_history_cancels_queued_summary() -> Result<()> {
+        let (mut worker, rx) = older::tests::fixture();
+        worker.state = regional_server(
+            "HN1",
+            vec![
+                me(),
+                (ALIAS, 200, json!([other()])),
+                me(),
+                me(),
+                (GAMES, 404, json!({"errorCode":"ROUTE_NOT_FOUND"})),
+                me(),
+            ],
+        );
+        worker.state.lock().unwrap().privacy.seed_public("other");
+        let mut search = worker
+            .search_players("owner", "HN1", "New User", "00X")
+            .unwrap();
+        let p = wait(|| search.poll()).unwrap().players.remove(0);
+        let job = search.history(&p).unwrap();
+        let older::Work::Lookup(req) = rx.recv_timeout(Duration::from_secs(5))? else {
+            panic!()
+        };
+        drop(job);
+        assert_eq!(req.fetch(&Storage::open(":memory:")?).err(), Some(Stale));
+        assert!(search.valid());
+        Ok(())
+    }
+    #[test]
     fn verified_lcu_to_summary() -> Result<()> {
         let state = regional_server(
             "HN1",
@@ -1379,7 +1453,10 @@ mod tests {
                 me(),
             ],
         );
-        let (mut worker, rx) = older::tests::fixture();
+        let (mut worker, _) = older::tests::fixture();
+        // A rendezvous queue stays full until the receiver starts waiting.
+        let (tx, rx) = mpsc::sync_channel(0);
+        worker.commands.pages = Some(Arc::new(tx));
         state.lock().unwrap().privacy.seed_public("other");
         worker.state = state;
         let mut search = worker
@@ -1387,7 +1464,15 @@ mod tests {
             .unwrap();
         let p = wait(|| search.poll()).unwrap().players.remove(0);
         let mut job = search.history(&p).unwrap();
-        let older::Work::Lookup(req) = rx.recv_timeout(Duration::from_secs(5))? else {
+        wait(|| (worker.state.lock().unwrap().search.history_requests == 1).then_some(Ok(())))
+            .unwrap();
+        for _ in 0..4 {
+            thread::sleep(Duration::from_millis(100));
+            if let Some(result) = job.poll() {
+                panic!("premature completion: {:?}", result.err());
+            }
+        }
+        let older::Work::Lookup(mut req) = rx.recv_timeout(Duration::from_secs(5))? else {
             panic!()
         };
         let db = Storage::open(":memory:")?;
@@ -1400,6 +1485,16 @@ mod tests {
         })?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         SUMMARY_PORT.set(listener.local_addr()?.port());
+        let deadline = req.deadline;
+        req.deadline = Instant::now();
+        listener.set_nonblocking(true)?;
+        assert_eq!(req.fetch(&db).err(), Some(Timeout));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        listener.set_nonblocking(false)?;
+        req.deadline = deadline;
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut buf = [0; 2048];
@@ -1421,6 +1516,8 @@ mod tests {
         SUMMARY_PORT.set(0);
         server.join().unwrap();
         let records = wait(|| job.poll()).unwrap();
+        assert_eq!(worker.state.lock().unwrap().search.history_requests, 1);
+        assert!(rx.try_recv().is_err());
         assert_eq!(records[0].participants.len(), 1);
         assert!(db.list_matches()?.is_empty() && job.ended());
         Ok(())
@@ -1456,10 +1553,9 @@ mod tests {
         let player = wait(|| search.poll()).unwrap().players.remove(0);
         let mut h = search.history(&player).unwrap();
         assert_eq!(wait(|| h.poll()).unwrap().len(), 20);
-        assert_eq!(h.more(), Err(Busy));
         for count in [0, 19, 2] {
-            s.lock().unwrap().search.last = None;
             h.more().unwrap();
+            assert_eq!(h.more(), Err(Busy));
             let result = wait(|| h.poll());
             if count == 0 {
                 assert_eq!(result.err(), Some(Unavailable));
@@ -1469,6 +1565,7 @@ mod tests {
             }
         }
         assert!(h.ended() && h.seen.len() == 41);
+        assert_eq!(h.more(), Err(Invalid));
         s.lock().unwrap().privacy.invalidate();
         assert!(!h.valid());
     }
@@ -1528,6 +1625,8 @@ mod tests {
         assert_eq!(wait(|| h.poll()).err(), Some(RateLimited));
         assert_eq!(existing.request(1), Err(older::Error::RateLimited));
         assert!(worker.history_cooling_down());
+        assert_eq!(worker.history_cooldown_secs(), 75);
+        assert_eq!(worker.search_cooldown_secs(), 75);
         assert!(matches!(
             worker.selected_history("owner", &game, "other"),
             Err(older::Error::RateLimited)
@@ -1541,10 +1640,10 @@ mod tests {
             let mut st = worker.state.lock().unwrap();
             assert!(st.summary_retry.unwrap() > Instant::now() + Duration::from_secs(70));
             st.search.retry = None;
-            st.search.last = None;
         }
         assert_eq!(h.more(), Err(RateLimited));
-        worker.state.lock().unwrap().summary_retry = None;
+        worker.state.lock().unwrap().summary_retry = Some(Instant::now());
+        assert_eq!(worker.search_cooldown_secs(), 0);
         h.more().unwrap();
         assert!(wait(|| h.poll()).unwrap().is_empty());
         h.job.session.start -= Duration::from_secs(91);
@@ -1635,7 +1734,6 @@ mod tests {
         let p = wait(|| q.poll()).unwrap().players.remove(0);
         let mut h = q.history(&p).unwrap();
         assert_eq!(wait(|| h.poll()).unwrap().len(), 1);
-        s.lock().unwrap().search.last = None;
         h.more().unwrap();
         assert_eq!(wait(|| h.poll()).err(), Some(IdentityUnavailable));
         assert!(!h.valid() && q.valid());
@@ -1720,10 +1818,8 @@ mod tests {
             let p = wait(|| q.poll()).unwrap().players.remove(0);
             let mut h = q.history(&p).unwrap();
             assert_eq!(wait(|| h.poll()).unwrap().len(), 1);
-            s.lock().unwrap().search.last = None;
             h.more().unwrap();
             assert_eq!(wait(|| h.poll()).unwrap()[0].game_id, 8);
-            s.lock().unwrap().search.last = None;
             h.more().unwrap();
             assert!(wait(|| h.poll()).unwrap().is_empty());
             assert!(h.ended());
@@ -1746,6 +1842,71 @@ mod tests {
         }
         assert!(matches!(q.history(&p), Err(Hidden)));
         assert_eq!(s.lock().unwrap().search.history_requests, 0);
+    }
+    #[test]
+    fn cancelled_history_keeps_only_current_server_limits() {
+        let mut observed = Vec::new();
+        for (status, switched) in [
+            (401, false),
+            (403, false),
+            (429, false),
+            (401, true),
+            (403, true),
+            (429, true),
+            (200, false),
+        ] {
+            let (sent, received) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let s = scripted_server(
+                "LAB",
+                vec![
+                    me(),
+                    (ALIAS, 200, json!([other()])),
+                    me(),
+                    me(),
+                    (GAMES, status, json!({"games":{"games":[]}})),
+                ],
+                move |st| {
+                    sent.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(3)).unwrap();
+                    if switched {
+                        st.connection += 1;
+                    }
+                },
+            );
+            let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
+            let p = wait(|| q.poll()).unwrap().players.remove(0);
+            let mut h = q.history(&p).unwrap();
+            let result = h.job.rx.take().unwrap();
+            received.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(h);
+            resume.send(()).unwrap();
+            let outcome = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            if status == 200 {
+                assert!(matches!(outcome, Err(Stale)));
+            }
+            let st = s.lock().unwrap();
+            assert_eq!(st.search.history_requests, 1);
+            observed.push((
+                st.denied.contains("other"),
+                st.expired.contains("other"),
+                st.summary_retry.is_some(),
+                st.search.retry.is_some(),
+            ));
+        }
+        let clear = (false, false, false, false);
+        assert_eq!(
+            observed,
+            [
+                (true, true, false, false),
+                (true, false, false, false),
+                (false, false, true, true),
+                clear,
+                clear,
+                clear,
+                clear
+            ]
+        );
     }
     #[test]
     fn revoked_or_switched_during_history() {

@@ -832,7 +832,14 @@ impl Dashboard {
                     if ui.button("上页").disabled(page==0).clicked() && page>0 { next=rows[(page-1)*size].0; }
                     let target = (page + 1) * size;
                     let pages = &self.players.pages;
-                    let remote = pages.available() && !pages.stopped && pages.pending.is_none();
+                    let remote = pages.available()
+                        && !pages.stopped
+                        && pages.pending.is_none()
+                        && pages.retry_after.is_none()
+                        && self
+                            .worker
+                            .as_ref()
+                            .is_none_or(|w| w.history_cooldown_secs() == 0);
                     if ui.button("下页").disabled(target >= rows.len() && !remote).clicked() {
                         if let Some(row) = rows.get(target) {
                             next = row.0;
@@ -1040,9 +1047,12 @@ impl Dashboard {
         if let Some(target) = forward {
             self.filter = filter;
             self.players.pages.forward = Some(target);
-            self.players.pages.follow = 2;
+            self.players.pages.follow = false;
             self.request_page();
             return;
+        }
+        if new_size != size || next != self.index {
+            self.players.pages.cancel_forward();
         }
         self.players.size=new_size;
         self.filter = filter;
@@ -1078,7 +1088,10 @@ impl Dashboard {
                 self.park();
                 self.queries[1]=query;
                 self.players.blank=false;
-                self.players.size=new_size;
+                if new_size != size || next != self.index {
+                    self.players.pages.cancel_forward();
+                }
+                self.players.size = new_size;
             }
             if self.games[next].platform_id != self.games[idx].platform_id {
                 self.profile = None;

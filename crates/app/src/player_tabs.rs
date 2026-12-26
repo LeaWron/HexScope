@@ -127,6 +127,8 @@ impl Dashboard {
             .position(|m| m.platform_id == k.0 && m.game_id == k.1)
     }
     fn park(&mut self) {
+        self.players.pages.cancel_forward();
+        self.players.lookup.cancel_queue();
         self.timeline.take();
         let game = self.game_key(self.index);
         let extra = self.detach();
@@ -656,11 +658,32 @@ fn player_paging_clicks() -> Result<()> {
     draw!();
     click!("下页");
     let first = view.0.players.pages.pending.as_ref().unwrap().serial;
-    view.0.complete_batch(first, batch(view.0.games.clone(), 20));
+    click!("下页");
+    assert_eq!(view.0.players.pages.pending.as_ref().unwrap().serial, first);
+    view.0.complete_batch(first, Err(PageError::RateLimited));
+    for secs in [7, 1] {
+        view.0.players.pages.simulated_secs = secs;
+        draw!();
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
+            n.label()
+                .or(n.value())
+                .is_some_and(|v| v.contains(&format!("还需等待{secs}秒")))
+        }));
+        assert!(view.0.players.pages.pending.is_none());
+    }
+    view.0.players.pages.simulated_secs = 0;
+    draw!();
+    assert!(view.0.players.pages.pending.is_none());
+    assert_eq!(view.0.players.pages.offset, 0);
+    click!("下页");
+    let first = view.0.players.pages.pending.as_ref().unwrap().serial;
+    view.0
+        .complete_batch(first, batch(view.0.games.clone(), 20));
     draw!();
     let second = view.0.players.pages.pending.as_ref().unwrap().serial;
     view.0.complete_batch(second, batch(older, 40));
     draw!();
+    assert!(view.0.players.pages.pending.is_none());
     assert_eq!((view.0.index, view.0.games.len()), (20, 40));
     assert!(!view.0.automation.history);
     let pending = view.0.begin_older_page().unwrap();

@@ -319,6 +319,9 @@ impl LcuClient {
         Ok(())
     }
     fn request(&self, path: &str, post: bool) -> Result<reqwest::blocking::Response> {
+        Ok(self.raw_request(path, post)?.error_for_status()?)
+    }
+    fn raw_request(&self, path: &str, post: bool) -> Result<reqwest::blocking::Response> {
         self.ensure_active()?;
         #[cfg(not(all(test, not(windows))))]
         let url = format!("https://127.0.0.1:{}{path}", self.c.port);
@@ -330,8 +333,7 @@ impl LcuClient {
             self.http.get(url)
         })
         .basic_auth("riot", Some(&self.c.password))
-        .send()?
-        .error_for_status()?)
+        .send()?)
     }
     pub fn current_summoner(&self) -> Result<Value> {
         Ok(self

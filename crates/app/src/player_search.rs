@@ -10,7 +10,8 @@ struct Lookup {
     note: &'static str,
     chosen: Option<Hit>,
     history: Option<lookup::History>,
-    suspended: bool,
+    retryable: bool,
+    retry_after: Option<std::time::Instant>,
     saved:
         std::collections::HashMap<String, (lookup::History, Vec<MatchRecord>, &'static str, bool)>,
     records: Vec<MatchRecord>,
@@ -39,12 +40,18 @@ fn lookup_error(e: lookup::Error) -> &'static str {
         FriendsUnavailable => "暂无匹配，好友服务不可用",
         Hidden => "玩家已隐藏战绩",
         Forbidden => "访问受限，当前无权查看",
-        RateLimited => "查询频繁，请稍后再试",
+        RateLimited => "上次查询频繁，可重试",
         Timeout => "查询超时，请重试",
         Unavailable => "客户端服务不可用，请稍后重试",
     }
 }
 impl Lookup {
+    fn cancel_queue(&mut self) {
+        if self.retry_after.take().is_some() {
+            self.message = "";
+        }
+    }
+
     fn merge(&mut self, result: lookup::Results) {
         self.note = match result.warning {
             Some(lookup::Error::Unavailable | lookup::Error::Malformed)
@@ -100,7 +107,7 @@ impl Lookup {
             match reply {
                 Err(e) => self.history_error(e),
                 Ok(games) => {
-                    self.suspended = false;
+                    self.retryable = false;
                     let first = self.records.len();
                     self.message = if games.is_empty() && first == 0 {
                         "暂无可见战绩"
@@ -120,13 +127,16 @@ impl Lookup {
             && let Some(h) = &self.history
         {
             match h.access() {
+                Err(lookup::Error::RateLimited) => (),
                 Err(e) => self.history_error(e),
-                Ok(()) if h.ended() => self.suspended = false,
+                Ok(()) if h.ended() => self.retryable = false,
                 _ => (),
             }
         }
     }
     fn expire(&mut self) {
+        self.cancel_queue();
+        self.retryable = false;
         self.message = "";
         self.expanded = None;
         self.offset = 0;
@@ -145,10 +155,11 @@ impl Lookup {
             return;
         }
 
-        if e == lookup::Error::RateLimited {
-            // Keep the selected cursor for an explicit retry, without rendering cached rows.
-            self.suspended = true;
-            self.expanded = None;
+        self.retryable = matches!(e, lookup::Error::RateLimited | lookup::Error::Busy);
+        self.retry_after = (e == lookup::Error::Busy).then(queue_retry);
+        if self.retry_after.is_some() {
+            self.message = "排队中…";
+            return;
         }
         if matches!(
             e,
@@ -214,6 +225,17 @@ impl Dashboard {
         if n.is_empty() && t.is_empty() {
             return;
         }
+        let query: String = if t.is_empty() {
+            n.into()
+        } else {
+            format!("{n}#{t}")
+        };
+        if self.players.lookup.pending
+            && self.players.lookup.chosen.is_none()
+            && self.queries[1] == query
+        {
+            return;
+        }
         if self.selected.is_some()
             || self.players.waiting
             || self.players.dirty
@@ -222,11 +244,7 @@ impl Dashboard {
             self.park();
         }
         self.edit_search(String::new());
-        self.queries[1] = if t.is_empty() {
-            n.into()
-        } else {
-            format!("{n}#{t}")
-        };
+        self.queries[1] = query;
         let l = &mut self.players.lookup;
         *l = Lookup {
             name: n.into(),
@@ -308,7 +326,7 @@ impl Dashboard {
                 lookup.history = Some(job);
                 lookup.message = "正在加载可见战绩…";
             }
-            Err(e) => lookup.message = lookup_error(e),
+            Err(e) => lookup.history_error(e),
         }
         self.clear_view();
         self.page = 2;
@@ -346,23 +364,24 @@ impl Dashboard {
             }
         }
         let l = &mut self.players.lookup;
+        l.cancel_queue();
         l.records.clear();
         l.expanded = None;
         l.offset = 0;
         l.history = None;
-        l.suspended = false;
+        l.retryable = false;
         l.message = if h.online.is_none() && local.is_none() {
             "暂无本地战绩"
         } else {
             ""
         };
         if h.online.is_some()
-            && let Some((job, records, message, suspended)) = l.saved.remove(&h.id)
+            && let Some((job, records, message, retryable)) = l.saved.remove(&h.id)
         {
             let access = job.access();
             l.history = Some(job);
             l.records = records;
-            l.suspended = suspended;
+            l.retryable = retryable;
             if let Err(e) = access {
                 l.history_error(e);
                 if e == lookup::Error::Stale {
@@ -377,7 +396,7 @@ impl Dashboard {
                     l.history = Some(job);
                     l.message = "正在加载可见战绩…"
                 }
-                Err(e) => l.message = lookup_error(e),
+                Err(e) => l.history_error(e),
             }
         }
         self.queries[1] = h.label.clone();
@@ -389,6 +408,7 @@ impl Dashboard {
         }
         let l = &mut self.players.lookup;
         l.poll();
+        let secs = self.worker.as_ref().map_or(0, |w| w.search_cooldown_secs());
         if let Some(h) = l.chosen.clone() {
             let mut back = false;
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -404,25 +424,67 @@ impl Dashboard {
                     back = ui.button("重选玩家").clicked();
                 }
                 ui.text(format!("{} · {}", h.label, crate::region_label(&h.region)));
-                if let Some(job) = &mut l.history {
-                    if job.ended() {
-                        ui.text("已到末页").muted();
-                    } else if !job.pending()
-                        && ui
-                            .button(if !l.message.is_empty() {
-                                "重试"
-                            } else {
-                                "加载更早战绩"
-                            })
-                            .clicked()
+                if secs > 0 && l.retry_after.is_some() {
+                    l.history_error(lookup::Error::RateLimited);
+                }
+                let queued = l.retry_after.is_some();
+                let pending = l.history.as_ref().is_some_and(|job| job.pending());
+                if queued {
+                    ui.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                if l.history.as_ref().is_some_and(|job| job.ended()) {
+                    ui.text("已到末页").muted();
+                } else if !pending && !back && (l.history.is_some() || l.retryable) {
+                    let clicked = ui
+                        .button(if l.message.is_empty() {
+                            "加载更早战绩"
+                        } else {
+                            "重试"
+                        })
+                        .disabled(queued || secs > 0)
+                        .clicked();
+                    if secs == 0
+                        && (clicked && !queued
+                            || l.retry_after
+                                .is_some_and(|t| t <= std::time::Instant::now()))
                     {
-                        match job.more() {
-                            Ok(()) => l.message = "正在加载可见战绩…",
+                        l.cancel_queue();
+                        let result = if let Some(job) = &mut l.history {
+                            job.more()
+                        } else {
+                            let start =
+                                if let (Some(search), Some(player)) = (&mut l.search, &h.online) {
+                                    search.history(player)
+                                } else if let (Some(w), Some(game)) = (&self.worker, &self.live)
+                                    && self.from_live
+                                    && game.platform_id == h.region
+                                    && game
+                                        .participants
+                                        .iter()
+                                        .any(|p| p.puuid == h.id && name(p) == h.label)
+                                {
+                                    w.live_history(&self.account, game, &h.id)
+                                } else {
+                                    Err(lookup::Error::Stale)
+                                };
+                            start.map(|job| l.history = Some(job))
+                        };
+                        match result {
+                            Ok(()) => {
+                                l.retryable = false;
+                                l.message = "正在加载可见战绩…";
+                            }
                             Err(e) => l.history_error(e),
                         }
                     }
                 }
-                if !l.message.is_empty() {
+                if secs > 0
+                    && !pending
+                    && (l.retryable || l.history.as_ref().is_some_and(|j| !j.ended()))
+                {
+                    let wait = countdown(ui, secs);
+                    ui.text(wait).muted();
+                } else if !l.message.is_empty() {
                     ui.text(l.message).muted();
                 }
             });
@@ -430,10 +492,11 @@ impl Dashboard {
                 return true;
             }
             if back {
+                l.cancel_queue();
                 if let Some(job) = l.history.take() {
                     l.saved.insert(
                         h.id,
-                        (job, std::mem::take(&mut l.records), l.message, l.suspended),
+                        (job, std::mem::take(&mut l.records), l.message, l.retryable),
                     );
                 }
                 self.queries[1] = if l.tag.is_empty() {
@@ -448,7 +511,7 @@ impl Dashboard {
                 self.players.pages = Paging::default();
                 return true;
             }
-            if !l.records.is_empty() && !l.suspended {
+            if !l.records.is_empty() {
                 let total = l.records.len();
                 ui.row().gap(8).items_center().children(|ui| {
                     ui.text(format!("可见战绩 · {} 场", total));
@@ -520,7 +583,10 @@ impl Dashboard {
             ui.text("正在查询当前区服…");
             return true;
         }
-        if !l.note.is_empty() {
+        if secs > 0 && l.note == lookup_error(lookup::Error::RateLimited) {
+            let wait = countdown(ui, secs);
+            ui.text(wait).muted();
+        } else if !l.note.is_empty() {
             ui.text(l.note).muted();
         }
         if l.name.is_empty() && l.search.is_some() {
@@ -680,15 +746,18 @@ fn player_lookup_remote_view() -> Result<()> {
         };
         20
     ];
+    v.0.players.lookup.history_error(lookup::Error::Busy);
+    assert!(v.0.players.lookup.retry_after.is_some());
     v.0.players.lookup.history_error(lookup::Error::RateLimited);
+    assert!(v.0.players.lookup.retry_after.is_none());
     draw!();
-    assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| {
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
         n.label()
             .or(n.value())
             .is_some_and(|v| v.contains("下一组"))
     }));
     assert_eq!(v.0.players.lookup.records.len(), 20);
-    v.0.players.lookup.suspended = false;
+    v.0.players.lookup.retryable = false;
     v.0.players.lookup.message = "";
     click!("下一组");
     assert_eq!(v.0.players.lookup.offset, 5);
@@ -728,5 +797,27 @@ fn player_lookup_remote_view() -> Result<()> {
     }));
     v.0.apply_events([BridgeEvent::Offline]);
     assert!(v.0.players.lookup.chosen.is_none() && v.0.players.parked.is_empty());
+    Ok(())
+}
+
+#[test]
+fn edge_duplicate_lookup_keeps_pending_request() -> Result<()> {
+    let mut app = Dashboard::demo_fixture()?;
+    let mut requests = 0;
+    for (name, tag) in [("旅人", "001"), (" 旅人＃001 ", ""), ("旅人", "#001")] {
+        app.players.lookup.name = name.into();
+        app.players.lookup.tag = tag.into();
+        app.submit_lookup(name.into(), tag.into());
+        // Simulate an accepted submission when the previous job was replaced.
+        if !app.players.lookup.pending {
+            requests += 1;
+            app.players.lookup.pending = true;
+        }
+    }
+    assert_eq!(requests, 1);
+    app.players.lookup.tag = "002".into();
+    app.submit_lookup("旅人".into(), "002".into());
+    assert!(!app.players.lookup.pending);
+    assert_eq!(app.queries[1], "旅人#002");
     Ok(())
 }

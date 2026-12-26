@@ -167,7 +167,7 @@ impl BridgeWorker {
     }
     pub fn recent_ready(&self) -> bool {
         let state = self.state.lock().unwrap();
-        !state.enabling && !state.paging && state.privacy.current().is_some()
+        !state.enabling && state.paging == 0 && state.privacy.current().is_some()
     }
     pub fn history_cooling_down(&self) -> bool {
         self.state.lock().unwrap().cooling_down()
@@ -296,7 +296,9 @@ impl Cursor {
         if state.cooling_down() {
             return Err(Error::RateLimited);
         }
-        if self.pending.is_some() || state.paging {
+        if self.pending.is_some()
+            || (self.target.visible && !self.target.manual && state.paging > 0)
+        {
             return Err(Error::Busy);
         }
         if self.repeated {
@@ -319,7 +321,7 @@ impl Cursor {
                 _ => Error::Unavailable,
             })?;
         self.revision = state.session_revision;
-        state.paging = true;
+        state.paging += 1;
         self.pending = Some((id, rx));
         Ok(())
     }
@@ -504,7 +506,7 @@ impl Request {
     pub(super) fn run(self, db: &mut Storage, state: &history::Shared) {
         let result = self.execute(db, state);
         let mut lock = state.lock().unwrap();
-        lock.paging = false;
+        lock.paging -= 1;
         let _ = self.tx.send(result);
     }
 }
@@ -524,7 +526,7 @@ pub(crate) mod tests {
         st.privacy.seed_public("p");
     }
     pub(crate) fn fixture() -> (BridgeWorker, mpsc::Receiver<Work>) {
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(2);
         let mut commands = CommandSender::channel().0;
         commands.pages = Some(Arc::new(tx));
         let state = history::Shared::default();
@@ -658,12 +660,12 @@ pub(crate) mod tests {
         let rows = ids
             .map(|id| {
                 serde_json::value::to_raw_value(
-                    &serde_json::json!({"gameId":id,"participants":[{"puuid":"p"}]}),
+                    &serde_json::json!({"gameId":id,"participants":[{"puuid":req.target.player}]}),
                 )
                 .unwrap()
             })
             .collect::<Vec<_>>();
-        worker.state.lock().unwrap().paging = false;
+        worker.state.lock().unwrap().paging -= 1;
         req.tx
             .send(
                 req.decode(
@@ -684,11 +686,15 @@ pub(crate) mod tests {
         let mut c = w.older_history("me", "HN1", "p").unwrap();
         c.request(10).unwrap();
         assert_eq!(c.request(11), Err(Error::Busy));
-        assert_eq!(
-            w.older_history("me", "HN1", "me").unwrap().request(12),
-            Err(Error::Busy)
-        );
+        let mut other = w.older_history("me", "HN1", "me").unwrap();
+        other.request(12).unwrap();
         reply(&w, &rx, 0, 1..21, None);
+        assert!(!w.recent_ready());
+        reply(&w, &rx, 0, 1..3, None);
+        let (id, page) = other.poll().unwrap();
+        assert_eq!(id, 12);
+        assert_eq!(page.unwrap().next_offset, 2);
+        assert!(w.recent_ready());
         let (id, result) = c.poll().unwrap();
         assert_eq!(id, 10);
         assert!(!result.unwrap().end);

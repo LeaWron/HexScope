@@ -27,6 +27,23 @@ pub(super) fn retry_at(response: &reqwest::blocking::Response) -> std::time::Ins
         .unwrap_or_else(|| now + Duration::from_secs(3153600000))
 }
 
+fn remaining(end: Option<std::time::Instant>) -> u64 {
+    let left = end
+        .map(|t| t.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or_default();
+    left.as_secs() + u64::from(left.subsec_nanos() != 0)
+}
+
+impl BridgeWorker {
+    pub fn history_cooldown_secs(&self) -> u64 {
+        remaining(self.state.lock().unwrap().retry_deadline())
+    }
+    pub fn search_cooldown_secs(&self) -> u64 {
+        let st = self.state.lock().unwrap();
+        remaining(st.retry_deadline().max(st.search.retry))
+    }
+}
+
 // Serialize a settings commit with the last permission check and one match transaction.
 pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
@@ -41,7 +58,7 @@ pub(super) struct State {
     restricted_until: std::collections::HashMap<String, i64>,
     pub rank_denied: std::collections::HashSet<String>,
     pub timeline: timeline::Gate,
-    pub paging: bool,
+    pub paging: usize,
     pub enabling: bool,
     pub session_revision: u64,
     pub summary_retry: Option<std::time::Instant>,
@@ -129,11 +146,12 @@ impl State {
             });
         }
     }
+    fn retry_deadline(&self) -> Option<std::time::Instant> {
+        self.summary_retry.max(self.privacy.retry)
+    }
     pub fn cooling_down(&self) -> bool {
-        self.privacy.cooling_down()
-            || self
-                .summary_retry
-                .is_some_and(|end| end > std::time::Instant::now())
+        self.retry_deadline()
+            .is_some_and(|end| end > std::time::Instant::now())
     }
     pub fn throttle(&mut self, error: &(dyn std::error::Error + 'static)) -> bool {
         if let Some(RetryAt(end)) = error.downcast_ref::<RetryAt>() {

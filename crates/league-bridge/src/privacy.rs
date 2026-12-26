@@ -16,7 +16,7 @@ pub(super) struct Cache {
     queue: VecDeque<(String, Instant)>,
     revoked: HashMap<String, Instant>,
     results: HashMap<String, (Outcome, Instant)>,
-    retry: Option<Instant>,
+    pub(super) retry: Option<Instant>,
     // Connection-scoped stops survive phase changes, unlike badge results.
     failures: HashMap<String, (Failure, u8, Option<Instant>)>,
 }
@@ -88,10 +88,6 @@ impl Cache {
                 t.elapsed() < LEASE && rows.get(id).is_some_and(|n| n == name)
             })
     }
-    pub(super) fn cooling_down(&self) -> bool {
-        self.retry.is_some_and(|end| end > Instant::now())
-    }
-
     // Cooldown gates dispatch, not the validity of previously loaded rows.
     // A profile badge never grants history access. The selected request must
     // still pass the caller's owner, region, session and denial checks.
@@ -231,7 +227,7 @@ impl Cache {
         if matches!(
             self.failure(&id, now),
             Some(Failure::CrossRegion | Failure::ProfileMismatch)
-        ) && result != Outcome::Limited
+        ) && !matches!(result, Outcome::Limited(_))
         {
             return;
         }
@@ -242,16 +238,16 @@ impl Cache {
                 Outcome::Failure(Failure::CrossRegion | Failure::ProfileMismatch)
             )
         {
-            if result == Outcome::Limited {
-                self.retry = Some(now + Duration::from_secs(60));
+            if let Outcome::Limited(end) = result {
+                self.retry = self.retry.max(Some(end));
                 self.queue.clear();
             }
             return;
         }
         let ttl = match result {
             Outcome::Hidden => unreachable!(),
-            Outcome::Limited => {
-                self.retry = Some(now + Duration::from_secs(60));
+            Outcome::Limited(end) => {
+                self.retry = self.retry.max(Some(end));
                 self.queue.clear();
                 self.results.remove(&id);
                 return;
@@ -385,7 +381,7 @@ enum Outcome {
     Hidden,
     Failure(Failure),
     Denied(u16),
-    Limited,
+    Limited(Instant),
 }
 fn parse(id: &str, v: &Value) -> Outcome {
     use profile_source::Error::*;
@@ -400,18 +396,15 @@ fn parse(id: &str, v: &Value) -> Outcome {
 }
 fn fetch(c: &LcuClient, id: &str) -> Outcome {
     let path = format!("/lol-summoner/v2/summoners/puuid/{id}");
-    let response = match c.request(&path, false) {
+    let response = match c.raw_request(&path, false) {
+        Ok(r) if r.status().as_u16() == 429 => return Outcome::Limited(history::retry_at(&r)),
+        other => other.and_then(|r| Ok(r.error_for_status()?)),
+    };
+    let response = match response {
         Ok(r) if r.status().as_u16() == 200 && r.url().path() == path => r,
         Err(e) => {
             return match history::denial(e.as_ref()) {
                 Some(code) => Outcome::Denied(code),
-                None if e
-                    .downcast_ref::<reqwest::Error>()
-                    .and_then(|e| e.status())
-                    .is_some_and(|s| s.as_u16() == 429) =>
-                {
-                    Outcome::Limited
-                }
                 _ => match e.downcast_ref::<reqwest::Error>() {
                     Some(err)
                         if err.is_connect()
@@ -498,10 +491,8 @@ pub(super) fn start(state: &history::Shared) {
                 }
                 if let Outcome::Denied(code) = result {
                     st.deny(&id, code, 0);
-                } else if result == Outcome::Limited {
-                    st.summary_retry = st
-                        .summary_retry
-                        .max(Some(Instant::now() + Duration::from_secs(60)));
+                } else if let Outcome::Limited(end) = result {
+                    st.summary_retry = st.summary_retry.max(Some(end));
                 }
                 if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
                     || !st.privacy.revoked_since(&id, started)
@@ -681,7 +672,8 @@ mod tests {
                 {
                     let mut st = w.state.lock().unwrap();
                     let c = st.privacy.current().unwrap().clone();
-                    st.privacy.finish(&c, "enemy".into(), Outcome::Limited);
+                    st.privacy
+                        .finish(&c, "enemy".into(), Outcome::Limited(Instant::now() + LEASE));
                     st.summary_retry = st.privacy.retry;
                 }
                 let frame = Instant::now();
@@ -847,7 +839,8 @@ mod tests {
                 if count == 20 {
                     let mut st = w.state.lock().unwrap();
                     let c = st.privacy.current().unwrap().clone();
-                    st.privacy.finish(&c, "other".into(), Outcome::Limited);
+                    st.privacy
+                        .finish(&c, "other".into(), Outcome::Limited(Instant::now() + LEASE));
                     st.summary_retry = st.privacy.retry;
                     drop(st);
                     assert!(auto.valid() && cursor.valid());
@@ -1098,7 +1091,7 @@ mod tests {
         assert!(cache.next().is_none());
         for (target, result) in [
             ("q", Outcome::Failure(Failure::Unverified)),
-            ("s", Outcome::Limited),
+            ("s", Outcome::Limited(Instant::now() + LEASE)),
         ] {
             cache.retry = None;
             cache.demand(target);
@@ -1474,6 +1467,7 @@ mod tests {
             let listener = server.join().unwrap();
             listener.set_nonblocking(true)?;
             assert_eq!(cursor.poll().unwrap().1.err(), Some(error));
+            assert_eq!(w.history_cooldown_secs(), if code == 429 { 60 } else { 0 });
             for _ in 0..20 {
                 assert_eq!(cursor.request(2), Err(error));
                 assert_eq!(w.selected_history("me", &m, "p").err(), Some(error));
