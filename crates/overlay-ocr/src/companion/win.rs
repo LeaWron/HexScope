@@ -891,6 +891,38 @@ pub fn draft_exposed(hwnd: isize) -> bool {
     }
 }
 
+type DraftProc = unsafe extern "system" fn(HWND, u32, usize, isize, usize, usize) -> isize;
+#[link(name = "comctl32")]
+unsafe extern "system" {
+    fn SetWindowSubclass(h: HWND, proc: DraftProc, id: usize, data: usize) -> i32;
+    fn RemoveWindowSubclass(h: HWND, proc: DraftProc, id: usize) -> i32;
+    fn DefSubclassProc(h: HWND, msg: u32, w: usize, l: isize) -> isize;
+}
+
+// SW_SHOWNOACTIVATE can still raise the window. Keep the hidden placement
+// through the first show only, leaving later clicks and summons unrestricted.
+unsafe extern "system" fn first_show(
+    h: HWND,
+    msg: u32,
+    w: usize,
+    l: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    unsafe {
+        if msg == WM_WINDOWPOSCHANGING && l != 0 {
+            let pos = &mut *(l as *mut WINDOWPOS);
+            if pos.flags & SWP_SHOWWINDOW != 0 {
+                pos.flags |= SWP_NOACTIVATE | SWP_NOZORDER;
+                RemoveWindowSubclass(h, first_show, id);
+            }
+        } else if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(h, first_show, id);
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+}
+
 /// The caller supplies the helper's own HWND from the current UI frame.
 pub fn place_draft(
     hwnd: isize,
@@ -949,20 +981,67 @@ pub fn place_draft(
                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
             );
             return Some((x, y));
-        } else if automatic {
-            if IsWindowVisible(h) == 0 {
-                return None;
-            }
-            SetWindowPos(
-                h,
-                client.map_or(HWND_BOTTOM, |(t, _)| t.win),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+        }
+        if automatic && !place_behind(h, client.map_or(HWND_BOTTOM, |(t, _)| t.win)) {
+            return None;
         }
         Some((r.left, r.top))
+    }
+}
+
+unsafe fn place_behind(h: HWND, after: HWND) -> bool {
+    unsafe {
+        SetWindowPos(
+            h,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) != 0
+            && (IsWindowVisible(h) != 0 || SetWindowSubclass(h, first_show, 1, 0) != 0)
+    }
+}
+
+#[test]
+fn draft_first_show_order() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> HWND;
+    }
+    unsafe {
+        let create = || {
+            let h = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("Synthetic"),
+                WS_POPUP,
+                20,
+                20,
+                64,
+                64,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!h.is_null());
+            h
+        };
+        let anchor = create();
+        ShowWindow(anchor, SW_SHOW);
+        let draft = create();
+        assert!(place_behind(draft, anchor));
+        assert_eq!(IsWindowVisible(draft), 0);
+        assert_eq!(GetWindow(draft, GW_HWNDPREV), anchor);
+        ShowWindow(draft, SW_SHOWNOACTIVATE);
+        assert_ne!(IsWindowVisible(draft), 0);
+        assert_eq!(GetActiveWindow(), anchor);
+        assert_eq!(GetWindow(draft, GW_HWNDPREV), anchor);
+        summon_draft(draft as isize);
+        assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
+        DestroyWindow(draft);
+        DestroyWindow(anchor);
     }
 }

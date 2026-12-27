@@ -40,6 +40,7 @@ unsafe extern "system" {
     fn SendMessageW(hwnd: isize, msg: u32, w: usize, l: isize) -> isize;
     fn PostMessageW(hwnd: isize, msg: u32, w: usize, l: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
     fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     fn SetTimer(hwnd: isize, id: usize, ms: u32, proc: usize) -> usize;
@@ -164,6 +165,15 @@ pub(super) fn hide() -> bool {
     }
     queue(Action::Hide);
     true
+}
+// Hidden windows get SW_SHOW from cpui after their first resumed frame.
+pub(super) fn foreground_if_visible() {
+    let hwnd = HWND.get();
+    unsafe {
+        if hwnd != 0 && IsWindowVisible(hwnd) != 0 {
+            SetForegroundWindow(hwnd);
+        }
+    }
 }
 pub(super) fn restore() {
     remove();
@@ -309,7 +319,6 @@ mod tests {
             module: isize,
             param: usize,
         ) -> isize;
-        fn IsWindowVisible(hwnd: isize) -> i32;
         fn DestroyWindow(hwnd: isize) -> i32;
         fn LoadIconW(module: isize, name: *const u16) -> isize;
     }

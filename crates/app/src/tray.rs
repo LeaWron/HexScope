@@ -130,7 +130,11 @@ impl State {
                 return true;
             }
             Some(Action::Draft) => self.open_draft = true,
-            Some(Action::Show) => app.focus_window(cpui::Window::MAIN),
+            Some(Action::Show) => {
+                // Show resumes cpui rendering without winit's forced keyboard focus.
+                app.show_window(cpui::Window::MAIN);
+                native::foreground_if_visible();
+            }
             Some(Action::Hide) => app.hide_window(cpui::Window::MAIN),
             None => (),
         }

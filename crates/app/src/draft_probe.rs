@@ -4,8 +4,27 @@ pub(crate) fn probe() -> crate::Result<()> {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetActiveWindow() -> isize;
+        fn GetFocus() -> isize;
+        fn SetFocus(h: isize) -> isize;
+        fn SetActiveWindow(h: isize) -> isize;
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: usize,
+        ) -> isize;
+        fn DestroyWindow(h: isize) -> i32;
         fn GetWindow(h: isize, cmd: u32) -> isize;
         fn PostMessageW(h: isize, m: u32, w: usize, l: isize) -> i32;
+        fn GetWindowLongW(h: isize, index: i32) -> i32;
         fn GetParent(h: isize) -> isize;
         fn IsWindowVisible(h: isize) -> i32;
         fn IsWindow(h: isize) -> i32;
@@ -13,6 +32,63 @@ pub(crate) fn probe() -> crate::Result<()> {
         fn SetWindowPos(h: isize, z: isize, x: i32, y: i32, w: i32, b: i32, flags: u32) -> i32;
         fn SendMessageW(h: isize, m: u32, w: usize, l: isize) -> isize;
         fn LoadIconW(module: isize, name: *const u16) -> isize;
+    }
+    // A snapshot at update time would miss a loss followed by immediate restore.
+    static LOST: AtomicBool = AtomicBool::new(false);
+    type Observer = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(h: isize, proc: Observer, id: usize, data: usize) -> i32;
+        fn DefSubclassProc(h: isize, msg: u32, w: usize, l: isize) -> isize;
+    }
+    unsafe extern "system" fn observe(
+        h: isize,
+        msg: u32,
+        w: usize,
+        l: isize,
+        _: usize,
+        _: usize,
+    ) -> isize {
+        // WM_KILLFOCUS or WM_ACTIVATE with WA_INACTIVE.
+        if msg == 8 || (msg == 6 && w & 0xffff == 0) {
+            LOST.store(true, Relaxed);
+        }
+        unsafe { DefSubclassProc(h, msg, w, l) }
+    }
+    // A real, editable selection field on this UI thread. Observe its own input
+    // queue without requesting global foreground rights on the hosted desktop.
+    fn selection() -> isize {
+        let class: Vec<_> = "EDIT\0".encode_utf16().collect();
+        let text: Vec<_> = "Synthetic selection\0".encode_utf16().collect();
+        unsafe {
+            let h = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                text.as_ptr(),
+                0x10cf0000, // WS_VISIBLE | WS_OVERLAPPEDWINDOW
+                10,
+                10,
+                280,
+                100,
+                0,
+                0,
+                0,
+                0,
+            );
+            assert_ne!(h, 0);
+            SetActiveWindow(h);
+            SetFocus(h);
+            LOST.store(false, Relaxed);
+            assert_ne!(SetWindowSubclass(h, observe, 1, 0), 0);
+            check_selection(h);
+            h
+        }
+    }
+    fn check_selection(h: isize) {
+        assert_ne!(unsafe { IsWindowVisible(h) }, 0);
+        assert_eq!(unsafe { GetActiveWindow() }, h);
+        assert_eq!(unsafe { GetFocus() }, h);
+        assert!(!LOST.load(Relaxed), "selection lost activation or focus");
     }
     fn rect(h: isize) -> [i32; 4] {
         let mut r = [0; 4];
@@ -27,6 +103,9 @@ pub(crate) fn probe() -> crate::Result<()> {
         ticking: bool,
         main: isize,
         helper: isize,
+        original: isize,
+        client: isize,
+        refreshed: bool,
         moved: [i32; 4],
         shell: bool,
     }
@@ -58,6 +137,10 @@ pub(crate) fn probe() -> crate::Result<()> {
                     self.app.draft.place = Some(false);
                 }
                 self.app.draft_window(ui);
+                if self.step == 26 {
+                    check_selection(self.client);
+                    self.refreshed |= self.app.draft.feed.read().is_some_and(|d| d.current == 3);
+                }
             }
         }
         fn update(&mut self, c: &mut cpui::AppControl<'_>) {
@@ -67,14 +150,22 @@ pub(crate) fn probe() -> crate::Result<()> {
             let opened = c.windows().contains(&id);
             let h = self.helper;
             let visible = opened && h != 0 && unsafe { IsWindowVisible(h) != 0 };
+            if matches!(self.step, 2 | 26 | 5 | 20 | 6..=8 | 21 | 22) {
+                assert!(opened && h == self.original);
+                assert_eq!(self.app.draft.feed.hwnd.load(Relaxed), h);
+            }
             let a = &mut self.app.draft;
+            if matches!(self.step, 4 | 26 | 10) {
+                check_selection(self.client);
+                assert!(!a.request);
+            }
             let phase = if self.step >= 20 { 5 } else { self.step };
             *a.feed.data.lock().unwrap() = (3..=11).contains(&phase).then(|| {
                 (
                     Instant::now(),
                     Draft {
                         game: if phase < 10 { 1 } else { 2 },
-                        current: 2,
+                        current: if self.step == 26 { 3 } else { 2 },
                         bench: (1..=12).collect(),
                         cards: vec![],
                     },
@@ -87,6 +178,8 @@ pub(crate) fn probe() -> crate::Result<()> {
                     self.step = 1;
                 }
                 1 if visible => {
+                    self.original = h;
+                    assert_eq!(unsafe { GetWindowLongW(h, -16) } & 0x40000000, 0); // WS_CHILD
                     assert_ne!(self.main, h);
                     assert_eq!(unsafe { GetParent(h) }, 0);
                     assert_eq!(unsafe { GetWindow(h, 4) }, 0); // GW_OWNER
@@ -103,6 +196,8 @@ pub(crate) fn probe() -> crate::Result<()> {
                 2 if visible => {
                     assert_eq!(c.windows().len(), 2);
                     assert_eq!(rect(h), self.moved);
+                    assert_eq!(unsafe { GetActiveWindow() }, h);
+                    assert_eq!(unsafe { GetFocus() }, h);
                     // Queue only to our helper, through winit and cpui's real key path.
                     unsafe {
                         assert_ne!(PostMessageW(h, 0x100, 27, 0x10001), 0);
@@ -112,14 +207,33 @@ pub(crate) fn probe() -> crate::Result<()> {
                 }
                 3 if !opened && unsafe { IsWindow(h) == 0 } => {
                     self.helper = 0;
-                    self.app.tips.auto = true;
+                    // SW_MINIMIZE can activate the next top-level window. Finish
+                    // it before enabling auto-open in a separate update.
                     c.minimize_window(Window::MAIN);
+                    self.step = 25;
+                }
+                25 if c.is_window_minimized(Window::MAIN) => {
+                    assert!(!opened);
+                    self.client = selection();
+                    self.app.tips.auto = true;
                     self.step = 4;
                 }
                 4 if visible && c.is_window_minimized(Window::MAIN) => {
+                    self.original = h;
+                    assert_eq!(unsafe { GetWindowLongW(h, -16) } & 0x40000000, 0); // WS_CHILD
                     assert_eq!(unsafe { GetParent(h) }, 0);
                     assert_eq!(unsafe { GetWindow(h, 4) }, 0); // GW_OWNER
                     assert_ne!(unsafe { GetActiveWindow() }, h);
+                    self.moved = rect(h);
+                    self.step = 26;
+                }
+                26 if self.refreshed => {
+                    assert!(visible && c.is_window_minimized(Window::MAIN));
+                    assert_eq!(rect(h), self.moved);
+                    // A permanently non-activating helper would defeat manual use.
+                    assert_eq!(unsafe { GetWindowLongW(h, -20) } & 0x08000000, 0);
+                    check_selection(self.client);
+                    assert_ne!(unsafe { DestroyWindow(self.client) }, 0);
                     overlay_ocr::companion::summon_draft(self.main);
                     self.step = 5;
                 }
@@ -178,14 +292,22 @@ pub(crate) fn probe() -> crate::Result<()> {
                 }
                 24 if !opened && unsafe { IsWindow(h) == 0 } => {
                     self.helper = 0;
+                    assert_eq!(unsafe { IsWindowVisible(self.main) }, 0);
+                    self.client = selection();
                     self.step = 10;
                 }
                 10 if visible => {
+                    assert_eq!(unsafe { IsWindowVisible(self.main) }, 0);
+                    // A permanently non-activating helper would defeat manual use.
+                    assert_eq!(unsafe { GetWindowLongW(h, -20) } & 0x08000000, 0);
+                    check_selection(self.client);
+                    assert_ne!(unsafe { DestroyWindow(self.client) }, 0);
                     a.request = true; // stale command concurrent with match start
                     self.step = 11;
                 }
                 11 if !opened && unsafe { IsWindow(h) == 0 } => {
                     assert_eq!(a.feed.hwnd.load(Relaxed), 0);
+                    self.helper = 0;
                     crate::tray::probe_menu(self.shell, false);
                     if self.shell {
                         unsafe {
@@ -197,6 +319,8 @@ pub(crate) fn probe() -> crate::Result<()> {
                     self.step = 12;
                 }
                 12 if unsafe { IsWindowVisible(self.main) != 0 } => {
+                    assert!(!opened && !a.visible && !a.request);
+                    assert!(a.feed.read().is_none());
                     a.request = true;
                     self.step = 13;
                 }
@@ -215,7 +339,9 @@ pub(crate) fn probe() -> crate::Result<()> {
                 }
                 _ => {}
             }
-            if self.step == 11 {
+            // Keep the match active through the transition carrying game 2.
+            // Step 12 clears the feed before the next manual request.
+            if self.step == 11 || (self.step == 12 && phase == 11) {
                 self.app.manage_draft_phase(c, true);
             } else {
                 self.app.manage_draft(c);
@@ -253,6 +379,9 @@ pub(crate) fn probe() -> crate::Result<()> {
             ticking: false,
             main: 0,
             helper: 0,
+            original: 0,
+            client: 0,
+            refreshed: false,
             moved: [0; 4],
             shell,
         },

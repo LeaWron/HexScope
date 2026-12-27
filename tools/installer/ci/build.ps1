@@ -150,6 +150,13 @@ if ($LASTEXITCODE -or $hudLines -cnotcontains "test $hudCase ... ok" -or
     throw "HUD test failed ($hudCase) $hudLines"
 }
 "PASS $hudCase" | Tee-Object "$out/tests.txt" -Append
+$orderCase = 'companion::win::draft_first_show_order'
+$orderLines = & $ocrHarness --exact $orderCase --format pretty --color never
+if ($LASTEXITCODE -or $orderLines -cnotcontains "test $orderCase ... ok" -or
+    !($orderLines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+    throw "Draft order test failed ($orderCase) $orderLines"
+}
+"PASS $orderCase" | Tee-Object "$out/tests.txt" -Append
 # Reuse release dependencies. A successful cargo exit alone permits zero tests.
 function Invoke-TrayTest([string]$Case) {
     $filter = "tray::native::tests::$Case"
