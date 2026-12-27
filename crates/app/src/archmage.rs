@@ -1,3 +1,5 @@
+mod duration;
+mod window;
 use super::Ui;
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -68,6 +70,8 @@ fn seconds(n: u128, d: u128) -> String {
 }
 #[derive(Debug)]
 struct ResultRow {
+    natural: Option<u128>,
+    ready: bool,
     cd: String,
     refund: String,
     left: String,
@@ -75,7 +79,9 @@ struct ResultRow {
     gap: u128,
 }
 fn threshold(source: u128, target: u128) -> u128 {
-    let refund = 3 * source;
+    minimum(3 * source, target)
+}
+fn minimum(refund: u128, target: u128) -> u128 {
     (target * 1000)
         .saturating_sub(100 * refund)
         .div_ceil(refund)
@@ -94,28 +100,63 @@ fn display_haste(n: f64) -> String {
         .trim_end_matches('.')
         .into()
 }
-fn remaining(source: u128, target: u128, haste: u128) -> u128 {
-    (target * 1000 * H).saturating_sub((3 * source).saturating_mul(100 * H + haste))
+// Refund units are tenths of a microsecond, including the exact 30% roll.
+#[derive(Clone, Copy)]
+enum Effect {
+    Roll,
+    MysticHit,
+    Rewind,
+    Reset,
 }
-fn gap(source: u128, target: u128, haste: u128) -> u128 {
-    remaining(source, target, haste).div_ceil(3 * source * H)
-}
-fn direction(source: u128, target: u128, haste: u128) -> ResultRow {
-    let den = 100 * H + haste;
-    let refund = 3 * source;
-    let rest = remaining(source, target, haste);
-    ResultRow {
-        cd: seconds(target * 100 * (H / S), den),
-        refund: seconds(refund, 10 * S),
-        left: seconds(rest, 10 * S * den),
-        need: threshold(source, target),
-        gap: gap(source, target, haste),
+impl Effect {
+    fn refund(self, source: u128, target: u128) -> u128 {
+        match self {
+            Self::MysticHit => 3 * source + 15 * S,
+            Self::Roll => 3 * source,
+            Self::Rewind => 100 * S + 3 * source,
+            // A reset covers the entire target even at zero haste.
+            Self::Reset => 10 * target,
+        }
     }
+    fn row(self, source: u128, target: u128, haste: u128) -> ResultRow {
+        let den = 100 * H + haste;
+        let refund = self.refund(source, target);
+        let rest = remaining(refund, target, haste);
+        let natural = match self {
+            Self::Roll | Self::MysticHit => None,
+            Self::Rewind => Some(minimum(100 * S, target)),
+            Self::Reset => Some(0),
+        };
+        let ready = match self {
+            Self::Roll | Self::MysticHit => false,
+            Self::Rewind => remaining(100 * S, target, haste) == 0,
+            Self::Reset => true,
+        };
+        ResultRow {
+            cd: seconds(target * 100 * (H / S), den),
+            refund: seconds(3 * source, 10 * S),
+            left: seconds(rest, 10 * S * den),
+            need: minimum(refund, target),
+            gap: rest.div_ceil(refund * H),
+            natural,
+            ready,
+        }
+    }
+}
+fn remaining(refund: u128, target: u128, haste: u128) -> u128 {
+    (target * 1000 * H).saturating_sub(refund.saturating_mul(100 * H + haste))
+}
+#[cfg(test)]
+fn direction(source: u128, target: u128, haste: u128) -> ResultRow {
+    Effect::Roll.row(source, target, haste)
 }
 
 use league_bridge::inventory::Skills;
 #[derive(Default, Clone, PartialEq)]
 struct Inputs {
+    q_hit: bool,
+    span: duration::Span,
+    hero: i64,
     ranks: [Option<u8>; 4],
     base: [String; 4],
     manual: [bool; 4],
@@ -135,12 +176,13 @@ impl Outcome {
 }
 impl Inputs {
     fn new(h: &Hero, skills: Skills) -> Self {
+        let haste = skills.haste.filter(|n| n.is_finite() && *n >= 0.);
         let mut x = Self {
-            observation: skills
-                .haste
-                .filter(|&n| n > S as f64 || (n * S as f64).round() / S as f64 != n),
+            hero: h.id,
+            span: duration::Span::new(h.id),
+            observation: haste.filter(|&n| n > S as f64 || (n * S as f64).round() / S as f64 != n),
             haste: [
-                skills.haste.map(display_haste).unwrap_or_default(),
+                haste.map(display_haste).unwrap_or_default(),
                 "0".into(),
                 "0".into(),
             ],
@@ -186,7 +228,25 @@ impl Inputs {
     fn extra(&self, i: usize) -> Option<u128> {
         parse(&self.haste[1 + usize::from(i == 3)]).map(|n| n * (H / S))
     }
+    fn effect(&self, from: usize, to: usize) -> Effect {
+        match (self.hero, from, to) {
+            // Steady Q-X cycle: X is cooling from the previous cast. The hit
+            // reduces X and Q once each before X casts, never the new X cooldown.
+            (81, 0, 1..=3) | (81, 1..=3, 0) if self.q_hit => Effect::MysticHit,
+            (26, 1, 0 | 2) => Effect::Rewind,
+            (13, 1 | 2, 0) => Effect::Reset,
+            _ => Effect::Roll,
+        }
+    }
+    fn delayed(&self, (a, b): Pair) -> Option<&'static str> {
+        [a, b].into_iter().find_map(|i| {
+            duration::start(self.hero, i).or_else(|| duration::unsupported(self.hero, i))
+        })
+    }
     fn evaluate(&self, (a, b): Pair) -> Result<[ResultRow; 2], String> {
+        if let Some(reason) = self.delayed((a, b)) {
+            return Err(reason.into());
+        }
         let ca = self.cooldown(a)?;
         let cb = self.cooldown(b)?;
         let shared = self.shared().ok_or(if self.haste[0].is_empty() {
@@ -195,16 +255,29 @@ impl Inputs {
             "通用急速无效"
         })?;
         Ok([
-            direction(ca, cb, shared + self.extra(b).ok_or("请补额外急速")?),
-            direction(cb, ca, shared + self.extra(a).ok_or("请补额外急速")?),
+            self.effect(a, b)
+                .row(ca, cb, shared + self.extra(b).ok_or("请补额外急速")?),
+            self.effect(b, a)
+                .row(cb, ca, shared + self.extra(a).ok_or("请补额外急速")?),
         ])
     }
     // With zero shared haste, the larger directional gap is the common threshold.
     fn required(&self, pair: Pair, ca: u128, cb: u128) -> Option<u128> {
+        if self.delayed(pair).is_some() {
+            return None;
+        }
         let (a, b) = pair;
-        Some(gap(ca, cb, self.extra(b)?).max(gap(cb, ca, self.extra(a)?)))
+        Some(
+            self.effect(a, b)
+                .row(ca, cb, self.extra(b)?)
+                .gap
+                .max(self.effect(b, a).row(cb, ca, self.extra(a)?).gap),
+        )
     }
     fn optimize(&mut self, h: &Hero, (a, b): Pair, floor: [Option<u8>; 4]) -> bool {
+        if self.delayed((a, b)).is_some() {
+            return false;
+        }
         let candidates = |i: usize| -> Vec<(Option<u8>, u128)> {
             let min = floor[i].unwrap_or(0);
             let table = &h.spells[i].cd;
@@ -230,16 +303,18 @@ impl Inputs {
         let left = candidates(a);
         let right = candidates(b);
         // Extras have six decimal places. Cancel H/S before cross multiplication
-        // so each product is at most 1000 * S^5, even for manual cooldowns.
+        // so each product is at most 10000 * S^5, even for manual cooldowns.
         let (Some(ea), Some(eb)) = (self.extra(a), self.extra(b)) else {
             return false;
         };
         let mut best = None;
         for (ra, ca) in left {
             for &(rb, cb) in &right {
-                let x = remaining(ca, cb, eb) / (H / S);
-                let y = remaining(cb, ca, ea) / (H / S);
-                let (num, den) = if x * cb >= y * ca { (x, ca) } else { (y, cb) };
+                let u = self.effect(a, b).refund(ca, cb);
+                let v = self.effect(b, a).refund(cb, ca);
+                let x = remaining(u, cb, eb) / (H / S);
+                let y = remaining(v, ca, ea) / (H / S);
+                let (num, den) = if x * v >= y * u { (x, u) } else { (y, v) };
                 let changes = u8::from(ra != self.ranks[a]) + u8::from(rb != self.ranks[b]);
                 let points = ra.unwrap_or(0) + rb.unwrap_or(0);
                 let tie = (changes, points, ra, rb);
@@ -263,7 +338,12 @@ impl Inputs {
             pair,
             rows: self.evaluate(pair),
         });
-        rows.sort_by_key(|row| row.gap().unwrap_or(u128::MAX));
+        rows.sort_by_key(|row| {
+            (
+                self.delayed(row.pair).is_some(),
+                row.gap().unwrap_or(u128::MAX),
+            )
+        });
         rows
     }
     fn show(
@@ -294,10 +374,43 @@ impl Inputs {
                     .text_color(t.danger);
             }
         }
+        if ui.key(("duration", h.id), |ui| {
+            self.duration_panel(ui, h, floor, &mut optimized)
+        }) {
+            if editing {
+                for i in 0..4 {
+                    self.edit(ui, h, i);
+                }
+            }
+            return optimized;
+        }
+        if editing && self.hero == 81 {
+            ui.row().items_center().gap(8).children(|ui| {
+                if ui
+                    .button(if self.q_hit {
+                        "Q 命中 · 开"
+                    } else {
+                        "Q 命中 · 关"
+                    })
+                    .clicked()
+                {
+                    self.q_hit = !self.q_hit;
+                }
+                if self.q_hit {
+                    ui.text("另一技能冷却中 → 施放 Q 并命中敌人 → 施放另一技能")
+                        .muted();
+                }
+            });
+        }
+        let compact = ui.window_size().0 < 900.;
         let extra = ((ui.window_size().0 - 1080.) / 5.).clamp(0., 74.);
         for (index, result) in self.pairs().into_iter().enumerate() {
             let (i, j) = result.pair;
             let (a, b) = (KEYS[i], KEYS[j]);
+            if let Some(note) = self.delayed(result.pair) {
+                ui.text(format!("{a}{b}    {note}")).muted();
+                continue;
+            }
             let expanded = *open == Some(result.pair);
             ui.row().items_center().gap(12).children(|ui| {
                 let action = if expanded {
@@ -328,36 +441,49 @@ impl Inputs {
                     None => "?".to_owned(),
                 };
                 ui.text(format!("{a} {}    {b} {}", rank(i), rank(j)))
-                    .w(120. + extra)
+                    .w(if compact { 100. } else { 120. + extra })
                     .muted();
                 match &result.rows {
                     Ok([x, y]) => {
                         let gap = x.gap.max(y.gap);
-                        let status = match (x.gap, y.gap) {
-                            (0, 0) => "双向可刷新".into(),
-                            (0, _) => format!("单向 {a} → {b}"),
-                            (_, 0) => format!("单向 {b} → {a}"),
-                            _ => "双向未达".into(),
-                        };
-                        ui.text(status).w(118. + extra).text_color(if gap == 0 {
-                            t.accent
+                        let status = if x.ready {
+                            format!("{b} 自带就绪")
+                        } else if y.ready {
+                            format!("{a} 自带就绪")
+                        } else if gap == 0 && (x.natural.is_some() || y.natural.is_some()) {
+                            "需双向抽中".into()
                         } else {
-                            t.foreground
-                        });
+                            match (x.gap, y.gap) {
+                                (0, 0) => "双向可刷新".into(),
+                                (0, _) => format!("单向 {a} → {b}"),
+                                (_, 0) => format!("单向 {b} → {a}"),
+                                _ => "双向未达".into(),
+                            }
+                        };
+                        ui.text(status)
+                            .w(if compact { 100. } else { 118. + extra })
+                            .text_color(if gap == 0 { t.accent } else { t.foreground });
                         for (key, need) in [(a, y.need), (b, x.need)] {
                             let label = if need == 0 {
                                 format!("{key} 已达标")
                             } else {
                                 format!("{key} ≥ {need}")
                             };
-                            ui.text(&label).w(92. + extra).truncate().tooltip(&label);
+                            let width =
+                                ui.theme().font_size * (0.7 * label.chars().count() as f32 + 0.5);
+                            ui.text(&label)
+                                .w(width.max(if compact { 72. } else { 92. + extra }));
+                        }
+                        if gap == 0 && (x.ready || y.ready) {
+                            let (from, to) = if x.ready { (b, a) } else { (a, b) };
+                            ui.text(format!("还需抽中 {from} → {to}"));
                         }
                         if gap > 0 {
                             let remaining = format!("还差 {gap} 通用急速");
+                            let width =
+                                ui.theme().font_size * (6.5 + 0.7 * gap.to_string().len() as f32);
                             ui.text(&remaining)
-                                .w(182. + extra)
-                                .truncate()
-                                .tooltip(&remaining)
+                                .w(width.max(if compact { 145. } else { 182. + extra }))
                                 .font_semibold()
                                 .text_color(if index == 0 { t.accent } else { t.foreground });
                             if gap <= S
@@ -389,10 +515,12 @@ impl Inputs {
                     } else {
                         format!(" · {} 秒", self.base[k])
                     };
-                    let kind = if h.spells[k].note.starts_with("按每层充能") {
-                        "每层充能"
-                    } else {
-                        ""
+                    let kind = match (self.hero, k) {
+                        (32, 0) => "每层充能 · 施放间隔 3 秒",
+                        (9, 1) => "引导未被打断时返还剩余冷却的 60%",
+                        (50, 3) => &h.spells[k].note,
+                        _ if h.spells[k].note.starts_with("按每层充能") => "每层充能",
+                        _ => "",
                     };
                     format!("{} {rank} {kind}{cd}", KEYS[k])
                 };
@@ -405,21 +533,62 @@ impl Inputs {
                     if let (Ok(ca), Ok(cb)) = (self.cooldown(i), self.cooldown(j))
                         && let Some(need) = self.required(result.pair, ca, cb)
                     {
-                        ui.text(format!("双向通用急速 ≥ {need}"))
-                            .text_color(t.accent);
+                        let mut label = format!("双向通用急速 ≥ {need}");
+                        if self.hero == 26 && matches!((i, j), (0, 1) | (1, 2)) {
+                            let (slot, target, w) = if i == 1 { (j, cb, ca) } else { (i, ca, cb) };
+                            let extra = self.extra(slot).unwrap();
+                            let natural = remaining(100 * S, target, extra)
+                                .div_ceil(100 * S * H)
+                                .max(Effect::Roll.row(target, w, extra).gap);
+                            if natural > need {
+                                label
+                                    .push_str(&format!(" · 仅抽中 {} → W ≥ {natural}", KEYS[slot]));
+                            }
+                        }
+                        ui.text(label).text_color(t.accent);
                     }
                 });
-                if let Ok(rows) = result.rows {
-                    for (r, from, to) in [(&rows[0], a, b), (&rows[1], b, a)] {
-                        ui.text(format!("{from} → {to}    冷却 {} 秒    返还 {} 秒    余 {} 秒    {to} 总急速 ≥ {}",r.cd,r.refund,r.left,r.need));
-                    }
-                } else if let (Ok(x), Ok(y)) = (self.cooldown(i), self.cooldown(j)) {
-                    for (source, target, from, to) in [(x, y, a, b), (y, x, b, a)] {
-                        ui.text(format!(
-                            "{from} → {to}    返还 {} 秒    {to} 总急速 ≥ {}",
-                            seconds(3 * source, 10 * S),
-                            threshold(source, target)
-                        ));
+                if let (Ok(x), Ok(y)) = (self.cooldown(i), self.cooldown(j)) {
+                    for (k, (from, to, source, target)) in
+                        [(i, j, x, y), (j, i, y, x)].into_iter().enumerate()
+                    {
+                        let effect = self.effect(from, to);
+                        let row = effect.row(source, target, 0);
+                        let current = result.rows.as_ref().ok().map(|rows| &rows[k]);
+                        let (a, b) = (KEYS[from], KEYS[to]);
+                        let detail = match effect {
+                            Effect::Reset => format!("{a} 施放重置 {b}"),
+                            Effect::Rewind => format!(
+                                "W 自带 −10 秒 · {b} 总急速 ≥ {}    叠加抽中 +{} 秒 · ≥ {}",
+                                row.natural.unwrap(),
+                                row.refund,
+                                row.need
+                            ),
+                            Effect::MysticHit => {
+                                let hit = if from == 0 {
+                                    "Q 命中减"
+                                } else {
+                                    "Q 此前命中自减"
+                                };
+                                format!(
+                                    "{hit} 1.5 秒 · {a} 抽中返还 {} 秒    {b} 总急速 ≥ {}",
+                                    row.refund, row.need
+                                )
+                            }
+                            Effect::Roll => {
+                                format!("抽中返还 {} 秒    {b} 总急速 ≥ {}", row.refund, row.need)
+                            }
+                        };
+                        let state = current
+                            .map(|r| {
+                                if r.ready {
+                                    "自带就绪".to_string()
+                                } else {
+                                    format!("冷却 {} 秒    余 {} 秒", r.cd, r.left)
+                                }
+                            })
+                            .unwrap_or_default();
+                        ui.text(format!("{a} → {b}    {detail}    {state}"));
                     }
                 }
             }
@@ -493,7 +662,38 @@ impl Inputs {
 }
 pub(crate) fn closest(hero: i64, skills: Skills) -> Option<String> {
     let h = HEROES.iter().find(|h| h.id == hero)?;
-    let rows = Inputs::new(h, skills).pairs();
+    let values = Inputs::new(h, skills);
+    if hero == 23 {
+        return values.summary();
+    }
+    let rows = values.pairs();
+    if values.delayed(rows[0].pair).is_some() {
+        return None;
+    }
+    if let Ok([x, y]) = &rows[0].rows {
+        let (a, b) = rows[0].pair;
+        if x.ready || y.ready {
+            let (from, to, r) = if x.ready { (b, a, y) } else { (a, b, x) };
+            let state = if r.gap == 0 {
+                "还需抽中".into()
+            } else {
+                format!("差 {} 通用急速", r.gap)
+            };
+            return Some(format!(
+                "大法师 · {} 自带就绪 · {state} {} → {}",
+                KEYS[from], KEYS[from], KEYS[to]
+            ));
+        }
+        if x.natural.is_some() || y.natural.is_some() {
+            let gap = x.gap.max(y.gap);
+            let state = if gap == 0 {
+                String::new()
+            } else {
+                format!(" · 差 {gap} 通用急速")
+            };
+            return Some(format!("大法师 · {}{} 需双向抽中{state}", KEYS[a], KEYS[b]));
+        }
+    }
     let (a, b) = rows[0].pair;
     let pair = format!("{}{}", KEYS[a], KEYS[b]);
     Some(match rows[0].gap()? {
@@ -504,6 +704,7 @@ pub(crate) fn closest(hero: i64, skills: Skills) -> Option<String> {
 
 #[derive(Default)]
 pub(crate) struct Live {
+    hero: Option<i64>,
     open: Option<Pair>,
     trial: Option<Inputs>,
 }
@@ -516,6 +717,12 @@ impl Live {
         level: Option<u8>,
         error: Option<&str>,
     ) {
+        if self.hero != Some(id) {
+            *self = Self {
+                hero: Some(id),
+                ..Self::default()
+            };
+        }
         let fallback;
         let h = if let Some(hero) = HEROES.iter().find(|h| h.id == id) {
             hero
@@ -542,9 +749,9 @@ impl Live {
             if let Some(n) = level {
                 ui.text(format!("{n} 级"));
             }
-            if let Some((time, skills)) = review {
-                if let Some(n) = skills.haste {
-                    ui.text(format!("本局普通急速 {}", display_haste(n)))
+            if let Some((time, _)) = review {
+                if !initial.haste[0].is_empty() {
+                    ui.text(format!("本局普通急速 {}", initial.haste[0]))
                         .font_semibold();
                 }
                 let n = time as u64;
@@ -563,7 +770,7 @@ impl Live {
             ui.text(format!("{reason}，切回游戏重试或点试算补录"))
                 .text_color(theme.danger);
         } else if self.trial.is_none()
-            && review.is_none_or(|(_, s)| s.haste.is_none() || s.ranks.contains(&None))
+            && (initial.haste[0].is_empty() || initial.ranks.contains(&None))
         {
             ui.text("缺少对局数据，点试算补录急速和技能等级");
         }
@@ -702,6 +909,31 @@ mod tests {
         assert_eq!(h.spells[2].cd, [90., 80., 70., 60., 50.]);
     }
     #[test]
+    fn invalid_live_haste_is_missing() {
+        let h = HEROES.iter().find(|h| h.id == 23).unwrap();
+        let mut skills = Skills {
+            ranks: [Some(1); 4],
+            haste: None,
+        };
+        for n in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(-0.1),
+        ] {
+            skills.haste = n;
+            let v = Inputs::new(h, skills);
+            assert!(v.haste[0].is_empty());
+            assert_eq!(v.shared(), None);
+            assert_eq!(closest(23, skills), None);
+            assert_eq!(closest(22, skills), None);
+        }
+        skills.haste = Some(0.);
+        assert_eq!(Inputs::new(h, skills).shared(), Some(0));
+        assert!(closest(23, skills).is_some());
+    }
+    #[test]
     fn partial_and_sorted() {
         let h = &HEROES[Calculator::default().hero];
         let mut skills = Skills {
@@ -740,7 +972,12 @@ mod tests {
                     c.values.base[slot] = "10".into();
                 }
             }
-            assert!(c.values.pairs().iter().all(|p| p.gap().is_some()));
+            assert!(
+                c.values
+                    .pairs()
+                    .iter()
+                    .all(|p| p.gap().is_some() == c.values.delayed(p.pair).is_none())
+            );
         }
         assert_eq!(charges, 17);
         c.select(HEROES.iter().position(|h| h.key == "Jayce").unwrap());
@@ -915,13 +1152,93 @@ mod tests {
     }
 
     #[test]
+    fn ezreal_hit_cycle() {
+        let mut c = Calculator::default();
+        assert!(c.select_id(81));
+        let v = &mut c.values;
+        assert!(!v.q_hit);
+        assert_eq!(v.required((0, 1), 5_500_000, 8 * S), Some(385));
+        v.q_hit = true;
+        v.haste[0] = "153".into();
+        let [w, q] = v.evaluate((0, 1)).unwrap();
+        assert_eq!((w.need, q.need, w.gap, q.gap), (154, 42, 1, 0));
+        assert_eq!(v.required((0, 1), 5_500_000, 8 * S), Some(154));
+        assert_eq!(v.effect(1, 2).refund(S, S), 3 * S);
+        v.manual[0] = true;
+        v.base[0] = "6".into();
+        v.q_hit = false;
+        assert_eq!(v.evaluate((0, 1)).unwrap()[0].need, 345);
+        v.q_hit = true;
+        v.base[0].clear();
+        assert!(v.evaluate((0, 1)).is_err());
+        assert!(c.select_id(26) && c.select_id(81));
+        assert!(!c.values.q_hit);
+    }
+
+    #[test]
+    fn intrinsic_thresholds() {
+        let mut c = Calculator::default();
+        assert!(c.select_id(26));
+        let h = &HEROES[c.hero];
+        let v = &mut c.values;
+        v.rank(h, 1, Some(5));
+        assert_eq!(v.required((0, 1), 10 * S, 6 * S), Some(100));
+        assert_eq!(v.required((0, 1), 8 * S, 6 * S), Some(150));
+        assert_eq!(v.required((1, 2), 6 * S, 15 * S), Some(34));
+        v.haste[0] = "34".into();
+        let [e, w] = v.evaluate((1, 2)).unwrap();
+        assert_eq!(
+            (e.natural, e.ready, e.need, w.need),
+            (Some(50), false, 28, 34)
+        );
+        v.haste[0] = "50".into();
+        assert!(v.evaluate((1, 2)).unwrap()[0].ready);
+        assert_eq!(
+            v.evaluate((1, 3)).unwrap()[0].need,
+            threshold(6 * S, 120 * S)
+        );
+        v.base = [
+            "1000000".into(),
+            "0.000001".into(),
+            "1000000".into(),
+            "1000000".into(),
+        ];
+        v.manual = [true; 4];
+        v.haste = std::array::from_fn(|_| "1000000".into());
+        assert!(v.optimize(h, (1, 2), [None; 4]));
+        assert!(v.evaluate((1, 2)).is_ok());
+        assert!(c.select_id(13));
+        for i in [1, 2] {
+            let [r, q] = c.values.evaluate((0, i)).unwrap();
+            assert_eq!(r.need, threshold(5 * S, c.values.cooldown(i).unwrap()));
+            assert!(q.ready && q.need == 0);
+        }
+        for (id, slots) in [
+            (266, 1),
+            (92, 8),
+            (34, 9),
+            (36, 6),
+            (24, 6),
+            (29, 1),
+            (58, 2),
+        ] {
+            assert!(c.select_id(id));
+            for (a, b) in PAIRS {
+                assert_eq!(
+                    c.values.delayed((a, b)).is_some(),
+                    slots & ((1 << a) | (1 << b)) != 0
+                );
+            }
+        }
+    }
+    #[test]
     fn live_pair_click() -> crate::Result<()> {
-        struct Panel(Live, Skills);
+        struct Panel(Live, Skills, i64);
         impl cpui::App for Panel {
             fn ui(&mut self, ui: &mut Ui) {
                 ui.column()
                     .fill()
-                    .children(|ui| self.0.show(ui, 22, Some((60., self.1)), None, None));
+                    .children(|ui| self.0.show(ui, self.2, Some((60., self.1)), None, None));
             }
         }
         let mut panel = Panel(
@@ -930,6 +1247,7 @@ mod tests {
                 ranks: [0, 1, 3, 1].map(Some),
                 haste: Some(200.),
             },
+            22,
         );
         let mut ctx = cpui::Context::new(palette(false));
         let mut buf = cpui::Offscreen::new(1080., 640., 1.)?;
@@ -954,6 +1272,14 @@ mod tests {
             for _ in 0..5 {
                 ctx.frame(&mut buf, app);
             }
+            if label == "恢复本局自动" {
+                assert!(
+                    ctx.accessibility()
+                        .nodes
+                        .iter()
+                        .any(|(_, n)| n.label().or(n.value()) == Some("本局普通急速 220"))
+                );
+            }
         };
         click(&mut panel, "ER  +");
         let v = panel.0.trial.as_mut().unwrap();
@@ -975,12 +1301,31 @@ mod tests {
         panel.1.haste = Some(220.);
         click(&mut panel, "恢复本局自动");
         assert!(panel.0.trial.is_none());
-        assert!(
-            ctx.accessibility()
-                .nodes
-                .iter()
-                .any(|(_, n)| n.label().or(n.value()) == Some("本局普通急速 220"))
-        );
+        panel.2 = 26;
+        panel.1.haste = Some(34.);
+        click(&mut panel, "WE  +");
+        let trial = panel.0.trial.as_ref().unwrap();
+        assert_eq!(trial.hero, 26);
+        assert_eq!(trial.ranks[1], Some(5));
+        assert_eq!(trial.evaluate((1, 2)).unwrap()[0].natural, Some(50));
+        panel.2 = 23;
+        panel.1.ranks = [1, 1, 5, 3].map(Some);
+        panel.1.haste = Some(200.);
+        click(&mut panel, "+15");
+        assert_eq!(panel.0.trial.as_ref().unwrap().shared(), Some(215 * H));
+        click(&mut panel, "本轮最低加点");
+        assert_eq!(panel.0.trial.as_ref().unwrap().ranks[2], Some(5));
+        panel.1.haste = Some(220.);
+        click(&mut panel, "恢复本局自动");
+        assert!(panel.0.trial.is_none());
+        panel.1.ranks[3] = Some(0);
+        assert!(closest(23, panel.1).is_none());
+        click(&mut panel, "试算");
+        assert_eq!(panel.0.trial.as_ref().unwrap().ranks[3], Some(0));
+        panel.2 = 13;
+
+        ctx.frame(&mut buf, &mut panel);
+        assert!(panel.0.trial.is_none() && panel.0.open.is_none());
         Ok(())
     }
     #[test]
