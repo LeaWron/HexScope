@@ -189,12 +189,21 @@ pub struct Cursor {
     batches: HashSet<Vec<i64>>,
 }
 impl BridgeWorker {
-    pub fn configure_history(&self, before: &AutomationConfig, next: AutomationConfig) {
+    pub fn configure_history(
+        &self,
+        before: &AutomationConfig,
+        next: AutomationConfig,
+    ) -> Option<(MatchRecord, u64)> {
         let mut state = self.state.lock().unwrap();
         if !before.history && next.history {
             state.enabling = true;
         }
+        let event = (before.history && !next.history && state.scope.is_some()).then(|| {
+            state.history_paused = true;
+            game_roster::toggle(&mut state, false)
+        });
         let _ = self.commands.send(Command::Configure(next));
+        event
     }
     pub fn recent_ready(&self) -> bool {
         let state = self.state.lock().unwrap();

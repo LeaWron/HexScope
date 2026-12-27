@@ -158,6 +158,7 @@ impl Dashboard {
             .unwrap_or(0);
         self.origin = origin.as_ref().and_then(|k| self.locate_game(k));
         self.details.take();
+        self.live_details.take();
         self.chart = None;
         self.analyze();
         removed
@@ -322,6 +323,7 @@ impl Dashboard {
             }
         }
         self.details.take();
+        self.live_details.take();
         self.refresh_archive(restore);
         if let Some(position) = self.players.pages.forward
             && let Some((i, _)) = self
@@ -528,7 +530,7 @@ fn live_with_history_off() -> Result<()> {
         ctx.frame(&mut buf, &mut app);
     }
     let tree = ctx.accessibility();
-    for token in ["实时阵容", "VisibleEnemy", "资料不完整", "自动加载双方战绩"] {
+    for token in ["实时阵容", "VisibleEnemy", "战绩自动加载已关", "自动加载双方战绩"] {
         assert!(
             tree.nodes
                 .iter()

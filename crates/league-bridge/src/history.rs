@@ -63,8 +63,11 @@ pub(super) struct State {
     pub flights: std::collections::HashMap<String, older::Flight>,
     pub loading: std::collections::HashSet<String>,
     pub enabling: bool,
+    pub history_paused: bool,
     pub session_revision: u64,
     pub summary_retry: Option<std::time::Instant>,
+    // One projection per generation. Reset revokes all issued leases, including frame zero.
+    pub(super) pick_frame: Arc<AtomicU64>,
     pub generation: u64,
     pub owner: Option<(String, String)>,
     pub games: Arc<Vec<Arc<(MatchRecord, Details)>>>,
@@ -87,11 +90,14 @@ impl State {
         }
         let frame = NEXT.fetch_add(1, Ordering::Relaxed);
         self.panel.clear();
+        self.pick_frame.store(frame, Ordering::Release);
         self.roster_view = Some((frame, game.clone(), seats));
         frame
     }
 
     pub fn reset(&mut self) {
+        self.pick_frame.store(u64::MAX, Ordering::Release);
+        self.pick_frame = Default::default();
         if self.owner.is_none() {
             self.connection += 1;
             self.privacy.disconnect();

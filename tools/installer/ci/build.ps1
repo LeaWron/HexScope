@@ -114,6 +114,28 @@ foreach ($required in 'launcher_layout','startup_limits','redirects','package','
     if ($results -cnotcontains "test github::tests::$required ... ok") { throw "Missing passing test $required" }
 }
 cargo build @common @launcher --release
+Add-Type -Namespace TrayCI -Name Desktop -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr FindWindow(string className, string title);
+'@
+# Separate main-thread harness. Always require real HWNDs, even without Explorer.
+function Invoke-DraftWindow([string]$Mode) {
+    $draftArgs = @()
+    if ($Mode -eq 'true') { $draftArgs = @('--shell') }
+    $expected = "PASS draft_hwnd shell=$Mode"
+    $log = "$base/draft-$Mode.txt"
+    cargo test @common @appTarget --release -j3 -p app --features draft-ci --test draft_hwnd -- @draftArgs | Tee-Object $log
+    if ($LASTEXITCODE -ne 0 -or (Get-Content $log) -cnotcontains $expected) {
+        throw "Missing native window result $expected"
+    }
+    $expected | Tee-Object "$out/tests.txt" -Append
+}
+Invoke-DraftWindow 'false'
+if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -ne [IntPtr]::Zero) {
+    Invoke-DraftWindow 'true'
+} else {
+    'SKIP draft_hwnd shell=true (Shell_TrayWnd unavailable)' | Tee-Object "$out/tests.txt" -Append
+}
 cargo build @common @appTarget --release -p app --bin app
 # Keep the test binary outside payload and artifact. Select only this Cargo invocation.
 $messages = cargo test @common @appTarget --release -j3 -p overlay-ocr --lib --no-run --message-format=json |
@@ -139,10 +161,6 @@ function Invoke-TrayTest([string]$Case) {
         !($lines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) { throw "Missing passing test $filter" }
     "PASS $filter" | Tee-Object "$out/tests.txt" -Append
 }
-Add-Type -Namespace TrayCI -Name Desktop -MemberDefinition @'
-[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
-public static extern System.IntPtr FindWindow(string className, string title);
-'@
 if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -eq [IntPtr]::Zero) {
     'SKIP tray::native::tests::shell_roundtrip (Shell_TrayWnd unavailable)' | Tee-Object "$out/tests.txt" -Append
 } else {

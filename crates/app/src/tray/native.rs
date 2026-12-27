@@ -63,12 +63,14 @@ unsafe extern "system" {
 pub(super) enum Action {
     Hide,
     Show,
+    Draft,
     Exit,
 }
 thread_local! {
     static HWND:Cell<isize>=const{Cell::new(0)};
     static ACTIVE:Cell<bool>=const{Cell::new(false)};
     static ENDING:Cell<bool>=const{Cell::new(false)};
+    static DRAFT:Cell<bool>=const{Cell::new(true)};
     static NEXT:Cell<Option<Action>>=const{Cell::new(None)};
     static WAKE:RefCell<Option<cpui::Waker>>=const{RefCell::new(None)};
 }
@@ -174,11 +176,28 @@ pub(super) fn restore() {
     }
     queue(Action::Show);
 }
+pub(crate) fn allow_draft(allowed: bool) {
+    DRAFT.set(allowed);
+}
+#[cfg(all(test, feature = "draft-ci"))]
+pub(crate) fn probe_menu(shell: bool, allowed: bool) {
+    assert_eq!(ACTIVE.get(), shell);
+    assert_eq!(DRAFT.get(), allowed);
+    if shell {
+        unsafe { SendMessageW(HWND.get(), CALLBACK, ID, 0x205) };
+    } else {
+        menu(HWND.get());
+    }
+    assert_eq!(NEXT.get(), allowed.then_some(Action::Draft));
+}
+
 fn menu(hwnd: isize) {
     // SAFETY: menu and POINT live until TrackPopupMenu returns; TPM_RETURNCMD
-    // routes only the two private commands below.
+    // routes only the private commands below.
     unsafe {
+        #[cfg(not(all(test, feature = "draft-ci")))]
         let mut point = [0; 2];
+        #[cfg(not(all(test, feature = "draft-ci")))]
         if GetCursorPos(&mut point) == 0 {
             return;
         }
@@ -187,10 +206,30 @@ fn menu(hwnd: isize) {
             return;
         }
         let command = if AppendMenuW(menu, 0, 1, wide("打开 HexScope").as_ptr()) != 0
+            && (!DRAFT.get() || AppendMenuW(menu, 0, 3, wide("打开选人窗口").as_ptr()) != 0)
             && AppendMenuW(menu, 0, 2, wide("退出应用").as_ptr()) != 0
         {
-            SetForegroundWindow(hwnd);
-            TrackPopupMenu(menu, 0x102, point[0], point[1], 0, hwnd, 0)
+            #[cfg(not(all(test, feature = "draft-ci")))]
+            {
+                SetForegroundWindow(hwnd);
+                TrackPopupMenu(menu, 0x102, point[0], point[1], 0, hwnd, 0)
+            }
+            // Select from the actual HMENU without driving the desktop pointer.
+            #[cfg(all(test, feature = "draft-ci"))]
+            {
+                unsafe extern "system" {
+                    fn GetMenuItemID(menu: isize, pos: i32) -> u32;
+                    fn GetMenuItemCount(menu: isize) -> i32;
+                }
+                let ids: Vec<_> = (0..GetMenuItemCount(menu))
+                    .map(|i| GetMenuItemID(menu, i))
+                    .collect();
+                match ids.as_slice() {
+                    [1, 3, 2] => 3,
+                    [1, 2] => 0,
+                    _ => 1,
+                }
+            }
         } else {
             1
         };
@@ -198,6 +237,7 @@ fn menu(hwnd: isize) {
         PostMessageW(hwnd, 0, 0, 0);
         match command {
             1 => restore(),
+            3 => queue(Action::Draft),
             2 => queue(Action::Exit),
             _ => (),
         }

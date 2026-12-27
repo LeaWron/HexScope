@@ -97,6 +97,9 @@ pub(super) struct IconStore {
     rx: Option<mpsc::Receiver<(String, Option<Bitmap>)>>,
 }
 impl IconStore {
+    pub(super) fn has_item(&self, id: i64) -> bool {
+        self.images.contains_key(&format!("item/{id}"))
+    }
     pub fn restart(&mut self) {
         *self = Self {
             images: std::mem::take(&mut self.images),
@@ -348,6 +351,28 @@ fn urls_and_cache() {
         0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5,
         1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
+    let portrait = dir.0.join("portrait/1.png");
+    assert!(cached(&portrait, || Some(png.clone())).is_some());
+    let mut store = IconStore::default();
+    store.images.insert("champion/1".into(), cached(&portrait, || panic!()).unwrap());
+    let (tx, rx) = mpsc::channel();
+    store.tx = Some(tx);
+    struct Preview(IconStore);
+    impl cpui::App for Preview {
+        fn ui(&mut self, ui: &mut Ui) {
+            for id in [1, 2] {
+                self.0.draft_portrait(ui, id, "测试", 30);
+            }
+        }
+    }
+    let mut preview = Preview(store);
+    let mut ctx = cpui::Context::new(palette(false));
+    let mut buf = cpui::Offscreen::new(100., 100., 1.).unwrap();
+    for _ in 0..4 {
+        ctx.frame(&mut buf, &mut preview);
+    }
+    let jobs: Vec<_> = rx.try_iter().collect();
+    assert_eq!(jobs, vec![("champion", 2, "champion/2".into(), None)]);
     assert!(cached(&path, || Some(png)).is_some());
     assert_eq!(cached(&path, || panic!()).unwrap().size(), (1, 1));
     fs::remove_dir_all(dir.0).unwrap();
@@ -941,4 +966,37 @@ fn portrait_sources() {
     assert!(portrait_from(&base, "16.24.3", 1, None, || true).is_none());
     assert!(portrait_at(&base, "16.24.3", 0, || true, |_| panic!()).is_none());
     fs::remove_dir_all(base).unwrap();
+}
+
+impl IconStore {
+    pub(super) fn cached_draft_item(&self, id: i64) -> Option<&Bitmap> {
+        self.images.get(&format!("item/{id}"))
+    }
+    pub(super) fn draft_portrait(&self, ui: &mut Ui, id: i64, name: &str, size: i32) {
+        let key = format!("champion/{id}");
+        if let Some(image) = self.images.get(&key) {
+            ui.image(image).size(size, size);
+            return;
+        }
+        if id > 0
+            && let Some(tx) = &self.tx
+            && self.requested.borrow_mut().insert(key.clone())
+        {
+            let _ = tx.send(("champion", id, key, None));
+        }
+        let t = ui.theme();
+        ui.row()
+            .w(size)
+            .h(size)
+            .rounded(7)
+            .items_center()
+            .bg(t.muted)
+            .children(|ui| {
+                ui.spacer();
+                ui.text(name.chars().next().unwrap_or('·').to_string())
+                    .font_bold()
+                    .text_color(t.accent);
+                ui.spacer();
+            });
+    }
 }

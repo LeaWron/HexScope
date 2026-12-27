@@ -151,11 +151,15 @@ impl Cache {
             return None;
         }
         let frame = st.roster_view.as_ref()?.0;
-        if self.generation != g || self.frame != frame {
+        if self.generation != g {
             self.frame = frame;
             self.generation = g;
             self.values.clear();
             self.retry.clear();
+        } else if self.frame != frame {
+            self.frame = frame;
+            self.values.retain(|id, _| allowed(st, g, m, id));
+            self.retry.retain(|id, _| self.values.contains_key(id));
         }
         if self.next_start.is_some_and(|t| now < t)
             || m.platform_id.trim().is_empty()
@@ -312,6 +316,28 @@ mod tests {
             st.privacy.seed_visible(&p.puuid);
         }
         st
+    }
+    #[test]
+    fn confirmed_rank_survives_another_seat_refresh() {
+        let (m, _) = roster::parse_live(
+            "HN1",
+            &json!({"myTeam":[{"puuid":"p","gameName":"Player"}]}),
+            true,
+            None,
+        );
+        let mut st = ready(&m, 1);
+        let mut cache = Cache::default();
+        let now = Instant::now();
+        assert_eq!(cache.next(1, &m, now, &st).as_deref(), Some("p"));
+        cache.record("p".into(), SoloRank::Unranked, false, now);
+        st.roster_view.as_mut().unwrap().0 = 2;
+        let later = now + Duration::from_secs(2);
+        assert!(cache.next(1, &m, later, &st).is_none());
+        assert_eq!(cache.snapshot(&st, &m).len(), 1);
+        st.rank_denied.insert("p".into());
+        st.roster_view.as_mut().unwrap().0 = 3;
+        assert!(cache.next(1, &m, later, &st).is_none());
+        assert!(cache.values.is_empty());
     }
     #[test]
     fn revoke_before_fetch_and_snapshot() {

@@ -600,6 +600,8 @@ impl SgpClient {
 mod timeline;
 pub use timeline::{TimelineError, TimelineQuery};
 mod automation;
+mod combat;
+pub use combat::{CombatGap, LiveCombat};
 mod game_names;
 mod game_roster;
 mod history;
@@ -607,6 +609,7 @@ pub mod inventory;
 pub mod older;
 pub mod player_search;
 mod privacy;
+pub use privacy::NameResolution;
 mod profile_source;
 mod ranks;
 pub use game_names::InGamePlayer;
@@ -615,6 +618,8 @@ pub use ranks::SoloRank;
 pub use roster::{LiveSeat, SeatIdentity, SideCount, public_identity, roster_counts};
 #[derive(Default)]
 pub struct LiveSnapshot {
+    /// Current combat stats in participant order. Never used for history.
+    pub combat: Vec<std::result::Result<LiveCombat, CombatGap>>,
     /// Independent game-client list. No positional relationship to seats.
     pub game_players: Vec<InGamePlayer>,
     /// Same order as MatchRecord.participants. Returned only for the current frame.
@@ -701,7 +706,8 @@ fn live_jobs(
         return Vec::new();
     }
     let st = shared.lock().unwrap();
-    if st.cooling_down()
+    if st.history_paused
+        || st.cooling_down()
         || st.generation != generation
         || st.connection != connection
         || st.scope.as_ref() != Some(&scope(&session.puuid, live))
@@ -821,6 +827,8 @@ pub struct CommandSender {
     draft: DraftFeed,
     bench_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     picks: PickFeed,
+    in_progress: Arc<std::sync::atomic::AtomicBool>,
+    pick_status: Arc<std::sync::Mutex<&'static str>>,
     pages: Option<Arc<mpsc::SyncSender<older::Work>>>,
     ranks: ranks::Shared,
     tx: mpsc::Sender<(u64, Command)>,
@@ -854,6 +862,8 @@ impl CommandSender {
                 draft: Default::default(),
                 bench_at: Default::default(),
                 picks: Default::default(),
+                in_progress: Default::default(),
+                pick_status: Default::default(),
                 published: Default::default(),
                 pause_epoch: Default::default(),
                 ranks: Default::default(),
@@ -924,6 +934,8 @@ pub struct BridgeWorker {
 type PickKey = (u64, u64, i64, i64, bool);
 type PickFeed = Arc<std::sync::Mutex<Option<PickFrame>>>;
 struct PickFrame {
+    // Keep the exact UI projection separate from the verified game ID in key.
+    roster_ids: (i64, i64),
     epoch: Arc<()>,
     key: PickKey,
     frame: u64,
@@ -935,6 +947,7 @@ pub struct PickLease {
     epoch: Arc<()>,
     feed: PickFeed,
     key: PickKey,
+    frame: Arc<AtomicU64>,
     state: history::Shared,
 }
 fn matches_pick_frame(state: &history::State, frame: u64) -> bool {
@@ -962,10 +975,8 @@ impl PickLease {
         self.key.3
     }
     pub fn current(&self) -> bool {
-        let Some(state) = pick_guard(&self.state) else {
-            return false;
-        };
-        let Some(feed) = pick_guard(&self.feed) else {
+        // Only serialize with publication, never with history or participant lookups.
+        let Ok(feed) = self.feed.lock() else {
             return false;
         };
         feed.as_ref().is_some_and(|f| {
@@ -973,34 +984,139 @@ impl PickLease {
                 && f.key == self.key
                 && f.active.load(Ordering::Acquire)
                 && f.at.elapsed() < Duration::from_secs(3)
-                && state.connection == f.key.0
-                && state.generation == f.key.1
-                && matches_pick_frame(&state, f.frame)
+                && !self.state.is_poisoned()
+                && self.frame.load(Ordering::Acquire) == f.frame
         })
     }
 }
+fn current_game(game: &Value) -> bool {
+    let data = &game["gameData"];
+    [game, data]
+        .iter()
+        .all(|v| v.get("phase").is_none_or(|p| p == "InProgress"))
+        && game.get("gameId").is_none_or(|id| {
+            pick::number(id).is_some_and(|n| Some(n) == pick::number(&data["gameId"]))
+        })
+}
+
+#[test]
+fn consistent_live_envelope() {
+    let mut g = serde_json::json!({"gameId":7,"gameData":{"gameId":"7","queue":{"id":"2400"}}});
+    assert!(current_game(&g));
+    let m = roster::parse_live("HN1", &g, false, None).0;
+    assert_eq!((m.game_id, m.queue_id), (7, 2400));
+    g["gameData"]["phase"] = "ChampSelect".into();
+    assert!(!current_game(&g));
+    g["gameData"]["phase"] = "InProgress".into();
+    g["gameId"] = 8.into();
+    assert!(!current_game(&g));
+}
+
 fn poll_live(
     phase: &str,
     session: Option<SessionCache>,
     read: impl FnOnce(&str) -> Option<Value>,
 ) -> (Option<SessionCache>, Option<Value>) {
     let game = match phase {
-        "InProgress" => read("/lol-gameflow/v1/session"),
+        "InProgress" => read("/lol-gameflow/v1/session").filter(current_game),
         "ChampSelect" if session.is_some() => read("/lol-champ-select/v1/session"),
         _ => None,
     };
     (session.filter(|s| s.expires_at > now()), game)
 }
 
-fn publish_pick(
+fn live_tick(
+    shared: &history::Shared,
+    c: &LcuClient,
+    s: &SessionCache,
+    game: &Value,
+    me: &Value,
+    phase: &str,
+    history_enabled: bool,
     picks: &PickFeed,
+    active: &Arc<std::sync::atomic::AtomicBool>,
+    pick_at: std::time::Instant,
+    binding: Option<LocalPick>,
+) -> (MatchRecord, u64, u64, u64, bool) {
+    let select = phase == "ChampSelect";
+    let (id, region) = (&s.puuid, &s.platform_id);
+    let mut reset = false;
+    let (mut live, mut seats) = roster::parse_live(region, game, select, Some(me));
+    let candidates = if history_enabled && !select && s.expires_at > now() {
+        roster::candidates(game, &live, &seats, me)
+    } else {
+        vec![]
+    };
+    let (generation, connection, frame) = {
+        let mut state = shared.lock().unwrap();
+        let history_enabled = history_enabled && !state.history_paused;
+        let candidates = if history_enabled { candidates } else { vec![] };
+        // Compare the source slots, not the incrementally enriched output.
+        let slots = live
+            .participants
+            .iter()
+            .map(|p| (p.team_id, p.puuid.clone(), p.riot_name.clone()))
+            .collect::<Vec<_>>();
+        if !state.scope.as_ref().is_some_and(|(owner, platform, g, _)| {
+            owner == id && platform == region && *g == live.game_id
+        }) || state.privacy.raw_slots != slots
+            || state.privacy.candidates != candidates
+        {
+            state.reset();
+            reset = true;
+        }
+        state.privacy.bind(c);
+        state.privacy.raw_slots = slots;
+        state.privacy.candidates = candidates;
+        state.privacy.expires_at = s.expires_at;
+        let cooling = state.cooling_down();
+        let history::State {
+            privacy, denied, ..
+        } = &mut *state;
+        privacy.complete(&mut live, &mut seats, denied, cooling);
+        privacy.roster(&live);
+        if history_enabled {
+            privacy.sustain(&live, denied, cooling);
+        }
+        state.scope = Some(scope(id, &live));
+        state.prune_games();
+        let mut feed = picks.lock().unwrap();
+        let frame = game_roster::publish(&mut state, &live, seats);
+        // Publish both under the same state guard so readers never see
+        // a newer roster paired with the previous pick frame.
+        publish_pick(
+            &mut feed,
+            active,
+            pick_at,
+            (
+                state.connection,
+                state.generation,
+                binding.as_ref().map_or(live.game_id, |b| b.game),
+            ),
+            frame,
+            Some(&live),
+            binding.map(|b| b.hero),
+        );
+        drop(feed);
+        state.locked = select && game["timer"]["phase"] == "FINALIZATION";
+        state.disabled = select && game["benchEnabled"] == false;
+
+        let panel_key = game_roster::feed_key(&state, frame, history_enabled, phase, me, s, game);
+        game_roster::tick(shared, &mut state, panel_key);
+        (state.generation, state.connection, frame)
+    };
+    (live, generation, connection, frame, reset)
+}
+
+fn publish_pick(
+    feed: &mut Option<PickFrame>,
     active: &Arc<std::sync::atomic::AtomicBool>,
     pick_at: std::time::Instant,
     (connection, generation, game_id): (u64, u64, i64),
     frame: u64,
+    roster: Option<&MatchRecord>,
     hero: Option<(i64, bool)>,
 ) {
-    let mut feed = picks.lock().unwrap();
     *feed = hero.map(|(hero, unique)| {
         let key = (connection, generation, game_id, hero, unique);
         let epoch = feed
@@ -1013,6 +1129,7 @@ fn publish_pick(
             .map(|old| old.epoch.clone())
             .unwrap_or_default();
         PickFrame {
+            roster_ids: roster.map_or((game_id, 2400), |m| (m.game_id, m.queue_id)),
             epoch,
             key,
             frame,
@@ -1030,7 +1147,7 @@ struct LocalPick {
 fn local_pick(phase: &str, game: &Value, me: &Value, region: &str) -> Option<LocalPick> {
     Some(LocalPick {
         hero: checked_pick(phase, game, me, region)?,
-        game: game["gameData"]["gameId"].as_i64()?,
+        game: pick::number(&game["gameData"]["gameId"])?,
         region: region.into(),
     })
 }
@@ -1055,11 +1172,12 @@ fn local_frame(
     }
     if let Some(m) = local {
         publish_pick(
-            picks,
+            &mut picks.lock().unwrap(),
             active,
             at,
             (state.connection, state.generation, m.game),
             0,
+            None,
             Some(m.hero),
         );
     } else {
@@ -1078,14 +1196,19 @@ fn checked_pick(phase: &str, game: &Value, me: &Value, region: &str) -> Option<(
     {
         return None;
     }
-    let hero = pick_hero(phase, game, id, region)?;
+    if phase != "InProgress" {
+        return None;
+    }
+    let hero = pick::resolve(game, me, id, region)?;
     let d = &game["gameData"];
     let mut count = 0;
     let complete = ["teamOne", "teamTwo"].iter().all(|k| {
         d[*k].as_array().is_some_and(|rows| {
             rows.len() == 5
                 && rows.iter().all(|r| {
-                    let Some(h) = r["championId"].as_i64().filter(|h| *h > 0) else {
+                    let Some(h) = pick::number(&r["championId"])
+                        .filter(|h| (1..=i32::MAX as i64).contains(h))
+                    else {
                         return false;
                     };
                     count += usize::from(h == hero);
@@ -1095,40 +1218,10 @@ fn checked_pick(phase: &str, game: &Value, me: &Value, region: &str) -> Option<(
     });
     Some((hero, complete && count == 1))
 }
+mod pick;
+#[cfg(test)]
 fn pick_hero(phase: &str, game: &Value, id: &str, region: &str) -> Option<i64> {
-    let d = &game["gameData"];
-    if phase != "InProgress"
-        || game.get("phase").is_some_and(|p| p != phase)
-        || !roster::ordinary_id(id)
-        || d["gameId"].as_i64()? <= 0
-        || game.get("gameId").is_some_and(|v| v != &d["gameId"])
-        || d.get("queueId").is_some_and(|v| v != 2400)
-        || d["queue"].get("id").is_some_and(|v| v != 2400)
-        || d["queue"]["id"]
-            .as_i64()
-            .or_else(|| d["queueId"].as_i64())?
-            != 2400
-    {
-        return None;
-    }
-    let mut rows = d["teamOne"]
-        .as_array()?
-        .iter()
-        .chain(d["teamTwo"].as_array()?)
-        .filter(|r| {
-            ["puuid", "summonerPuuid", "playerPuuid", "obfuscatedPuuid"]
-                .iter()
-                .any(|key| r[*key] == id)
-        });
-    let row = rows.next()?;
-    if row["puuid"] != id
-        || !roster::consistent_ids(row, id)
-        || !player_search::same_region(row, region)
-    {
-        return None;
-    }
-    let h = row["championId"].as_i64()?;
-    (h > 0 && rows.next().is_none()).then_some(h)
+    checked_pick(phase, game, &serde_json::json!({"puuid":id}), region).map(|p| p.0)
 }
 #[test]
 fn pick_lease_revocation() {
@@ -1152,6 +1245,7 @@ fn pick_lease_revocation() {
     let issue = || {
         *worker.commands.picks.lock().unwrap() = Some(PickFrame {
             epoch: Default::default(),
+            roster_ids: (15, 2400),
             key: (0, 0, 15, 7, false),
             frame,
             at: std::time::Instant::now(),
@@ -1351,16 +1445,34 @@ impl BridgeWorker {
             ..Default::default()
         })
     }
+    pub fn in_progress(&self) -> bool {
+        self.commands.in_progress.load(Ordering::Acquire)
+    }
+    pub fn pick_status(&self) -> &'static str {
+        if pick_guard(&self.commands.picks).is_some_and(|feed| {
+            feed.as_ref()
+                .is_some_and(|f| f.at.elapsed() >= Duration::from_secs(3))
+        }) {
+            return "对局同步超时，正在重试";
+        }
+        match pick_guard(&self.commands.pick_status).as_deref().copied() {
+            Some(s) if !s.is_empty() => s,
+            _ => "正在同步对局",
+        }
+    }
     pub fn pick_lease(&self, account: &str, m: &MatchRecord, frame: u64) -> Option<PickLease> {
-        let state = self.state.try_lock().ok()?;
+        let state = pick_guard(&self.state)?;
         let (owner, region) = state.owner.as_ref()?;
-        if owner != account || region != &m.platform_id || m.queue_id != 2400 {
+        if owner != account || region != &m.platform_id {
             return None;
         }
-        let feed = self.commands.picks.try_lock().ok()?;
+        let feed = pick_guard(&self.commands.picks)?;
         let f = feed.as_ref()?;
-        if f.frame != frame
-            || f.key.2 != m.game_id
+        if (state.connection, state.generation) != (f.key.0, f.key.1)
+            || f.frame != frame
+            || f.roster_ids != (m.game_id, m.queue_id)
+            || !matches!(m.queue_id, 0 | 2400)
+            || (m.game_id != 0 && m.game_id != f.key.2)
             || !matches_pick_frame(&state, frame)
             || state
                 .roster_view
@@ -1370,6 +1482,7 @@ impl BridgeWorker {
             return None;
         }
         let lease = PickLease {
+            frame: state.pick_frame.clone(),
             epoch: f.epoch.clone(),
             feed: self.commands.picks.clone(),
             key: f.key,
@@ -1386,6 +1499,15 @@ impl BridgeWorker {
         self.events
             .try_iter()
             .filter_map(|(active, event)| {
+                if let BridgeEvent::Live((_, frame)) = &event {
+                    let state = self.state.lock().unwrap();
+                    if state.history_paused
+                        && *frame != 0
+                        && state.roster_view.as_ref().map(|v| v.0) != Some(*frame)
+                    {
+                        return None;
+                    }
+                }
                 (matches!(event, BridgeEvent::Archived(_)) || active.load(Ordering::Acquire))
                     .then_some(event)
             })
@@ -1399,6 +1521,10 @@ impl BridgeWorker {
                 None
             }))
     }
+    pub fn match_started(&self) -> bool {
+        self.control.lock().unwrap().match_started
+    }
+
     pub fn pending_connection_hint(&self) -> (&'static str, &'static str) {
         match self.control.lock().unwrap().stage {
             Stage::Ready => ("正在同步大厅信息", "已取得身份信息，正在同步大厅状态。"),
@@ -1432,9 +1558,17 @@ impl BridgeWorker {
         {
             return None;
         }
+        let mut seats = seats.clone();
+        for (seat, p) in seats.iter_mut().zip(&record.participants) {
+            if state.privacy.identity_stopped(&p.puuid) {
+                seat.identity = SeatIdentity::Hidden;
+                seat.is_self = false;
+            }
+        }
         Some(LiveSnapshot {
+            combat: game_roster::combat_snapshot(&state),
             game_players: game_roster::snapshot(&state),
-            seats: seats.clone(),
+            seats,
             games: state.games.clone(),
             solo_ranks: self.commands.ranks.lock().unwrap().snapshot(&state, m),
             locked: state.locked,
@@ -1561,6 +1695,8 @@ impl BridgeWorker {
         let draft = commands.draft.clone();
         let bench_at = commands.bench_at.clone();
         let picks = commands.picks.clone();
+        let in_progress = commands.in_progress.clone();
+        let pick_status = commands.pick_status.clone();
         let _worker_thread = thread::spawn(move || {
             #[cfg(all(test, not(windows)))]
             if let Some(d) = &driver {
@@ -1672,6 +1808,8 @@ impl BridgeWorker {
                         discovery::record_probe(stage, pending);
                     }
                     current.stage = stage;
+                    current.match_started = matches!(&ready, Some((_, phase, _))
+                        if matches!(phase.as_str(), "GameStart" | "InProgress" | "Reconnect"));
                 }
                 let mut next = vec![];
                 let mut online = false;
@@ -1682,10 +1820,15 @@ impl BridgeWorker {
                         cb(None);
                     }
                 }
-                if !matches!(&ready,Some((_,phase,_)) if phase=="InProgress") {
+                let playing = matches!(&ready, Some((_, phase, _)) if phase == "InProgress");
+                in_progress.store(playing, Ordering::Release);
+                if !playing {
                     picks.lock().unwrap().take();
                 }
                 if let Some((connected, phase, me)) = ready {
+                    if phase == "InProgress" && last != phase {
+                        *pick_status.lock().unwrap() = "正在同步本局英雄";
+                    }
                     discovery::clear_ready();
                     client = Some(connected);
                     let c = client.as_mut().unwrap();
@@ -1831,6 +1974,11 @@ impl BridgeWorker {
                     }
                     let reread = select && session.is_some();
                     let (session, game) = poll_live(&phase, session, |path| c.read(path).ok());
+                    let binding = game
+                        .as_ref()
+                        .and_then(|g| local_pick(&phase, g, &me, &region));
+                    *pick_status.lock().unwrap() =
+                        pick::status(&phase, game.as_ref(), binding.is_some());
                     if reread && !next.is_empty() {
                         next = flow.confirm_bench(game.as_ref());
                     }
@@ -1838,44 +1986,26 @@ impl BridgeWorker {
                         && let Some(game) = game.as_ref()
                         && active.load(Ordering::Acquire)
                     {
-                        let (live, seats) = roster::parse_live(&region, game, select, Some(&me));
-                        let (generation, connection, frame) = {
-                            let mut state = shared.lock().unwrap();
-                            let key = scope(&id, &live);
-                            if state.scope.as_ref() != Some(&key) {
-                                state.reset();
-                                seen.clear();
-                                retry_at.clear();
-                                state.scope = Some(key);
-                            }
-                            state.privacy.bind(c);
-                            state.privacy.roster(&live);
-                            let frame = state.publish_roster(&live, seats);
-                            state.locked = select && game["timer"]["phase"] == "FINALIZATION";
-                            state.disabled = select && game["benchEnabled"] == false;
-                            if state.disabled {
-                                next.clear();
-                            }
-                            let panel_key = game_roster::eligible(
-                                &state,
-                                frame,
-                                cfg.history,
-                                &phase,
-                                &me,
-                                &s,
-                                game,
-                            );
-                            game_roster::tick(&shared, &mut state, panel_key);
-                            (state.generation, state.connection, frame)
-                        };
-                        publish_pick(
+                        let (live, generation, connection, frame, reset) = live_tick(
+                            &shared,
+                            c,
+                            &s,
+                            game,
+                            &me,
+                            &phase,
+                            cfg.history,
                             &picks,
                             &active,
                             pick_at,
-                            (connection, generation, live.game_id),
-                            frame,
-                            checked_pick(&phase, game, &me, &region),
+                            binding,
                         );
+                        if select && game["benchEnabled"] == false {
+                            next.clear();
+                        }
+                        if reset {
+                            seen.clear();
+                            retry_at.clear();
+                        }
                         if cfg.history {
                             ranks.tick(c, &shared, generation, &live);
                         }
@@ -1893,16 +2023,13 @@ impl BridgeWorker {
                         }
                         emit(BridgeEvent::Live((live, frame)));
                     } else if matches!(phase.as_str(), "ChampSelect" | "InProgress") {
-                        let local = game
-                            .as_ref()
-                            .and_then(|g| local_pick(&phase, g, &me, &region));
                         let event = local_frame(
                             &mut shared.lock().unwrap(),
                             &picks,
                             &active,
                             pick_at,
                             &id,
-                            local,
+                            binding,
                         );
                         seen.clear();
                         retry_at.clear();
@@ -2015,15 +2142,19 @@ impl BridgeWorker {
                     emit(BridgeEvent::Mode(AppMode::Offline));
                 }
                 let start = std::time::Instant::now();
-                let wait = Duration::from_millis(if online && cfg.grab && last == "ChampSelect" {
-                    100
-                } else if online && draft_live && last == "ChampSelect" {
-                    250
-                } else if online {
-                    750
+                let wait = if online && last == "InProgress" {
+                    Duration::from_millis(750).saturating_sub(pick_at.elapsed())
                 } else {
-                    reconnect.delay_ms(start, was_ready, stage, incomplete)
-                });
+                    Duration::from_millis(if online && cfg.grab && last == "ChampSelect" {
+                        100
+                    } else if online && draft_live && last == "ChampSelect" {
+                        250
+                    } else if online {
+                        750
+                    } else {
+                        reconnect.delay_ms(start, was_ready, stage, incomplete)
+                    })
+                };
                 #[cfg(all(test, not(windows)))]
                 if let Some(d) = &driver {
                     if d.advance(wait) {
@@ -2060,11 +2191,27 @@ impl BridgeWorker {
                             if (cfg.history, cfg.count, cfg.archive)
                                 != (v.history, v.count, v.archive)
                             {
-                                shared.lock().unwrap().reset();
+                                let mut state = shared.lock().unwrap();
+                                let event = if cfg.history && !v.history && state.history_paused {
+                                    state
+                                        .roster_view
+                                        .as_ref()
+                                        .map(|(f, m, _)| (m.clone(), *f))
+                                        .unwrap_or_default()
+                                } else if cfg.history != v.history
+                                    && (cfg.count, cfg.archive) == (v.count, v.archive)
+                                {
+                                    game_roster::toggle(&mut state, v.history)
+                                } else {
+                                    state.reset();
+                                    Default::default()
+                                };
+                                state.history_paused = !v.history;
+                                drop(state);
                                 seen.clear();
                                 retry_at.clear();
                                 sync = 0;
-                                emit(BridgeEvent::Live(Default::default()));
+                                emit(BridgeEvent::Live(event));
                             }
                             if v.history {
                                 shared.lock().unwrap().enabling = false;

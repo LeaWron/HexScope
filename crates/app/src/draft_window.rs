@@ -1,0 +1,694 @@
+use super::*;
+use crate::{bench::compact_name, palette};
+use cpui::Options;
+#[cfg(windows)]
+use cpui::Window;
+
+#[derive(Default)]
+struct Feed {
+    data: Mutex<Option<(Instant, Draft)>>,
+    wake: Mutex<Option<cpui::Waker>>,
+    #[cfg(windows)]
+    hwnd: std::sync::atomic::AtomicIsize,
+    #[cfg(windows)]
+    shortcut: Mutex<Option<bool>>,
+}
+impl Feed {
+    fn read(&self) -> Option<Draft> {
+        self.data
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_millis(900))
+            .map(|(_, d)| d.clone())
+    }
+    fn notify(&self) {
+        if let Some(w) = self.wake.lock().unwrap().as_ref() {
+            w.wake()
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct Assist {
+    feed: Arc<Feed>,
+    listener: Option<DraftListener>,
+    auto: bool,
+    game: Option<i64>,
+    dismissed: Option<i64>,
+    visible: bool,
+    request: bool,
+    folded: bool,
+    expanded: Option<(f32, f32)>,
+    focus: Option<i64>,
+    #[cfg(windows)]
+    polling: bool,
+    #[cfg(windows)]
+    position: Option<(i32, i32)>,
+    #[cfg(windows)]
+    place: Option<bool>,
+    cache: Option<((String, i64, usize, usize, usize), Book)>,
+}
+impl Assist {
+    pub(crate) fn presenting(&self) -> bool {
+        self.visible && self.game.is_some()
+    }
+    pub(crate) fn changed(&self) {
+        self.feed.notify()
+    }
+    pub(crate) fn dismiss(&mut self) {
+        self.dismissed = self.game;
+        self.visible = false;
+        self.expanded = None;
+        self.request = false;
+        self.focus = None;
+    }
+    fn advance(&mut self, game: Option<i64>, auto: bool) {
+        let changed = self.game != game;
+        if changed {
+            self.focus = None;
+            self.folded = false;
+            self.visible = game.is_some()
+                && (auto || self.game.is_none() && self.visible)
+                && game != self.dismissed;
+            self.game = game;
+        }
+        if auto != self.auto {
+            self.auto = auto;
+            self.visible = auto && game.is_some();
+            self.dismissed = None;
+        }
+        if self.request {
+            self.visible = true;
+            self.dismissed = None;
+            self.folded = false;
+        }
+    }
+    fn route(
+        &mut self,
+        game: Option<i64>,
+        auto: bool,
+        started: bool,
+        key: Option<bool>,
+        exposed: impl FnOnce() -> bool,
+    ) {
+        if started {
+            self.advance(None, auto);
+            self.dismiss();
+            return;
+        }
+        if game.is_some() && !self.request {
+            match key {
+                Some(true) if self.visible && exposed() => self.dismiss(),
+                Some(true) => self.request = true,
+                Some(false) if self.visible => self.folded = !self.folded,
+                _ => {}
+            }
+        }
+        self.advance(game, auto);
+    }
+    fn options() -> Options {
+        Options::new("HexScope · 独立选人窗口")
+            .themes(palette(false), palette(true))
+            .size(374, 632)
+            .min_size(320, 172)
+            .focused(false)
+    }
+}
+impl Dashboard {
+    #[cfg(windows)]
+    pub(crate) fn stop_draft(&mut self) {
+        if let Some(w) = &self.worker {
+            w.commands.listen_draft(None)
+        }
+        self.draft = Assist::default();
+    }
+    pub(crate) fn tick_draft(&mut self) {
+        if !cfg!(windows) {
+            return;
+        }
+        let a = &mut self.draft;
+        let Some(worker) = &self.worker else {
+            *a.feed.data.lock().unwrap() = None;
+            return;
+        };
+        if !(self.tips.auto || a.visible || a.request || a.dismissed.is_some()) {
+            if a.listener.take().is_some() {
+                worker.commands.listen_draft(None);
+                *a.feed.data.lock().unwrap() = None
+            }
+            return;
+        }
+        let listener = a.listener.get_or_insert_with(|| {
+            let weak = Arc::downgrade(&a.feed);
+            Arc::new(move |data| {
+                if let Some(feed) = weak.upgrade() {
+                    *feed.data.lock().unwrap() = data.map(|d| (Instant::now(), d));
+                    feed.notify();
+                }
+            })
+        });
+        worker.commands.listen_draft(Some(listener.clone()));
+    }
+    #[cfg(windows)]
+    pub(crate) fn manage_draft(&mut self, app: &mut cpui::AppControl<'_>) {
+        let started = self.worker.as_ref().is_some_and(|w| w.match_started());
+        self.manage_draft_phase(app, started);
+    }
+    #[cfg(windows)]
+    fn manage_draft_phase(&mut self, app: &mut cpui::AppControl<'_>, started: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let a = &mut self.draft;
+        let id = Window::named("draft");
+        crate::tray::allow_draft(!started);
+        a.request |= std::mem::take(&mut self.tray.open_draft);
+        let game = if started {
+            None
+        } else {
+            a.feed.read().map(|d| d.game)
+        };
+        if a.feed.wake.lock().unwrap().is_none() {
+            *a.feed.wake.lock().unwrap() = Some(app.waker());
+        }
+        if game.is_some() && !a.polling {
+            a.polling = true;
+            let weak = Arc::downgrade(&a.feed);
+            std::thread::spawn(move || {
+                let mut keys = overlay_ocr::companion::DraftKeys::default();
+                while let Some(feed) = weak.upgrade() {
+                    let active = {
+                        let mut data = feed.data.lock().unwrap();
+                        if data
+                            .as_ref()
+                            .is_some_and(|(at, _)| at.elapsed() >= Duration::from_millis(900))
+                        {
+                            *data = None;
+                            drop(data);
+                            feed.notify();
+                            false
+                        } else {
+                            data.is_some()
+                        }
+                    };
+                    if active && Hud::shortcuts() {
+                        if let Some(key) = keys.poll(feed.hwnd.load(Relaxed)) {
+                            *feed.shortcut.lock().unwrap() = Some(key);
+                            feed.notify();
+                        }
+                    } else {
+                        keys = Default::default()
+                    }
+                    drop(feed);
+                    std::thread::sleep(Duration::from_millis(if active && Hud::shortcuts() {
+                        24
+                    } else {
+                        150
+                    }));
+                }
+            });
+        }
+        let key = a.feed.shortcut.lock().unwrap().take();
+        let hwnd = a.feed.hwnd.load(Relaxed);
+        a.route(game, self.tips.auto, started, key, || {
+            app.windows().contains(&id)
+                && !app.is_window_minimized(id)
+                && overlay_ocr::companion::draft_exposed(hwnd)
+        });
+        if !a.visible {
+            a.expanded = None;
+            if app.windows().contains(&id) {
+                app.close_window(id)
+            }
+            a.feed.hwnd.store(0, Relaxed);
+        } else if !app.windows().contains(&id) {
+            a.place = Some(!a.request);
+            app.open_window(id, Assist::options().focused(a.request));
+        } else if a.request {
+            a.place = None;
+            overlay_ocr::companion::summon_draft(hwnd)
+        }
+        a.request = false;
+    }
+
+    pub(crate) fn draft_launcher(&mut self, ui: &mut Ui) {
+        ui.row().items_center().gap(8).children(|ui| {
+            if ui.button("打开选人窗口").clicked() {
+                if cfg!(windows) {
+                    self.draft.request = true;
+                    self.draft.feed.notify();
+                } else {
+                    ui.open_window(cpui::Window::named("draft"), Assist::options());
+                }
+            }
+        });
+    }
+    pub(crate) fn draft_panel(&mut self, ui: &mut Ui) {
+        ui.row().items_center().gap(8).children(|ui| {
+            self.tips_switch(ui);
+            if cfg!(windows) {
+                let mut keys = Hud::shortcuts();
+                if ui
+                    .switch(&mut keys, "快捷键")
+                    .tooltip("Ctrl + Shift + F9 显隐 · F10 折叠")
+                    .changed()
+                {
+                    Hud::set_shortcuts(keys)
+                }
+                use overlay_ocr::companion::Mode::Game;
+                if ui
+                    .button(if Hud::hidden(Game) {
+                        "局内显示"
+                    } else {
+                        "局内隐藏"
+                    })
+                    .ghost()
+                    .clicked()
+                {
+                    Hud::toggle_hidden(Game)
+                }
+                if ui
+                    .button(if Hud::folded(Game) {
+                        "展开"
+                    } else {
+                        "折叠"
+                    })
+                    .ghost()
+                    .clicked()
+                {
+                    Hud::toggle_fold(Game)
+                }
+            }
+        });
+    }
+    pub(crate) fn draft_window(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
+        {
+            use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(w)) = ui.window_handle().map(|h| h.as_raw()) {
+                let hwnd = w.hwnd.get();
+                self.draft
+                    .feed
+                    .hwnd
+                    .store(hwnd, std::sync::atomic::Ordering::Relaxed);
+                let place = self.draft.place;
+                let p = overlay_ocr::companion::place_draft(
+                    hwnd,
+                    place == Some(true),
+                    place.and(self.draft.position),
+                );
+                if p.is_some() {
+                    self.draft.position = p;
+                    self.draft.place = None
+                }
+            }
+        }
+        if ui.key_pressed(cpui::Key::Escape) {
+            ui.request_close();
+            return;
+        }
+        if self.draft.folded && self.draft.expanded.is_none() {
+            let size = ui.window_size();
+            self.draft.expanded = Some(size);
+            ui.set_window_size(size.0, 172);
+        } else if !self.draft.folded
+            && let Some((w, h)) = self.draft.expanded.take()
+        {
+            ui.set_window_size(w, h);
+        }
+        if !cfg!(test) {
+            self.icons
+                .poll(ui, &self.dict.patch_version, self.network.saved.clone());
+        }
+        ui.request_repaint_after(Duration::from_millis(200));
+        let key = (
+            self.meta.patch_version.clone(),
+            self.meta.updated_at,
+            self.band,
+            self.band_rows().len(),
+            self.dict.assets.len(),
+        );
+        if self.draft.cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.draft.cache = Some((key, Book::new(self)));
+        }
+        let cache = self.draft.cache.take().unwrap();
+        let data = self.draft.feed.read();
+        self.render_draft(ui, &cache.1, data.as_ref());
+        self.draft.cache = Some(cache);
+    }
+    fn render_draft(&mut self, ui: &mut Ui, book: &Book, live: Option<&Draft>) {
+        ui.set_appearance(self.mode);
+        let t = ui.theme();
+        let preview;
+        let d = if let Some(d) = live {
+            d
+        } else {
+            let mut bench: Vec<_> = book
+                .heroes
+                .keys()
+                .copied()
+                .filter(|id| book.heroes[id].stat.is_some())
+                .collect();
+            bench.sort_by_key(|id| {
+                std::cmp::Reverse(((book.heroes[id].stat.unwrap().0 * 10.) as i64, *id))
+            });
+            preview = Draft {
+                game: 0,
+                current: 0,
+                bench,
+                cards: vec![],
+            };
+            &preview
+        };
+        let preferred = live.and_then(|_| book.preferred(d));
+        if self
+            .draft
+            .focus
+            .is_some_and(|id| !d.bench.contains(&id) && !d.cards.contains(&id))
+        {
+            self.draft.focus = None;
+        }
+        let mut focus = self.draft.focus;
+        ui.column()
+            .fill()
+            .bg(t.background)
+            .p(12)
+            .gap(8)
+            .children(|ui| {
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text(if live.is_some() {
+                        "海克斯大乱斗"
+                    } else {
+                        "英雄速查"
+                    })
+                    .font_bold()
+                    .text_size(17);
+                    ui.text(crate::BAND_NAMES[self.band]).muted().text_size(12);
+                    ui.spacer();
+                    if ui
+                        .button(if self.draft.folded {
+                            "展开"
+                        } else {
+                            "收起"
+                        })
+                        .ghost()
+                        .clicked()
+                    {
+                        self.draft.folded = !self.draft.folded
+                    }
+                });
+                let detail = |ui: &mut Ui, id, label: &str, current: bool| {
+                    let h = book.heroes.get(&id);
+                    ui.column()
+                        .w_fill()
+                        .p(10)
+                        .rounded(9)
+                        .border(1, if current { t.accent } else { t.border })
+                        .bg(t.surface)
+                        .gap(5)
+                        .children(|ui| {
+                            ui.row().w_fill().items_center().gap(7).children(|ui| {
+                                self.icons
+                                    .draft_portrait(ui, id, h.map_or("?", |h| &h.name), 42);
+                                ui.column().gap(2).children(|ui| {
+                                    ui.text(label).text_size(12).muted();
+                                    ui.text(
+                                        compact_name(h.map_or(
+                                            if id > 0 {
+                                                "英雄待同步"
+                                            } else {
+                                                "等待选择"
+                                            },
+                                            |h| &h.name,
+                                        ))
+                                        .0,
+                                    )
+                                    .font_bold()
+                                    .text_size(17);
+                                });
+                                ui.spacer();
+                                if let Some((rate, n)) = h.and_then(|h| h.stat) {
+                                    ui.column().gap(1).children(|ui| {
+                                        ui.text(format!("{rate:.1}%"))
+                                            .text_size(18)
+                                            .font_bold()
+                                            .text_color(t.accent);
+                                        ui.text(crate::games_label(n))
+                                            .tooltip(format!("{n} 场"))
+                                            .muted()
+                                            .text_size(12);
+                                    });
+                                }
+                            });
+                            if let Some(h) = h
+                                && !self.draft.folded
+                            {
+                                if !h.build.is_empty() {
+                                    ui.row().items_center().gap(5).children(|ui| {
+                                        ui.text("出装").muted().text_size(12);
+                                        for (index, (key, name)) in h.build.iter().enumerate() {
+                                            if index > 0 {
+                                                ui.text("→").muted().text_size(12);
+                                            }
+                                            if (ui.window_size().0 >= 360.0
+                                                || name.chars().count() <= 5)
+                                                && let Some(image) =
+                                                    self.icons.cached_draft_item(*key)
+                                            {
+                                                ui.image(image).size(20, 20);
+                                            }
+                                            ui.text(compact_name(name).0)
+                                                .text_size(13)
+                                                .tooltip(name);
+                                        }
+                                    });
+                                }
+                                if let Some(name) = &h.augment {
+                                    ui.row().items_center().gap(5).children(|ui| {
+                                        ui.text("常见强化").muted().text_size(12);
+                                        ui.text(name).text_size(13);
+                                    });
+                                }
+                            }
+                        });
+                };
+                if live.is_some() {
+                    detail(ui, d.current, "当前英雄", true);
+                } else {
+                    ui.text("进入海克斯大乱斗选人后同步备选席")
+                        .muted()
+                        .text_size(13);
+                }
+                if self.draft.folded {
+                    return;
+                }
+                if let Some(id) = focus {
+                    detail(
+                        ui,
+                        id,
+                        if live.is_some() {
+                            "对比英雄"
+                        } else {
+                            "英雄详情"
+                        },
+                        false,
+                    );
+                }
+                if live.is_some() && d.bench.is_empty() && d.cards.is_empty() {
+                    ui.text("在客户端抽取英雄卡或等待队友换下英雄")
+                        .muted()
+                        .text_size(12);
+                }
+                if book.heroes.values().all(|h| h.stat.is_none()) {
+                    ui.text("在主窗同步英雄数据，查看胜率和出装").muted();
+                }
+                ui.scroll().fill().pr(10).gap(5).children(|ui| {
+                    for (label, list) in [
+                        (
+                            if live.is_some() {
+                                "备选席"
+                            } else {
+                                "英雄胜率"
+                            },
+                            &d.bench,
+                        ),
+                        ("英雄卡", &d.cards),
+                    ] {
+                        if list.is_empty() {
+                            continue;
+                        }
+                        ui.text(format!("{label}  ·  {}", list.len()))
+                            .font_semibold();
+                        for (index, &id) in list.iter().enumerate() {
+                            let selected = focus == Some(id);
+                            ui.row()
+                                .items_center()
+                                .w_fill()
+                                .p(5)
+                                .gap(6)
+                                .rounded(7)
+                                .bg(t.surface)
+                                .border(1, if selected { t.accent } else { t.border })
+                                .children(|ui| {
+                                    ui.text(format!("{:02}", index + 1)).muted().text_size(12);
+                                    if id <= 0 {
+                                        ui.text("空位").muted();
+                                        return;
+                                    }
+                                    let hero = book.heroes.get(&id);
+                                    let title = hero.map_or("待同步", |h| &h.name);
+                                    self.icons.draft_portrait(ui, id, title, 30);
+                                    let (name, full) = compact_name(title);
+                                    if ui
+                                        .button(name)
+                                        .ghost()
+                                        .when_some(full, |el, s| el.tooltip(s))
+                                        .clicked()
+                                    {
+                                        focus = (!selected).then_some(id)
+                                    }
+                                    ui.spacer();
+                                    if let Some((r, n)) = hero.and_then(|h| h.stat) {
+                                        ui.text(if n < 100 {
+                                            format!("{r:.0}% 少样本")
+                                        } else {
+                                            format!("{r:.1}%")
+                                        })
+                                        .font_semibold()
+                                        .text_size(13)
+                                        .tooltip(format!("{n} 场"));
+                                    }
+                                    if self.automation.pool.contains(&id) {
+                                        ui.text("本命").text_color(t.accent).text_size(12);
+                                    }
+                                    if preferred == Some(id) {
+                                        ui.text("优选").text_color(t.accent).text_size(12);
+                                    }
+                                });
+                        }
+                    }
+                });
+            });
+        self.draft.focus = focus;
+    }
+}
+
+#[test]
+fn draft_lifecycle() {
+    let mut a = Assist::default();
+    assert!(!Assist::options().focused);
+    a.advance(Some(1), true);
+    assert!(a.visible);
+    a.folded = true;
+    a.advance(Some(1), true);
+    assert!(a.visible && a.folded);
+    a.dismiss();
+    for game in [Some(1), None, Some(1)] {
+        a.advance(game, true);
+        assert!(!a.visible);
+    }
+    a.request = true;
+    a.advance(Some(1), true);
+    a.request = false;
+    assert!(a.visible && !a.folded);
+    a.dismiss();
+    a.advance(Some(2), true);
+    assert!(a.visible);
+    a.advance(None, true);
+    assert!(!a.visible);
+    a.advance(Some(3), false);
+    assert!(!a.visible);
+}
+#[test]
+fn draft_content_clicks() -> crate::Result<()> {
+    struct Preview(Dashboard, Book, Draft);
+    impl cpui::App for Preview {
+        fn ui(&mut self, ui: &mut Ui) {
+            self.0.render_draft(ui, &self.1, Some(&self.2))
+        }
+    }
+    for (n, w, h, dark) in [
+        (10, 374, 632, false),
+        (12, 320, 520, true),
+        (42, 420, 710, true),
+    ] {
+        let mut app = Preview(
+            Dashboard::load(crate::Storage::open(":memory:")?, String::new())?,
+            fixture(),
+            Draft {
+                game: 1,
+                current: 2,
+                bench: (1..=n).collect(),
+                cards: vec![15, 16],
+            },
+        );
+        app.0.mode = if dark {
+            cpui::Appearance::Dark
+        } else {
+            cpui::Appearance::Light
+        };
+        app.0.automation.pool = vec![1];
+        app.1.heroes.get_mut(&3).unwrap().name = "非常长的英雄名称用来验证".into();
+        let mut buf = cpui::Offscreen::new(w as f32, h as f32, 1.)?;
+        let mut ctx = cpui::Context::new(palette(dark));
+        ctx.set_themes(palette(false), palette(true));
+        for label in [app.1.heroes[&1].name.as_str(), "收起", "展开"].map(String::from) {
+            for _ in 0..4 {
+                ctx.frame(&mut buf, &mut app);
+            }
+            if label == "收起"
+                && let Ok(dir) = std::env::var("DRAFT_PREVIEW")
+            {
+                let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                ppm.extend(
+                    buf.snapshot()
+                        .pixels
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+                );
+                std::fs::write(format!("{dir}/draft-{n}.ppm"), ppm)?;
+            }
+            let b = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label().or(node.value()) == Some(&label))
+                .and_then(|(_, node)| node.bounds())
+                .expect(&label);
+            ctx.input.pointer = Some((((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32));
+            ctx.frame(&mut buf, &mut app);
+            ctx.input.down = true;
+            ctx.input.pressed = true;
+            ctx.frame(&mut buf, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut buf, &mut app);
+            assert_eq!(app.0.draft.focus, Some(1));
+            assert_eq!(app.0.draft.folded, label == "收起");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows, feature = "draft-ci"))]
+include!("draft_probe.rs");
+
+#[test]
+fn draft_summon_routes() {
+    let mut a = Assist::default();
+    a.route(Some(1), true, false, None, || panic!());
+    assert!(a.visible && !a.request);
+    a.route(Some(1), true, false, Some(false), || panic!());
+    assert!(a.folded);
+    a.route(Some(1), true, false, Some(true), || false);
+    assert!(a.visible && a.request && !a.folded);
+    a.request = false;
+    a.route(Some(1), true, false, Some(true), || true);
+    assert!(!a.visible && a.dismissed == Some(1));
+    a.request = true;
+    a.route(Some(1), true, false, None, || panic!());
+    assert!(a.visible && a.dismissed.is_none());
+    a.route(Some(1), true, true, Some(true), || panic!());
+    assert!(!a.visible && !a.request && !a.presenting());
+    a.request = true;
+    a.route(None, false, false, None, || panic!());
+    assert!(a.visible && !a.presenting());
+}

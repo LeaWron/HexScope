@@ -1,8 +1,10 @@
 use super::{Storage, Ui};
 #[cfg(windows)]
 mod native;
+#[cfg(all(windows, test, feature = "draft-ci"))]
+pub(crate) use native::probe_menu;
 #[cfg(windows)]
-pub(super) use native::install;
+pub(super) use native::{allow_draft, install};
 
 #[cfg(windows)]
 pub(super) fn quit(app: &mut cpui::AppControl<'_>) {
@@ -27,6 +29,8 @@ const OPTIONS: [(Policy, &str, &str); 3] = [
 ];
 
 pub(super) struct State {
+    #[cfg(windows)]
+    pub(super) open_draft: bool,
     policy: Policy,
     error: &'static str,
     prompt: bool,
@@ -36,6 +40,8 @@ pub(super) struct State {
 impl State {
     pub(super) fn load(db: &Storage) -> Self {
         let mut state = Self {
+            #[cfg(windows)]
+            open_draft: false,
             policy: Policy::Ask,
             error: "",
             prompt: false,
@@ -123,6 +129,7 @@ impl State {
                 quit(app);
                 return true;
             }
+            Some(Action::Draft) => self.open_draft = true,
             Some(Action::Show) => app.focus_window(cpui::Window::MAIN),
             Some(Action::Hide) => app.hide_window(cpui::Window::MAIN),
             None => (),

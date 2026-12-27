@@ -751,3 +751,55 @@ mod tests {
         assert!(live(D::from_millis(899), false));
     }
 }
+
+#[cfg(windows)]
+pub use win::{DraftKeys, draft_exposed, place_draft, summon_draft};
+
+#[cfg(any(windows, test))]
+fn side(work: Rect, client: Rect, width: i32, height: i32) -> Option<(i32, i32)> {
+    if height > work.h || width > work.w {
+        return None;
+    }
+    let y = client.y.clamp(work.y, work.y + work.h - height);
+    [client.x + client.w + 6, client.x - width - 6]
+        .into_iter()
+        .find(|x| *x >= work.x && x + width <= work.x + work.w)
+        .map(|x| (x, y))
+}
+#[test]
+fn draft_edges() {
+    let w = Rect {
+        x: -1920,
+        y: -200,
+        w: 1920,
+        h: 1040,
+    };
+    assert_eq!(side(w, w, 360, 640), None);
+    assert_eq!(
+        side(
+            w,
+            Rect {
+                x: -1500,
+                y: 400,
+                w: 1500,
+                h: 500
+            },
+            390,
+            720
+        ),
+        Some((-1896, 120))
+    );
+    assert_eq!(
+        side(
+            w,
+            Rect {
+                x: -1920,
+                w: 1200,
+                ..w
+            },
+            540,
+            960
+        ),
+        Some((-714, -200))
+    );
+}

@@ -1,5 +1,3 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-
 mod sidebar;
 mod skin;
 use skin::palette;
@@ -256,8 +254,12 @@ struct Dashboard {
     release: release::Info,
     pinned: Option<i64>,
     save_error: Option<String>,
+    live_tools: u8,
+    roster_names: bool,
+    live_focus: Option<(String, String, i64, String)>,
     from_live: bool,
     details: std::cell::RefCell<Option<(String, i64, Details)>>,
+    live_details: std::cell::RefCell<matches::LiveDetails>,
     timeline: std::cell::RefCell<matches::MatchTimeline>,
     all_metrics: std::cell::Cell<bool>,
     pool_query: String,
@@ -369,9 +371,13 @@ impl Dashboard {
             },
             pinned: None,
             save_error: None,
+            live_tools: 0,
+            roster_names: false,
+            live_focus: None,
             from_live: false,
             timeline: Default::default(),
             details: Default::default(),
+            live_details: Default::default(),
             all_metrics: Default::default(),
             pool_query: String::new(),
             live: None,
@@ -492,6 +498,7 @@ impl Dashboard {
             .join(" · ")
     }
 }
+#[cfg(not(all(test, feature = "draft-ci")))]
 fn main() -> Result<()> {
     let dir = dirs::data_local_dir()
         .ok_or("无法定位数据目录")?
@@ -550,6 +557,19 @@ fn metric(ui: &mut Ui, label: &str, value: impl std::fmt::Display) {
     });
 }
 impl Dashboard {
+    fn revoke_live(&mut self) {
+        self.live_frame = 0;
+        self.roster_names = false;
+        self.live_focus = None;
+        self.live = None;
+        self.pinned = None;
+        self.assist.reset();
+        self.reset_tips();
+        self.bench.clear();
+        #[cfg(windows)]
+        self.stop_draft();
+    }
+
     fn apply_events(&mut self, events: impl IntoIterator<Item = BridgeEvent>) {
         let mut restore = None;
         for event in events {
@@ -557,10 +577,12 @@ impl Dashboard {
             match event {
                 BridgeEvent::Account(id) => {
                     if id.trim().is_empty() {
+                        self.live_focus = None;
                         self.clear_bench();
                         if !self.sidebar_verified {
                             continue;
                         }
+                        self.revoke_live();
                         self.sidebar_verified = false;
                         self.login = None;
                         self.reset_history_session();
@@ -571,7 +593,11 @@ impl Dashboard {
                     }
                     let first = !self.sidebar_verified;
                     if id != self.account {
-                        self.reset_tips();
+                        if !self.account.is_empty() {
+                            self.revoke_live();
+                        } else {
+                            self.reset_tips();
+                        }
                         if !first || !self.account.is_empty() {
                             self.reset_players();
                         }
@@ -598,9 +624,7 @@ impl Dashboard {
                     let Some(code) = concrete_platform(&region) else {
                         if self.connected.is_some() {
                             self.reset_history_session();
-                            self.reset_tips();
-                            self.live = None;
-                            self.bench.clear();
+                            self.revoke_live();
                             self.replay.connect("");
                         }
                         self.region_pending = true;
@@ -615,10 +639,8 @@ impl Dashboard {
                         .is_some_and(|c| platform_code(&c.region) != code)
                     {
                         self.login = None;
-                        self.reset_tips();
+                        self.revoke_live();
                         self.reset_players();
-                        self.live = None;
-                        self.bench.clear();
                     }
                     self.replay.connect(&region);
                     if let Some(card) = &mut self.connected
@@ -650,12 +672,10 @@ impl Dashboard {
                     if self.connected.is_none() && self.live.is_none() {
                         continue;
                     }
-                    self.reset_tips();
+                    self.revoke_live();
                     self.reset_history_session();
                     self.replay.connect("");
                     self.connected = None;
-                    self.live = None;
-                    self.pinned = None;
                 }
                 BridgeEvent::Cached(region, exp) => self.cache = Some((region, exp)),
                 BridgeEvent::Bench(ids) => {
@@ -668,6 +688,7 @@ impl Dashboard {
                 BridgeEvent::Live((m, frame)) => {
                     self.live_frame = frame;
                     if m.participants.is_empty() {
+                        self.live_focus = None;
                         self.pinned = None;
                     }
                     self.live = (!m.participants.is_empty()).then_some(m)
@@ -676,6 +697,7 @@ impl Dashboard {
                     self.permanent(&m);
                     restore.get_or_insert_with(|| self.archive_navigation());
                     self.details.take();
+                    self.live_details.take();
                     self.games
                         .retain(|g| g.platform_id != m.platform_id || g.game_id != m.game_id);
                     self.games.push(m);
@@ -714,12 +736,16 @@ impl Dashboard {
 impl App for Dashboard {
     #[cfg(windows)]
     fn close_requested(&mut self, window: cpui::Window) -> bool {
-        window != cpui::Window::MAIN || self.tray.close(self.settings_saved())
+        if window != cpui::Window::MAIN {
+            self.draft.dismiss();
+            return true;
+        }
+        self.tray.close(self.settings_saved())
     }
 
     #[cfg(windows)]
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
-        if app.windows().is_empty() {
+        if !app.windows().contains(&cpui::Window::MAIN) {
             self.stop_draft();
             self.assist.reset();
             app.quit();
@@ -730,6 +756,7 @@ impl App for Dashboard {
             self.assist.reset();
             return;
         }
+        self.manage_draft(app);
         self.release.updates.tick(std::time::Instant::now());
         if !app.is_window_visible(cpui::Window::MAIN) || app.is_window_minimized(cpui::Window::MAIN)
         {
@@ -753,6 +780,10 @@ impl App for Dashboard {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        if ui.window() != cpui::Window::MAIN {
+            self.draft_window(ui);
+            return;
+        }
         #[cfg(windows)]
         {
             window_icon::install(ui);
@@ -847,6 +878,7 @@ impl App for Dashboard {
                     }
                     if self.page != 1
                         && !self.bench.is_empty()
+                        && !self.in_progress()
                         && ui.button("查看备选席与英雄比较").clicked()
                     {
                         if self.page == 2 {
@@ -863,34 +895,18 @@ impl App for Dashboard {
                     if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
                         self.release.banner(ui);
                     }
-                    if self.page == 1 {
-                        if self.live.is_none() && self.bench.is_empty() && self.games.is_empty() {
-                            ui.text("等待对局开始").font_semibold().text_size(22);
-                            skin::section(ui, I::Users, "选人", |ui| self.draft_panel(ui));
-                            self.bench_panel(ui, content_width - 28.);
-                            skin::section(ui, I::Zap, "局内", |ui| {
-                                self.with_pick_key(|app| app.assist_panel(ui));
-                            });
-                        } else {
-                            self.draft_panel(ui);
-                            self.bench_panel(ui, content_width - 28.);
-                            self.with_pick_key(|app| app.assist_panel(ui));
-                        }
-                    }
-                    // Disable immediately, but never queue from an unsaved enable click.
                     let mut enable = false;
-                    if self.page == 1 && self.sidebar_verified {
-                        let mut history = self.automation.history;
-                        ui.switch(&mut history, "自动加载双方战绩");
-                        enable = history && !self.automation.history;
-                        self.automation.history &= history;
+                    if self.page == 1 {
+                        enable = self.live_toolbar(ui, content_width - 28.);
+                    } else {
+                        self.live_tools = 0;
                     }
                     match self.page {
                         0 => self.heroes(ui, content_width - 28.),
                         3 => self.mage.show(ui),
                         4 => self.settings(ui),
                         1 if self.live.is_some() || !self.bench.is_empty() => self.live_view(ui),
-                        1 if self.games.is_empty() => {}
+                        1 if self.games.is_empty() || self.in_progress() => {}
                         1 => self.versus(ui),
                         _ => self.review(ui),
                     }
@@ -958,8 +974,12 @@ impl Dashboard {
         if previous.2 != self.min {
             self.analyze()
         }
-        if let Some(w) = &self.worker {
-            w.configure_history(&before, self.automation.clone());
+        if let Some(w) = &self.worker
+            && let Some(event) = w.configure_history(&before, self.automation.clone())
+        {
+            self.live_focus = None;
+            self.roster_names = false;
+            self.apply_events([BridgeEvent::Live(event)]);
         }
     }
     fn valid_cache(&self) -> Option<(&str, i64)> {
@@ -1679,5 +1699,25 @@ fn pick_context_preserves_archive_route() -> Result<()> {
     app.with_pick_key(Dashboard::tick_assist);
     assert_eq!(app.live, Some(roster));
     assert_eq!(app.live_frame, 2);
+    Ok(())
+}
+
+#[test]
+fn revoke_live_on_account_change() -> Result<()> {
+    for next in ["", "other"] {
+        let mut app = Dashboard::demo_fixture()?;
+        app.apply_events([
+            BridgeEvent::Account("owner".into()),
+            BridgeEvent::Live((app.games[0].clone(), 7)),
+        ]);
+        app.live_focus = Some(("owner".into(), "TEST".into(), 1, "public".into()));
+        app.roster_names = true;
+        app.bench.push(1);
+        app.pinned = Some(1);
+        app.apply_events([BridgeEvent::Account(next.into())]);
+        assert!(app.live.is_none() && app.live_focus.is_none());
+        assert!(app.bench.is_empty() && app.pinned.is_none());
+        assert!(!app.roster_names && app.live_frame == 0);
+    }
     Ok(())
 }

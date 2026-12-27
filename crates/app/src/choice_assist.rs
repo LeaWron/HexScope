@@ -68,7 +68,7 @@ impl Assist {
         }
         self.controls = Controls::default();
         self.retry = None;
-        self.status = "等待进入海克斯大乱斗或确认本人英雄";
+        self.status = "正在同步对局";
     }
     fn start(
         &mut self,
@@ -193,7 +193,7 @@ impl Reader {
             Err(err) => {
                 self.tracker.reset();
                 self.view.status = match err.as_str() {
-                    "未检测到前台游戏窗口" => "等待回到游戏",
+                    "未检测到前台游戏窗口" => "游戏不在前台，切回游戏继续识别",
                     "识别结果已过期" => "等待新画面",
                     "缺少识别运行库，请手动修复安装" => {
                         "识别不可用，缺少运行库，请修复安装或手动补录"
@@ -434,6 +434,11 @@ impl Dashboard {
         }
         if !self.sidebar_verified || self.connected.is_none() {
             self.assist.reset();
+            self.assist.status = if self.connected.is_none() {
+                "客户端未连接"
+            } else {
+                "正在核实本人账号"
+            };
             return;
         }
         if self.assist.retry.is_some_and(|t| Instant::now() < t) {
@@ -448,7 +453,12 @@ impl Dashboard {
             return;
         }
         self.assist.reset();
-        let (Some(w), Some(m)) = (&self.worker, &self.live) else {
+        let Some(w) = &self.worker else {
+            self.assist.status = "客户端未连接";
+            return;
+        };
+        self.assist.status = w.pick_status();
+        let Some(m) = &self.live else {
             return;
         };
         let Some(lease) = w.pick_lease(&self.account, m, self.live_frame) else {
@@ -506,6 +516,86 @@ impl Dashboard {
             self.status = "候选数据不完整，请手动补录".into();
         }
     }
+    pub(super) fn in_progress(&self) -> bool {
+        self.worker.as_ref().map_or_else(
+            || self.live.is_some() && self.bench.is_empty() && !self.tips.active,
+            |worker| worker.in_progress(),
+        )
+    }
+    pub(super) fn live_toolbar(&mut self, ui: &mut Ui, width: f32) -> bool {
+        let playing = self.in_progress();
+        let selecting =
+            !playing && (self.live.is_some() || !self.bench.is_empty() || self.tips.active);
+        let mut enable = false;
+        let stage = if selecting {
+            "选人中"
+        } else if self.live.is_some() {
+            "实时阵容"
+        } else if playing {
+            "对局进行中"
+        } else if self.games.is_empty() {
+            "等待对局开始"
+        } else {
+            "对局回顾"
+        };
+        ui.row().items_center().gap(10).children(|ui| {
+            ui.text(stage).font_bold().text_size(18);
+            if !playing {
+                self.draft_launcher(ui);
+            }
+            for (id, title) in [
+                (1, "快捷设置"),
+                (
+                    2,
+                    if self.assist.enabled {
+                        "局内海克斯推荐 · 开"
+                    } else {
+                        "局内海克斯推荐 · 关"
+                    },
+                ),
+            ] {
+                if ui
+                    .button(if self.live_tools == id {
+                        "收起设置"
+                    } else {
+                        title
+                    })
+                    .clicked()
+                {
+                    self.live_tools = if self.live_tools == id { 0 } else { id };
+                }
+            }
+            if self.sidebar_verified {
+                let mut history = self.automation.history;
+                ui.switch(&mut history, "自动加载双方战绩");
+                // Defer enabling until the frame has saved the setting.
+                enable = history && !self.automation.history;
+                self.automation.history &= history;
+            }
+        });
+        if self.live_tools == 1 {
+            self.draft_panel(ui);
+        }
+        if selecting && !self.draft.presenting() {
+            self.bench_panel(ui, width);
+        }
+        let active = self.assist.enabled
+            && self.assist.job.as_ref().is_some_and(|j| {
+                j.current() && {
+                    let session = j.session.lock().unwrap();
+                    session.has_mage()
+                        || session
+                            .live
+                            .as_ref()
+                            .is_some_and(|(at, _, _)| at.elapsed() < Duration::from_millis(640))
+                }
+            });
+        if self.live_tools == 2 || active {
+            self.with_pick_key(|app| app.assist_panel(ui));
+        }
+        enable
+    }
+
     pub(super) fn assist_panel(&mut self, ui: &mut Ui) {
         ui.row().items_center().gap(8).children(|ui| {
             ui.switch(&mut self.assist.enabled, "局内海克斯推荐");
@@ -848,7 +938,7 @@ mod tests {
                                 shown.iter().map(Option::is_some).collect::<Vec<_>>(),
                                 [false, true, false, false, false, false, true, false]
                             );
-                            assert_eq!(history[2].status, "等待回到游戏");
+                            assert_eq!(history[2].status, "游戏不在前台，切回游戏继续识别");
                             (history, shown)
                         })
                         .join()

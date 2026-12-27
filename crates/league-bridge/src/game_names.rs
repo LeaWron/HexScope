@@ -12,6 +12,7 @@ pub struct InGamePlayer {
 }
 
 pub(crate) struct GameNames {
+    pub(super) combat: Vec<super::combat::Row>,
     pub(crate) players: Vec<InGamePlayer>,
     pub(crate) game_time: f64,
 }
@@ -33,22 +34,42 @@ fn client() -> Option<Client> {
         .ok()
 }
 
-pub(crate) fn fetch(me: &str) -> Option<GameNames> {
+pub(crate) fn fetch(me: &str, include_names: bool) -> Option<GameNames> {
     full_id(me)?;
     let response = client()?.get(URL).send().ok()?;
     if response.status() != StatusCode::OK || response.content_length().is_some_and(|n| n > LIMIT) {
         return None;
     }
-    decode(response, me)
+    decode_feed(response, me, include_names)
 }
 
+#[cfg(test)]
 fn decode(input: impl Read, me: &str) -> Option<GameNames> {
+    parse(&read_frame(input)?, me)
+}
+
+pub(super) fn decode_feed(input: impl Read, me: &str, include_names: bool) -> Option<GameNames> {
+    let v = read_frame(input)?;
+    let game_time = v["gameData"]["gameTime"].as_f64()?;
+    let combat = super::combat::parse(&v, me);
+    let names = include_names.then(|| parse(&v, me)).flatten();
+    if names.is_none() && combat.is_none() {
+        return None;
+    }
+    Some(GameNames {
+        game_time,
+        combat: combat.unwrap_or_default(),
+        players: names.map(|x| x.players).unwrap_or_default(),
+    })
+}
+
+fn read_frame(input: impl Read) -> Option<Value> {
     let mut bytes = Vec::new();
     input.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    parse(&serde_json::from_slice(&bytes).ok()?, me)
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn label(s: &str) -> Option<&str> {
@@ -109,7 +130,7 @@ fn label(s: &str) -> Option<&str> {
     Some(s)
 }
 
-fn full_id(s: &str) -> Option<(&str, &str)> {
+pub(super) fn full_id(s: &str) -> Option<(&str, &str)> {
     let (name, tag) = s.split_once('#')?;
     if !tag.chars().all(char::is_alphanumeric) {
         return None;
@@ -125,7 +146,7 @@ fn fields(v: &Value, allowed: &[&str]) -> Option<()> {
         .then_some(())
 }
 
-fn identity(v: &Value, active: bool) -> Option<(&str, Option<&str>)> {
+pub(super) fn identity(v: &Value, active: bool) -> Option<(&str, Option<&str>)> {
     let mut name = None;
     let mut tag = None;
     let mut empty_legacy_name = false;
@@ -236,7 +257,11 @@ fn parse(frame: &Value, me: &str) -> Option<GameNames> {
     {
         return None;
     }
-    Some(GameNames { players, game_time })
+    Some(GameNames {
+        players,
+        game_time,
+        combat: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -314,7 +339,7 @@ mod tests {
     #[test]
     fn builds_tls_without_sending() {
         assert!(client().is_some());
-        let _: fn(&str) -> Option<GameNames> = fetch;
+        let _: fn(&str, bool) -> Option<GameNames> = fetch;
     }
 
     #[test]

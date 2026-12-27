@@ -621,67 +621,71 @@ impl Dashboard {
             });
         }
     }
+    fn summarize<'a>(db: &Storage, games: impl IntoIterator<Item = &'a MatchRecord>) -> Details {
+        let mut summary = Details::new();
+        for g in games.into_iter().filter(|g| g.platform_id != "DEMO") {
+            let Ok(Some(bytes)) = db.raw(&g.platform_id, g.game_id) else { continue };
+            if let Some(ms) = archived_start(&bytes) {
+                summary
+                    .entry(format!("start:{}", record_key(&g.platform_id, g.game_id, "")))
+                    .or_default()
+                    .insert("ms".into(), ms as f64);
+            }
+            cache_objectives(&mut summary, g, &bytes);
+            let stopped = interrupted(&bytes);
+            let raw = match core_model::details(&bytes) {
+                Ok(d) => d,
+                Err(_) => Details::new(),
+            };
+            for p in &g.participants {
+                let mut row = raw.get(&p.puuid).cloned().unwrap_or_default();
+                row.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "kills"
+                            | "deaths"
+                            | "assists"
+                            | "win"
+                            | "gameEndedInEarlySurrender"
+                            | "kda"
+                            | "goldEarned"
+                            | "goldPerMinute"
+                            | "totalHeal"
+                            | "totalHealsOnTeammates"
+                            | "totalUnitsHealed"
+                            | "timeCCingOthers"
+                            | "totalTimeSpentDead"
+                            | "damageSelfMitigated"
+                            | "physicalDamageDealtToChampions"
+                            | "magicDamageDealtToChampions"
+                            | "trueDamageDealtToChampions"
+                            | "physicalDamageTaken"
+                            | "magicDamageTaken"
+                            | "trueDamageTaken"
+                            | "teamDamagePercentage"
+                            | "damageTakenOnTeamPercentage"
+                            | "soloKills"
+                            | "killParticipation"
+                            | "totalDamageDealtToChampions"
+                            | "totalDamageTaken"
+                            | "totalDamageShieldedOnTeammates"
+                    )
+                });
+                if stopped {
+                    row.insert("interrupted".into(), 1.);
+                }
+                summary.insert(participant_key(p), row);
+            }
+        }
+        summary
+    }
     fn records<'a>(
         db: &Storage,
         games: &[MatchRecord],
         cache: &'a std::cell::RefCell<Option<(String, i64, Details)>>,
     ) -> Records<'a> {
         if cache.borrow().is_none() {
-            let mut summary = Details::new();
-            for g in games.iter().filter(|g| g.platform_id != "DEMO") {
-                let Ok(Some(bytes)) = db.raw(&g.platform_id, g.game_id) else { continue };
-                if let Some(ms) = archived_start(&bytes) {
-                    summary
-                        .entry(format!("start:{}", record_key(&g.platform_id, g.game_id, "")))
-                        .or_default()
-                        .insert("ms".into(), ms as f64);
-                }
-                cache_objectives(&mut summary, g, &bytes);
-                let stopped = interrupted(&bytes);
-                let raw = match core_model::details(&bytes) {
-                    Ok(d) => d,
-                    Err(_) => Details::new(),
-                };
-                for p in &g.participants {
-                    let mut row = raw.get(&p.puuid).cloned().unwrap_or_default();
-                    row.retain(|k, _| {
-                        matches!(
-                            k.as_str(),
-                            "kills"
-                                | "deaths"
-                                | "assists"
-                                | "win"
-                                | "gameEndedInEarlySurrender"
-                                | "kda"
-                                | "goldEarned"
-                                | "goldPerMinute"
-                                | "totalHeal"
-                                | "totalHealsOnTeammates"
-                                | "totalUnitsHealed"
-                                | "timeCCingOthers"
-                                | "totalTimeSpentDead"
-                                | "damageSelfMitigated"
-                                | "physicalDamageDealtToChampions"
-                                | "magicDamageDealtToChampions"
-                                | "trueDamageDealtToChampions"
-                                | "physicalDamageTaken"
-                                | "magicDamageTaken"
-                                | "trueDamageTaken"
-                                | "teamDamagePercentage"
-                                | "damageTakenOnTeamPercentage"
-                                | "soloKills"
-                                | "killParticipation"
-                                | "totalDamageDealtToChampions"
-                                | "totalDamageTaken"
-                                | "totalDamageShieldedOnTeammates"
-                        )
-                    });
-                    if stopped {
-                        row.insert("interrupted".into(), 1.);
-                    }
-                    summary.insert(participant_key(p), row);
-                }
-            }
+            let summary = Self::summarize(db, games);
             cache.replace(Some((String::new(), 0, summary)));
         }
         Records(std::cell::Ref::map(cache.borrow(), |v| {

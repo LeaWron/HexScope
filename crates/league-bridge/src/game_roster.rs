@@ -5,8 +5,14 @@ const LEASE: Duration = Duration::from_secs(5);
 const REFRESH: Duration = Duration::from_secs(3);
 const MAX_RETRY: Duration = Duration::from_secs(20);
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 pub(super) struct Key {
+    raw: (MatchRecord, Vec<LiveSeat>),
+    candidates: Vec<(usize, i64, String)>,
+    source_ids: Vec<(Option<String>, Option<i64>)>,
+    revision: u64,
+    names: bool,
+    blocked: Vec<bool>,
     frame: u64,
     connection: u64,
     generation: u64,
@@ -25,6 +31,7 @@ struct View {
     started: Instant,
     stamp: Arc<()>,
     result: Option<(Instant, Vec<InGamePlayer>)>,
+    combat: Vec<combat::Row>,
     clock: Option<f64>,
     retry: Duration,
 }
@@ -46,6 +53,7 @@ impl Panel {
 fn current(st: &history::State, v: &View) -> bool {
     let k = &v.key;
     v.observed.elapsed() < LEASE
+        && st.session_revision == k.revision
         && now() < k.expires
         && st.connection == k.connection
         && st.generation == k.generation
@@ -65,6 +73,16 @@ fn current(st: &history::State, v: &View) -> bool {
             .privacy
             .current()
             .is_some_and(|c| c.c.platform_id == k.region && v.client.ptr_eq(&Arc::downgrade(c)))
+        && !st.denied.contains(&k.owner)
+        && !st.expired.contains(&k.owner)
+        && !st.rank_denied.contains(&k.owner)
+        && st.privacy.public(&k.owner) != Some(false)
+        && !st.privacy.revoked_since(&k.owner, v.started)
+}
+
+fn names_allowed(st: &history::State, v: &View) -> bool {
+    let k = &v.key;
+    k.names
         && st.denied.is_empty()
         && st.expired.is_empty()
         && st.rank_denied.is_empty()
@@ -72,10 +90,12 @@ fn current(st: &history::State, v: &View) -> bool {
             m.participants
                 .iter()
                 .map(|p| p.puuid.as_str())
+                .chain(st.privacy.candidates.iter().map(|(_, _, id)| id.as_str()))
                 .chain([k.owner.as_str()])
                 .all(|id| {
                     id.is_empty()
                         || (st.privacy.public(id) != Some(false)
+                            && !st.privacy.identity_stopped(id)
                             && !st.privacy.revoked_since(id, v.started))
                 })
         })
@@ -85,17 +105,98 @@ pub(super) fn snapshot(st: &history::State) -> Vec<InGamePlayer> {
     st.panel
         .view
         .as_ref()
-        .filter(|v| current(st, v))
+        .filter(|v| current(st, v) && names_allowed(st, v))
         .and_then(|v| v.result.as_ref())
         .filter(|(t, _)| t.elapsed() < LEASE)
         .map(|(_, rows)| rows.clone())
         .unwrap_or_default()
 }
 
-pub(super) fn eligible(
+pub(super) fn combat_snapshot(
+    st: &history::State,
+) -> Vec<std::result::Result<LiveCombat, CombatGap>> {
+    st.panel
+        .view
+        .as_ref()
+        .filter(|v| current(st, v) && v.result.as_ref().is_some_and(|(t, _)| t.elapsed() < LEASE))
+        .and_then(|v| {
+            // Raw IDs may veto disclosure even after automatic profile lookup is disabled.
+            let mut blocked = v.key.blocked.clone();
+            for (flag, (id, _)) in blocked.iter_mut().zip(&v.key.source_ids) {
+                if let Some(id) = id {
+                    *flag |= st.denied.contains(id)
+                        || st.expired.contains(id)
+                        || st.rank_denied.contains(id)
+                        || st.privacy.public(id) == Some(false)
+                        || st.privacy.revoked_since(id, v.started);
+                }
+            }
+            combat::join(st, &v.combat, v.started, &blocked)
+        })
+        .unwrap_or_else(|| {
+            vec![
+                Err(CombatGap::Unavailable);
+                st.roster_view
+                    .as_ref()
+                    .map_or(0, |(_, m, _)| m.participants.len())
+            ]
+        })
+}
+
+pub(super) fn restricted(p: &Value) -> bool {
+    !roster::profile_allowed(p)
+        || [
+            "isBot",
+            "bot",
+            "isPseudonymized",
+            "isMasked",
+            "isPseudonym",
+            "isAlias",
+            "isRestricted",
+            "masked",
+            "isNameObfuscated",
+            "isNameMasked",
+            "isDisguised",
+        ]
+        .iter()
+        .any(|key| p.get(*key).is_some_and(|x| x != false))
+        || ["alias", "pseudonym", "maskedName", "obfuscatedName"]
+            .iter()
+            .any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v != ""))
+        || [
+            "gameName",
+            "summonerName",
+            "riotIdGameName",
+            "displayName",
+            "riotId",
+        ]
+        .iter()
+        .any(|key| {
+            p[*key].as_str().is_some_and(|name| {
+                matches!(
+                    riot_id_parts(name, "")
+                        .0
+                        .to_ascii_lowercase()
+                        .trim_end_matches(|c: char| c.is_ascii_digit() || c == ' '),
+                    "masked" | "alias" | "pseudonym" | "restricted" | "化名"
+                )
+            })
+        })
+        || ["status", "statusCode", "errorCode"].iter().any(|key| {
+            p.get(*key).is_some_and(|x| {
+                matches!(x.as_i64(), Some(401 | 403))
+                    || matches!(
+                        x.as_str(),
+                        Some("401" | "403" | "PRIVATE" | "FORBIDDEN" | "UNAUTHORIZED")
+                    )
+            })
+        })
+}
+
+pub(super) fn feed_key(
     st: &history::State,
     frame: u64,
-    enabled: bool,
+    history_enabled: bool,
     phase: &str,
     me: &Value,
     s: &SessionCache,
@@ -104,11 +205,11 @@ pub(super) fn eligible(
     let (f, m, seats) = st.roster_view.as_ref()?;
     let (name, tag) = public_name(me, true);
     let data = &game["gameData"];
-    if !enabled
-        || phase != "InProgress"
+    if phase != "InProgress"
         || *f != frame
         || m.game_id <= 0
-        || num(data, "gameId") != m.game_id
+        || pick::number(&data["gameId"]) != Some(m.game_id)
+        || !current_game(game)
         || s.platform_id != m.platform_id
         || me["puuid"] != s.puuid
         || !public_identity(&s.puuid, name)
@@ -132,72 +233,64 @@ pub(super) fn eligible(
         || s.expires_at <= now()
         || s.sgp_token.trim().is_empty()
         || seats.len() != 10
-        || !seats.iter().any(|p| p.identity == SeatIdentity::Pending)
-        || seats.iter().any(|p| p.identity == SeatIdentity::Hidden)
         || m.participants.len() != 10
-        || m.participants.iter().any(|p| p.champion_id <= 0)
         || [100, 200]
             .iter()
             .any(|team| m.participants.iter().filter(|p| p.team_id == *team).count() != 5)
-        || [me, game, data]
-            .into_iter()
-            .chain(
-                ["teamOne", "teamTwo"]
-                    .into_iter()
-                    .flat_map(|side| data[side].as_array().into_iter().flatten()),
-            )
-            .any(|p| {
-                [
-                    "isBot",
-                    "bot",
-                    "isPseudonymized",
-                    "isMasked",
-                    "isPseudonym",
-                    "isAlias",
-                    "isRestricted",
-                    "masked",
-                    "isNameObfuscated",
-                    "isNameMasked",
-                    "isDisguised",
-                ]
-                .iter()
-                .any(|key| p.get(*key).is_some_and(|x| x != false))
-                    || ["alias", "pseudonym", "maskedName", "obfuscatedName"]
-                        .iter()
-                        .any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v != ""))
-                    || [
-                        "gameName",
-                        "summonerName",
-                        "riotIdGameName",
-                        "displayName",
-                        "riotId",
-                    ]
-                    .iter()
-                    .any(|key| {
-                        p[*key].as_str().is_some_and(|name| {
-                            matches!(
-                                riot_id_parts(name, "")
-                                    .0
-                                    .to_ascii_lowercase()
-                                    .trim_end_matches(|c: char| c.is_ascii_digit() || c == ' '),
-                                "masked" | "alias" | "pseudonym" | "restricted" | "化名"
-                            )
-                        })
-                    })
-                    || ["status", "statusCode", "errorCode"].iter().any(|key| {
-                        p.get(*key).is_some_and(|x| {
-                            matches!(x.as_i64(), Some(401 | 403))
-                                || matches!(
-                                    x.as_str(),
-                                    Some("401" | "403" | "PRIVATE" | "FORBIDDEN" | "UNAUTHORIZED")
-                                )
-                        })
-                    })
-            })
     {
         return None;
     }
+    if [me, game, data].into_iter().any(restricted) {
+        return None;
+    }
+    let blocked: Vec<_> = ["teamOne", "teamTwo"]
+        .into_iter()
+        .flat_map(|side| data[side].as_array().into_iter().flatten())
+        .enumerate()
+        .map(|(i, p)| {
+            restricted(p)
+                || ["teamId", "team"].iter().any(|k| {
+                    p.get(*k).is_some_and(|v| {
+                        pick::number(v) != m.participants.get(i).map(|q| q.team_id)
+                    })
+                })
+        })
+        .collect();
+    if blocked.len() != seats.len() || seats.iter().zip(&blocked).any(|(p, b)| p.is_self && *b) {
+        return None;
+    }
+    let names = history_enabled
+        && seats.iter().any(|p| p.identity == SeatIdentity::Pending)
+        && !seats.iter().any(|p| p.identity == SeatIdentity::Hidden)
+        && m.participants.iter().all(|p| p.champion_id > 0)
+        && !blocked.contains(&true);
+    if !names
+        && !seats.iter().zip(&m.participants).any(|(seat, p)| {
+            seat.is_self
+                && seat.identity != SeatIdentity::Hidden
+                && p.puuid == s.puuid
+                && p.champion_id > 0
+        })
+    {
+        return None;
+    }
+    let raw = roster::parse_live(&s.platform_id, game, false, Some(me));
     Some(Key {
+        candidates: roster::candidates(game, &raw.0, &raw.1, me),
+        raw,
+        source_ids: ["teamOne", "teamTwo"]
+            .into_iter()
+            .flat_map(|side| data[side].as_array().into_iter().flatten())
+            .map(|p| {
+                (
+                    p["puuid"].as_str().map(str::to_owned),
+                    pick::number(&p["summonerId"]),
+                )
+            })
+            .collect(),
+        revision: st.session_revision,
+        blocked,
+        names,
         frame,
         connection: st.connection,
         generation: st.generation,
@@ -210,11 +303,72 @@ pub(super) fn eligible(
     })
 }
 
+// Drop history and every name supplement, including in-flight responses.
+// Rejoin the original observations against the source roster without renewing either lease.
+pub(super) fn toggle(st: &mut history::State, enabled: bool) -> (MatchRecord, u64) {
+    let valid = combat_snapshot(st);
+    if !valid.iter().any(|r| r.is_ok()) {
+        st.reset();
+        return Default::default();
+    }
+    let mut v = st.panel.view.take().unwrap();
+    let slots = std::mem::take(&mut st.privacy.raw_slots);
+    privacy::Cache::reset_history(st);
+    let Some(client) = st.privacy.current() else {
+        return Default::default();
+    };
+    v.client = Arc::downgrade(client);
+    st.privacy.raw_slots = slots;
+    if enabled {
+        st.privacy.candidates = v.key.candidates.clone();
+    }
+    st.privacy.expires_at = v.key.expires;
+    let (m, seats) = &v.key.raw;
+    st.privacy.roster(m);
+    st.scope = Some(scope(&v.key.owner, m));
+    let frame = st.publish_roster(m, seats.clone());
+    let event = (m.clone(), frame);
+    v.key.generation = st.generation;
+    v.key.frame = frame;
+    v.key.names = false;
+    v.stamp = Arc::new(());
+    v.result.as_mut().unwrap().1.clear();
+    st.panel.view = Some(v);
+    event
+}
+
+// Profile completion can change the published frame while the source stays identical.
+// begin compares the entire source key and current client before reusing the observation.
+pub(super) fn publish(st: &mut history::State, m: &MatchRecord, seats: Vec<LiveSeat>) -> u64 {
+    let view = st.panel.view.take();
+    let frame = st.publish_roster(m, seats);
+    if let Some(mut v) = view {
+        if v.key.frame != frame {
+            v.key.frame = frame;
+            v.stamp = Arc::new(());
+            if let Some((_, names)) = &mut v.result {
+                names.clear();
+            }
+        }
+        st.panel.view = Some(v);
+    }
+    frame
+}
+
 fn begin(st: &mut history::State, key: Option<Key>) -> Option<(Arc<()>, String)> {
     let Some(key) = key else {
         st.panel.clear();
         return None;
     };
+    if let Some(v) = &mut st.panel.view
+        && v.key.names != key.names
+    {
+        v.key.names = key.names;
+        v.stamp = Arc::new(());
+        if let Some((_, names)) = &mut v.result {
+            names.clear();
+        }
+    }
     let t = Instant::now();
     if !st
         .panel
@@ -231,6 +385,7 @@ fn begin(st: &mut history::State, key: Option<Key>) -> Option<(Arc<()>, String)>
             stamp: Arc::new(()),
             result: None,
             clock: None,
+            combat: Vec::new(),
             retry: REFRESH,
         };
         if !current(st, &v) {
@@ -269,12 +424,21 @@ fn finish(
     }
     let v = st.panel.view.as_mut().unwrap();
     v.result = None;
+    v.combat.clear();
     if let Some(rows) = result.filter(|r| {
         sent.elapsed() < LEASE && r.game_time.is_finite() && r.game_time >= v.clock.unwrap_or(0.0)
     }) {
         v.retry = REFRESH;
         v.clock = Some(rows.game_time);
-        v.result = Some((Instant::now(), rows.players));
+        v.combat = rows.combat;
+        v.result = Some((
+            sent,
+            if v.key.names {
+                rows.players
+            } else {
+                Vec::new()
+            },
+        ));
         st.panel.next = Some(Instant::now() + REFRESH);
     } else {
         st.panel.next = Some(Instant::now() + v.retry);
@@ -286,6 +450,7 @@ pub(super) fn tick(shared: &history::Shared, st: &mut history::State, key: Optio
     let Some((stamp, id)) = begin(st, key) else {
         return;
     };
+    let names = st.panel.view.as_ref().is_some_and(|v| names_allowed(st, v));
     let sent = Instant::now();
     let state = shared.clone();
     if thread::Builder::new()
@@ -298,10 +463,10 @@ pub(super) fn tick(shared: &history::Shared, st: &mut history::State, key: Optio
                     .is_some_and(|v| Arc::ptr_eq(&v.stamp, &stamp) && current(&st, v))
             };
             #[cfg(not(test))]
-            let result = valid.then(|| game_names::fetch(&id)).flatten();
+            let result = valid.then(|| game_names::fetch(&id, names)).flatten();
             #[cfg(test)]
             let result = {
-                let _ = (valid, id);
+                let _ = (valid, id, names);
                 None
             };
             finish(&mut state.lock().unwrap(), stamp, sent, result);
@@ -342,6 +507,7 @@ mod tests {
     }
     fn rows(time: f64) -> Option<game_names::GameNames> {
         Some(game_names::GameNames {
+            combat: Vec::new(),
             game_time: time,
             players: (0..10)
                 .map(|i| InGamePlayer {
@@ -362,7 +528,7 @@ mod tests {
         let f = st.publish_roster(&m, seats);
         // Advance the scheduler relative to a fixed origin without sleeping.
         let poll = |st: &mut history::State| {
-            let key = eligible(st, f, true, "InProgress", &me, &s, &game);
+            let key = feed_key(st, f, true, "InProgress", &me, &s, &game);
             begin(st, key)
         };
         for i in 0..302 {
@@ -392,19 +558,35 @@ mod tests {
             st.panel.next = Some(deadline - delay);
         }
         me["riotId"] = json!("Other#TEST");
-        assert!(eligible(&st, f, true, "InProgress", &me, &s, &game).is_none());
+        assert!(feed_key(&st, f, true, "InProgress", &me, &s, &game).is_none());
         me["riotId"] = Value::Null;
         me["tagLine"] = Value::Null;
-        assert!(eligible(&st, f, true, "InProgress", &me, &s, &game).is_none());
+        assert!(feed_key(&st, f, true, "InProgress", &me, &s, &game).is_none());
     }
     #[test]
     fn panel_gate() {
         let (mut st, me, s, game) = fixture();
         let f = st.roster_view.as_ref().unwrap().0;
-        for phase in ["GameStart", "ChampSelect", "EndOfGame"] {
-            assert!(eligible(&st, f, true, phase, &me, &s, &game).is_none());
+        for phase in ["Matchmaking", "GameStart", "ChampSelect", "EndOfGame"] {
+            assert!(feed_key(&st, f, false, phase, &me, &s, &game).is_none());
+            assert!(feed_key(&st, f, true, phase, &me, &s, &game).is_none());
         }
-        assert!(eligible(&st, f, false, "InProgress", &me, &s, &game).is_none());
+        let combat_only = feed_key(&st, f, false, "InProgress", &me, &s, &game).unwrap();
+        assert!(!combat_only.names);
+        let (stamp, _) = begin(&mut st, Some(combat_only)).unwrap();
+        finish(&mut st, stamp, Instant::now(), rows(1.));
+        assert!(snapshot(&st).is_empty());
+        assert!(
+            st.panel
+                .view
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .1
+                .is_empty()
+        );
         for flag in [
             json!({"nameVisibilityType":"HIDDEN"}),
             json!({"privacy":"PRIVATE"}),
@@ -417,14 +599,14 @@ mod tests {
             g["gameData"]["teamTwo"][1]["championId"] = json!(2);
             let (m, seats) = roster::parse_live("HN1", &g, false, Some(&me));
             let f = st.publish_roster(&m, seats);
-            assert!(eligible(&st, f, true, "InProgress", &me, &s, &g).is_none());
+            assert!(feed_key(&st, f, true, "InProgress", &me, &s, &g).is_none_or(|k| !k.names));
         }
     }
     #[test]
     fn same_frame_refresh_failure_and_rollback() {
         let (mut st, me, s, game) = fixture();
         let f = st.roster_view.as_ref().unwrap().0;
-        let key = |st: &history::State| eligible(st, f, true, "InProgress", &me, &s, &game);
+        let key = |st: &history::State| feed_key(st, f, true, "InProgress", &me, &s, &game);
         let before = st.roster_view.clone();
         for (result, n) in [(rows(20.), 10), (rows(19.), 0), (rows(21.), 10), (None, 0)] {
             st.panel.next = None;
@@ -445,7 +627,7 @@ mod tests {
         for case in 0..10 {
             let (mut st, me, s, game) = fixture();
             let f = st.roster_view.as_ref().unwrap().0;
-            let key = eligible(&st, f, true, "InProgress", &me, &s, &game);
+            let key = feed_key(&st, f, true, "InProgress", &me, &s, &game);
             let (stamp, _) = begin(&mut st, key).unwrap();
             let mut sent = Instant::now();
             match case {
@@ -462,6 +644,186 @@ mod tests {
             }
             finish(&mut st, stamp, sent, rows(12.));
             assert!(st.panel.view.as_ref().is_none_or(|v| v.result.is_none()));
+        }
+    }
+    #[test]
+    fn combat_http_red_owner_and_partial_rows() {
+        use reqwest::blocking::Client;
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        for (mode, history) in [(0, true), (1, true), (2, true), (1, false), (2, false)] {
+            let (mut st, me, s, mut game) = fixture();
+            let mut rows = Vec::new();
+            for (i, hero) in [
+                "安妮",
+                "奥拉夫",
+                "加里奥",
+                "崔斯特",
+                "赵信",
+                "厄加特",
+                "乐芙兰",
+                "弗拉基米尔",
+                "费德提克",
+                "凯尔",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let name = if i == 5 {
+                    "Example".to_string()
+                } else {
+                    format!("青云{i}")
+                };
+                let mut p = json!({"championId":i+1});
+                if i == 5 || mode != 0 {
+                    p["puuid"] = if i == 5 {
+                        json!("owner")
+                    } else {
+                        json!(format!("test-{i}"))
+                    };
+                }
+                if mode == 2 || i == 5 {
+                    p["gameName"] = json!(name);
+                    p["tagLine"] = json!("TEST");
+                }
+                game["gameData"][if i < 5 { "teamOne" } else { "teamTwo" }][i % 5] = p;
+                rows.push(json!({"team":if i<5{"ORDER"}else{"CHAOS"},"isBot":false,"championName":hero,"level":i+1,"scores":{"kills":i,"deaths":0,"assists":2},"items":[{"itemID":1001}],"riotIdGameName":name,"riotIdTagLine":"TEST","summonerName":name}));
+            }
+            let (m, seats) = roster::parse_live("HN1", &game, false, Some(&me));
+            assert_eq!(m.participants[5].team_id, 200);
+            assert!(seats[5].is_self);
+            if mode == 2 {
+                assert!(seats.iter().all(|p| p.identity == SeatIdentity::Public))
+            }
+            let (worker, _rx) = older::tests::fixture();
+            // Hold the flight while live_tick publishes the actual poll key.
+            st.panel.busy = true;
+            *worker.state.lock().unwrap() = st;
+            let client = LcuClient::new(config("1", "fixture", "HN1").unwrap()).unwrap();
+            let (live, _, _, f, _) = live_tick(
+                &worker.state,
+                &client,
+                &s,
+                &game,
+                &me,
+                "InProgress",
+                history,
+                &worker.commands.picks,
+                &Arc::new(true.into()),
+                Instant::now(),
+                local_pick("InProgress", &game, &me, "HN1"),
+            );
+            let (stamp, id, names) = {
+                let state = worker.state.lock().unwrap();
+                let view = state.panel.view.as_ref().unwrap();
+                assert!(history || !view.key.names);
+                (
+                    view.stamp.clone(),
+                    view.key.me.clone(),
+                    names_allowed(&state, view),
+                )
+            };
+            rows.reverse();
+            let mut v = json!({"gameData":{"gameTime":20.5},"activePlayer":{"riotId":"Example#TEST"},"allPlayers":rows});
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = v.to_string();
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut buf = [0; 2048];
+                let n = conn.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                assert!(req.starts_with("get /liveclientdata/allgamedata "));
+                assert!(!req.contains("authorization"));
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            });
+            let response = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap()
+                .get(format!("http://{addr}/liveclientdata/allgamedata"))
+                .send()
+                .unwrap();
+            let result = game_names::decode_feed(response, &id, names);
+            if !history {
+                assert!(result.as_ref().unwrap().players.is_empty());
+            }
+            server.join().unwrap();
+            finish(
+                &mut worker.state.lock().unwrap(),
+                stamp,
+                Instant::now(),
+                result,
+            );
+            assert!(worker.live_snapshot("other", &live, f).is_none());
+            let snap = worker.live_snapshot("owner", &live, f).unwrap();
+            assert!(history || snap.game_players.is_empty());
+            let mut st = worker.state.lock().unwrap();
+            assert_eq!(snap.combat.len(), 10);
+            for (i, r) in snap.combat.iter().enumerate() {
+                let p = r.as_ref().unwrap();
+                assert_eq!(
+                    (p.level, p.kills, p.deaths, p.assists),
+                    (Some(i as u8 + 1), Some(i as u32), Some(0), Some(2))
+                );
+                assert_eq!(p.items, Some(vec![1001]));
+            }
+            if mode == 1 {
+                let candidate = "test-0".to_owned();
+                st.privacy.candidates.push((0, 100, candidate.clone()));
+                st.denied.insert(candidate.clone());
+                assert_eq!(combat_snapshot(&st)[0], Err(CombatGap::Restricted));
+                assert!(snapshot(&st).is_empty());
+                st.denied.remove(&candidate);
+                st.privacy.candidates.clear();
+            }
+            let update = |st: &mut history::State, v: &Value| {
+                st.panel.next = None;
+                let key = feed_key(st, f, history, "InProgress", &me, &s, &game);
+                let (stamp, id) = begin(st, key).unwrap();
+                finish(
+                    st,
+                    stamp,
+                    Instant::now(),
+                    game_names::decode_feed(v.to_string().as_bytes(), &id, history),
+                );
+                combat_snapshot(st)
+            };
+            v["allPlayers"][9]["privacy"] = json!("PRIVATE");
+            v["allPlayers"][8]["scores"] = json!({"kills":-1});
+            v["allPlayers"][8]["level"] = json!(0);
+            v["allPlayers"][7]["championName"] = json!("崔斯特");
+            v["allPlayers"][5]["riotIdTagLine"] = Value::Null;
+            let out = update(&mut st, &v);
+            assert_eq!(out[0], Err(CombatGap::Restricted));
+            assert_eq!(out[1].as_ref().unwrap().kills, None);
+            assert_eq!(out[1].as_ref().unwrap().level, None);
+            assert_eq!(out[2], Err(CombatGap::MissingChampion));
+            assert_eq!(out[3], Err(CombatGap::Ambiguous));
+            assert!(out[4..].iter().all(|r| r.is_ok()));
+            assert!(snapshot(&st).is_empty());
+            st.panel.view.as_mut().unwrap().result.as_mut().unwrap().0 -= LEASE;
+            assert!(combat_snapshot(&st).iter().all(|r| r.is_err()));
+            v["gameData"]["gameTime"] = json!(1);
+            assert!(update(&mut st, &v).iter().all(|r| r.is_err()));
+            v["gameData"]["gameTime"] = json!(22);
+            v["activePlayer"] = json!({"summonerName":"Example"});
+            v["allPlayers"][9] = json!({"team":"ORDER","riotId":"Example#ALT","isBot":false});
+            assert!(update(&mut st, &v).iter().all(|r| r.is_err()));
+            v["activePlayer"] = json!({"riotId":"Example#TEST"});
+            assert!(update(&mut st, &v)[5].is_ok());
+            st.scope.as_mut().unwrap().2 += 1;
+            assert!(combat_snapshot(&st).iter().all(|r| r.is_err()));
         }
     }
 }

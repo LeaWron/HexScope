@@ -10,6 +10,11 @@ const VISIBLE: Duration = Duration::from_secs(2);
 const LEASE: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub(super) struct Cache {
+    pub(super) raw_slots: Vec<(i64, String, String)>,
+    pub(super) expires_at: i64,
+    pub(super) candidates: Vec<(usize, i64, String)>,
+    names: HashMap<String, (String, String)>,
+    automatic: std::collections::HashSet<String>,
     client: Option<(Arc<LcuClient>, Instant)>,
     live: Option<(HashMap<String, String>, Instant)>,
     visible_live: HashMap<String, (Instant, Instant)>,
@@ -18,14 +23,28 @@ pub(super) struct Cache {
     results: HashMap<String, (Outcome, Instant)>,
     pub(super) retry: Option<Instant>,
     // Connection-scoped stops survive phase changes, unlike badge results.
+    retryable: std::collections::HashSet<String>,
     failures: HashMap<String, (Failure, u8, Option<Instant>)>,
 }
 
 impl Cache {
+    pub(super) fn reset_history(st: &mut history::State) {
+        let client = st.privacy.client.take();
+        let mut restricted = std::mem::take(&mut st.privacy.results);
+        restricted.retain(|_, (result, _)| *result == Outcome::Known(true));
+        st.reset();
+        // Rotate the Arc so old profile callbacks cannot publish into the new generation.
+        if let Some((c, observed)) = client {
+            st.privacy.bind(&c);
+            st.privacy.client.as_mut().unwrap().1 = observed;
+            st.privacy.results = restricted;
+        }
+    }
     pub fn invalidate(&mut self) {
         *self = Self {
             retry: self.retry,
             revoked: std::mem::take(&mut self.revoked),
+            retryable: std::mem::take(&mut self.retryable),
             failures: std::mem::take(&mut self.failures),
             ..Default::default()
         };
@@ -33,6 +52,7 @@ impl Cache {
     pub(super) fn disconnect(&mut self) {
         self.revoked.clear();
         self.failures.clear();
+        self.retryable.clear();
     }
     fn failure(&self, id: &str, now: Instant) -> Option<Failure> {
         let &(error, _, until) = self.failures.get(id)?;
@@ -58,6 +78,82 @@ impl Cache {
             }),
             Instant::now(),
         ));
+    }
+    fn authorized(&self, id: &str) -> bool {
+        !self.candidates.iter().any(|(_, _, uid)| uid == id) || self.expires_at > now()
+    }
+
+    fn ambiguous(&self, id: &str, m: &MatchRecord) -> bool {
+        let Some((name, tag)) = self.names.get(id) else {
+            return false;
+        };
+        let conflicts = |n: &str, t: &str| {
+            n.eq_ignore_ascii_case(name)
+                && (t.is_empty() || tag.is_empty() || t.eq_ignore_ascii_case(tag))
+        };
+        self.names.iter().any(|(other, (n, t))| {
+            other != id && self.public(other) == Some(true) && conflicts(n, t)
+        }) || m
+            .participants
+            .iter()
+            .any(|p| p.puuid != id && conflicts(&p.riot_name, &p.riot_tag))
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        m: &mut MatchRecord,
+        seats: &mut [LiveSeat],
+        denied: &std::collections::HashSet<String>,
+        cooling: bool,
+    ) {
+        self.automatic.clear();
+        for (p, seat) in m.participants.iter_mut().zip(seats.iter_mut()) {
+            if self.identity_stopped(&p.puuid) {
+                p.puuid.clear();
+                p.riot_name.clear();
+                p.riot_tag.clear();
+                seat.identity = SeatIdentity::Hidden;
+                seat.is_self = false;
+            }
+        }
+        for (i, _, id) in self.candidates.clone() {
+            if denied.contains(&id) || !self.authorized(&id) {
+                continue;
+            }
+            self.automatic.insert(id.clone());
+            if !cooling {
+                self.demand(&id);
+            }
+            if self.public(&id) == Some(true)
+                && let Some((name, tag)) = self.names.get(&id)
+            {
+                if self.ambiguous(&id, m) {
+                    continue;
+                }
+                let p = &mut m.participants[i];
+                p.puuid = id;
+                p.riot_name = name.clone();
+                p.riot_tag = tag.clone();
+                seats[i].identity = SeatIdentity::Public;
+            }
+        }
+    }
+    pub(super) fn sustain(
+        &mut self,
+        m: &MatchRecord,
+        denied: &std::collections::HashSet<String>,
+        cooling: bool,
+    ) {
+        for p in &m.participants {
+            let id = &p.puuid;
+            if !denied.contains(id) && self.live_current(&m.platform_id, id, &p.riot_name) {
+                self.automatic.insert(id.clone());
+                self.renew(id);
+                if !cooling {
+                    self.demand(id);
+                }
+            }
+        }
     }
     pub fn roster(&mut self, m: &MatchRecord) {
         let rows: HashMap<_, _> = m
@@ -91,6 +187,13 @@ impl Cache {
     // Cooldown gates dispatch, not the validity of previously loaded rows.
     // A profile badge never grants history access. The selected request must
     // still pass the caller's owner, region, session and denial checks.
+    pub(super) fn identity_stopped(&self, id: &str) -> bool {
+        self.revoked.contains_key(id)
+            || matches!(
+                self.failure(id, Instant::now()),
+                Some(Failure::CrossRegion | Failure::ProfileMismatch)
+            )
+    }
     pub(super) fn manual_access(&self, id: &str) -> std::result::Result<(), older::Error> {
         self.current().ok_or(Failure::Unavailable)?;
         if !profile_source::identity(id) || self.revoked.contains_key(id) {
@@ -144,9 +247,15 @@ impl Cache {
     pub(super) fn history_lease(&self, id: &str) -> Option<Instant> {
         let &(start, last) = self.visible_live.get(id)?;
         let (rows, t) = self.live.as_ref()?;
-        (last.elapsed() < VISIBLE
+        (self.candidates.iter().all(|(_, _, uid)| {
+            uid != id
+                || self.authorized(id)
+                    && self.public(id) == Some(true)
+                    && self.names.contains_key(id)
+        }) && last.elapsed() < VISIBLE
             && t.elapsed() < LEASE
             && rows.contains_key(id)
+            && self.access(id).is_ok()
             && self.manual_access(id).is_ok())
         .then_some(start)
     }
@@ -196,7 +305,7 @@ impl Cache {
     fn next(&mut self) -> Option<(Arc<LcuClient>, String)> {
         let c = self.current()?.clone();
         while let Some((id, t)) = self.queue.pop_front() {
-            if t.elapsed() < VISIBLE {
+            if t.elapsed() < VISIBLE && self.authorized(&id) {
                 return Some((c, id));
             }
         }
@@ -209,6 +318,24 @@ impl Cache {
     #[cfg(test)]
     pub(super) fn hide(&mut self, c: &Arc<LcuClient>, id: &str) {
         self.finish(c, id.into(), Outcome::Hidden);
+    }
+    fn finish_named(
+        &mut self,
+        c: &Arc<LcuClient>,
+        id: String,
+        result: Outcome,
+        name: Option<(String, String)>,
+    ) {
+        if !self.authorized(&id) || !self.current().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
+            return;
+        }
+        if self.candidates.iter().any(|(_, _, uid)| uid == &id) {
+            self.names.remove(&id);
+            if let Some(pair) = name {
+                self.names.insert(id.clone(), pair);
+            }
+        }
+        self.finish(c, id, result);
     }
     fn finish(&mut self, c: &Arc<LcuClient>, id: String, result: Outcome) {
         if !self.current().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
@@ -244,6 +371,7 @@ impl Cache {
             }
             return;
         }
+        self.retryable.remove(&id);
         let ttl = match result {
             Outcome::Hidden => unreachable!(),
             Outcome::Limited(end) => {
@@ -263,6 +391,7 @@ impl Cache {
                     Some(now + Duration::from_secs(if count == 1 { 5 } else { 15 }))
                 } else {
                     if error == Failure::ProfileRetrying {
+                        self.retryable.insert(id.clone());
                         error = Failure::ProfileUnavailable;
                     }
                     None
@@ -288,13 +417,113 @@ impl Cache {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameResolution {
+    NoVerifiedId,
+    Pending,
+    Retrying,
+    Withheld,
+    Unavailable,
+}
+
 impl BridgeWorker {
+    /// Resolve a Pending seat without exposing its provisional identifier.
+    pub fn pending_name(&self, account: &str, frame: u64, index: usize) -> Option<NameResolution> {
+        use NameResolution::*;
+        let st = self.state.lock().ok()?;
+        let (current, m, seats) = st.roster_view.as_ref()?;
+        if *current != frame
+            || !st
+                .owner
+                .as_ref()
+                .is_some_and(|(a, r)| a == account && r == &m.platform_id)
+            || seats.get(index)?.identity != SeatIdentity::Pending
+        {
+            return None;
+        }
+        let cache = &st.privacy;
+        cache.current()?;
+        let Some((_, _, id)) = cache.candidates.iter().find(|(i, _, _)| *i == index) else {
+            return Some(NoVerifiedId);
+        };
+        Some(
+            if !cache.authorized(id)
+                || st.denied.contains(id)
+                || cache.public(id) == Some(false)
+                || cache.revoked.contains_key(id)
+            {
+                Withheld
+            } else if st.cooling_down()
+                || cache.failure(id, Instant::now()) == Some(Failure::ProfileRetrying)
+            {
+                Retrying
+            } else if cache.failure(id, Instant::now()).is_some()
+                || cache.public(id) == Some(true)
+                    && (!cache.names.contains_key(id) || cache.ambiguous(id, m))
+            {
+                Unavailable
+            } else {
+                Pending
+            },
+        )
+    }
+
+    fn retry_target(
+        st: &history::State,
+        account: &str,
+        frame: u64,
+        index: usize,
+    ) -> Option<String> {
+        let (current, m, seats) = st.roster_view.as_ref()?;
+        let cache = &st.privacy;
+        let (_, _, id) = cache.candidates.iter().find(|(i, _, _)| *i == index)?;
+        (*current == frame
+            && seats.get(index)?.identity == SeatIdentity::Pending
+            && st
+                .owner
+                .as_ref()
+                .is_some_and(|(a, r)| a == account && r == &m.platform_id)
+            && cache.current()?.c.platform_id == m.platform_id
+            && !st.cooling_down()
+            && !st.denied.contains(id)
+            && !cache.revoked.contains_key(id)
+            && cache.authorized(id)
+            && cache.retryable.contains(id)
+            && cache.failure(id, Instant::now()) == Some(Failure::ProfileUnavailable))
+        .then(|| id.clone())
+    }
+
+    pub fn can_retry_pending_name(&self, account: &str, frame: u64, index: usize) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|st| Self::retry_target(&st, account, frame, index).is_some())
+    }
+
+    pub fn retry_pending_name(&self, account: &str, frame: u64, index: usize) -> bool {
+        let Ok(mut st) = self.state.lock() else {
+            return false;
+        };
+        let Some(id) = Self::retry_target(&st, account, frame, index) else {
+            return false;
+        };
+        st.privacy.retryable.remove(&id);
+        st.privacy.failures.remove(&id);
+        st.privacy.demand(&id);
+        true
+    }
+
     /// Each visible row renews its timestamp in place. Keep FIFO order across frames.
     pub fn finish_privacy_frame(&self, started: Instant) {
         if let Ok(mut st) = self.state.try_lock() {
-            st.privacy.visible_live.retain(|_, (_, t)| *t >= started);
+            let cache = &mut st.privacy;
+            cache
+                .visible_live
+                .retain(|id, (_, t)| cache.automatic.contains(id) || *t >= started);
             st.prune_games();
-            st.privacy.queue.retain(|(_, seen)| *seen >= started);
+            let cache = &mut st.privacy;
+            cache
+                .queue
+                .retain(|(id, seen)| cache.automatic.contains(id) || *seen >= started);
         }
     }
 
@@ -394,7 +623,7 @@ fn parse(id: &str, v: &Value) -> Outcome {
         Err(_) => Outcome::Failure(Failure::ProfileInvalid),
     }
 }
-fn fetch(c: &LcuClient, id: &str) -> Outcome {
+fn fetch(c: &LcuClient, id: &str, name: &mut Option<(String, String)>) -> Outcome {
     let path = format!("/lol-summoner/v2/summoners/puuid/{id}");
     let response = match c.raw_request(&path, false) {
         Ok(r) if r.status().as_u16() == 429 => return Outcome::Limited(history::retry_at(&r)),
@@ -428,15 +657,37 @@ fn fetch(c: &LcuClient, id: &str) -> Outcome {
     if data.len() > 65536 {
         return Outcome::Failure(Failure::ProfileInvalid);
     }
-    decode_profile(id, &c.c.platform_id, &data)
+    decode_named(id, &c.c.platform_id, &data, name)
 }
 
+#[cfg(test)]
 fn decode_profile(id: &str, platform: &str, data: &[u8]) -> Outcome {
+    decode_named(id, platform, data, &mut None)
+}
+fn decode_named(
+    id: &str,
+    platform: &str,
+    data: &[u8],
+    name: &mut Option<(String, String)>,
+) -> Outcome {
     match serde_json::from_slice::<profile_source::Row>(data) {
         Ok(profile_source::Row(v)) if !profile_source::local_region(&v, platform) => {
             Outcome::Failure(Failure::CrossRegion)
         }
-        Ok(profile_source::Row(v)) => parse(id, &v),
+        Ok(profile_source::Row(mut v)) => {
+            let result = parse(id, &v);
+            roster::normalize_numbers(&mut v);
+            if result == Outcome::Known(false)
+                && let Some((n, t)) = roster::checked_name(&v, true)
+                && roster::consistent_label(&v, (n, t))
+                && profile_source::visible(n)
+                && v.get("visibility").is_none_or(|x| x == "VISIBLE")
+                && public_identity(id, n)
+            {
+                *name = Some((n.into(), t.into()));
+            }
+            result
+        }
         Err(_) => Outcome::Failure(Failure::ProfileInvalid),
     }
 }
@@ -477,7 +728,8 @@ pub(super) fn start(state: &history::Shared) {
                         continue;
                     }
                 }
-                let result = fetch(&client, &id);
+                let mut name = None;
+                let result = fetch(&client, &id, &mut name);
                 let mut st = state.lock().unwrap();
                 if st.connection != connection || st.owner != owner {
                     continue;
@@ -497,7 +749,7 @@ pub(super) fn start(state: &history::Shared) {
                 if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
                     || !st.privacy.revoked_since(&id, started)
                 {
-                    st.privacy.finish(&client, id, result);
+                    st.privacy.finish_named(&client, id, result, name);
                 }
             }
         }
@@ -508,6 +760,319 @@ pub(super) fn start(state: &history::Shared) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn incomplete_and_conflicting_disclosures() {
+        let (_, c, _) = fixture();
+        let me = json!({"puuid":"local","gameName":"Local"});
+        let g = json!({"phase":"InProgress","gameData":{"gameId":7,"teamOne":[{"puuid":"local"},{"puuid":"first"},{"puuid":"second"},{"puuid":"third"}]}});
+        for bad in [
+            json!({"puuid":"first","gameName":"One"}),
+            json!({"puuid":"first","privacy":"PRIVATE","gameName":"One"}),
+            json!({"puuid":"first","privacy":"PUBLIC","gameName":"匿名"}),
+            json!({"puuid":"first","privacy":"PUBLIC","riotId":"Two#ABC"}),
+            json!({"puuid":"first","privacy":"PUBLIC","gameName":"One","region":"EUW1"}),
+            json!({"puuid":"wrong","privacy":"PUBLIC","gameName":"One"}),
+            json!({"puuid":"first","privacy":"PUBLIC","riotId":"One#ABC","riotIdGameName":"Other"}),
+        ] {
+            let (mut m, mut seats) = roster::parse_live("HN1", &g, false, Some(&me));
+            let mut cache = Cache::default();
+            cache.bind(&c);
+            cache.expires_at = now() + 60000;
+            cache.candidates = roster::candidates(&g, &m, &seats, &me);
+            let client = cache.current().unwrap().clone();
+            for row in [
+                bad.clone(),
+                json!({"puuid":"second","gameName":"Two","tagLine":"ABC","privacy":"PUBLIC"}),
+                json!({"puuid":"third","summonerName":"Three","privacy":"PUBLIC"}),
+            ] {
+                let id = if row["puuid"] == "wrong" {
+                    "first"
+                } else {
+                    row["puuid"].as_str().unwrap()
+                };
+                let mut name = None;
+                let result = decode_named(id, "HN1", &serde_json::to_vec(&row).unwrap(), &mut name);
+                cache.finish_named(&client, id.into(), result, name);
+            }
+            cache.complete(&mut m, &mut seats, &Default::default(), false);
+            assert!(m.participants[1].puuid.is_empty());
+            assert_eq!(
+                m.participants[2].puuid.is_empty(),
+                bad["riotId"] == "Two#ABC"
+            );
+            assert_eq!(m.participants[3].puuid, "third");
+        }
+    }
+
+    #[test]
+    fn public_missing_names_to_cards_and_jobs() -> Result<()> {
+        let (worker, c, _) = fixture();
+        let me = json!({"puuid":"sample-a","gameName":"Orchid"});
+        let mut g = json!({"gameData":{"gameId":7,"queueId":2400,"teamOne":[],"teamTwo":[]}});
+        for i in 0..10 {
+            g["gameData"][if i<5{"teamOne"}else{"teamTwo"}].as_array_mut().unwrap().push(json!({"puuid":format!("sample-{}",(97+i as u8) as char),"championId":i+1,"nameVisibilityType":"VISIBLE"}));
+        }
+        let parse = |v: &Value| roster::parse_live("HN1", v, false, Some(&me));
+        let ids = |v: &Value| {
+            let (m, seats) = parse(v);
+            roster::candidates(v, &m, &seats, &me)
+        };
+        for (k, v) in [
+            ("nameVisibilityType", json!("HIDDEN")),
+            ("privacy", json!("PRIVATE")),
+            ("puuid", Value::Null),
+            ("platformId", json!("EUW1")),
+            ("playerPuuid", json!("conflict")),
+            ("anonymous", json!(true)),
+        ] {
+            let mut x = g.clone();
+            x["gameData"]["teamTwo"][0][k] = v;
+            assert_eq!(ids(&x).len(), 8, "{k}");
+        }
+        let mut x = g.clone();
+        for side in ["teamOne", "teamTwo"] {
+            for row in x["gameData"][side].as_array_mut().unwrap() {
+                row.as_object_mut().unwrap().remove("nameVisibilityType");
+            }
+        }
+        assert_eq!(ids(&x).len(), 9);
+        g = x;
+        let mut x = g.clone();
+        x["gameData"]["teamTwo"][0]["puuid"] = json!("sample-b");
+        assert_eq!(ids(&x).len(), 7);
+        for row in x["gameData"]["teamTwo"].as_array_mut().unwrap() {
+            *row = json!({"championId":10});
+        }
+        assert_eq!(ids(&x).len(), 4);
+        assert_eq!(scope("sample-a", &parse(&g).0).3.len(), 1);
+        g["phase"] = json!("InProgress");
+        g["gameData"]["teamOne"][0]["puuid"] = json!("sample-f");
+        g["gameData"]["teamTwo"][0]["puuid"] = json!("sample-a");
+        let (mut m, mut seats) = parse(&g);
+        assert!(seats[5].is_self);
+        assert_eq!(m.participants[5].team_id, 200);
+        assert_eq!(scope("sample-a", &m).3.len(), 1);
+        let mut st = worker.state.lock().unwrap();
+        st.owner = Some(("sample-a".into(), "HN1".into()));
+        drop(st);
+        let session = SessionCache {
+            puuid: "sample-a".into(),
+            platform_id: "HN1".into(),
+            sgp_token: "synthetic".into(),
+            updated_at: now(),
+            expires_at: now() + 60000,
+        };
+        let mut cfg = AutomationConfig::load(&Storage::open(":memory:")?)?;
+        let active = Arc::new(true.into());
+        let tick = |enabled| {
+            let at = Instant::now();
+            let binding = local_pick("InProgress", &g, &me, "HN1");
+            live_tick(
+                &worker.state,
+                &c,
+                &session,
+                &g,
+                &me,
+                "InProgress",
+                enabled,
+                &worker.commands.picks,
+                &active,
+                at,
+                binding,
+            )
+        };
+        let (on, _, _, old, _) = tick(true);
+        assert_eq!(worker.state.lock().unwrap().privacy.queue.len(), 10);
+        let (off, gen_off, conn_off, off_frame, _) = tick(false);
+        assert!(worker.live_snapshot("sample-a", &on, old).is_none());
+        assert!(worker.state.lock().unwrap().privacy.queue.is_empty());
+        assert!(worker.state.lock().unwrap().privacy.candidates.is_empty());
+        assert!(
+            live_jobs(
+                &worker.state,
+                &cfg,
+                &session,
+                &off,
+                &active,
+                gen_off,
+                conn_off
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            worker
+                .pick_lease("sample-a", &off, off_frame)
+                .unwrap()
+                .hero(),
+            6
+        );
+        assert!(
+            worker
+                .live_snapshot("sample-a", &off, off_frame)
+                .unwrap()
+                .game_players
+                .is_empty()
+        );
+        let (raw, generation, connection, first, _) = tick(true);
+        assert!(worker.live_snapshot("sample-a", &off, off_frame).is_none());
+        assert_eq!(
+            worker.pick_lease("sample-a", &raw, first).unwrap().hero(),
+            6
+        );
+        assert_eq!(worker.state.lock().unwrap().privacy.queue.len(), 10);
+        let denied = Default::default();
+        assert_eq!(
+            worker.pending_name("sample-a", first, 1),
+            Some(NameResolution::Pending)
+        );
+        assert_eq!(worker.pending_name("other", first, 1), None);
+        {
+            let mut st = worker.state.lock().unwrap();
+            let cache = &mut st.privacy;
+            let client = cache.current().unwrap().clone();
+            for _ in 0..3 {
+                cache.finish(
+                    &client,
+                    "sample-b".into(),
+                    Outcome::Failure(Failure::ProfileRetrying),
+                );
+            }
+        }
+        assert!(worker.can_retry_pending_name("sample-a", first, 1));
+        assert!(!worker.retry_pending_name("other", first, 1));
+        assert!(!worker.retry_pending_name("sample-a", first + 1, 1));
+        assert!(worker.retry_pending_name("sample-a", first, 1));
+        assert!(!worker.retry_pending_name("sample-a", first, 1));
+        let mut st = worker.state.lock().unwrap();
+        let cache = &mut st.privacy;
+        while let Some((client, id)) = cache.next() {
+            let bytes = serde_json::to_vec(
+                &json!({"puuid":id,"gameName":"12345","tagLine":id,"privacy":"PUBLIC"}),
+            )?;
+            let mut name = None;
+            let result = decode_named(&id, "HN1", &bytes, &mut name);
+            cache.finish_named(&client, id, result, name);
+            cache.complete(&mut m, &mut seats, &denied, false);
+            assert_eq!(
+                scope("sample-a", &m).3.len()
+                    + cache
+                        .queue
+                        .iter()
+                        .filter(|id| id.0.as_str() != "sample-a")
+                        .count(),
+                10
+            );
+        }
+        cache.roster(&m);
+        cache.sustain(&m, &denied, false);
+        st.scope = Some(scope("sample-a", &m));
+        let frame = st.publish_roster(&m, seats);
+        drop(st);
+        worker.finish_privacy_frame(Instant::now());
+        let snapshot = worker.live_snapshot("sample-a", &m, frame).unwrap();
+        assert_eq!(
+            snapshot
+                .seats
+                .iter()
+                .filter(|s| s.identity == SeatIdentity::Public)
+                .count(),
+            10
+        );
+        let jobs = |cfg: &AutomationConfig| {
+            live_jobs(
+                &worker.state,
+                cfg,
+                &session,
+                &m,
+                &active,
+                generation,
+                connection,
+            )
+        };
+        assert!(jobs(&cfg).is_empty());
+        cfg.history = true;
+        let batch = jobs(&cfg);
+        assert_eq!(batch.len(), 10);
+        let mut db = Storage::open(":memory:")?;
+        cfg.archive = false;
+        cfg.save(&db)?;
+        db.save_session_cache(&session)?;
+        use std::io::Write;
+        for job in batch {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            SUMMARY_PORT.set(listener.local_addr()?.port());
+            let id = job.player.clone();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).unwrap();
+                assert!(
+                    String::from_utf8_lossy(&buf[..n]).contains(&format!("/player/{id}/SUMMARY"))
+                );
+                let body=json!({"games":[{"gameId":55,"participants":[{"puuid":id,"riotIdGameName":"Synthetic","kills":7,"deaths":2,"assists":11,"win":true}]}]}).to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            job.run(&mut db, &worker.state, &mpsc::channel().0).unwrap();
+            server.join().unwrap();
+        }
+        SUMMARY_PORT.set(0);
+        for _ in 0..3 {
+            let (again, gen_id, conn, next, reset) = tick(true);
+            assert!(!reset);
+            assert_eq!((gen_id, conn, next), (generation, connection, frame));
+            assert_eq!(again, m);
+            let snap = worker.live_snapshot("sample-a", &again, next).unwrap();
+            assert_eq!(snap.games.len(), 1);
+            assert_eq!(jobs(&cfg).len(), 10);
+            assert!(
+                worker
+                    .pick_lease("sample-a", &again, next)
+                    .unwrap()
+                    .current()
+            );
+        }
+        {
+            let st = worker.state.lock().unwrap();
+            let (game, stats) = st.games[0].as_ref();
+            assert_eq!(game.participants.len(), 10);
+            assert_eq!(stats.len(), 10);
+            for row in stats.values() {
+                assert_eq!((row["kills"], row["deaths"], row["assists"]), (7., 2., 11.));
+            }
+        }
+        let mut st = worker.state.lock().unwrap();
+        st.privacy.expires_at = now() - 1;
+        drop(st);
+        assert_eq!(jobs(&cfg).len(), 1);
+        let mut st = worker.state.lock().unwrap();
+        st.privacy.expires_at = session.expires_at;
+        let stale = st.privacy.current().unwrap().clone();
+        st.privacy
+            .finish_named(&stale, "sample-b".into(), Outcome::Known(true), None);
+        drop(st);
+        assert_eq!(jobs(&cfg).len(), 9);
+        let mut st = worker.state.lock().unwrap();
+        st.reset();
+        st.privacy.bind(&c);
+        st.privacy.expires_at = now() + 60000;
+        st.privacy.candidates = ids(&g);
+        st.privacy.finish_named(
+            &stale,
+            "sample-b".into(),
+            Outcome::Known(false),
+            Some(("stale".into(), "".into())),
+        );
+        assert!(st.privacy.names.is_empty());
+        drop(st);
+        assert!(jobs(&cfg).is_empty());
+        Ok(())
+    }
 
     fn fixture() -> (BridgeWorker, LcuClient, MatchRecord) {
         let w = BridgeWorker {
@@ -523,6 +1088,31 @@ mod tests {
         )
         .unwrap();
         (w, c, m)
+    }
+    #[test]
+    fn hidden_profile_withdraws_complete_live_seat_in_same_frame() {
+        let (w, c, m) = fixture();
+        let mut st = w.state.lock().unwrap();
+        st.owner = Some(("owner".into(), m.platform_id.clone()));
+        st.scope = Some(scope("owner", &m));
+        st.privacy.bind(&c);
+        let client = st.privacy.current().unwrap().clone();
+        let frame = st.publish_roster(
+            &m,
+            vec![LiveSeat {
+                identity: SeatIdentity::Public,
+                is_self: false,
+            }],
+        );
+        drop(st);
+        let seat = || {
+            w.live_snapshot("owner", &m, frame).unwrap().seats[0]
+                .identity
+                .clone()
+        };
+        assert_eq!(seat(), SeatIdentity::Public);
+        w.state.lock().unwrap().privacy.hide(&client, "p");
+        assert_eq!(seat(), SeatIdentity::Hidden);
     }
     #[test]
     fn live_summary_drops_late_responses() -> Result<()> {
@@ -550,6 +1140,7 @@ mod tests {
                 st.scope = Some(scope("me", &m));
                 st.privacy.bind(&c);
                 st.privacy.roster(&m);
+                st.privacy.seed_public("p");
             }
             w.profile_hidden("me", "HN1", "p", "Player");
             let active = Arc::new(true.into());
@@ -606,6 +1197,7 @@ mod tests {
             {"puuid":"ally","riotIdGameName":"Ally","teamId":100},
             {"puuid":"enemy","riotIdGameName":"Enemy","teamId":200},
             {"puuid":"third","riotIdGameName":"Third","teamId":200},
+            {"puuid":"private","riotIdGameName":"Private","teamId":200},
             {"puuid":"unknown","teamId":200}]}"#,
         )?;
         let mut db = Storage::open(":memory:")?;
@@ -633,7 +1225,7 @@ mod tests {
                     continue;
                 }
                 st.privacy
-                    .finish(&c, p.puuid.clone(), Outcome::Known(p.puuid == "third"));
+                    .finish(&c, p.puuid.clone(), Outcome::Known(p.puuid == "private"));
             }
         }
         for p in &game.participants {
@@ -642,6 +1234,16 @@ mod tests {
         assert!(jobs(&AutomationConfig::load(&db)?).is_empty());
         cfg.history = true;
         cfg.save(&db)?;
+        // Neither an outstanding profile nor a private one authorizes automatic SUMMARY.
+        let eligible = jobs(&cfg);
+        assert_eq!(eligible.len(), 2);
+        assert_eq!(eligible[1].player, "third");
+        assert_eq!(eligible[0].player, "ally");
+        {
+            let mut st = w.state.lock().unwrap();
+            let c = st.privacy.current().unwrap().clone();
+            st.privacy.finish(&c, "enemy".into(), Outcome::Known(false));
+        }
         let pending = jobs(&cfg);
         db.save_session_cache(&session)?;
         assert_eq!(pending.len(), 3);
@@ -683,12 +1285,14 @@ mod tests {
                 w.finish_privacy_frame(frame);
                 assert!(jobs(&cfg).is_empty());
                 assert_eq!(w.temporary_matches().len(), 1);
-                assert!(job.run(&mut db, &w.state, &tx).is_err());
+                job.run(&mut db, &w.state, &tx)?;
+                assert_eq!(w.temporary_matches().len(), 1);
                 {
                     let mut st = w.state.lock().unwrap();
                     assert!(st.privacy.queue.is_empty());
                     st.summary_retry = None;
                     st.privacy.retry = None;
+                    st.privacy.seed_public("enemy");
                 }
                 assert_eq!(jobs(&cfg)[0].lease, pending[0].lease);
             }
@@ -704,7 +1308,7 @@ mod tests {
             st.privacy.finish(&c, "enemy".into(), Outcome::Known(true));
         }
         let all = w.temporary_matches();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 1);
         assert_eq!(all[0].participants.len(), 2);
         assert_eq!(all[0].participants[1].puuid, "third");
         {

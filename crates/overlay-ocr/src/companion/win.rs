@@ -813,3 +813,156 @@ mod tests {
         }
     }
 }
+
+#[derive(Default)]
+pub struct DraftKeys(Chord);
+impl DraftKeys {
+    pub fn poll(&mut self, window: isize) -> Option<bool> {
+        self.0.edge(if !Hud::shortcuts() {
+            None
+        } else if window != 0 && unsafe { GetForegroundWindow() } as isize == window {
+            sample(Target {
+                win: window as HWND,
+                pid: 0,
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                dpi: 0,
+            })
+        } else {
+            target(Mode::Client).and_then(sample)
+        })
+    }
+}
+// winit's focus_window synthesizes Alt. Keep explicit draft activation key-free.
+pub fn summon_draft(hwnd: isize) {
+    unsafe {
+        let h = hwnd as HWND;
+        let mut pid = 0;
+        if GetWindowThreadProcessId(h, &mut pid) != GetCurrentThreadId()
+            || pid != GetCurrentProcessId()
+        {
+            return;
+        }
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
+        if SetForegroundWindow(h) == 0 {
+            SetWindowPos(
+                h,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+// Called only on the toggle edge. Check the actual foreground overlap,
+// including partial coverage, without activating or moving either window.
+pub fn draft_exposed(hwnd: isize) -> bool {
+    unsafe {
+        let h = hwnd as HWND;
+        let front = GetForegroundWindow();
+        let mut r = zeroed();
+        if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || GetWindowRect(h, &mut r) == 0 {
+            return false;
+        }
+        if front == h {
+            return true;
+        }
+        let mut f = zeroed();
+        let mut overlap = zeroed();
+        let area = if GetWindowRect(front, &mut f) != 0 && IntersectRect(&mut overlap, &r, &f) != 0
+        {
+            overlap
+        } else {
+            r
+        };
+        let hit = WindowFromPoint(POINT {
+            x: area.left + (area.right - area.left) / 2,
+            y: area.top + (area.bottom - area.top) / 2,
+        });
+        GetAncestor(hit, GA_ROOT) == h
+    }
+}
+
+/// The caller supplies the helper's own HWND from the current UI frame.
+pub fn place_draft(
+    hwnd: isize,
+    automatic: bool,
+    remembered: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    unsafe {
+        let h = hwnd as HWND;
+        let mut pid = 0;
+        if GetWindowThreadProcessId(h, &mut pid) != GetCurrentThreadId()
+            || pid != GetCurrentProcessId()
+        {
+            return None;
+        }
+        let mut r = zeroed();
+        if GetWindowRect(h, &mut r) == 0 || IsIconic(h) != 0 || IsZoomed(h) != 0 {
+            return None;
+        }
+        let (w, b) = (r.right - r.left, r.bottom - r.top);
+        let client = automatic
+            .then(|| target(Mode::Client))
+            .flatten()
+            .and_then(|t| Some((t, space(t)?)));
+        let saved = remembered.filter(|&(x, y)| {
+            let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = std::mem::size_of_val(&info) as u32;
+            !m.is_null()
+                && GetMonitorInfoW(m, &mut info) != 0
+                && x >= info.rcWork.left
+                && y >= info.rcWork.top
+                && x + w <= info.rcWork.right
+                && y + b <= info.rcWork.bottom
+                && client.as_ref().is_none_or(|(_, a)| {
+                    x + w <= a.outer.x
+                        || x >= a.outer.x + a.outer.w
+                        || y + b <= a.outer.y
+                        || y >= a.outer.y + a.outer.h
+                })
+        });
+        let pos = saved.or_else(|| {
+            client.as_ref().and_then(|(_, a)| {
+                let dpi = GetDpiForWindow(h).max(1);
+                let scale = |v: i32| (v as f64 * a.dpi as f64 / dpi as f64).ceil() as i32;
+                side(a.work, a.outer, scale(w), scale(b))
+            })
+        });
+        if let Some((x, y)) = pos {
+            SetWindowPos(
+                h,
+                null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            return Some((x, y));
+        } else if automatic {
+            if IsWindowVisible(h) == 0 {
+                return None;
+            }
+            SetWindowPos(
+                h,
+                client.map_or(HWND_BOTTOM, |(t, _)| t.win),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        Some((r.left, r.top))
+    }
+}

@@ -6,7 +6,7 @@ const MIN: u64 = 100;
 
 #[derive(Default)]
 pub(super) struct Tips {
-    auto: bool,
+    pub(super) auto: bool,
     pub(super) active: bool,
     shown: bool,
     pub(super) current: Option<i64>,
@@ -27,11 +27,32 @@ fn valid(rate: f64) -> bool {
 }
 
 impl Dashboard {
+    pub(super) fn draft_core(&self, id: i64) -> Option<&core_model::Recommendation> {
+        self.meta
+            .equipment
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r.group == "核心三件套"
+                    && r.ids.len() == 3
+                    && matches!(r.core_band.as_deref(), Some("all" | "high"))
+                    && !r.low_sample
+                    && r.games >= MIN
+                    && r.augment.is_none()
+                    && valid(r.win_rate)
+            })
+            .max_by(|a, b| a.win_rate.total_cmp(&b.win_rate))
+    }
+
     pub(super) fn tips_switch(&mut self, ui: &mut Ui) {
         let mut on = self.tips.auto;
         if ui.switch(&mut on, "选人时自动提示").changed() {
             match self.db.save_setting(KEY, if on { "1" } else { "0" }) {
-                Ok(()) => self.tips.auto = on,
+                Ok(()) => {
+                    self.tips.auto = on;
+                    self.draft.changed();
+                }
                 Err(e) => self.save_error = Some(format!("选人提示保存失败 · {e}")),
             }
         }
@@ -63,6 +84,7 @@ impl Dashboard {
             .filter(|id| *id > 0);
         let bench = self.bench.iter().copied().find(|id| *id > 0);
         let active = !self.account.is_empty()
+            && !self.worker.as_ref().is_some_and(|w| w.in_progress())
             && (bench.is_some() || snapshot.is_some_and(|s| s.locked || s.disabled));
         if !active && self.tips.active {
             self.reset_tips();
@@ -84,7 +106,8 @@ impl Dashboard {
             self.tips.focus = current.or(bench);
         }
         self.tips.current = current;
-        if self.tips.auto
+        if !cfg!(windows)
+            && self.tips.auto
             && !self.tips.shown
             && let Some(id) = current.or(bench)
         {
@@ -184,22 +207,7 @@ impl Dashboard {
                         }
                     }
                     ui.heading("核心三件套");
-                    let best = self
-                        .meta
-                        .equipment
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .filter(|r| {
-                            r.group == "核心三件套"
-                                && r.ids.len() == 3
-                                && matches!(r.core_band.as_deref(), Some("all" | "high"))
-                                && !r.low_sample
-                                && r.games >= MIN
-                                && r.augment.is_none()
-                                && valid(r.win_rate)
-                        })
-                        .max_by(|a, b| a.win_rate.total_cmp(&b.win_rate));
+                    let best = self.draft_core(id);
                     if let Some(r) = best {
                         ui.text(format!(
                             "{} · {:.2}% · {} 场",

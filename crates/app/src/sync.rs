@@ -368,6 +368,7 @@ impl Dashboard {
                     self.dict = dict;
                     self.icons = Default::default();
                     self.details.take();
+                    self.live_details.take();
                     self.sync_status = status.into();
                 }
                 Ok(Event::Finished(dictionary_error, result)) => {

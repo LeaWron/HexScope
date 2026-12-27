@@ -1,0 +1,188 @@
+//! Display-only. Never export identity or use the combat join for profile lookup.
+use super::*;
+use game_names::{full_id, identity};
+
+// The first token is the champion alias. Never use nicknames or fuzzy matches.
+include!("../../app/src/hero_index.rs");
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveCombat {
+    pub level: Option<u8>,
+    pub kills: Option<u32>,
+    pub deaths: Option<u32>,
+    pub assists: Option<u32>,
+    pub items: Option<Vec<i64>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombatGap {
+    Unavailable,
+    Restricted,
+    MissingChampion,
+    Ambiguous,
+    NoStats,
+}
+
+pub(super) struct Row {
+    team: i64,
+    hero: Option<i64>,
+    owner: bool,
+    stats: std::result::Result<LiveCombat, CombatGap>,
+}
+fn hero(v: &Value) -> Option<i64> {
+    let name = v["championName"].as_str().unwrap_or_default();
+    let raw = v["rawChampionName"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("game_character_displayname_"));
+    let mut hits = INDEX.iter().filter(|(_, a, b, keys)| {
+        name == *a
+            || name == *b
+            || raw.is_some_and(|key| {
+                keys.split_whitespace()
+                    .next()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(key))
+            })
+    });
+    let id = hits.next()?.0;
+    hits.next().is_none().then_some(id)
+}
+fn stats(v: &Value) -> std::result::Result<LiveCombat, CombatGap> {
+    if game_roster::restricted(v) || v["isBot"] != false {
+        return Err(CombatGap::Restricted);
+    }
+    let score = |k: &str| v["scores"][k].as_u64()?.try_into().ok();
+    let data = LiveCombat {
+        level: v["level"]
+            .as_u64()
+            .and_then(|x| u8::try_from(x).ok())
+            .filter(|x| *x > 0),
+        kills: score("kills"),
+        deaths: score("deaths"),
+        assists: score("assists"),
+        items: v["items"].as_array().and_then(|items| {
+            items
+                .iter()
+                .map(|x| x["itemID"].as_i64().filter(|n| *n > 0))
+                .collect()
+        }),
+    };
+    if data == LiveCombat::default() {
+        Err(CombatGap::NoStats)
+    } else {
+        Ok(data)
+    }
+}
+pub(super) fn parse(v: &Value, me: &str) -> Option<Vec<Row>> {
+    if [v, &v["gameData"], &v["activePlayer"]]
+        .into_iter()
+        .any(game_roster::restricted)
+    {
+        return None;
+    }
+    let (name, tag) = full_id(me)?;
+    let (active, line) = identity(&v["activePlayer"], true)?;
+    if active != name || line.is_some_and(|t| t != tag) {
+        return None;
+    }
+    let rows = v["allPlayers"].as_array()?;
+    if rows.len() != 10 {
+        return None;
+    }
+    let mut same = 0;
+    let mut out = Vec::new();
+    for p in rows {
+        let team = match p["team"].as_str()? {
+            "ORDER" => 100,
+            "CHAOS" => 200,
+            _ => return None,
+        };
+        let id = identity(p, false);
+        if id.is_some_and(|(n, _)| n.to_lowercase() == name.to_lowercase()) {
+            same += 1
+        }
+        out.push(Row {
+            team,
+            hero: hero(p),
+            owner: id == Some((name, Some(tag))),
+            stats: stats(p),
+        });
+    }
+    if (line.is_none() && same != 1)
+        || out.iter().filter(|p| p.owner).count() != 1
+        || out.iter().filter(|p| p.team == 100).count() != 5
+    {
+        return None;
+    }
+    Some(out)
+}
+pub(super) fn join(
+    st: &history::State,
+    rows: &[Row],
+    start: std::time::Instant,
+    blocked: &[bool],
+) -> Option<Vec<std::result::Result<LiveCombat, CombatGap>>> {
+    let (_, m, seats) = st.roster_view.as_ref()?;
+    let (owner, _) = st.owner.as_ref()?;
+    let mine = rows.iter().find(|r| r.owner)?;
+    let i = seats.iter().position(|s| s.is_self)?;
+    let me = &m.participants[i];
+    if me.puuid != *owner
+        || me.team_id != mine.team
+        || mine.hero != Some(me.champion_id)
+        || matches!(mine.stats, Err(CombatGap::Restricted))
+    {
+        return None;
+    }
+    Some(
+        m.participants
+            .iter()
+            .zip(seats)
+            .zip(blocked)
+            .enumerate()
+            .map(|(i, ((p, s), blocked))| {
+                let id = st
+                    .privacy
+                    .candidates
+                    .iter()
+                    .find(|(index, _, _)| *index == i)
+                    .map_or(&p.puuid, |(_, _, id)| id);
+                if *blocked
+                    || s.identity == SeatIdentity::Hidden
+                    || (!id.is_empty()
+                        && (st.denied.contains(id)
+                            || st.expired.contains(id)
+                            || st.rank_denied.contains(id)
+                            || st.privacy.identity_stopped(id)
+                            || st.privacy.public(id) == Some(false)
+                            || st.privacy.revoked_since(id, start)))
+                {
+                    return Err(CombatGap::Restricted);
+                }
+                if p.champion_id <= 0 {
+                    return Err(CombatGap::MissingChampion);
+                }
+                let mut hits = rows
+                    .iter()
+                    .filter(|r| r.team == p.team_id && r.hero == Some(p.champion_id));
+                let hit = hits.next().ok_or(CombatGap::MissingChampion)?;
+                if hits.next().is_some()
+                    || m.participants
+                        .iter()
+                        .filter(|q| q.team_id == p.team_id && q.champion_id == p.champion_id)
+                        .count()
+                        != 1
+                {
+                    return Err(CombatGap::Ambiguous);
+                }
+                hit.stats.clone()
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn raw_alias_requires_unique_match() {
+    let mut v = serde_json::json!({"championName":"Annie","rawChampionName":"game_character_displayname_Annie"});
+    assert_eq!(hero(&v), Some(1));
+    v["championName"] = serde_json::json!("奥拉夫");
+    assert_eq!(hero(&v), None);
+}
