@@ -140,6 +140,7 @@ impl Dashboard {
         }
         let current = self.game_key(self.index);
         let origin = self.origin.and_then(|i| self.game_key(i));
+        self.idle_latest = None;
         let removed = self
             .games
             .extract_if(.., |m| keys.contains(&(m.platform_id.clone(), m.game_id)))
@@ -1259,6 +1260,7 @@ fn parked_first_page_on_return() -> Result<()> {
     app.games[0].source = "sgp".into();
     app.games[0].game_creation = 100;
     app.games[0].game_id = 100;
+    for p in &mut app.games[0].participants { p.game_id = 100; }
     let serial = app.begin_older_page().unwrap().serial;
     app.back();
     app.automation.history = true;
@@ -1296,6 +1298,7 @@ fn parked_first_page_failure_and_empty() -> Result<()> {
         let mut app = manual_selection_fixture()?;
         app.games[0].source = "sgp".into();
         app.games[0].game_id = 100;
+        for p in &mut app.games[0].participants { p.game_id = 100; }
         let serial = app.begin_older_page().unwrap().serial;
         app.back();
         app.automation.history = true;

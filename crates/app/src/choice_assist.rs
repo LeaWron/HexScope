@@ -522,21 +522,24 @@ impl Dashboard {
             |worker| worker.in_progress(),
         )
     }
-    pub(super) fn live_toolbar(&mut self, ui: &mut Ui, width: f32) -> bool {
-        let playing = self.in_progress();
-        let selecting =
-            !playing && (self.live.is_some() || !self.bench.is_empty() || self.tips.active);
+    pub(super) fn idle_assist_switch(&mut self, ui: &mut Ui) {
+        if ui
+            .switch(&mut self.assist.enabled, "局内海克斯推荐")
+            .changed()
+            && !self.assist.enabled
+        {
+            self.assist.reset();
+        }
+    }
+    pub(super) fn live_toolbar(&mut self, ui: &mut Ui, width: f32, playing: bool) -> bool {
+        let selecting = !playing;
         let mut enable = false;
         let stage = if selecting {
             "选人中"
         } else if self.live.is_some() {
             "实时阵容"
-        } else if playing {
-            "对局进行中"
-        } else if self.games.is_empty() {
-            "等待对局开始"
         } else {
-            "对局回顾"
+            "对局进行中 · 等待阵容"
         };
         ui.row().items_center().gap(10).children(|ui| {
             ui.text(stage).font_bold().text_size(18);

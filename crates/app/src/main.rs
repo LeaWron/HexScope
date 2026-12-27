@@ -254,6 +254,11 @@ struct Dashboard {
     release: release::Info,
     pinned: Option<i64>,
     save_error: Option<String>,
+    #[cfg(test)]
+    idle_scans: usize,
+    idle_latest: Option<(String, String, Option<usize>)>,
+    review_key: Option<(String, i64)>,
+    idle_settings: bool,
     live_tools: u8,
     roster_names: bool,
     live_focus: Option<(String, String, i64, String)>,
@@ -371,6 +376,11 @@ impl Dashboard {
             },
             pinned: None,
             save_error: None,
+            #[cfg(test)]
+            idle_scans: 0,
+            idle_latest: None,
+            review_key: None,
+            idle_settings: false,
             live_tools: 0,
             roster_names: false,
             live_focus: None,
@@ -443,6 +453,7 @@ impl Dashboard {
         Ok(app)
     }
     fn refresh_archive(&mut self, restore: impl FnOnce(&mut Self)) {
+        self.idle_latest = None;
         self.comparison.history = Default::default();
         let leaving_demo =
             self.games.iter().any(is_sample) && self.games.iter().any(|g| !is_sample(g));
@@ -532,6 +543,7 @@ fn offline() -> Result<()> {
     assert_eq!(app.meta.champions.len(), 12);
     Ok(())
 }
+mod idle;
 mod replay;
 mod matches {
     include!("matches.rs");
@@ -558,6 +570,7 @@ fn metric(ui: &mut Ui, label: &str, value: impl std::fmt::Display) {
 }
 impl Dashboard {
     fn revoke_live(&mut self) {
+        self.review_key = None;
         self.live_frame = 0;
         self.roster_names = false;
         self.live_focus = None;
@@ -896,18 +909,14 @@ impl App for Dashboard {
                         self.release.banner(ui);
                     }
                     let mut enable = false;
-                    if self.page == 1 {
-                        enable = self.live_toolbar(ui, content_width - 28.);
-                    } else {
+                    if self.page != 1 {
                         self.live_tools = 0;
                     }
                     match self.page {
                         0 => self.heroes(ui, content_width - 28.),
                         3 => self.mage.show(ui),
                         4 => self.settings(ui),
-                        1 if self.live.is_some() || !self.bench.is_empty() => self.live_view(ui),
-                        1 if self.games.is_empty() || self.in_progress() => {}
-                        1 => self.versus(ui),
+                        1 => enable = self.match_page(ui, content_width - 28.),
                         _ => self.review(ui),
                     }
                     self.automation.history |= enable;
@@ -942,6 +951,8 @@ impl App for Dashboard {
 impl Dashboard {
     fn on_page_change(&mut self, previous: usize) {
         if previous != self.page {
+            self.review_key = None;
+            self.idle_settings = false;
             if self.page == 4 {
                 self.settings_nav = settings::Navigation::default();
             }
@@ -1669,7 +1680,7 @@ fn clean_first_frame() -> Result<()> {
 }
 
 #[test]
-fn pick_context_preserves_archive_route() -> Result<()> {
+fn pick_context_does_not_open_archive() -> Result<()> {
     let mut app = Dashboard::demo_fixture()?;
     app.page = 1;
     let roster = app.games[0].clone();
@@ -1690,7 +1701,7 @@ fn pick_context_preserves_archive_route() -> Result<()> {
     }
     let id = format!("#{}", app.games[app.index].game_id);
     assert!(
-        ctx.accessibility()
+        !ctx.accessibility()
             .nodes
             .iter()
             .any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(&id)))

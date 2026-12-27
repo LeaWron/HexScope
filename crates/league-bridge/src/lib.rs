@@ -922,6 +922,50 @@ fn current_command(stamp: u64, epoch: u64, cmd: Command) -> Option<Command> {
 mod worker_tests;
 const BENCH_TTL: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatchStage {
+    #[default]
+    Idle,
+    Queue,
+    Ready,
+    Draft,
+    Playing,
+    Ended,
+}
+
+impl MatchStage {
+    fn from_phase(phase: &str) -> Self {
+        match phase {
+            "Matchmaking" => Self::Queue,
+            "ReadyCheck" => Self::Ready,
+            "ChampSelect" => Self::Draft,
+            "GameStart" | "InProgress" | "Reconnect" => Self::Playing,
+            "WaitingForStats" | "PreEndOfGame" | "EndOfGame" => Self::Ended,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[test]
+fn match_stage_transitions() {
+    use MatchStage::*;
+    for (phase, stage) in [
+        ("Lobby", Idle),
+        ("Matchmaking", Queue),
+        ("ReadyCheck", Ready),
+        ("ChampSelect", Draft),
+        ("GameStart", Playing),
+        ("InProgress", Playing),
+        ("Reconnect", Playing),
+        ("WaitingForStats", Ended),
+        ("PreEndOfGame", Ended),
+        ("EndOfGame", Ended),
+        ("None", Idle),
+    ] {
+        assert_eq!(MatchStage::from_phase(phase), stage);
+    }
+}
+
 pub struct BridgeWorker {
     control: SharedControl,
     state: history::Shared,
@@ -1521,8 +1565,11 @@ impl BridgeWorker {
                 None
             }))
     }
+    pub fn match_stage(&self) -> MatchStage {
+        self.control.lock().unwrap().match_stage
+    }
     pub fn match_started(&self) -> bool {
-        self.control.lock().unwrap().match_started
+        self.match_stage() == MatchStage::Playing
     }
 
     pub fn pending_connection_hint(&self) -> (&'static str, &'static str) {
@@ -1808,8 +1855,10 @@ impl BridgeWorker {
                         discovery::record_probe(stage, pending);
                     }
                     current.stage = stage;
-                    current.match_started = matches!(&ready, Some((_, phase, _))
-                        if matches!(phase.as_str(), "GameStart" | "InProgress" | "Reconnect"));
+                    current.match_stage =
+                        ready.as_ref().map_or(MatchStage::Idle, |(_, phase, _)| {
+                            MatchStage::from_phase(phase)
+                        });
                 }
                 let mut next = vec![];
                 let mut online = false;

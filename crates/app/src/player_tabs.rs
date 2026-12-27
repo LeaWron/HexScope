@@ -223,6 +223,7 @@ impl Dashboard {
                 }
             }
             if !self.players.pages.temporary.is_empty() {
+                self.idle_latest = None;
                 self.games
                     .sort_by_key(|m| std::cmp::Reverse(m.game_creation));
             }
@@ -305,13 +306,44 @@ impl Dashboard {
         (self.players.blank && self.selected.is_none()) || self.games.is_empty() || !self.queries[1].is_empty()
     }
 
+    fn owner_record(&self, m: &MatchRecord, region: &str) -> bool {
+        platform_code(&m.platform_id) == region
+            && m.participants.iter().any(|p| p.puuid == self.account && history_visible(m, p))
+            && !self.players.pages.temporary.contains(&(m.platform_id.clone(), m.game_id))
+    }
+
     fn local_owner_game(&self) -> Option<usize> {
         let region = self.review_region()?;
-        self.games.iter().position(|m| {
-            platform_code(&m.platform_id) == region
-                && m.participants.iter().any(|p| p.puuid == self.account && history_visible(m, p))
-                && !self.players.pages.temporary.contains(&(m.platform_id.clone(), m.game_id))
-        })
+        self.games.iter().position(|m| self.owner_record(m, &region))
+    }
+
+    pub(super) fn open_review(&mut self, index: usize) {
+        self.index = index;
+        self.review_key = self.game_key(index);
+        self.analyze();
+    }
+
+    pub(super) fn idle_record(&mut self) -> Option<usize> {
+        self.login.as_ref()?;
+        if let Some(key) = &self.review_key {
+            let region = self.review_region()?;
+            let game = self.games.get(self.index)?;
+            return (self.game_key(self.index).as_ref() == Some(key)
+                && self.owner_record(game, &region)).then_some(self.index);
+        }
+        let region = self.review_region()?;
+        if let Some((owner, platform, index)) = &self.idle_latest
+            && owner == &self.account && platform == &region
+        {
+            return *index;
+        }
+        #[cfg(test)]
+        {
+            self.idle_scans += 1;
+        }
+        let index = self.local_owner_game();
+        self.idle_latest = Some((self.account.clone(), region, index));
+        index
     }
 
     fn strip(&mut self, ui: &mut Ui) {

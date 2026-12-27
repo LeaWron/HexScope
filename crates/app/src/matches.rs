@@ -2151,6 +2151,7 @@ impl Dashboard {
             let key=self.game_key(i).unwrap();
             self.leave_players();
             let i=self.locate_game(&key).unwrap_or(0);
+            self.review_key = Some(key);
             self.previous_player = None;
             self.page = 1;
             self.index = i;
@@ -3696,6 +3697,10 @@ fn ui_preview() -> Result<()> {
                 assert!(labels.contains(&"● 已连接"));
                 if page == 0 {
                     assert!(labels.contains(&"暂无英雄数据"));
+                } else if page == 1 {
+                    assert!(labels.contains(&"等待对局开始"));
+                    assert!(!labels.contains(&"查看上局"));
+                    assert!(!labels.iter().any(|s| s.contains("2026-")));
                 } else {
                     assert!(labels.iter().any(|s| s.contains("2026-")), "{labels:?}");
                 }
