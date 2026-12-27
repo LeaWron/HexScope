@@ -69,6 +69,10 @@ impl Dashboard {
             return;
         }
         self.page = 2;
+        self.open_self_history();
+    }
+
+    fn open_self_history(&mut self) {
         self.players.waiting = true;
         self.resolve_landing();
     }
@@ -300,6 +304,16 @@ impl Dashboard {
     fn search_visible(&self) -> bool {
         (self.players.blank && self.selected.is_none()) || self.games.is_empty() || !self.queries[1].is_empty()
     }
+
+    fn local_owner_game(&self) -> Option<usize> {
+        let region = self.review_region()?;
+        self.games.iter().position(|m| {
+            platform_code(&m.platform_id) == region
+                && m.participants.iter().any(|p| p.puuid == self.account && history_visible(m, p))
+                && !self.players.pages.temporary.contains(&(m.platform_id.clone(), m.game_id))
+        })
+    }
+
     fn strip(&mut self, ui: &mut Ui) {
         let mut switch = None;
         let mut close = None;
@@ -383,8 +397,7 @@ impl Dashboard {
                 });
             });
             if self.connected.is_none() && self.selected.as_ref()!=Some(&self.account)
-                && let Some(region)=self.review_region()
-                && let Some(i)=self.games.iter().position(|m|platform_code(&m.platform_id)==region && m.participants.iter().any(|p| p.puuid == self.account && history_visible(m,p)) && !self.players.pages.temporary.contains(&(m.platform_id.clone(),m.game_id)))
+                && let Some(i) = self.local_owner_game()
                 && ui.button("本人档案").clicked(){
                     let key = self.game_key(i).unwrap();
                     if self.selected.is_some() || !self.queries[1].is_empty() || self.players.dirty {
@@ -415,8 +428,20 @@ impl Dashboard {
             self.activate(n)
         } else if let Some(n) = close {
             if n == self.players.active {
-                self.clear_view();
-                if n > 0 || !self.players.parked.is_empty() {
+                if self.players.parked.is_empty() {
+                    self.clear_view();
+                    self.players.revealed = None;
+                    self.index = 0;
+                    self.players.home.restore = true;
+                    if self.connected.is_none() {
+                        if let Some(i) = self.local_owner_game() {
+                            self.inspect(i, self.account.clone());
+                            self.players.home.detail = false;
+                        }
+                    } else if self.review_region().is_some() {
+                        self.open_self_history();
+                    }
+                } else {
                     self.activate(n.saturating_sub(1))
                 }
             } else {
@@ -1114,5 +1139,168 @@ fn login_landing() -> Result<()> {
     assert!(app.players.waiting && app.selected.is_none());
     app.apply_events([BridgeEvent::Archived(game("HN1", 12, "another"))]);
     assert_eq!(app.selected.as_deref(), Some("another"));
+    Ok(())
+}
+
+#[test]
+fn close_last_history_tab() -> Result<()> {
+    let mut app = Dashboard::demo_fixture()?;
+    app.games.resize(16, app.games[0].clone());
+    for (i, m) in app.games.iter_mut().enumerate() {
+        m.platform_id = if i == 0 { "HN2" } else { "HN1" }.into();
+        m.source = "import".into();
+        m.game_id = 100 - i as i64;
+        m.game_creation = 1770000000000 - i as i64 * 1800000;
+        for (j, p) in m.participants.iter_mut().enumerate() {
+            p.game_id = m.game_id;
+            p.platform_id = m.platform_id.clone();
+            p.puuid = format!("player-{j}");
+            p.riot_name = format!("玩家{j}");
+            p.riot_tag = "101".into();
+        }
+    }
+    let connected = || BridgeEvent::Connected("HN1".into(), "玩家0#101".into());
+    app.apply_events([BridgeEvent::Account("player-0".into()), connected()]);
+    let mut ctx = cpui::Context::new(crate::palette(false));
+    let mut buf = cpui::Offscreen::new(1080., 640., 1.)?;
+    macro_rules! draw {
+        () => {
+            for _ in 0..3 {
+                ctx.frame(&mut buf, &mut app);
+            }
+        };
+    }
+    macro_rules! click {
+        ($label:expr, $index:expr) => {{
+            let r = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.label().or(n.value()) == Some($label))
+                .filter_map(|(_, n)| n.bounds())
+                .nth($index)
+                .expect($label);
+            ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+            ctx.frame(&mut buf, &mut app);
+            ctx.input.down = true;
+            ctx.input.pressed = true;
+            ctx.frame(&mut buf, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            draw!();
+        }};
+    }
+    let shot = |buf: &cpui::Offscreen, file: &str| -> Result<()> {
+        if let Some(dir) = std::env::var_os("TAB_PREVIEW") {
+            let mut bytes = b"P6\n1080 640\n255\n".to_vec();
+            bytes.extend(
+                buf.snapshot()
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+            );
+            std::fs::write(std::path::PathBuf::from(dir).join(file), bytes)?;
+        }
+        Ok(())
+    };
+    let home = |a: &Dashboard, id: &str| {
+        assert_eq!(a.selected.as_deref(), Some(id));
+        assert_eq!(a.profile.as_ref().unwrap().puuid, id);
+        assert_eq!(a.games[a.index].game_id, 99);
+        assert_eq!(a.players.home.matching.len(), 15);
+        assert_eq!(a.players.home.data.as_ref().unwrap().scope.1, id);
+        assert!(!a.players.home.detail && a.filter.is_empty() && a.queries[1].is_empty());
+        assert!(a.players.parked.is_empty());
+    };
+    draw!();
+    home(&app, "player-0");
+    ctx.input.pointer = Some((360., 530.));
+    ctx.input.scroll = 280.;
+    draw!();
+    let offset = app.players.home.offset;
+    assert!(offset > 0.);
+    click!("＋ 查询玩家", 0);
+    assert!(app.selected.is_none() && app.players.blank);
+    app.players.lookup.name = "玩家1".into();
+    click!("搜索", 0);
+    assert_eq!(app.players.lookup.rows.len(), 1);
+    let hit = format!("1   玩家1#101  ·  {}  ·  本地", crate::region_label("HN1"));
+    click!(hit.as_str(), 0);
+    assert_eq!(app.selected.as_deref(), Some("player-1"));
+    click!("玩家0#101", 0);
+    assert_eq!(app.selected.as_deref(), Some("player-0"));
+    assert_eq!(app.players.home.offset, offset);
+    click!("玩家1#101", 0);
+    click!("×", 0);
+    assert_eq!(app.selected.as_deref(), Some("player-1"));
+    assert!(app.players.parked.is_empty());
+    shot(&buf, "before.ppm")?;
+    app.filter = "访客".into();
+    let late = app.begin_older_page().unwrap();
+    click!("×", 0);
+    shot(&buf, "after.ppm")?;
+    home(&app, "player-0");
+    assert!(!app.finish_older_page(&late));
+    assert!(app.players.lookup.rows.is_empty() && app.players.lookup.name.is_empty());
+    click!("＋ 查询玩家", 0);
+    click!("×", 1);
+    home(&app, "player-0");
+    ctx.input.pointer = Some((360., 530.));
+    ctx.input.scroll = 280.;
+    draw!();
+    assert_eq!(app.players.home.offset, offset);
+    shot(&buf, "scrolled.ppm")?;
+    click!("×", 0);
+    shot(&buf, "reset.ppm")?;
+    home(&app, "player-0");
+    assert_eq!(app.players.home.offset, 0.);
+    app.players.home.filters.hero = "无匹配英雄".into();
+    app.players.home.detail = true;
+    draw!();
+    click!("×", 0);
+    home(&app, "player-0");
+    click!("＋ 查询玩家", 0);
+    click!("＋ 查询玩家", 0);
+    click!("×", 1);
+    click!("×", 0);
+    assert!(app.players.parked.is_empty() && app.selected.is_none());
+    click!("×", 0);
+    home(&app, "player-0");
+    app.apply_events([BridgeEvent::Account("player-2".into()), connected()]);
+    draw!();
+    click!("×", 0);
+    home(&app, "player-2");
+    app.apply_events([BridgeEvent::Account("new-owner".into()), connected()]);
+    draw!();
+    click!("×", 0);
+    assert!(app.players.waiting && app.profile.is_none() && app.selected.is_none());
+    let mut first = app.games[1].clone();
+    first.participants[0].puuid = "new-owner".into();
+    app.apply_events([BridgeEvent::Archived(first)]);
+    draw!();
+    assert_eq!(app.profile.as_ref().unwrap().puuid, "new-owner");
+    assert_eq!(app.players.home.matching.len(), 1);
+
+    let exp = i64::MAX - 60000;
+    app.db.save_session_cache(&core_model::SessionCache {
+        puuid: "player-1".into(),
+        platform_id: "HN1".into(),
+        expires_at: exp,
+        ..Default::default()
+    })?;
+    app.apply_events([
+        BridgeEvent::Account("player-1".into()),
+        BridgeEvent::Offline,
+        BridgeEvent::Cached("HN1".into(), exp),
+    ]);
+    app.inspect(1, "player-2".into());
+    draw!();
+    click!("×", 0);
+    home(&app, "player-1");
+    app.apply_events([BridgeEvent::Offline, BridgeEvent::Account(String::new())]);
+    draw!();
+    click!("×", 0);
+    assert!(app.selected.is_none() && app.profile.is_none() && !app.players.waiting);
+    assert!(app.search_visible());
     Ok(())
 }
