@@ -126,6 +126,12 @@ pub(super) trait Actions {
     fn play_again(&self) -> Result<()>;
     fn accept_ready_check(&self) -> Result<()>;
     fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()>;
+    fn automation_paused(&self) -> bool {
+        false
+    }
+    fn manual_swap(&self, id: i64, me: &str) -> Result<()> {
+        self.swap_bench_champion(id, me)
+    }
     fn ready_region(&self) -> String {
         resolve_platform(|path| self.read(path).ok())
     }
@@ -175,27 +181,58 @@ pub(super) trait Actions {
         Ok(())
     }
 }
-impl Actions for LcuClient {
+impl AutomationConfig {
+    // Only used for Flow::tick. History continues using the saved configuration.
+    pub(super) fn paused_copy(&self) -> Self {
+        Self {
+            bench_quick_swap: self.bench_quick_swap,
+            ..Default::default()
+        }
+    }
+}
+
+pub(super) struct Guarded<'a>(pub &'a LcuClient, pub &'a AtomicU64, pub u64);
+impl Guarded<'_> {
+    pub(super) fn paused(&self) -> bool {
+        self.1.load(Ordering::Acquire) != self.2
+    }
+    fn checked(&self) -> Result<&LcuClient> {
+        if self.paused() {
+            return Err("自动化已暂停".into());
+        }
+        Ok(self.0)
+    }
+}
+impl Actions for Guarded<'_> {
+    fn automation_paused(&self) -> bool {
+        self.paused()
+    }
     fn read(&self, path: &str) -> Result<Value> {
-        LcuClient::read(self, path)
+        self.0.read(path)
     }
     fn post(&self, path: &str) -> Result<()> {
-        self.request(path, true).map(drop)
+        self.checked()?.request(path, true).map(drop)
     }
     fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
-        LcuClient::write(self, path, method, body)
+        self.checked()?.write(path, method, body)
     }
     fn play_again(&self) -> Result<()> {
-        LcuClient::play_again(self)
+        self.checked()?.play_again()
     }
     fn accept_ready_check(&self) -> Result<()> {
-        LcuClient::accept_ready_check(self)
+        self.checked()?.accept_ready_check()
     }
     fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()> {
-        if self.current_summoner()?["puuid"] != me {
+        if self.checked()?.current_summoner()?["puuid"] != me {
             return Err("当前账号已变化".into());
         }
-        LcuClient::swap_bench_champion(self, id)
+        self.checked()?.swap_bench_champion(id)
+    }
+    fn manual_swap(&self, id: i64, me: &str) -> Result<()> {
+        if self.0.current_summoner()?["puuid"] != me {
+            return Err("当前账号已变化".into());
+        }
+        self.0.swap_bench_champion(id)
     }
 }
 #[derive(Default)]
@@ -264,6 +301,19 @@ impl Selection {
     }
 }
 impl Flow {
+    // A pause and resume can both arrive between two ticks.
+    pub(super) fn cancel_pending(&mut self, phase: &str, acted: &mut bool) {
+        self.ready = None;
+        self.pending = None;
+        self.returned = None;
+        if matches!(phase, "ReadyCheck" | "EndOfGame") {
+            *acted = true;
+        }
+        if matches!(phase, "PreEndOfGame" | "EndOfGame") {
+            self.honored = true;
+        }
+    }
+
     // A second, optional roster read must not attach another selection's bench.
     pub(super) fn confirm_bench(&self, game: Option<&Value>) -> Vec<i64> {
         game.filter(|g| Some(Selection::from_session(g)) == self.selection)
@@ -424,7 +474,7 @@ impl Flow {
                     }
                     self.pending = None;
                     self.draft_session = None;
-                    return c.swap_bench_champion(id, me);
+                    return c.manual_swap(id, me);
                 }
                 let Some(current) = player["championId"].as_i64().filter(|i| *i > 0) else {
                     self.pending = None;
@@ -462,7 +512,7 @@ impl Flow {
                     self.pending = None
                 }
                 let key = (current, cfg.spell_strategy, cfg.spell_band);
-                if !cfg.spells {
+                if !cfg.spells && !c.automation_paused() {
                     self.patched = None;
                 }
                 if cfg.spells && self.patched != Some(key) {
@@ -518,3 +568,64 @@ impl Flow {
 #[cfg(test)]
 #[path = "flow_tests.rs"]
 mod flow_tests;
+
+#[test]
+fn resume_discards_previous_timers() {
+    for phase in ["ReadyCheck", "ChampSelect", "EndOfGame", "Lobby"] {
+        let mut flow = Flow::default();
+        flow.enter(phase, 0);
+        flow.pending = Some((42, 100));
+        flow.returned = Some(100);
+        flow.manual = true;
+        let mut acted = false;
+        flow.cancel_pending(phase, &mut acted);
+        assert!(flow.pending.is_none() && flow.returned.is_none() && flow.manual);
+        assert_eq!(acted, matches!(phase, "ReadyCheck" | "EndOfGame"));
+        assert_eq!(flow.honored, phase == "EndOfGame");
+        flow.enter("ChampSelect", 200);
+        assert!(!flow.manual && !flow.honored);
+    }
+}
+
+#[test]
+fn automation_pause_epoch() -> Result<()> {
+    let (sender, rx) = CommandSender::channel();
+    let client = LcuClient::new(LcuConfig {
+        port: 0,
+        password: String::new(),
+        platform_id: String::new(),
+    })?;
+    let action = Guarded(&client, &sender.pause_epoch, 0);
+    assert!(action.checked().is_ok());
+    assert!(sender.pause_automation(true));
+    assert!(action.checked().is_err());
+    let mut cfg = AutomationConfig {
+        honor: true,
+        grab: true,
+        spells: true,
+        auto_play_again: true,
+        search: true,
+        bench_quick_swap: true,
+        history: true,
+        archive: true,
+        ..Default::default()
+    };
+    cfg.ready.entry(450).or_default().accept = true;
+    assert_eq!(cfg.paused_copy().enabled(), 1);
+    assert!(cfg.paused_copy().bench_quick_swap && cfg.archive && cfg.history);
+    cfg.honor = false;
+    sender.send(Command::Configure(cfg)).unwrap();
+    assert!(sender.pause_automation(false));
+    assert!(action.paused());
+    let (stamp, cmd) = rx.try_recv()?;
+    assert!(matches!(current_command(stamp, 1, cmd), Some(Command::Configure(c)) if !c.honor));
+    let (stamp, cmd) = rx.try_recv()?;
+    let Some(Command::ResumeAutomation(epoch)) = current_command(stamp, 1, cmd) else {
+        panic!()
+    };
+    let resumed = Guarded(&client, &sender.pause_epoch, epoch);
+    assert!(!resumed.paused());
+    assert!(sender.pause_automation(true));
+    assert!(resumed.paused());
+    Ok(())
+}

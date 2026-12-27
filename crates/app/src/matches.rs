@@ -575,6 +575,7 @@ impl Dashboard {
             .as_ref()
             .and_then(|(i, id)| key(*i).map(|k| (k, id.clone())));
         move |app| {
+            app.players.home.data=None;
             let locate = |(platform, game): (String, i64)| {
                 app.games
                     .iter()
@@ -694,6 +695,10 @@ impl Dashboard {
         let Some(m) = games.get(idx) else {
             return Vec::new();
         };
+        if !history_visible(m, p) {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
         games
             .iter()
             .enumerate()
@@ -705,7 +710,8 @@ impl Dashboard {
             .filter_map(|(i, g)| {
                 g.participants
                     .iter()
-                    .find(|q| q.puuid == p.puuid)
+                    .find(|q| q.puuid == p.puuid && history_visible(g, q))
+                    .filter(|_| seen.insert(g.game_id))
                     .map(|q| (i, q))
             })
             .collect()
@@ -720,7 +726,51 @@ impl Dashboard {
         m.participants.iter().position(|p| self.mine(m, p))
             .or_else(|| (m.platform_id == "DEMO" && !m.participants.is_empty()).then_some(0))
     }
+    fn note_toggle(ui: &mut Ui, profile: &Option<PlayerProfile>, dirty: bool, open: &mut bool) {
+        let Some(p) = profile.as_ref().filter(|_| !dirty) else { return };
+        let label = if *open {
+            "收起备注"
+        } else if p.note.is_empty() && p.tag.is_empty() {
+            "添加备注"
+        } else {
+            "查看备注"
+        };
+        if ui.button(label).clicked() {
+            *open = !*open;
+        }
+    }
+    fn profile_editor(ui:&mut Ui, players:&mut PlayerTabs, profile:&mut Option<PlayerProfile>, status:&mut String, db:&Storage, game:&MatchRecord, previous:bool, editing:bool)->bool {
+            let editing = editing || players.dirty;
+            if !editing && !previous && status.is_empty() {
+                return false;
+            }
+            let mut restore=false;
+            let note_width = (ui.available_width() - if previous { 350. } else { 250. }).clamp(80., 300.);
+            ui.row().gap(8).items_center().children(|ui| {
+                if previous {
+                    restore = ui.button("返回原玩家").clicked();
+                }
+                if editing && let Some(player) = profile {
+                    players.dirty |= ui.text_input(&mut player.note).placeholder("备注").w(note_width).changed();
+                    players.dirty |= ui.text_input(&mut player.tag).placeholder("标签").w(160).changed();
+                    if ui.button("保存").clicked() {
+                        let mut stored = player.clone();
+                        stored.puuid = profile_key(&game.platform_id, &player.puuid);
+                        *status = db
+                            .upsert_player(&stored)
+                            .map_or_else(|e| e.to_string(), |_| {players.dirty=false;"已保存".into()});
+                    }
+                }
+                ui.text(status.as_str());
+            });
+        restore
+    }
     fn review_body(&mut self, ui: &mut Ui) {
+        if !self.players.home.detail {
+            self.players.revealed = None;
+            self.history_home(ui);
+            return;
+        }
         let t = ui.theme();
         let rows: Vec<_> = self.games.iter().enumerate()
             .filter_map(|(i,m)| self.focus(m).map(|j| (i,j))).collect();
@@ -740,7 +790,6 @@ impl Dashboard {
             self.index = idx;
             self.analyze();
         }
-        self.older_button(ui);
         let current = &self.games[idx].participants[j];
         if self
             .profile
@@ -762,7 +811,7 @@ impl Dashboard {
                 .map_or("—".into(), |v| format!("{v:.0}"))
         };
         let badges = self.privacy_badges(&self.games[idx], BadgeView::Profile(p));
-        let is_me = self.mine(&self.games[idx], p);
+        let is_me = self.mine(&self.games[idx], p) || (p.puuid == self.account && self.review_game(&self.games[idx]));
         ui.card().w_fill().p(14).children(|ui| {
             ui.row().w_fill().items_center().gap(10).children(|ui| {
                 if is_me {
@@ -794,26 +843,10 @@ impl Dashboard {
                         p.total_damage_shielded_on_teammates
                     }),
                 );
+                Self::note_toggle(ui, &self.profile, self.players.dirty, &mut self.players.home.editing);
             });
-            let note_width = (ui.available_width() - if self.previous_player.is_some() { 350. } else { 250. }).clamp(80., 300.);
-            ui.row().gap(8).items_center().children(|ui| {
-                if self.previous_player.is_some() {
-                    restore = ui.button("返回原玩家").clicked();
-                }
-                if let Some(player) = &mut self.profile {
-                    self.players.dirty |= ui.text_input(&mut player.note).placeholder("备注").w(note_width).changed();
-                    self.players.dirty |= ui.text_input(&mut player.tag).placeholder("标签").w(160).changed();
-                    if ui.button("保存").clicked() {
-                        let mut stored = player.clone();
-                        stored.puuid = profile_key(&self.games[idx].platform_id, &player.puuid);
-                        self.status = self
-                            .db
-                            .upsert_player(&stored)
-                            .map_or_else(|e| e.to_string(), |_| {self.players.dirty=false;"已保存".into()});
-                    }
-                }
-                ui.text(&self.status);
-            });
+            let editing = self.players.home.editing;
+            restore = Self::profile_editor(ui,&mut self.players,&mut self.profile,&mut self.status,&self.db,&self.games[idx],self.previous_player.is_some(),editing);
         });
         if restore && let Some((i, id)) = self.previous_player.take() {
             drop(records);
@@ -828,12 +861,17 @@ impl Dashboard {
         let mut chart = None;
         let mut tab = self.tab;
         let mut new_size=size;
+        let selection = (idx, pos, size);
+        let reveal = self.players.revealed.replace(selection) != Some(selection);
+        let summary_width = (ui.available_width() as i32 - 260 - 12).clamp(720, 1056);
+        let mut close_detail=false;
         let mut forward = None;
         ui.row().fill().gap(12).children(|ui| {
             ui.column().w(260).h_fill().gap(5).children(|ui|{
+                if ui.button("‹ 返回战绩").clicked() { close_detail=true; }
                 ui.text(format!("第 {} 页 / 已加载 {} 场",page+1,rows.len())).font_bold();
                 ui.row().gap(4).children(|ui|{
-                    ui.select(&mut new_size,&[(10,"10 项"),(20,"20 项"),(50,"50 项")]).w(84);
+                    ui.select(&mut new_size,&[(10,"10 项"),(20,"20 项"),(50,"50 项")]).w(108);
                     if ui.button("上页").disabled(page==0).clicked() && page>0 { next=rows[(page-1)*size].0; }
                     let target = (page + 1) * size;
                     let pages = &self.players.pages;
@@ -862,14 +900,14 @@ impl Dashboard {
                         Some(false) => t.danger,
                         None => t.border,
                     };
-                    if ui
+                    let row = ui
                         .row()
                         .w_fill()
                         .items_center()
                         .rounded(9)
                         .p(9)
                         .gap(7)
-                        .border(1, if idx == i { t.accent } else { t.border })
+                        .border(1, if idx == i { t.accent } else { t.surface })
                         .bg(if idx == i { t.muted } else { t.surface })
                         .hover(|s| s.bg(t.muted))
                         .children_with_response(|ui| {
@@ -894,9 +932,11 @@ impl Dashboard {
                                     .muted();
                             });
                         })
-                        .1
-                        .clicked()
-                    {
+                        .1;
+                    if idx == i && reveal {
+                        ui.scroll_into_view(&row);
+                    }
+                    if row.clicked() {
                         next = i;
                     }
                 }
@@ -910,9 +950,10 @@ impl Dashboard {
             };
             let (_, sheet) = ui.scroll().both_axes().fill().children_with_response(|ui| {
                 ui.column().w(sheet_width).gap(10).children(|ui| {
-                    ui.card().w_fill().px(14).py(21).gap(12).children(|ui| {
+                    self.review_editor(ui,m);
+                    ui.card().w(summary_width).px(14).py(12).gap(10).children(|ui| {
                         ui.row().items_center().gap(12).children(|ui| {
-                            if self.mine(m,p){chip(ui,"我",t.accent);}
+                            if is_me {chip(ui,"我",t.accent);}
                             ui.text(match records.outcome(m, p.team_id) {
                                 Some(true) => "胜利",
                                 Some(false) => "失败",
@@ -999,6 +1040,7 @@ impl Dashboard {
                         let mut state = self.timeline.borrow_mut();
                         state.update(self, m, p);
                         if tab == 5 {
+                            self.review_event(ui,m,&mut state);
                             self.match_events(ui, m, &mut state);
                         } else {
                             self.match_build(ui, m, &mut state);
@@ -1039,6 +1081,7 @@ impl Dashboard {
             }
         });
         drop(records);
+        if close_detail { self.players.home.detail=false; self.players.home.restore=true; }
         if next == idx
             && let Some(action) = action
         {
@@ -1069,12 +1112,12 @@ impl Dashboard {
             self.timeline.take();
         }
         self.tab = tab;
-        if let Some(player)=player && player.puuid!=p.puuid && linkable(&self.games[idx],&player){
+        if let Some(player)=player && player.puuid!=p.puuid && visible_identity(&self.games[idx],&player){
             let existing=self.existing(idx,&player.puuid);
             let key=self.game_key(idx).unwrap();
             let target=self.games.iter().find(|g|g.platform_id==key.0
                 && !self.players.pages.temporary.contains(&(g.platform_id.clone(),g.game_id))
-                && g.participants.iter().any(|q|q.puuid==player.puuid && linkable(g,q)))
+                && g.participants.iter().any(|q|q.puuid==player.puuid && visible_identity(g,q)))
                 .map(|g|(g.platform_id.clone(),g.game_id));
             if existing.is_none() && target.is_none(){return;}
             let old=self.players.active;
@@ -1850,12 +1893,11 @@ impl Dashboard {
                                                         .text_size(13)
                                                         .truncate()
                                                         .tooltip(name(p));
-                                                    ui.text(format!(
-                                                        "{w} ({}场) · {k} KDA",
-                                                        h.len()
-                                                    ))
-                                                    .text_size(12)
-                                                    .truncate();
+                                                    if !h.is_empty() {
+                                                        ui.text(format!("{w} ({}场) · {k} KDA", h.len()))
+                                                            .text_size(12)
+                                                            .truncate();
+                                                    }
                                                 });
                                             })
                                             .1
@@ -1973,7 +2015,7 @@ impl Dashboard {
     }
     fn recent_detail(&self, i: usize, g: &MatchRecord, q: &P) -> Option<RecentDetail> {
         if i < self.games.len() {
-            return linkable(g, q).then_some(RecentDetail::Local(i));
+            return history_visible(g, q).then_some(RecentDetail::Local(i));
         }
         // Automatic rows contain only one participant. A matching manual tab
         // may already hold the full game, even when the summary won deduplication.
@@ -1991,7 +2033,7 @@ impl Dashboard {
             v.lends(owner, current, &q.puuid, self.automation.archive)
                 && v.extra.iter().find(|m| m.game_id == g.game_id && m.platform_id == g.platform_id)
                     .is_some_and(|m| m.participants.len() > 1 && m.participants.iter().any(|p| {
-                        p.puuid == q.puuid && linkable(m, p)
+                        p.puuid == q.puuid && history_visible(m, p)
                             && (p.platform_id.is_empty() || p.platform_id == m.platform_id)
                     }))
         })?;
@@ -2061,10 +2103,11 @@ impl Dashboard {
         if !self
             .games
             .get(i)
-            .is_some_and(|g| g.participants.iter().any(|p| p.puuid == id && linkable(g,p)))
+            .is_some_and(|g| g.participants.iter().any(|p| p.puuid == id && visible_identity(g,p)))
         {
             return;
         }
+        self.players.home.detail=true;
         if self.page == 1 {
             let source=self.game_key(self.index);
             let target=self.game_key(i).unwrap();
@@ -2124,8 +2167,10 @@ fn versus_recent_detail() -> Result<()> {
     app.games[0].source = "sgp".into();
     app.games[0].game_creation = 100;
     app.games[0].game_id = 100;
+    for p in &mut app.games[0].participants { p.game_id = 100; }
     let mut older = app.games[0].clone();
     older.game_id = 90;
+    for p in &mut older.participants { p.game_id = 90; }
     older.game_creation = 90;
     let mut summary = older.clone();
     summary.participants.retain(|p| p.puuid == "test-1");
@@ -2840,7 +2885,7 @@ fn versus_alignment() -> Result<()> {
     }
     let mut app = View(Dashboard::demo_fixture()?);
     app.0.apply_events([
-        BridgeEvent::Account("0".into()),
+        BridgeEvent::Account("test-0".into()),
         BridgeEvent::Connected("TEST".into(), "旅人".into()),
     ]);
     app.0.games = (0..3)
@@ -2853,7 +2898,8 @@ fn versus_alignment() -> Result<()> {
                 .filter(|n| i == 0 || n % 5 < 2)
                 .map(|n| P {
                     team_id: if n < 5 { 100 } else { 200 },
-                    puuid: n.to_string(),
+                    game_id: 3 - i,
+                    puuid: if n == 0 { "test-0".into() } else { n.to_string() },
                     riot_name: format!("旅人{n}{}", "长".repeat(if n == 4 { 30 } else { 0 })),
                     champion_id: n + 1,
                     solo_kills: i64::from(i == 0 && n % 5 == 1),
@@ -2994,11 +3040,21 @@ fn versus_alignment() -> Result<()> {
             ctx.input.released = true;
             ctx.frame(buf, app);
         }
+        // Invalid IDs have neither recent rows nor a clickable profile.
+        app.0.account = "0".into();
+        for g in &mut app.0.games {
+            g.participants[0].puuid = "0".into();
+        }
+        for _ in 0..3 {
+            ctx.frame(&mut buf, &mut app);
+        }
+        assert!(app.0.history(&app.0.games[0].participants[0]).is_empty());
         let before = app.0.selected.clone();
-        click(&mut ctx, &mut buf, &mut app, "大乱斗", 1);
+        click(&mut ctx, &mut buf, &mut app, "旅人0", 0);
         assert_eq!(app.0.selected, before);
         assert_eq!(app.0.index, 0);
         app.0.games.truncate(1);
+        app.0.games[0].participants[0].puuid = "test-0".into();
         app.0.account.clear();
         for p in &mut app.0.games[0].participants {
             p.premade_group_id = None;
@@ -3658,7 +3714,9 @@ fn ui_preview() -> Result<()> {
                 .find(|(_, n)| n.label().or(n.value()) == Some(&shortcut))
                 .and_then(|(_, n)| n.bounds())
                 .unwrap();
-            assert!(bounds.x1 <= 194.);
+            assert!(bounds.x0 >= 0. && bounds.x1 <= width as f64);
+            assert!(bounds.y0 >= 0. && bounds.y1 <= 56.);
+            assert!(bounds.width() > 32. && bounds.height() >= 32.);
             ctx.input.pointer = Some((
                 (bounds.x0 + bounds.x1) as f32 / 2.,
                 (bounds.y0 + bounds.y1) as f32 / 2.,

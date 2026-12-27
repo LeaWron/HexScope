@@ -2,6 +2,7 @@ use league_bridge::player_search as lookup;
 
 #[derive(Default)]
 struct Lookup {
+    open: bool,
     name: String,
     tag: String,
     rows: Vec<Hit>,
@@ -269,7 +270,7 @@ impl Dashboard {
                 continue;
             }
             for p in &m.participants {
-                if !linkable(m, p)
+                if !visible_identity(m, p)
                     || (!p.platform_id.is_empty() && platform_code(&p.platform_id) != r)
                 {
                     continue;
@@ -339,7 +340,7 @@ impl Dashboard {
             platform_code(&m.platform_id) == platform_code(&h.region)
                 && m.participants
                     .iter()
-                    .any(|p| p.puuid == h.id && linkable(m, p))
+                    .any(|p| p.puuid == h.id && visible_identity(m, p))
         });
         // An online selection must not open a separate cached player page.
         if h.online.is_none() {
@@ -348,7 +349,7 @@ impl Dashboard {
                 && let Some(p) = game
                     .participants
                     .iter()
-                    .find(|p| p.puuid == h.id && linkable(&game, p) && name(p) == h.label)
+                    .find(|p| p.puuid == h.id && visible_identity(&game, p) && name(p) == h.label)
             {
                 self.open_live_history(&game, p);
                 return;
@@ -360,6 +361,7 @@ impl Dashboard {
                 }
                 let query = self.queries[1].clone();
                 self.inspect(i, h.id.clone());
+                self.players.home = HistoryHome::default();
                 self.queries[1] = query;
             }
         }
@@ -545,7 +547,11 @@ impl Dashboard {
                             .button(format!(
                                 "{}    {}    {}    {}/{}/{}    {}",
                                 date,
-                                if p.win { "胜利" } else { "失败" },
+                                match (m.winning_team_id, p.team_id) {
+                                    (100 | 200, 100 | 200) if m.winning_team_id == p.team_id => "胜利",
+                                    (100 | 200, 100 | 200) => "失败",
+                                    _ => "未知",
+                                },
                                 hero,
                                 p.kills,
                                 p.deaths,
@@ -591,6 +597,7 @@ impl Dashboard {
         }
         if l.rows.is_empty() && !l.pending && l.note.is_empty() {
             ui.heading("未找到匹配玩家");
+            if ui.button("清空搜索").clicked() { l.name.clear(); l.tag.clear(); self.queries[1].clear(); }
         }
         let mut pick = None;
         ui.scroll().both_axes().fill().gap(6).children(|ui| {

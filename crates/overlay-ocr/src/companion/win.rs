@@ -27,6 +27,8 @@ struct Mail {
     latest: Option<(Instant, Arc<Frame>)>,
     epoch: u64,
     stop: bool,
+    docked: bool,
+    revision: u64,
 }
 pub(super) struct Worker {
     mail: Arc<Mutex<Mail>>,
@@ -50,6 +52,14 @@ impl Default for Worker {
     }
 }
 impl Worker {
+    pub fn heartbeat(&self) {
+        if let Some((stamp, _)) = &mut self.mail.lock().unwrap().latest {
+            *stamp = Instant::now()
+        }
+    }
+    pub fn docked(&self) -> bool {
+        self.mail.lock().unwrap().docked
+    }
     pub fn post(&self, f: Option<Frame>, size: Option<(i32, i32)>) {
         let mut m = self.mail.lock().unwrap();
         if f.is_none()
@@ -58,6 +68,8 @@ impl Worker {
         {
             m.epoch += 1;
         }
+        m.revision += 1;
+        m.docked = false;
         m.size = size;
         m.latest = f.map(|a| (Instant::now(), Arc::new(a)));
     }
@@ -137,6 +149,46 @@ fn target(mode: Mode) -> Option<Target> {
             w: r.right,
             h: r.bottom,
             dpi,
+        })
+    }
+}
+
+fn space(t: Target) -> Option<Space> {
+    fn rect(r: RECT) -> Option<Rect> {
+        Some(Rect {
+            x: r.left,
+            y: r.top,
+            w: r.right.checked_sub(r.left)?,
+            h: r.bottom.checked_sub(r.top)?,
+        })
+    }
+    unsafe {
+        let monitor = MonitorFromWindow(t.win, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        let mut r = zeroed();
+        if monitor.is_null()
+            || GetMonitorInfoW(monitor, &mut info) == 0
+            || GetWindowRect(t.win, &mut r) == 0
+            || GetForegroundWindow() != t.win
+            || IsIconic(t.win) != 0
+        {
+            return None;
+        }
+        let outer = rect(r)?;
+        if !outer.contains(Rect {
+            x: t.x,
+            y: t.y,
+            w: t.w,
+            h: t.h,
+        }) {
+            return None;
+        }
+        Some(Space {
+            outer,
+            monitor: rect(info.rcMonitor)?,
+            work: rect(info.rcWork)?,
+            dpi: t.dpi,
         })
     }
 }
@@ -263,16 +315,20 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
         let mut epoch = 0;
         let mut chord = Chord::default();
         let mut rejected = None;
+        let mut cached = None;
+        let mut dock_plan: Option<Plan> = None;
         loop {
             thread::sleep(Duration::from_millis(25));
-            let (latest, e, size) = {
+            let (latest, e, size, revision) = {
                 let m = mail.lock().unwrap();
                 if m.stop {
                     break;
                 }
-                (m.latest.clone(), m.epoch, m.size)
+                (m.latest.clone(), m.epoch, m.size, m.revision)
             };
             if e != epoch {
+                cached = None;
+                dock_plan = None;
                 epoch = e;
                 chord = Chord::default();
                 clear(&mut ws, &mut drag);
@@ -338,9 +394,106 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
             else {
                 clear(&mut ws, &mut drag);
                 prev = None;
+                cached = None;
+                dock_plan = None;
+                mail.lock().unwrap().docked = false;
                 chord = Chord::default();
                 continue;
             };
+            let shortcut = |t: Target, p: &Position, chord: &mut Chord, idle: bool| {
+                let keys = if Hud::shortcuts()
+                    && f.context != 0
+                    && idle
+                    && live(stamp.elapsed(), mail.lock().unwrap().epoch != epoch)
+                {
+                    sample(t)
+                } else {
+                    None
+                };
+                if let Some(show) = chord.edge(keys) {
+                    if show {
+                        Hud::toggle_hidden(f.mode)
+                    } else if !Hud::hidden(f.mode) {
+                        Hud::toggle_fold(f.mode);
+                        let _ = tx.try_send((epoch, Event::Collapsed(!p.folded)));
+                    }
+                }
+            };
+            if f.mode == Mode::Client {
+                let shown = (|| {
+                    let Some(t) = target(f.mode) else {
+                        chord = Chord::default();
+                        return None;
+                    };
+                    if size.is_some_and(|s| s != (t.w, t.h)) {
+                        return None;
+                    }
+                    let p = &mut positions[f.mode as usize];
+                    p.folded = Hud::folded(f.mode);
+                    shortcut(t, p, &mut chord, drag.is_none());
+
+                    if Hud::hidden(f.mode) {
+                        return None;
+                    }
+                    let area = space(t)?;
+                    let fold = Hud::folded(f.mode);
+                    let key = (t, area, fold, revision);
+                    if !dock_changed(&mut cached, Some(key)) {
+                        if ws.is_empty() {
+                            return Some(false);
+                        }
+                        return visible(t, dock_plan.as_ref()?, &ws, &[]).then_some(true);
+                    }
+                    dock_plan = None;
+                    clear(&mut ws, &mut drag);
+
+                    let Some((mut rect, font)) = area.dock(fold) else {
+                        return Some(false);
+                    };
+                    rect.x = rect.x.checked_sub(t.x)?;
+                    rect.y = rect.y.checked_sub(t.y)?;
+                    let lines: Vec<_> = f
+                        .rows
+                        .iter()
+                        .take(if fold { 1 } else { 2 })
+                        .cloned()
+                        .collect();
+                    if lines.is_empty() {
+                        return None;
+                    }
+                    let plan = Plan {
+                        tiles: vec![Tile { rect, lines }],
+                        font,
+                        pages: 1,
+                        limits: (0, 0),
+                    };
+                    if !visible(t, &plan, &ws, &[]) {
+                        return None;
+                    }
+                    let hwnd = create_tile(false);
+                    if hwnd.is_null() {
+                        return None;
+                    }
+                    ws.push(Window(hwnd));
+                    let valid = || {
+                        target(Mode::Client) == Some(t)
+                            && space(t) == Some(area)
+                            && live(stamp.elapsed(), mail.lock().unwrap().revision != revision)
+                    };
+                    if !valid() || !paint(hwnd, t, &plan.tiles[0], &plan, false) || !valid() {
+                        return None;
+                    }
+                    dock_plan = Some(plan);
+                    Some(true)
+                })();
+                if shown.is_none() {
+                    dock_changed(&mut cached, None);
+                    dock_plan = None;
+                    clear(&mut ws, &mut drag);
+                }
+                mail.lock().unwrap().docked = shown == Some(true);
+                continue;
+            }
             let next = target(f.mode).and_then(|t| {
                 if size.is_some_and(|s| s != (t.w, t.h)) {
                     return None;
@@ -356,23 +509,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                 if !visible(t, &plan, &ws, &f.reserved) {
                     return None;
                 }
-                let keys = if Hud::shortcuts()
-                    && f.context != 0
-                    && drag.is_none()
-                    && live(stamp.elapsed(), mail.lock().unwrap().epoch != epoch)
-                {
-                    sample(t)
-                } else {
-                    None
-                };
-                if let Some(show) = chord.edge(keys) {
-                    if show {
-                        Hud::toggle_hidden(f.mode)
-                    } else if !Hud::hidden(f.mode) {
-                        Hud::toggle_fold(f.mode);
-                        let _ = tx.try_send((epoch, Event::Collapsed(!p.folded)));
-                    }
-                }
+                shortcut(t, p, &mut chord, drag.is_none());
                 if Hud::hidden(f.mode) {
                     clear(&mut ws, &mut drag);
                     return Some((t, plan));

@@ -11,7 +11,7 @@ impl Preferences {
         let raw = db.setting(KEY)?.unwrap_or_default();
         let (tone, flag) = raw.split_once(',').unwrap_or_default();
         Ok(Self {
-            tone: tone.parse().ok().filter(|n| *n < 3).unwrap_or_default(),
+            tone: tone.parse().ok().filter(|n| *n < 4).unwrap_or_default(),
             silent: flag == "1",
         })
     }
@@ -20,13 +20,14 @@ impl Preferences {
     }
     pub(super) fn apply(self, ui: &mut Ui) {
         let theme = |dark| {
-            let mut t = palette(dark);
-            t.accent = match self.tone {
+            let t = palette(dark);
+            let accent = match self.tone {
                 1 => Color::hex(if dark { 0x24ac95 } else { 0x007566 }),
                 2 => Color::hex(if dark { 0xa384ff } else { 0x6940c3 }),
+                3 => Color::hex(if dark { 0x508cff } else { 0x225eca }),
                 _ => t.accent,
             };
-            t
+            t.with_accent(accent)
         };
         ui.set_themes(theme(false), theme(true));
     }
@@ -38,7 +39,10 @@ impl Dashboard {
     pub(super) fn visual_settings(&mut self, ui: &mut Ui) {
         let mut next = self.visual;
         ui.text("强调色");
-        ui.tabs(&mut next.tone, &[(0, "蓝色"), (1, "青绿"), (2, "紫色")]);
+        ui.tabs(
+            &mut next.tone,
+            &[(0, "默认"), (1, "青绿"), (2, "紫色"), (3, "蓝色")],
+        );
         ui.text("统计同步提醒（每 7 天）");
         ui.tabs(&mut next.silent, &[(false, "开启提醒"), (true, "关闭提醒")]);
         if next != self.visual {
@@ -360,6 +364,10 @@ impl Comparison {
             }
         }
     }
+    pub(super) fn has_mage_candidate(&self, dict: &MetaSnapshot) -> bool {
+        self.ids.iter().any(|&id| title(dict, id) == Some("大法师"))
+    }
+
     pub(super) fn summary(&mut self, app: &Dashboard, ui: &mut Ui, h: &ChampionMeta) {
         ui.row().items_center().gap(10).children(|ui| {
             if self.ids.is_empty() {
@@ -544,8 +552,7 @@ impl Comparison {
             ui.text("暂无装备推荐数据").muted();
             return;
         };
-        ui.text("单件按全分段统计 · 不随英雄分段筛选").muted();
-        ui.text("三件套展示顺序不代表购买顺序").muted();
+        ui.text("单件 · 全分段   三件套 · 结算组合").muted();
         ui.row().gap(6).items_center().children(|ui| {
             ui.text_input(&mut self.query)
                 .placeholder("装备名称或 ID")

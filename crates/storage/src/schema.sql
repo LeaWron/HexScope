@@ -118,3 +118,14 @@ CREATE TABLE IF NOT EXISTS session_cache (
     updated_at      INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS match_reviews (
+    platform_id TEXT NOT NULL,
+    game_id INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    starred INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    bookmark TEXT NOT NULL,
+    PRIMARY KEY(platform_id, owner, game_id),
+    FOREIGN KEY(platform_id, game_id) REFERENCES matches(platform_id, game_id) ON DELETE CASCADE
+);

@@ -228,7 +228,7 @@ impl Dashboard {
         if !league_bridge::public_identity(id, &p.riot_name) {
             return Err(hint.into());
         }
-        if !linkable(m, p)
+        if !visible_identity(m, p)
             || (!p.platform_id.is_empty()
                 && concrete_platform(&p.platform_id).as_ref() != Some(&region))
         {
@@ -348,9 +348,16 @@ impl Dashboard {
             pages.forward = None;
         }
     }
-    fn older_button(&mut self, ui: &mut Ui) {
+    fn older_button(&mut self, ui: &mut Ui) -> String {
         if self.selected.is_none() && !self.waiting_for_self() {
-            return;
+            return String::new();
+        }
+        if !self.players.home.detail && !self.waiting_for_self()
+            && !self.games.iter().any(|g| {
+                self.focus(g).is_some_and(|j| history_visible(g, &g.participants[j]))
+            })
+        {
+            return String::new();
         }
         let result = self.history_scope();
         let reason = result.as_ref().err().cloned();
@@ -413,7 +420,7 @@ impl Dashboard {
             && !disabled
             && self.players.lookup.history.is_none();
         let mut request = false;
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.row().gap(8).items_center().children(|ui| {
             request = ui
                 .button(if loading {
                     "加载中…"
@@ -435,9 +442,7 @@ impl Dashboard {
         });
         let wait = (secs > 0 && !loading && !pages.stopped).then(|| countdown(ui, secs));
         let note = reason.as_deref().or(wait.as_deref()).unwrap_or(&pages.note);
-        if !note.is_empty() {
-            ui.text(note).muted().text_size(12);
-        }
+        let note = note.to_owned();
         if pages
             .retry_after
             .is_some_and(|t| t <= std::time::Instant::now())
@@ -467,6 +472,7 @@ impl Dashboard {
             }
             self.request_page();
         }
+        note
     }
     fn request_page(&mut self) {
         if self.players.pages.retry_after.is_some() {
@@ -543,9 +549,11 @@ fn recent_cutoff() -> Result<()> {
     app.index = 0;
     app.games[0].game_creation = 100;
     app.games[0].game_id = 1;
+    for p in &mut app.games[0].participants { p.game_id = 1; }
     for (id, time) in [(2, 99), (3, 100), (4, 101), (5, 0), (6, 90)] {
         let mut game = app.games[0].clone();
         game.game_id = id;
+        for p in &mut game.participants { p.game_id = id; }
         game.game_creation = time;
         if id == 6 {
             game.platform_id = "OTHER".into();
@@ -823,7 +831,7 @@ struct Recent {
 }
 fn recent_target(m: &MatchRecord, p: &P, owner: &str) -> bool {
     p.puuid != owner
-        && linkable(m, p)
+        && visible_identity(m, p)
         && (p.platform_id.is_empty()
             || platform_code(&p.platform_id) == platform_code(&m.platform_id))
 }
@@ -1132,8 +1140,7 @@ impl Dashboard {
                 && g.game_creation > 0
                 && g.game_creation < selected.game_creation
                 && let Some(q) = g.participants.iter().find(|q| q.puuid == p.puuid)
-                && g.participants.iter().filter(|q| q.puuid == p.puuid).count() == 1
-                && (q.platform_id.is_empty() || q.platform_id == selected.platform_id)
+                && history_visible(g, q)
                 && seen.insert(g.game_id)
             {
                 rows.push((self.games.len() + i, q, g));
@@ -1316,6 +1323,7 @@ fn parked_history_cutoff_and_revocation() -> Result<()> {
     app.games[0].source = "sgp".into();
     app.games[0].game_creation = 100;
     app.games[0].game_id = 100;
+    for p in &mut app.games[0].participants { p.game_id = 100; }
     let mut buf = cpui::Offscreen::new(880., 800., 1.)?;
     let mut ctx = cpui::Context::new(Theme::light());
     ctx.frame(&mut buf, &mut app);
@@ -1324,6 +1332,7 @@ fn parked_history_cutoff_and_revocation() -> Result<()> {
         .map(|i| {
             let mut g = app.games[0].clone();
             g.game_id = i;
+            for p in &mut g.participants { p.game_id = i; }
             g.game_creation = i;
             g
         })
@@ -1357,8 +1366,10 @@ fn parked_history_cutoff_and_revocation() -> Result<()> {
             .is_some_and(|s| s.contains("截至本局 11 场") || s.contains("临时显示"))
     }));
     app.games[0].game_id += 1;
+    for p in &mut app.games[0].participants { p.game_id += 1; }
     assert_eq!(count(&app, 1), 1);
     app.games[0].game_id -= 1;
+    for p in &mut app.games[0].participants { p.game_id -= 1; }
     app.account.push('x');
     assert_eq!(count(&app, 1), 1);
     app.account.pop();

@@ -28,6 +28,7 @@ jobs:
             /crates/overlay-ocr/models/MODEL_LICENSES.md
             /tools/installer/ci/ocr.ps1
             /crates/app/build.rs
+            /crates/app/src/archmage.json
             /crates/*/src/**/*.rs
             /crates/league-bridge/src/riotgames.pem
             /crates/storage/src/schema.sql
@@ -53,13 +54,13 @@ jobs:
           workspaces: |
             . -> target/ux-next/ci/build
             tools/windows-launcher -> ../../target/ux-next/ci/launcher
-      - name: Fetch original RC.1 for RC.2
+      - name: Fetch original RC.1 for RC.3
         if: github.repository_id == '1510948945' && github.ref == 'refs/heads/release/0.3'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if (!(Select-String -Quiet -SimpleMatch 'version="0.3.0-rc.2"' crates/app/Cargo.toml)) { return }
+          if (!(Select-String -Quiet -SimpleMatch 'version="0.3.0-rc.3"' crates/app/Cargo.toml)) { return }
           if ([DateTimeOffset]::UtcNow -ge [DateTimeOffset]::Parse('2026-12-29T11:08:48Z')) {
             Write-Warning 'SKIP original RC.1 #29 expired'
             return

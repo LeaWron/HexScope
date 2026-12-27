@@ -9,13 +9,11 @@ pub(super) struct Navigation {
     query: String,
 }
 
-const RIOT_NOTICE: &str = "HexScope isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.";
-
 const GROUPS: &[(usize, &str, &str)] = &[
     (
         0,
         "工具箱",
-        "自动化 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动提示 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 自动加载双方战绩 归档 同队 场次",
+        "自动化 恢复 快捷键 F9 F10 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动提示 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 自动加载双方战绩 归档 同队 场次",
     ),
     (
         1,
@@ -30,12 +28,12 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         3,
         "本地缓存",
-        "本地归档 sqlite 数据库 战绩 场次 体积 sgp 会话缓存",
+        "本地档案 本地归档 sqlite 数据库 战绩 场次 体积 sgp 会话缓存",
     ),
     (
         4,
         "关于",
-        "外观主题 颜色 强调色 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 接收测试版更新 立即更新 帮助 许可 关于与致谢 riot games",
+        "外观主题 颜色 强调色 默认 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 接收测试版更新 立即更新 帮助 许可 关于与致谢 riot games",
     ),
 ];
 
@@ -46,7 +44,7 @@ impl Navigation {
             .icon(I::Search)
             .placeholder("搜索设置")
             .clearable()
-            .w(168)
+            .w(220)
             .changed()
         {
             self.group = 0;
@@ -97,7 +95,7 @@ impl Dashboard {
                             return;
                         }
                         if id == 4 {
-                            ui.card().w_fill().p(14).gap(6).children(|ui| {
+                            ui.card().w_fill().p(16).gap(12).children(|ui| {
                                 ui.heading("外观主题");
                                 if ui.tabs(&mut self.mode, &MODES).changed() {
                                     ui.set_appearance(self.mode);
@@ -111,9 +109,7 @@ impl Dashboard {
                             if !self.settings_nav.about {
                                 return;
                             }
-                            ui.card().w_fill().p(14).gap(4).children(|ui| {
-                                ui.text("更新后助手会自动重启。").w_fill();
-                                ui.text(RIOT_NOTICE).w_fill().text_sm().muted().selectable();
+                            ui.card().w_fill().p(16).gap(8).children(|ui| {
                                 for line in include_str!("../../../NOTICE.txt")
                                     .lines()
                                     .skip(3)
@@ -124,50 +120,75 @@ impl Dashboard {
                             });
                             return;
                         }
-                        #[cfg(any(windows, test))]
                         if id == 1 {
-                            ui.card().w_fill().p(14).gap(8).children(|ui| {
+                            skin::section(ui, I::Zap, "游戏客户端", |ui| {
+                                self.client_settings(ui)
+                            });
+                            #[cfg(any(windows, test))]
+                            ui.card().w_fill().p(16).gap(12).children(|ui| {
                                 self.tray.settings(ui, &self.db);
                             });
+                            return;
                         }
-                        ui.card().w_fill().p(14).gap(8).children(|ui| match id {
-                            1 => self.client_settings(ui),
+                        ui.card().w_fill().p(16).gap(12).children(|ui| match id {
                             2 => {
                                 self.network_settings(ui);
                                 ui.heading("游戏资料同步");
-                                ui.text("英雄、装备、海克斯、召唤师技能与图标").w_fill();
-                                ui.text("胜率与出装统计");
                                 self.sync_button(ui);
                                 self.sync_feedback(ui);
-                                ui.text(format!(
-                                    "英雄资料 {} · 对局统计 {}",
-                                    self.dict.patch_version, self.meta.patch_version
-                                ))
-                                .muted();
+                                for (name, version) in [
+                                    ("英雄资料", &self.dict.patch_version),
+                                    ("对局统计", &self.meta.patch_version),
+                                ] {
+                                    let value = if matches!(version.trim(), "" | "演示") {
+                                        "待同步"
+                                    } else {
+                                        version.as_str()
+                                    };
+                                    ui.text(format!("{name}  {value}")).muted();
+                                }
                             }
                             3 => {
-                                ui.row().w_fill().children(|ui| {
-                                    metric(ui, "归档场次", self.games.len());
+                                ui.heading("本地档案");
+                                ui.row().w_fill().gap(24).items_center().children(|ui| {
+                                    if self.games.is_empty() {
+                                        ui.text("暂无本地战绩").muted();
+                                    } else {
+                                        metric(ui, "归档场次", self.games.len());
+                                    }
+                                    if self.games.is_empty() || self.bytes == 0 {
+                                        return;
+                                    }
                                     metric(
                                         ui,
                                         "数据库体积",
                                         format!("{:.1} KiB", self.bytes as f64 / 1024.),
                                     );
                                 });
-                                if ui.button("缓存详情").clicked() {
-                                    self.settings_nav.details ^= true;
+                                if let Some((region, minutes)) =
+                                    self.valid_cache().filter(|(r, _)| !r.trim().is_empty())
+                                {
+                                    let left = if minutes == 0 {
+                                        "不足 1 分钟".into()
+                                    } else {
+                                        format!("{minutes} 分钟")
+                                    };
+                                    ui.text(format!("{} · 会话剩余 {left}", region_label(region)));
                                 }
-                                if self.settings_nav.details {
-                                    ui.text(&self.path).w_fill().selectable();
-                                    ui.text(match self.valid_cache() {
-                                        Some((r, m)) => {
-                                            format!(
-                                                "会话缓存 · {} · 剩余 {m} 分钟",
-                                                region_label(r)
-                                            )
-                                        }
-                                        None => "暂无会话缓存".into(),
-                                    });
+                                if !self.path.is_empty() {
+                                    if ui
+                                        .button(if self.settings_nav.details {
+                                            "收起数据库路径"
+                                        } else {
+                                            "查看数据库路径"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.settings_nav.details ^= true;
+                                    }
+                                    if self.settings_nav.details {
+                                        ui.text(&self.path).w_fill().selectable();
+                                    }
                                 }
                             }
                             _ => unreachable!(),
@@ -242,7 +263,7 @@ fn settings_navigation_offscreen() -> Result<()> {
             ("工具箱", "自动接受对局"),
             ("客户端", "重新检测"),
             ("网络", "测试连接"),
-            ("本地缓存", "归档场次"),
+            ("本地缓存", "暂无本地战绩"),
             ("关于", "强调色"),
         ] {
             if group != "工具箱" {
@@ -259,7 +280,21 @@ fn settings_navigation_offscreen() -> Result<()> {
                         .collect::<Vec<_>>(),
                 )?;
             }
-            if group == "关于" {
+            if group == "关于" && crate::local_profile::PREVIEW {
+                locate!("本地开发版");
+                for label in ["自动检查更新", "接收测试版更新", "检查更新", "立即更新"]
+                {
+                    assert!(
+                        !ctx.accessibility()
+                            .nodes
+                            .iter()
+                            .any(|(_, n)| n.label().or(n.value()) == Some(label)),
+                        "{label}"
+                    );
+                }
+                assert_eq!(app.db.setting("auto_check_updates")?, None);
+                assert_eq!(app.db.setting("include_rc_updates")?, None);
+            } else if group == "关于" {
                 for value in ["0", "1"] {
                     click!("自动检查更新");
                     assert_eq!(
@@ -293,6 +328,31 @@ fn settings_navigation_offscreen() -> Result<()> {
             if group == "工具箱" {
                 click!("自动接受对局");
                 assert!(AutomationConfig::load(&app.db)?.ready[&2400].accept);
+                let saved = app.db.setting("automation")?;
+                click!("暂停自动化");
+                assert!(app.client.paused);
+                assert_eq!(saved, app.db.setting("automation")?);
+                click!("客户端");
+                click!("工具箱");
+                locate!("自动化已暂停 · 本次运行");
+                if let Some(dir) = std::env::var_os("SETTINGS_QA") {
+                    std::fs::write(
+                        std::path::PathBuf::from(dir).join(format!("{width}-暂停.rgb")),
+                        buf.snapshot()
+                            .pixels
+                            .iter()
+                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+                click!("自动拒绝对局");
+                assert_eq!(saved, app.db.setting("automation")?);
+                click!("自动接受对局");
+                click!("恢复自动化");
+                assert!(!app.client.paused);
+                let after = AutomationConfig::load(&app.db)?;
+                assert!(!after.ready[&2400].accept && after.archive);
+                click!("自动接受对局");
                 click!("自动拒绝对局");
                 let rule = AutomationConfig::load(&app.db)?.ready[&2400];
                 assert!(rule.decline && !rule.accept);
@@ -336,10 +396,14 @@ fn settings_navigation_offscreen() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(300));
         settle!();
         assert_ne!(ctx.theme().is_dark(), dark);
-        locate!("检查更新");
+        if crate::local_profile::PREVIEW {
+            locate!("本地开发版");
+        } else {
+            locate!("检查更新");
+        }
         click!("青绿");
         click!("关于与致谢");
-        locate!(RIOT_NOTICE);
+        locate!("《英雄联盟》游戏文本版权归 Riot Games, Inc. 所有。");
         click!("搜索设置");
         ctx.input.text = "X".into();
         settle!();

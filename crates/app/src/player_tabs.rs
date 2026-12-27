@@ -1,9 +1,14 @@
 include!("player_search.rs");
 include!("older_ui.rs");
+include!("history_home.rs");
+include!("review.rs");
 type GameKey = (String, i64);
 #[derive(Default)]
 pub(super) struct PlayerTabs {
+    reviews: std::cell::RefCell<Reviews>,
     recent: Recent,
+    revealed: Option<(usize, usize, usize)>,
+    home: HistoryHome,
     lookup: Lookup,
     parked: Vec<PlayerView>,
     active: usize,
@@ -16,6 +21,7 @@ pub(super) struct PlayerTabs {
     pages: Paging,
 }
 struct PlayerView {
+    home: HistoryHome,
     lookup: Lookup,
     waiting: bool,
     pages: Paging,
@@ -26,6 +32,7 @@ struct PlayerView {
     query: String,
     profile: Option<PlayerProfile>,
     origin: Option<GameKey>,
+    previous: Option<(GameKey, String)>,
     live: bool,
     filter: String,
     dimension: usize,
@@ -105,7 +112,7 @@ impl Dashboard {
             .filter(|(_, m)| {
                 m.participants
                     .iter()
-                    .any(|p| self.mine(m, p) && linkable(m, p))
+                    .any(|p| self.mine(m, p) && history_visible(m, p))
             })
             .max_by_key(|(_, m)| m.game_creation)
         {
@@ -131,8 +138,11 @@ impl Dashboard {
         self.players.lookup.cancel_queue();
         self.timeline.take();
         let game = self.game_key(self.index);
+        let previous = self.previous_player.take().and_then(|(i,id)| self.game_key(i).map(|k| (k,id)));
         let extra = self.detach();
         let view = PlayerView {
+            previous,
+            home: std::mem::take(&mut self.players.home),
             lookup: std::mem::take(&mut self.players.lookup),
             waiting: self.waiting_for_self(),
             game,
@@ -158,6 +168,7 @@ impl Dashboard {
         self.clear_view();
     }
     fn clear_view(&mut self) {
+        self.players.home = HistoryHome::default();
         self.players.lookup = Lookup::default();
         self.timeline.take();
         self.players.waiting = false;
@@ -189,6 +200,7 @@ impl Dashboard {
         self.analyze();
     }
     fn activate(&mut self, n: usize) {
+        self.players.revealed = None;
         let v = self.players.parked.remove(n);
         self.clear_view();
         self.players.active = n;
@@ -227,9 +239,16 @@ impl Dashboard {
         }
         self.index = valid.unwrap_or(0);
         self.selected = v.player;
+        self.players.home = v.home;
+        self.players.home.data=None;
+        self.players.home.restore=true;
         self.players.lookup = v.lookup;
         self.queries[1] = v.query;
         self.origin = v.origin.as_ref().and_then(|k| self.locate_game(k));
+        self.previous_player = v.previous.and_then(|(k,id)| {
+            let i = self.locate_game(&k)?;
+            self.games[i].participants.iter().any(|q| q.puuid == id && history_visible(&self.games[i],q)).then_some((i,id))
+        });
         self.from_live = v.live;
         self.filter = v.filter;
         self.tab = v.dimension;
@@ -278,10 +297,15 @@ impl Dashboard {
                     .is_some_and(|k| k.0 == self.games[i].platform_id)
         })
     }
+    fn search_visible(&self) -> bool {
+        (self.players.blank && self.selected.is_none()) || self.games.is_empty() || !self.queries[1].is_empty()
+    }
     fn strip(&mut self, ui: &mut Ui) {
         let mut switch = None;
         let mut close = None;
         let mut add = false;
+        let inline = ui.available_width() >= 800.;
+        let mut note = String::new();
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.scroll().both_axes().w_fill().h(42).children(|ui| {
                 ui.row().gap(5).items_center().children(|ui| {
@@ -358,8 +382,32 @@ impl Dashboard {
                     }
                 });
             });
+            if self.connected.is_none() && self.selected.as_ref()!=Some(&self.account)
+                && let Some(region)=self.review_region()
+                && let Some(i)=self.games.iter().position(|m|platform_code(&m.platform_id)==region && m.participants.iter().any(|p| p.puuid == self.account && history_visible(m,p)) && !self.players.pages.temporary.contains(&(m.platform_id.clone(),m.game_id)))
+                && ui.button("本人档案").clicked(){
+                    let key = self.game_key(i).unwrap();
+                    if self.selected.is_some() || !self.queries[1].is_empty() || self.players.dirty {
+                        self.park();
+                    }
+                    let Some(i) = self.locate_game(&key) else {return};
+                    self.inspect(i,self.account.clone());
+                    self.players.home.detail=false;
+                }
+            if inline && self.queries[1].is_empty() {
+                note = self.older_button(ui);
+            }
+            if !self.search_visible() {
+                let open = &mut self.players.lookup.open;
+                if ui.button(if *open { "收起查找" } else { "查找玩家" }).clicked() {
+                    *open = !*open;
+                }
+            }
             add = ui.button("＋ 查询玩家").clicked();
         });
+        if !note.is_empty() {
+            ui.text(note).muted().text_size(12);
+        }
         if add {
             self.park()
         } else if let Some(n) = switch.filter(|n| *n != self.players.active) {
@@ -382,19 +430,55 @@ impl Dashboard {
         }
     }
     pub(super) fn review(&mut self, ui: &mut Ui) {
+        if let Some((region, owner, _)) = self.players.reviews.get_mut().scope.clone()
+            && (owner != self.account || self.review_region().as_deref() != Some(&platform_code(&region)))
+        {
+            if self.selected.as_ref() == Some(&owner) {
+                self.reset_players();
+            } else {
+                *self.players.reviews.get_mut() = Reviews::default();
+            }
+        }
         self.players.waiting = self.waiting_for_self();
-        self.lookup_bar(ui);
         self.strip(ui);
+        if self.search_visible() || self.players.lookup.open {
+            self.lookup_bar(ui);
+        }
         if self.lookup_body(ui) { self.timeline.take(); return; }
+        if ui.available_width() < 800. {
+            ui.column().w_fill().children(|ui| {
+                let note = self.older_button(ui);
+                if !note.is_empty() {
+                    ui.text(note).muted().text_size(12);
+                }
+            });
+        }
         if self.waiting_for_self() {
             self.timeline.take();
-            self.older_button(ui);
             ui.heading("本人暂无战绩");
             return;
         }
         if self.games.is_empty() && !self.players.blank && self.queries[1].trim().is_empty() {
             self.timeline.take();
-            ui.heading("暂无本地战绩");
+            let t = ui.theme();
+            ui.column().w_fill().items_center().py(48).gap(12).children(|ui| {
+                ui.icon(I::Archive).size(36).text_color(t.accent);
+                ui.text("暂无本地战绩").font_semibold().text_size(22);
+                if self.connected.is_none() {
+                    if ui.button("客户端设置").primary().clicked() {
+                        self.page = 4;
+                        self.on_page_change(2);
+                        self.settings_nav.group = 1;
+                    }
+                } else if self.sidebar_verified && self.login.is_some() {
+                    if ui.button("查看本人战绩").primary().clicked() {
+                        self.players.waiting = true;
+                    }
+                } else {
+                    ui.text(self.client_hint().1).muted();
+                }
+            });
+            if self.worker.is_some() && ui.button("重新检测").clicked() { self.client.detect(self.worker.as_ref()); }
             return;
         }
         if self.players.blank && self.selected.is_none() && self.queries[1].trim().is_empty() {
@@ -435,6 +519,7 @@ fn player_paging_clicks() -> Result<()> {
         .map(|id| {
             let mut m = fixture.clone();
             m.game_id = id;
+            for p in &mut m.participants { p.game_id = m.game_id; }
             m.game_creation = id * 1000;
             m
         })
@@ -486,6 +571,14 @@ fn player_paging_clicks() -> Result<()> {
         }};
     }
     draw!();
+    click!("查找玩家");
+    assert!(view.0.players.lookup.open);
+    click!("收起查找");
+    assert!(!view.0.players.lookup.open);
+    click!("添加备注");
+    assert!(view.0.players.home.editing);
+    click!("收起备注");
+    assert!(!view.0.players.home.editing);
     click!("旅人#001");
     assert_eq!(view.0.selected.as_deref(), Some("fixture-1"));
     click!("旅人#000");
@@ -522,6 +615,7 @@ fn player_paging_clicks() -> Result<()> {
     assert_eq!(view.0.selected.as_deref(), Some("fixture-1"));
     let restore = view.0.archive_navigation();
     fixture.game_id = 46;
+    for p in &mut fixture.participants { p.game_id = fixture.game_id; }
     fixture.game_creation = 46000;
     view.0.games.insert(0, fixture);
     view.0.refresh_archive(restore);
@@ -587,6 +681,7 @@ fn player_paging_clicks() -> Result<()> {
     assert!(view.0.players.pages.pending.is_some());
     let mut older = view.0.games[0].clone();
     older.game_id = 99;
+    for p in &mut older.participants { p.game_id = older.game_id; }
     older.game_creation = 1;
     let mut records = view.0.games[20..38].to_vec();
     records.extend([older.clone(), older]);
@@ -758,6 +853,7 @@ fn older_page_scope() -> Result<()> {
     app.page = 2;
     let mut game = app.games[0].clone();
     game.platform_id = "HN1".into();
+    for p in &mut game.participants { p.platform_id = game.platform_id.clone(); }
     let id = game.participants[1].puuid.clone();
     app.games = vec![game];
     app.apply_events([
@@ -805,6 +901,7 @@ fn review_identity_labels() -> Result<()> {
             m.game_id = 100 - i;
             m.game_creation = 1766232000000 - i * 86400000;
             for p in &mut m.participants {
+                p.game_id = m.game_id;
                 p.win = (p.team_id == 100) == (i % 2 == 0);
                 p.kills = 9 + i;
                 p.assists = 12 + i;
@@ -875,6 +972,7 @@ fn login_landing() -> Result<()> {
         g.game_id = n;
         g.platform_id = region.into();
         for (i, p) in g.participants.iter_mut().enumerate() {
+            p.game_id = n;
             p.platform_id = region.into();
             p.puuid = if i == 6 {
                 id.into()

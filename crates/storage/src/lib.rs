@@ -178,11 +178,8 @@ impl Storage {
     pub fn raw(&self, platform: &str, id: i64) -> Result<Option<Vec<u8>>> {
         let b: Option<Vec<u8>> = self
             .0
-            .query_row(
-                "select raw_zstd from matches where platform_id=? and game_id=?",
-                (platform, id),
-                |r| r.get(0),
-            )
+            .prepare_cached("select raw_zstd from matches where platform_id=? and game_id=?")?
+            .query_row((platform, id), |r| r.get(0))
             .optional()?
             .flatten();
         Ok(b.map(|v| zstd::decode_all(&v[..])).transpose()?)
@@ -447,5 +444,110 @@ fn recover_older_snapshot_without_deleting_rows() -> Result<()> {
             .get::<_, i64>(0))?,
         3
     );
+    Ok(())
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct MatchReview {
+    pub starred: bool,
+    pub note: String,
+    pub bookmark: String,
+}
+impl Storage {
+    pub fn cached_owner(&self, region: &str, expires: i64) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT puuid FROM session_cache WHERE platform_id=? AND expires_at=?")?
+            .query_row(params![region, expires], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn reviews(
+        &self,
+        region: &str,
+        owner: &str,
+    ) -> Result<std::collections::HashMap<i64, MatchReview>> {
+        let mut stmt = self.0.prepare(
+            "SELECT p.game_id, r.starred, r.note, r.bookmark
+            FROM match_participants p LEFT JOIN match_reviews r
+            ON (p.platform_id,p.game_id,p.puuid)=(r.platform_id,r.game_id,r.owner)
+            WHERE p.platform_id=? AND p.puuid=?",
+        )?;
+        Ok(stmt
+            .query_map(params![region, owner], |r| {
+                Ok((
+                    r.get(0)?,
+                    MatchReview {
+                        starred: r.get::<_, Option<bool>>(1)?.unwrap_or_default(),
+                        note: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        bookmark: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_review(&self, region: &str, owner: &str, game: i64, v: &MatchReview) -> Result<()> {
+        if owner.trim().is_empty() || region.trim().is_empty() || game <= 0 {
+            return Err("invalid review key".into());
+        }
+        if v == &MatchReview::default() {
+            self.0.execute(
+                "DELETE FROM match_reviews WHERE platform_id=? AND owner=? AND game_id=?",
+                params![region, owner, game],
+            )?;
+        } else if self.0.execute(
+            "INSERT INTO match_reviews(platform_id,owner,game_id,starred,note,bookmark)
+            SELECT platform_id,puuid,game_id,?,?,? FROM match_participants
+            WHERE platform_id=? AND puuid=? AND game_id=?
+            ON CONFLICT(platform_id,owner,game_id) DO UPDATE SET
+            starred=excluded.starred,note=excluded.note,bookmark=excluded.bookmark",
+            params![v.starred, v.note, v.bookmark, region, owner, game],
+        )? != 1
+        {
+            return Err("missing archived participant".into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn review_archive_boundary() -> Result<()> {
+    let mut db = Storage::open(":memory:")?;
+    let m = MatchRecord {
+        platform_id: "HN1".into(),
+        game_id: 17,
+        participants: vec![ParticipantRecord {
+            puuid: "owner".into(),
+            platform_id: "HN1".into(),
+            game_id: 17,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    db.upsert_match(&m, None)?;
+    let mut v = MatchReview {
+        starred: true,
+        note: "视野".into(),
+        bookmark: String::new(),
+    };
+    assert!(db.save_review("HN1", "other", 17, &v).is_err());
+    db.save_review("HN1", "owner", 17, &v)?;
+    db.upsert_match(&m, None)?;
+    assert!(db.reviews("HN1", "owner")?[&17] == v);
+    v.note = "控龙".into();
+    db.0.execute_batch("PRAGMA query_only=ON")?;
+    assert!(db.save_review("HN1", "owner", 17, &v).is_err());
+    assert_eq!(db.reviews("HN1", "owner")?[&17].note, "视野");
+    db.0.execute_batch("PRAGMA query_only=OFF")?;
+    db.save_review("HN1", "owner", 17, &v)?;
+    assert!(db.reviews("HN1", "owner")?[&17] == v);
+    db.0.execute("DELETE FROM matches", [])?;
+    db.upsert_match(&m, None)?;
+    assert!(db.reviews("HN1", "owner")?[&17] == MatchReview::default());
+    db.0.execute_batch("DROP TABLE match_reviews")?;
+    assert!(db.reviews("HN1", "owner").is_err());
+    db.0.execute_batch(include_str!("schema.sql"))?;
+    assert!(db.reviews("HN1", "owner").is_ok());
     Ok(())
 }

@@ -751,6 +751,7 @@ pub mod replay;
 pub enum Command {
     Replay(replay::Request, mpsc::Sender<replay::State>),
     Configure(AutomationConfig),
+    ResumeAutomation(u64),
     Swap(i64),
 }
 use std::sync::{
@@ -816,6 +817,7 @@ fn verified_draft(
 }
 #[derive(Clone)]
 pub struct CommandSender {
+    pause_epoch: Arc<AtomicU64>,
     draft: DraftFeed,
     bench_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     picks: PickFeed,
@@ -825,6 +827,20 @@ pub struct CommandSender {
     published: Arc<AtomicU64>,
 }
 impl CommandSender {
+    // Invalidate in-flight decisions synchronously. Resume follows all queued
+    // configuration changes, including actions switched off during the pause.
+    pub fn pause_automation(&self, pause: bool) -> bool {
+        if pause {
+            self.pause_epoch.fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            self.send(Command::ResumeAutomation(
+                self.pause_epoch.load(Ordering::Acquire),
+            ))
+            .is_ok()
+        }
+    }
+
     pub fn listen_draft(&self, listener: Option<DraftListener>) {
         *self.draft.lock().unwrap() = listener;
     }
@@ -839,6 +855,7 @@ impl CommandSender {
                 bench_at: Default::default(),
                 picks: Default::default(),
                 published: Default::default(),
+                pause_epoch: Default::default(),
                 ranks: Default::default(),
             },
             rx,
@@ -883,7 +900,7 @@ impl CommandContext {
     }
 }
 fn current_command(stamp: u64, epoch: u64, cmd: Command) -> Option<Command> {
-    if stamp == epoch || matches!(cmd, Command::Configure(_)) {
+    if stamp == epoch || matches!(cmd, Command::Configure(_) | Command::ResumeAutomation(_)) {
         return Some(cmd);
     }
     if let Command::Replay(_, reply) = cmd {
@@ -1490,6 +1507,8 @@ impl BridgeWorker {
         let mut archive = Storage::open(&path)?;
         let (mut commands, rx) = CommandSender::channel();
         let published = commands.published.clone();
+        let pause_epoch = commands.pause_epoch.clone();
+        let mut resumed = 0;
         let mut ranks = ranks::Loader::new(commands.ranks.clone());
         let (tx, events) = mpsc::channel();
         let (jobs, queue) = mpsc::sync_channel::<older::Work>(32);
@@ -1749,11 +1768,19 @@ impl BridgeWorker {
                     flow.watch_draft = listener.is_some();
                     flow.draft_session = None;
                     let previous_selection = flow.selection.clone();
+                    let actions = automation::Guarded(c, &pause_epoch, resumed);
+                    let muted;
+                    let effective = if actions.paused() {
+                        muted = cfg.paused_copy();
+                        &muted
+                    } else {
+                        &cfg
+                    };
                     if flow
                         .tick(
-                            &*c,
+                            &actions,
                             now(),
-                            &cfg,
+                            effective,
                             &phase,
                             &id,
                             &db,
@@ -1762,6 +1789,7 @@ impl BridgeWorker {
                             &mut acted,
                         )
                         .is_err()
+                        && !actions.paused()
                     {
                         shared
                             .lock()
@@ -2022,6 +2050,12 @@ impl BridgeWorker {
                 match received {
                     Ok((stamp, cmd)) => match current_command(stamp, epoch, cmd) {
                         Some(cmd @ Command::Replay(..)) => replay_job = Some((stamp, cmd)),
+                        Some(Command::ResumeAutomation(epoch)) => {
+                            if epoch != resumed {
+                                flow.cancel_pending(&last, &mut acted);
+                                resumed = epoch;
+                            }
+                        }
                         Some(Command::Configure(v)) => {
                             if (cfg.history, cfg.count, cfg.archive)
                                 != (v.history, v.count, v.archive)

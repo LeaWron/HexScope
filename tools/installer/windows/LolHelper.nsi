@@ -547,7 +547,7 @@ pathOK:
     StrCmp $1 2 valid invalid
 occupied:
     StrCpy $suggestionRoot $parent
-    StrCpy $reason "此位置已有文件或文件夹，安装程序会保留原有内容。"
+    StrCpy $reason "此路径已被占用，请选择尚不存在的新目录。"
     Goto invalid
   ${EndIf}
 !endif

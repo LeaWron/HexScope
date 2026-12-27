@@ -6,17 +6,26 @@ include!("hero_index.rs");
 type Reply = Result<Snapshot, &'static str>;
 #[derive(Default)]
 pub(super) struct Inventory {
+    pub(super) level: Option<u8>,
+    pub(super) review: Option<(f64, inventory::Skills)>,
+    pub(super) trial: crate::archmage::Live,
     manual: Option<Vec<i64>>,
     pub(super) window: Option<Window>,
     epoch: u64,
     observed: Option<(Instant, Snapshot)>,
     opening: bool,
     clock: Option<f64>,
-    error: Option<&'static str>,
+    pub(super) error: Option<&'static str>,
     next: Option<Instant>,
     failures: u32,
 }
 impl Inventory {
+    pub(super) fn revoke(&mut self) {
+        self.epoch += 1;
+        self.review = None;
+        self.level = None;
+        self.trial = Default::default();
+    }
     pub(super) fn set(&mut self, manual: Option<Vec<i64>>) {
         self.manual = manual;
         self.epoch += 1;
@@ -30,6 +39,11 @@ impl Inventory {
             self.observed = None;
             self.error = None;
         }
+    }
+    pub(super) fn current_skills(&self, win: Window) -> Option<inventory::Skills> {
+        let (at, _) = self.observed.as_ref()?;
+        (self.window == Some(win) && self.error.is_none() && at.elapsed() < Duration::from_secs(4))
+            .then_some(self.review?.1)
     }
     pub(super) fn signal(&self, win: Window) -> Option<(u8, bool, bool)> {
         let (at, v) = self.observed.as_ref()?;
@@ -100,13 +114,19 @@ impl Inventory {
                         at.elapsed() < Duration::from_secs(4) && old.level == Some(3)
                     });
                 self.clock = Some(v.seconds);
+                self.level = v.level;
+                self.review = Some((v.seconds, v.skills));
                 self.observed = Some((start, v));
                 self.error = None;
                 self.failures = 0;
             }
             Err(e) => {
                 if e != "局内连接中断" && e != "游戏时间未更新" {
-                    self.observed = None
+                    self.observed = None;
+                    if matches!(e, "本人身份未核实" | "本人英雄未核实" | "游戏时间回退")
+                    {
+                        self.revoke();
+                    }
                 }
                 self.error = Some(e);
                 self.failures = (self.failures + 1).min(4);
@@ -173,6 +193,7 @@ fn inventory_lifecycle() {
     let w = Some((1, 800, 600));
     let reply = |seconds| {
         Ok(Snapshot {
+            skills: Default::default(),
             ids: vec![1],
             seconds,
             level: None,
@@ -194,12 +215,12 @@ fn inventory_lifecycle() {
     i.set(None);
     i.finish(1, now, reply(4.));
     assert!(i.view(w).0.is_none());
-    i.finish(3, now, reply(5.));
+    i.finish(4, now, reply(5.));
     assert!(i.view(w).0.is_some());
     i.focus(None);
     i.focus(w);
-    i.finish(3, now, reply(6.));
-    i.finish(5, now - Duration::from_secs(3), reply(7.));
+    i.finish(4, now, reply(6.));
+    i.finish(6, now - Duration::from_secs(3), reply(7.));
     assert!(i.view(w).0.is_none());
     assert!(Inventory::default().view(w).0.is_none());
 }

@@ -105,6 +105,16 @@ impl Hud {
         #[cfg(not(windows))]
         drop((frame, size));
     }
+    pub fn heartbeat(&self) {
+        #[cfg(windows)]
+        self.inner.heartbeat();
+    }
+    pub fn docked(&self) -> bool {
+        #[cfg(windows)]
+        return self.inner.docked();
+        #[cfg(not(windows))]
+        false
+    }
     pub fn clear(&self) {
         #[cfg(windows)]
         self.inner.post(None, None);
@@ -139,6 +149,127 @@ mod layout {
     }
     pub fn live(age: std::time::Duration, revoked: bool) -> bool {
         !revoked && age < std::time::Duration::from_millis(900)
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Space {
+        pub outer: Rect,
+        pub work: Rect,
+        pub monitor: Rect,
+        pub dpi: u32,
+    }
+    impl Rect {
+        pub fn contains(self, b: Rect) -> bool {
+            self.w > 0
+                && self.h > 0
+                && b.w > 0
+                && b.h > 0
+                && self.x <= b.x
+                && self.y <= b.y
+                && self
+                    .x
+                    .checked_add(self.w)
+                    .zip(b.x.checked_add(b.w))
+                    .is_some_and(|(a, b)| a >= b)
+                && self
+                    .y
+                    .checked_add(self.h)
+                    .zip(b.y.checked_add(b.h))
+                    .is_some_and(|(a, b)| a >= b)
+        }
+    }
+    pub fn dock_changed<T: PartialEq>(cached: &mut Option<T>, next: Option<T>) -> bool {
+        if *cached == next {
+            return false;
+        }
+        *cached = next;
+        true
+    }
+    #[test]
+    fn dock_workload() {
+        let mut cache = None;
+        let key = (96, false, 1);
+        let layouts = (0..2400)
+            .filter(|_| dock_changed(&mut cache, Some(key)))
+            .count();
+        assert_eq!(layouts, 1);
+        assert!(dock_changed(&mut cache, None)); // focus lost
+        assert!(!dock_changed(&mut cache, None));
+        assert!(dock_changed(&mut cache, Some(key)));
+        assert!(dock_changed(&mut cache, Some((144, false, 1))));
+        assert!(dock_changed(&mut cache, Some((144, true, 1))));
+        assert!(dock_changed(&mut cache, Some((144, true, 2))));
+    }
+    impl Space {
+        pub fn dock(self, fold: bool) -> Option<(Rect, i32)> {
+            let a = self.outer;
+            if !self.monitor.contains(a) || !self.monitor.contains(self.work) {
+                return None;
+            }
+            let scale = |n: u64| i32::try_from((n * self.dpi as u64).div_ceil(96)).ok();
+            let font = scale(15)?;
+            if font == 0 {
+                return None;
+            }
+            let gap = scale(6)?;
+            let w = scale(256)?;
+            let h = scale(if fold { 24 } else { 48 })?;
+            let x = a.x.clamp(
+                self.work.x,
+                (self.work.x + self.work.w).checked_sub(w)?.max(self.work.x),
+            );
+            let y = a.y.clamp(
+                self.work.y,
+                (self.work.y + self.work.h).checked_sub(h)?.max(self.work.y),
+            );
+            [
+                (i64::from(a.x) + a.w as i64 + gap as i64, y as i64),
+                (a.x as i64 - w as i64 - gap as i64, y as i64),
+                (x as i64, a.y as i64 + a.h as i64 + gap as i64),
+                (x as i64, a.y as i64 - h as i64 - gap as i64),
+            ]
+            .into_iter()
+            .find_map(|(x, y)| {
+                let r = Rect {
+                    x: x.try_into().ok()?,
+                    y: y.try_into().ok()?,
+                    w,
+                    h,
+                };
+                (self.work.contains(r) && !a.intersects(r)).then_some((r, font))
+            })
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn dock_edges() {
+        let m = Rect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let mut s = Space {
+            outer: m,
+            monitor: m,
+            work: Rect { h: 1040, ..m },
+            dpi: 96,
+        };
+        assert!(s.dock(false).is_none());
+        s.outer.w = 1500;
+        assert_eq!(s.dock(false).unwrap().0.x, -414);
+        s.dpi = 144;
+        assert_eq!(s.dock(false).unwrap().0.w, 384);
+        s.outer.x = -1500;
+        assert_eq!(s.dock(false).unwrap().0.x, -1893);
+        s.outer = Rect { h: 950, ..m };
+        assert_eq!(s.dock(false).unwrap().0.y, 959);
+        s.outer.y = 90;
+        assert_eq!(s.dock(false).unwrap().0.y, 9);
+        s.outer.x += 1;
+        assert!(s.dock(false).is_none());
+        s.outer = Rect { h: 970, ..m };
+        assert!(s.dock(false).is_none());
+        assert!(s.dock(true).is_some());
     }
     fn width(s: &str, font: i32) -> i32 {
         s.chars()

@@ -51,6 +51,7 @@ fn directory(value: &str) -> Option<PathBuf> {
 
 #[derive(Default)]
 pub(super) struct Settings {
+    pub(super) paused: bool,
     pub saved: Option<PathBuf>,
     pub(super) reset_requested: bool,
     manual: bool,
@@ -171,8 +172,19 @@ impl Dashboard {
             .unwrap_or(("等待检测", "等待检测游戏大厅"))
     }
     pub(super) fn client_settings(&mut self, ui: &mut Ui) {
-        ui.heading("游戏客户端");
-        ui.text(self.client_hint().1);
+        let hint = self.client_hint().1;
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text(hint);
+            ui.spacer();
+            if ui.button("重新检测").clicked() {
+                self.client.detect(self.worker.as_ref());
+                self.client.message = if self.worker.is_some() {
+                    "已请求重新检测"
+                } else {
+                    "检测服务未启动"
+                };
+            }
+        });
         #[cfg(windows)]
         let disconnected = self.connected.is_none();
         let worker = self.worker.as_ref();
@@ -217,14 +229,6 @@ impl Dashboard {
         ui.row().gap(8).children(|ui| {
             if ui.button("恢复自动识别").clicked() {
                 state.save(None, &self.db, worker);
-            }
-            if ui.button("重新检测").clicked() {
-                state.detect(worker);
-                state.message = if worker.is_some() {
-                    "已请求重新检测"
-                } else {
-                    "检测服务未启动"
-                };
             }
             #[cfg(windows)]
             if disconnected

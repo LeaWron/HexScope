@@ -9,7 +9,7 @@ pub(super) struct Tips {
     auto: bool,
     pub(super) active: bool,
     shown: bool,
-    current: Option<i64>,
+    pub(super) current: Option<i64>,
     focus: Option<i64>,
     close: bool,
 }
@@ -96,7 +96,7 @@ impl Dashboard {
         let width = (ui.window_size().0 - 40.).clamp(260., 450.);
         let mut focus = id;
         ui.sheet(POPUP)
-            .title("选人套路 · 海克斯大乱斗")
+            .title("英雄比较")
             .size(width)
             .children(|ui| {
                 if ui.button("关闭提示").clicked() {
@@ -115,27 +115,47 @@ impl Dashboard {
                         }
                     }
                     let name = |hero| self.names("champion", &[hero]);
-                    ui.row().items_center().gap(8).children(|ui| {
-                        self.icon(ui, "champion", id, 32);
-                        ui.heading(name(id));
-                        ui.badge(if Some(id) == current {
-                            "当前"
-                        } else {
-                            "备选"
-                        })
-                        .primary();
-                    });
+                    let rows = self.band_rows();
+                    let hero = |x| rows.iter().find(|h| h.id == x);
+                    let summary = |x| match hero(x) {
+                        Some(h) if valid(h.win_rate) && h.games >= MIN => {
+                            format!("{:.2}% · {} 场", h.win_rate, h.games)
+                        }
+                        Some(h) if h.games > 0 && h.games < MIN => {
+                            format!("样本不足 · {} 场", h.games)
+                        }
+                        _ => "该分段暂无有效样本".into(),
+                    };
+                    if self.meta.patch_version == "演示" {
+                        let title = name(id);
+                        let (short, full) = bench::compact_name(&title);
+                        ui.heading(short)
+                            .when_some(full, |el, text| el.tooltip(text));
+                        ui.text("同步英雄数据后查看统计");
+                        return;
+                    }
                     ui.text(format!(
                         "{} · 版本 {}",
                         BAND_NAMES[self.band], self.meta.patch_version
                     ))
                     .muted();
-                    if self.meta.patch_version == "演示" {
-                        ui.text("演示数据 · 同步后查看真实统计");
-                        return;
+                    for x in current.filter(|&x| x != id).into_iter().chain([id]) {
+                        ui.row().items_center().gap(8).children(|ui| {
+                            self.icon(ui, "champion", x, 24);
+                            ui.text(if Some(x) == current {
+                                "当前"
+                            } else {
+                                "备选"
+                            })
+                            .muted();
+                            let title = name(x);
+                            let (short, full) = bench::compact_name(&title);
+                            ui.text(short)
+                                .font_semibold()
+                                .when_some(full, |el, text| el.tooltip(text));
+                            ui.text(summary(x)).text_size(13);
+                        });
                     }
-                    let rows = self.band_rows();
-                    let hero = |x| rows.iter().find(|h| h.id == x);
                     ui.heading("常见海克斯 · 结算持有场次");
                     let augs = hero(id)
                         .into_iter()
@@ -200,7 +220,7 @@ impl Dashboard {
                     } else {
                         ui.text("出装样本不足或分段未知");
                     }
-                    ui.heading("英雄对比 · 点击切换");
+                    ui.heading("切换英雄");
                     if current.is_none() {
                         ui.text("当前英雄暂不可用");
                     }
@@ -210,17 +230,19 @@ impl Dashboard {
                         } else {
                             "备战席"
                         };
-                        if ui.button(format!("{role} · {}", name(x))).clicked() {
-                            focus = x;
-                        }
-                        ui.text(match hero(x) {
-                            Some(h) if valid(h.win_rate) && h.games >= MIN => {
-                                format!("{:.2}% · {} 场", h.win_rate, h.games)
+                        ui.row().items_center().gap(8).children(|ui| {
+                            let title = name(x);
+                            let (short, full) = bench::compact_name(&title);
+                            if ui
+                                .button(format!("{role} · {}", short))
+                                .when_some(full, |el, text| el.tooltip(text))
+                                .ghost()
+                                .clicked()
+                            {
+                                focus = x;
                             }
-                            Some(h) if h.games < MIN => format!("样本不足 · {} 场", h.games),
-                            _ => "该分段暂无有效样本".into(),
-                        })
-                        .muted();
+                            ui.text(summary(x)).text_size(12).muted();
+                        });
                     }
                 });
             });

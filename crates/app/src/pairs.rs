@@ -129,7 +129,7 @@ impl Scope {
             && app.automation.history
             && app.automation.archive
             && app.account == *owner
-            && concrete_platform(app.valid_cache()?.0).as_ref() == Some(region)
+            && app.owned_cache_region().as_ref() == Some(region)
             && league_bridge::public_identity(owner, &card.name)
             && app.selected.as_ref().is_none_or(|id| id == owner)
             && concrete_platform(&card.region).as_ref() == Some(region)

@@ -20,7 +20,28 @@ fn client() -> Option<Client> {
         .ok()
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Skills {
+    pub ranks: [Option<u8>; 4],
+    pub haste: Option<f64>,
+}
+impl Skills {
+    fn from_active(active: &Value) -> Self {
+        Self {
+            ranks: ["Q", "W", "E", "R"].map(|k| {
+                active["abilities"][k]["abilityLevel"]
+                    .as_u64()?
+                    .try_into()
+                    .ok()
+            }),
+            haste: active["championStats"]["abilityHaste"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.),
+        }
+    }
+}
 pub struct Snapshot {
+    pub skills: Skills,
     pub ids: Vec<i64>,
     pub seconds: f64,
     pub level: Option<u8>,
@@ -66,7 +87,7 @@ fn identity(row: &Value) -> Option<String> {
     Some(id)
 }
 
-fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
+pub fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
     if identity(&v["activePlayer"]).as_deref() != Some(me)
         || !v.as_object().is_some_and(|o| {
             o.keys().all(|k| {
@@ -127,6 +148,7 @@ fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
         .filter(|n| *n > 0 && row["level"] == v["activePlayer"]["level"])
         .and_then(|n| n.try_into().ok());
     Ok(Snapshot {
+        skills: Skills::from_active(&v["activePlayer"]),
         ids,
         seconds,
         level,
@@ -200,6 +222,21 @@ fn inventory_http() {
     server.join().unwrap();
     assert_eq!((s.ids, s.level, s.seconds), (vec![1001], Some(3), 32.5));
     assert_eq!(s.dead, None);
+    assert_eq!(s.skills, Skills::default());
+    v["activePlayer"]["abilities"] = json!({"Q":{"abilityLevel":0},"W":{"abilityLevel":-1},"E":{"abilityLevel":4},"R":{"abilityLevel":3}});
+    v["activePlayer"]["championStats"] = json!({"cooldownReduction":0.5});
+    for haste in [None, Some(0.), Some(200.25)] {
+        if let Some(x) = haste {
+            v["activePlayer"]["championStats"]["abilityHaste"] = json!(x);
+        }
+        assert_eq!(
+            parse(&v, me, &["安妮"]).unwrap().skills,
+            Skills {
+                ranks: [Some(0), None, Some(4), Some(3)],
+                haste
+            }
+        );
+    }
     v["allPlayers"][1]["isDead"] = json!(true);
     assert_eq!(parse(&v, me, &["安妮"]).unwrap().dead, Some(true));
     assert!(parse(&v, me, &["其他"]).is_err());

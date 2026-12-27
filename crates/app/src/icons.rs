@@ -138,7 +138,11 @@ impl IconStore {
                 );
                 let active = active.clone();
                 let portrait_version = portrait_version.clone();
-                let dir = AssetCacheDir(root.join("lolhelper/icons").join(&patch));
+                let dir = AssetCacheDir(
+                    root.join(crate::local_profile::DIRECTORY)
+                        .join("icons")
+                        .join(&patch),
+                );
                 std::thread::spawn(move || {
                     loop {
                         let job = queue.lock().unwrap().recv();
@@ -658,7 +662,11 @@ pub(super) fn board_icons(
     let Some(root) = dirs::cache_dir() else {
         return (tracker, 0);
     };
-    let dir = AssetCacheDir(root.join("lolhelper/icons").join(patch.replace('.', "_")));
+    let dir = AssetCacheDir(
+        root.join(crate::local_profile::DIRECTORY)
+            .join("icons")
+            .join(patch.replace('.', "_")),
+    );
     let client = network.and_then(|n| n.client(Duration::from_secs(5)).ok());
     let base = std::cell::OnceCell::new();
     let mut count = 0;
@@ -780,7 +788,8 @@ fn portrait_at(
     }
     let version = format!("{}.{}", parts[0], parts[1]);
     let path = root
-        .join("lolhelper/icons")
+        .join(crate::local_profile::DIRECTORY)
+        .join("icons")
         .join(patch.replace('.', "_"))
         .join("portrait_verified")
         .join(format!("{hero}.png"));
@@ -870,7 +879,9 @@ fn portrait_sources() {
         ("image_error", "FI", false),
     ] {
         let root = base.join(name);
-        let path = root.join("lolhelper/icons/16_24_3/portrait_verified/1.png");
+        let path = root
+            .join(crate::local_profile::DIRECTORY)
+            .join("icons/16_24_3/portrait_verified/1.png");
         let mut calls = String::new();
         let valid = std::cell::Cell::new(name != "inactive");
         let b = portrait_at(
@@ -920,7 +931,9 @@ fn portrait_sources() {
         }
     }
     let root = base.join("fixed");
-    let legacy = root.join("lolhelper/icons/16_24_4/portrait");
+    let legacy = root
+        .join(crate::local_profile::DIRECTORY)
+        .join("icons/16_24_4/portrait");
     fs::create_dir_all(&legacy).unwrap();
     fs::write(legacy.join("1.png"), &png).unwrap();
     assert!(portrait_from(&root, "16.24.4", 1, None, || true).is_none());

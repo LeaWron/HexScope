@@ -158,7 +158,7 @@ impl Tracker {
     }
     pub fn status(&self) -> &'static str {
         if self.message.is_empty() {
-            "每局位置可能变化，请校准本人四格"
+            "请校准本人四格"
         } else {
             self.message
         }
@@ -169,7 +169,7 @@ impl Tracker {
         self.binding = binding;
         self.locating = true;
         self.phase = Phase::Calibrating;
-        self.message = "每局位置可能变化，按住 Tab，在本人第一格中心停留 1 秒"
+        self.message = "按住 Tab，在本人第一格中心停留 1 秒"
     }
     fn bind(&mut self, b: Option<(u64, usize)>) -> bool {
         if b.is_none() || self.binding.is_some() && self.binding != b {
@@ -233,7 +233,7 @@ impl Tracker {
         self.rects = Some(rects);
         self.locating = false;
         self.phase = Phase::Rechecking;
-        self.message = "已校准，移开鼠标并按住 Tab，行位变化请重校"
+        self.message = "已校准，移开鼠标并按住 Tab"
     }
     // A replacement needs a retained pick in another slot. Never follow a moved ID.
     fn consistent(&self, result: Slots) -> bool {
@@ -563,6 +563,7 @@ mod tests {
     fn calibration_and_tracking() {
         let mut t = setup();
         t.begin_calibration();
+        assert_eq!(t.status(), "按住 Tab，在本人第一格中心停留 1 秒");
         assert!(t.bind(Some((1, 2))));
         let k = [0, 0, 1600, 1200, 3, 96];
         let start = Instant::now();
@@ -574,6 +575,7 @@ mod tests {
                 |_, _| panic!(),
             );
         }
+        assert_eq!(t.status(), "已校准，移开鼠标并按住 Tab");
         assert_eq!(
             t.rects.unwrap(),
             [

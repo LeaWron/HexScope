@@ -1,31 +1,13 @@
 use super::Dashboard;
 use cpui::Ui;
 use league_bridge::{Draft, DraftListener};
-use overlay_ocr::companion::{Frame, Hud, Rect, Row, Tag, Tone};
+use overlay_ocr::companion::{Frame, Hud, Row, Tag, Tone};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, PartialEq)]
-struct Align {
-    x: i32,
-    step: i32,
-    y: i32,
-}
-const RESET: [Align; 2] = [
-    Align {
-        x: 0,
-        step: 86,
-        y: 105,
-    },
-    Align {
-        x: 0,
-        step: 224,
-        y: 497,
-    },
-];
 #[derive(Default)]
 struct Hero {
     name: String,
@@ -36,21 +18,13 @@ struct Book {
     version: String,
     heroes: HashMap<i64, Hero>,
 }
-type Profile = (usize, usize, i32);
-fn profiles(d: &Draft, (w, h): (i32, i32)) -> [Profile; 2] {
-    let aspect = (w * 100 + h / 2) / h.max(1);
-    [(0, d.bench.len(), aspect), (1, d.cards.len(), aspect)]
-}
 struct Output {
-    layout: Mutex<Option<[Profile; 2]>>,
     hud: Hud,
-    last: Mutex<Option<Instant>>,
+    last: Mutex<Option<(Instant, Draft, Frame)>>,
 }
 pub(super) struct Assist {
     output: Option<Arc<Output>>,
     listener: Option<DraftListener>,
-    saved: HashMap<Profile, Align>,
-    tuning: bool,
     key: Option<(String, i64, usize, usize)>,
 }
 impl Default for Assist {
@@ -58,8 +32,6 @@ impl Default for Assist {
         Self {
             output: None,
             listener: None,
-            saved: HashMap::new(),
-            tuning: false,
             key: None,
         }
     }
@@ -71,55 +43,6 @@ impl Drop for Assist {
         }
     }
 }
-#[cfg(windows)]
-fn size() -> (i32, i32) {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetClientRect(w: isize, r: *mut i32) -> i32;
-        fn GetForegroundWindow() -> isize;
-        fn GetWindowThreadProcessId(w: isize, pid: *mut u32) -> u32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-        fn QueryFullProcessImageNameW(handle: isize, flags: u32, buf: *mut u16, n: *mut u32)
-        -> i32;
-        fn CloseHandle(handle: isize) -> i32;
-    }
-    let mut r = [0; 4];
-    unsafe {
-        let w = GetForegroundWindow();
-        let mut pid = 0;
-        if w == 0 || GetWindowThreadProcessId(w, &mut pid) == 0 {
-            return (0, 0);
-        }
-        let handle = OpenProcess(0x1000, 0, pid);
-        if handle == 0 {
-            return (0, 0);
-        }
-        let mut path = [0u16; 1024];
-        let mut n = path.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut n);
-        CloseHandle(handle);
-        if ok == 0
-            || !String::from_utf16_lossy(&path[..n as usize])
-                .rsplit('\\')
-                .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case("LeagueClientUx.exe"))
-        {
-            return (0, 0);
-        }
-        if GetClientRect(w, r.as_mut_ptr()) != 0 && w == GetForegroundWindow() {
-            return (r[2], r[3]);
-        }
-    }
-    (0, 0)
-}
-#[cfg(not(windows))]
-fn size() -> (i32, i32) {
-    (0, 0)
-}
-
 impl Book {
     fn new(app: &Dashboard) -> Self {
         let mut heroes = HashMap::new();
@@ -162,17 +85,7 @@ impl Book {
             version: format!("{} {}", patch, super::BAND_NAMES[app.band]),
         }
     }
-    #[cfg(test)]
-    fn frame(&self, d: &Draft, align: [Align; 2], (w, h): (i32, i32)) -> Frame {
-        self.placed(d, align, (w, h), [false; 2])
-    }
-    fn placed(
-        &self,
-        d: &Draft,
-        align: [Align; 2],
-        (w, h): (i32, i32),
-        confirmed: [bool; 2],
-    ) -> Frame {
+    fn frame(&self, d: &Draft) -> Frame {
         let mut f = Frame {
             context: d.game as u64,
             title: format!("选人 · {}", self.version),
@@ -218,67 +131,35 @@ impl Book {
                 None => format!("{} 暂无数据", hero.name),
             }
         };
-        // Keep the draggable title away from the client controls even in list-only mode.
-        if w >= 640 && h >= 480 {
-            if (w * 9 - h * 16).abs() > 16 && !confirmed[1] {
-                f.reserved.push(Rect {
-                    x: w / 5,
-                    y: h / 4,
-                    w: w * 3 / 5,
-                    h: h / 2,
-                });
-            }
-            f.reserved.push(Rect {
-                x: w * 2 / 5,
-                y: h * 9 / 10,
-                w: w / 5,
-                h: h / 10,
-            });
-        }
         let mut row = |text, tone| f.rows.push(Row { text, tone });
-
-        if let Some(id) = best {
-            let title = if w >= 1120
-                && (w * 9 - h * 16).abs() <= 16
-                && ((d.bench.contains(&id) && matches!(d.bench.len(), 10 | 12))
-                    || (d.cards.contains(&id) && matches!(d.cards.len(), 2 | 3)))
-            {
-                "首选"
-            } else {
-                "胜率较高"
-            };
-            row(format!("{title} {}", detail(id)), Tone::Preferred)
-        }
-        if d.current != 0 && Some(d.current) != best {
-            row(format!("当前 {}", detail(d.current)), Tone::Normal);
-        }
-        if let Some((id, _)) = ranked
+        row(format!("当前 {}", detail(d.current)), Tone::Normal);
+        if let Some(id) = ranked
             .iter()
-            .find(|(id, _)| d.bench.contains(id) && *id != d.current && Some(*id) != best)
+            .map(|v| v.0)
+            .find(|id| *id != d.current)
+            .or_else(|| {
+                d.cards
+                    .iter()
+                    .chain(&d.bench)
+                    .copied()
+                    .find(|id| *id > 0 && *id != d.current && valid(id).is_some())
+            })
         {
-            row(format!("备选 {}", detail(*id)), Tone::Reference)
+            let first = Some(id) == best;
+            row(
+                format!("{} {}", if first { "首选" } else { "备选" }, detail(id)),
+                if first {
+                    Tone::Preferred
+                } else {
+                    Tone::Reference
+                },
+            );
         }
-        let scale = |x: i32| x * w / 1280;
-        let vertical = |y: i32| y * h / 720;
-        let wide = w >= 1120 && w <= 8192 && (9 * w - 16 * h).abs() <= 16;
         for (group, ids) in [&d.bench, &d.cards].into_iter().enumerate() {
             let top = group == 0;
             let label = if top { "席" } else { "卡" };
-            if ids.is_empty() {
-                row(format!("{label} · 暂未返回"), Tone::Reference);
-                continue;
-            }
-            let a = align[group];
-            let count = ids.len() as i32;
-            let place = (confirmed[group] && (1080..=8192).contains(&w) && h >= 600 && count <= 24)
-                || wide
-                    && (if top {
-                        matches!(count, 10 | 12)
-                    } else {
-                        matches!(count, 2 | 3)
-                    });
-            for (i, &id) in ids.iter().take(24).enumerate() {
-                let preferred = place && Some(id) == best;
+            for (i, &id) in ids.iter().enumerate() {
+                let preferred = Some(id) == best;
                 let hero = valid(&id);
                 let stat = hero.and_then(|v| v.stat);
                 let name = hero.map(|v| v.name.clone()).unwrap_or_else(|| {
@@ -311,36 +192,13 @@ impl Book {
                         Tone::Normal
                     },
                 };
-                let center = 640 + a.x + (2 * i as i32 + 1 - count) * a.step / 2;
-                let width = if top { a.step } else { 150 };
-                let rect = Rect {
-                    x: scale(center - width / 2),
-                    y: vertical(a.y),
-                    w: scale(width),
-                    h: vertical(60),
-                };
-                if place {
-                    f.reserved.push(Rect {
-                        x: rect.x,
-                        y: vertical(a.y - if top { 66 } else { 270 }),
-                        w: rect.w,
-                        h: vertical(a.y) - vertical(a.y - if top { 66 } else { 270 }),
-                    });
-                }
-                let len = if !top {
-                    4
-                } else if preferred && i >= 9 {
-                    1
-                } else {
-                    2
-                };
                 f.tags.push(Tag {
                     slot: i as u16 + 1,
-                    name: name.chars().take(len).collect(),
+                    name: name,
                     rate,
                     preferred,
                     fallback: Some(fallback),
-                    anchor: (place && hero.is_some() && id > 0).then_some(rect),
+                    anchor: None,
                 });
             }
         }
@@ -359,6 +217,7 @@ impl Dashboard {
             return;
         };
         let Some(worker) = &self.worker else {
+            *out.last.lock().unwrap() = None;
             out.hud.clear();
             return;
         };
@@ -371,23 +230,23 @@ impl Dashboard {
         if self.draft.key.as_ref() != Some(&key) {
             let book = Book::new(self);
             let weak = Arc::downgrade(out);
-            let saved = self.draft.saved.clone();
+            *out.last.lock().unwrap() = None;
+            out.hud.clear();
             self.draft.listener = Some(Arc::new(move |data| {
                 let Some(o) = weak.upgrade() else { return };
                 if let Some(d) = data {
-                    let dims = size();
-                    if dims == (0, 0) {
-                        o.hud.clear()
+                    let mut last = o.last.lock().unwrap();
+                    if let Some((stamp, old, _)) = last.as_mut()
+                        && *old == d
+                    {
+                        *stamp = Instant::now();
+                        o.hud.heartbeat();
                     } else {
-                        let keys = profiles(&d, dims);
-                        *o.layout.lock().unwrap() = Some(keys);
-                        let align = keys.map(|k| saved.get(&k).copied().unwrap_or(RESET[k.0]));
-                        o.hud.update_sized(
-                            book.placed(&d, align, dims, keys.map(|k| saved.contains_key(&k))),
-                            dims,
-                        );
+                        let f = book.frame(&d);
+                        o.hud.update(f.clone());
+
+                        *last = Some((Instant::now(), d, f));
                     }
-                    *o.last.lock().unwrap() = Some(Instant::now());
                 } else {
                     o.hud.clear();
                     *o.last.lock().unwrap() = None;
@@ -416,30 +275,28 @@ impl Dashboard {
                 } else {
                     self.draft.output = Some(Arc::new(Output {
                         hud: Hud::default(),
-                        layout: Mutex::new(None),
+
                         last: Mutex::new(None),
                     }));
                     self.tick_draft()
                 }
             }
-            let fresh = self.draft.output.as_ref().is_some_and(|o| {
-                o.last
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(900))
-            });
-            ui.text(if !cfg!(windows) {
-                "仅 Windows"
-            } else if !on {
-                "仅本次运行"
-            } else if fresh {
-                "仅本次 · 已同步，切回客户端"
-            } else {
-                "仅本次 · 等待海克斯选人同步"
-            })
-            .muted();
-            if on && ui.button("位置校准").clicked() {
-                self.draft.tuning = !self.draft.tuning
+            if let Some(o) = &self.draft.output {
+                let last = o.last.lock().unwrap();
+                if let Some((_, _, f)) = last
+                    .as_ref()
+                    .filter(|(t, _, _)| t.elapsed() < Duration::from_millis(900))
+                {
+                    ui.text(if o.hud.docked() {
+                        "已停靠"
+                    } else {
+                        "主窗显示"
+                    })
+                    .muted();
+                    ui.text(&f.title);
+                } else {
+                    ui.text("等待选人同步").muted();
+                }
             }
         });
         if cfg!(windows) {
@@ -484,51 +341,23 @@ impl Dashboard {
                 }
             });
         }
-        if self.draft.tuning {
-            ui.text("按头像或卡片下沿校准 · 本次按数量和比例保存 · 少＝不足百场")
-                .muted();
-            if ui.button("重置全部位置").clicked() {
-                self.draft.saved.clear();
-                self.draft.key = None;
-            }
-            let Some(keys) = self
-                .draft
-                .output
+        if let Some(o) = &self.draft.output {
+            let last = o.last.lock().unwrap();
+            if let Some((_, _, f)) = last
                 .as_ref()
-                .and_then(|o| *o.layout.lock().unwrap())
-            else {
-                ui.text("请先切回选人界面");
-                return;
-            };
-            for k in keys {
-                let i = k.0;
-                if k.1 == 0 {
-                    continue;
+                .filter(|(t, _, _)| t.elapsed() < Duration::from_millis(900))
+            {
+                for r in &f.rows {
+                    ui.text(&r.text);
                 }
-                let mut value = self.draft.saved.get(&k).copied().unwrap_or(RESET[i]);
-                let a = &mut value;
-                let mut reset = false;
-                let mut apply = false;
-                let old = *a;
-                ui.row().gap(5).children(|ui| {
-                    ui.text(format!("{} {}", if i == 0 { "席" } else { "卡" }, k.1));
-                    ui.text(format!("左右 {}", a.x));
-                    ui.slider(&mut a.x, -240..=240).w(90);
-                    ui.text(format!("间距 {}", a.step));
-                    ui.slider(&mut a.step, if i == 0 { 52..=102 } else { 150..=310 })
-                        .w(90);
-                    ui.text(format!("高度 {}", a.y));
-                    ui.slider(&mut a.y, if i == 0 { 70..=210 } else { 350..=640 })
-                        .w(90);
-                    apply = ui.button("应用").clicked();
-                    reset = ui.button("重置").clicked();
-                });
-                if reset {
-                    self.draft.saved.remove(&k);
-                    self.draft.key = None;
-                } else if apply || *a != old {
-                    self.draft.saved.insert(k, *a);
-                    self.draft.key = None
+                for group in f.tags.chunks(4) {
+                    ui.row().gap(8).children(|ui| {
+                        for t in group {
+                            if let Some(r) = &t.fallback {
+                                ui.text(&r.text);
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -586,7 +415,7 @@ fn draft_positions() {
             };
             d.bench[1] = 0;
             d.bench[2] = 1;
-            let f = book.frame(&d, RESET, (1280, 720));
+            let f = book.frame(&d);
             assert_eq!(f.tags.len(), n as usize + d.cards.len());
             assert_eq!(f.tags[2].slot, 3);
             assert_eq!(f.tags[3].rate, None);
@@ -600,55 +429,11 @@ fn draft_positions() {
                     .ends_with('少')
             );
             assert_eq!(f.tags.iter().filter(|t| t.preferred).count(), 1);
-            let mut a = RESET;
-            a[0].x += 20;
-            assert_eq!(
-                book.frame(&d, a, (1280, 720)).tags[0].anchor.unwrap().x,
-                f.tags[0].anchor.unwrap().x + 20
-            );
-            assert!(
-                book.frame(&d, a, (1280, 800))
-                    .tags
-                    .iter()
-                    .all(|t| t.anchor.is_none())
-            );
-            d.bench.pop();
+            assert!(f.tags.iter().all(|t| t.anchor.is_none()));
+            assert!(f.rows[0].text.starts_with("当前"));
             d.cards[0] = 999;
-            assert!(
-                book.frame(&d, RESET, (1280, 720))
-                    .tags
-                    .iter()
-                    .filter(|t| t.anchor.is_some())
-                    .count()
-                    == d.cards.len() - 1
-            );
+            assert_eq!(book.frame(&d).tags[n as usize].name, "#999");
         }
-    }
-}
-
-#[test]
-fn calibrated_groups() {
-    let b = fixture();
-    let mut d = Draft {
-        game: 10,
-        current: 1,
-        bench: vec![1, 0, 3, 4, 5, 6, 7, 8],
-        cards: vec![11, 12, 13, 14],
-    };
-    for dims in [(1080, 640), (1440, 900), (2560, 1080)] {
-        let keys = profiles(&d, dims);
-        let f = b.frame(&d, RESET, dims);
-        assert!(f.tags.iter().all(|t| t.anchor.is_none() && !t.preferred));
-        let f = b.placed(&d, RESET, dims, [true, false]);
-        assert_eq!(f.tags[2].slot, 3);
-        assert!(f.tags[1].anchor.is_none() && f.tags[2].anchor.is_some());
-        assert!(f.tags[8..].iter().all(|t| t.anchor.is_none()));
-        assert_eq!(f.tags[2].anchor.unwrap().y, 105 * dims.1 / 720);
-        d.bench.pop();
-        let changed = profiles(&d, dims);
-        assert_ne!(keys[0], changed[0]);
-        assert_eq!(keys[1], changed[1]);
-        d.bench.push(8);
     }
 }
 #[test]
@@ -658,11 +443,7 @@ fn draft_switch_clicks() -> super::Result<()> {
     let mut buf = cpui::Offscreen::new(1160., 800., 1.)?;
     let mut ctx = cpui::Context::new(super::palette(false));
     assert!(app.draft.output.is_none());
-    for (label, on) in [
-        ("开启选人悬浮推荐", true),
-        ("位置校准", true),
-        ("关闭选人悬浮推荐", false),
-    ] {
+    for (label, on) in [("开启选人悬浮推荐", true), ("关闭选人悬浮推荐", false)] {
         for _ in 0..4 {
             ctx.frame(&mut buf, &mut app);
         }
@@ -682,7 +463,6 @@ fn draft_switch_clicks() -> super::Result<()> {
         ctx.input.released = true;
         ctx.frame(&mut buf, &mut app);
         assert_eq!(app.draft.output.is_some(), on);
-        assert_eq!(app.draft.tuning, label == "位置校准");
     }
     Ok(())
 }

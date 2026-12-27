@@ -509,28 +509,32 @@ impl Dashboard {
     pub(super) fn assist_panel(&mut self, ui: &mut Ui) {
         ui.row().items_center().gap(8).children(|ui| {
             ui.switch(&mut self.assist.enabled, "局内海克斯推荐");
-            ui.text("仅本次运行").muted();
             if self.assist.enabled && ui.button("重置识别").clicked() {
                 self.assist.reset()
             }
         });
         if !self.assist.enabled {
-            ui.text("游戏在前台时读取本机对局数据和局部画面").muted();
             self.assist.reset();
-        }
-        if !cfg!(windows) {
-            ui.text("实时识别仅支持 Windows，可在英雄详情手动补录。")
-                .muted();
-        }
-        if !self.assist.enabled {
             return;
         }
-        ui.scroll()
-            .both_axes()
-            .w_fill()
-            .max_h(320)
-            .gap(6)
-            .children(|ui| self.assist_body(ui));
+        let mage = self
+            .assist
+            .job
+            .as_ref()
+            .is_some_and(|j| j.session.lock().unwrap().has_mage());
+        let height = if mage {
+            (ui.window_size().1 - 270.).max(320.)
+        } else {
+            320.
+        };
+        ui.key((mage, self.assist.controls.show), |ui| {
+            ui.scroll()
+                .both_axes()
+                .w_fill()
+                .max_h(height)
+                .gap(4)
+                .children(|ui| self.assist_body(ui));
+        });
     }
     fn assist_body(&mut self, ui: &mut Ui) {
         let job = self.assist.job.as_ref().filter(|j| j.current());

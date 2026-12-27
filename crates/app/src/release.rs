@@ -457,6 +457,9 @@ pub(super) struct Info {
 }
 impl Info {
     pub(super) fn load() -> Self {
+        if crate::local_profile::PREVIEW {
+            return Self::default();
+        }
         Self::github(
             option_env!("LOLHELPER_GH_VERSION"),
             option_env!("LOLHELPER_GH_SEQUENCE"),
@@ -487,6 +490,9 @@ impl Info {
         }
     }
     pub(super) fn startup(&mut self) {
+        if crate::local_profile::PREVIEW {
+            return;
+        }
         let skip = std::env::var_os("LOLHELPER_SKIP_UPDATE_ONCE").as_deref()
             == Some(std::ffi::OsStr::new("1"));
         self.updates
@@ -496,10 +502,17 @@ impl Info {
         self.updates.finish(ui, safe);
     }
     pub(super) fn banner(&mut self, ui: &mut cpui::Ui) {
+        if crate::local_profile::PREVIEW {
+            return;
+        }
         self.updates.draw(ui, self.sequence, None);
     }
     pub(super) fn show(&mut self, ui: &mut cpui::Ui, db: &crate::Storage) {
         ui.card().w_fill().p(14).gap(8).children(|ui| {
+            if crate::local_profile::PREVIEW {
+                ui.heading("本地开发版");
+                return;
+            }
             ui.heading(format!("当前版本  v{}", self.version));
             self.updates.draw(ui, self.sequence, Some(db));
         });
@@ -519,7 +532,15 @@ mod tests {
             assert!(Info::github(v, bad).is_none());
         }
         assert!(Info::github(None, seq).is_none());
-        assert_eq!(Info::github(v, seq).unwrap().sequence, Some(7));
+        let mut info = Info::github(v, seq).unwrap();
+        assert_eq!(info.sequence, Some(7));
+        if crate::local_profile::PREVIEW {
+            assert!(Info::load().sequence.is_none());
+            // Even a valid production identity must not schedule a preview update.
+            info.startup();
+            info.updates.tick(std::time::Instant::now());
+            info.updates.assert_unscheduled();
+        }
         let root = std::env::temp_dir().join(format!("gh-layout-{}", std::process::id()));
         let dir = root.join("LolHelper");
         fs::create_dir_all(&dir).unwrap();
@@ -661,6 +682,14 @@ mod tests {
                     .join(" ");
                 let button = if dark { "立即更新" } else { "检查更新" };
                 let version = concat!("当前版本  v", env!("CARGO_PKG_VERSION"));
+                if crate::local_profile::PREVIEW {
+                    locate!("本地开发版");
+                    for hidden in [version, "立即更新", "检查更新", "接收测试版更新"]
+                    {
+                        assert!(!labels.contains(hidden), "{labels}");
+                    }
+                    continue;
+                }
                 locate!(version);
                 locate!("接收测试版更新");
                 if dark {

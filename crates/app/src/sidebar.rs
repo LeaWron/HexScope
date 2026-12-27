@@ -86,6 +86,24 @@ impl Card {
         value.clone_into(&mut self.choice);
     }
     pub fn show(&mut self, ui: &mut Ui, db: &Storage) {
+        let (base, tag) = core_model::riot_id_parts(&self.name, "");
+        if !base.is_empty() {
+            let full = core_model::riot_id(&self.name, "");
+            ui.row().max_w(158).gap(4).items_center().children(|ui| {
+                ui.text(base)
+                    .text_size(14)
+                    .font_semibold()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(&full);
+                if !tag.is_empty() {
+                    ui.text(format!("#{tag}"))
+                        .text_size(13)
+                        .muted()
+                        .tooltip(&full);
+                }
+            });
+        }
         let label = region_label(&self.region);
         if let Some((platform, names)) = group(&self.region) {
             let options: Vec<_> = std::iter::once(("", label))
@@ -96,7 +114,9 @@ impl Card {
                 ui.select(&mut selected, &options).w(146).changed()
             });
             if self.failed {
-                ui.text("偏好读写失败 · 仅本次").muted().text_size(11);
+                ui.text("区服偏好读写失败，请重新选择")
+                    .muted()
+                    .text_size(12);
             }
             if changed {
                 let next = selected.to_owned();
@@ -104,20 +124,6 @@ impl Card {
             }
         } else {
             ui.text(label).muted().truncate();
-        }
-        let (base, tag) = core_model::riot_id_parts(&self.name, "");
-        if !base.is_empty() {
-            let full = core_model::riot_id(&self.name, "");
-            ui.row().w_fill().gap(0).items_center().children(|ui| {
-                ui.text(base)
-                    .text_size(13)
-                    .w_fill()
-                    .truncate()
-                    .tooltip(&full);
-                if !tag.is_empty() {
-                    ui.text(format!("#{tag}")).text_size(13).tooltip(&full);
-                }
-            });
         }
     }
 }

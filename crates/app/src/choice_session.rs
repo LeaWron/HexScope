@@ -83,6 +83,7 @@ fn names(d: &MetaSnapshot, ids: &[i64]) -> Vec<String> {
 }
 #[derive(Clone, Default)]
 struct Progress {
+    mage: Option<i64>,
     held: Vec<i64>,
     round: Option<u8>,
 }
@@ -112,6 +113,16 @@ pub(super) struct Session {
     pub(super) live: Option<(Instant, Window, Vec<i64>)>,
 }
 impl Session {
+    pub(super) fn has_mage(&self) -> bool {
+        self.current.mage.is_some()
+    }
+    fn mage_panel(&mut self, ui: &mut Ui, hero: i64) {
+        if self.current.mage.is_some() {
+            let inv = &mut self.inventory;
+            inv.trial.show(ui, hero, inv.review, inv.level, inv.error);
+        }
+    }
+
     pub(super) fn advice(
         &self,
         ctx: &metaui::tactics::Context,
@@ -123,6 +134,9 @@ impl Session {
 
     fn change(&mut self, next: Progress, detail: String, swap: bool, manual: bool) {
         let markable = swap || next.held.len() > self.current.held.len();
+        if self.current.mage.is_some() && self.current.mage != next.mage {
+            self.inventory.revoke();
+        }
         self.history.push(Change {
             markable,
             before: std::mem::replace(&mut self.current, next),
@@ -146,6 +160,9 @@ impl Session {
     fn undo(&mut self) {
         if let Some(c) = self.history.pop() {
             let changed = self.current.held != c.before.held;
+            if self.current.mage != c.before.mage {
+                self.inventory.revoke();
+            }
             self.current = c.before;
             if changed {
                 self.auto.invalidate();
@@ -208,7 +225,8 @@ impl Session {
         self.auto
             .acquire(&held, old.len(), manual || swap || !verified);
         let round = self.current.round.filter(|_| !held.is_empty());
-        self.change(Progress { held, round }, detail, swap, manual);
+        let mage = resolve(d, "大法师").filter(|id| held.contains(id));
+        self.change(Progress { held, round, mage }, detail, swap, manual);
         self.history.last_mut().unwrap().hint = hint;
         true
     }
@@ -454,6 +472,7 @@ impl Work {
         let (ids_owned, inventory_status) = s.inventory.view(Some(win));
         let owned = ids_owned.map(|v| v.to_vec());
         let last = s.last();
+        let skills = p.mage.and_then(|_| s.inventory.current_skills(win));
         let status = s.board.enabled.then(|| s.board.status.clone());
         let mut f = Frame {
             mode: Mode::Game,
@@ -534,7 +553,15 @@ impl Work {
             }
         } else {
             if ids.is_empty() {
-                row("等待候选 · 对局页可手动补录".into(), Tone::Reference);
+                let summary = skills
+                    .and_then(|skills| {
+                        crate::archmage::closest(self.job.upgrade()?.lease.hero(), skills)
+                    })
+                    .filter(|line| line.chars().count() <= 25);
+                row(
+                    summary.unwrap_or_else(|| "等待候选 · 对局页可手动补录".into()),
+                    Tone::Reference,
+                );
             }
             for (i, p) in a.picks.iter().enumerate() {
                 row(
@@ -583,7 +610,7 @@ pub(super) struct Controls {
     slot: Option<usize>,
     draft: String,
     message: String,
-    show: bool,
+    pub(super) show: bool,
     calibrate: bool,
     area: usize,
     coords: String,
@@ -648,25 +675,46 @@ impl Controls {
         last: &[i64],
     ) {
         let mut s = job.session.lock().unwrap();
-        s.board_panel(ui, job, d, network);
+        if !self.show
+            && s.current.mage.is_none()
+            && let Some(id) = resolve(d, "大法师")
+            && last.contains(&id)
+            && s.recalled(d) == last
+            && ui.button("确认已选大法师").primary().clicked()
+            && job.current()
+        {
+            let mut held = s.current.held.clone();
+            held.push(id);
+            if !s.apply(d, held, true) {
+                self.show = true;
+                self.message = "请选要替换的槽位".into();
+                self.draft = id.to_string();
+            }
+        }
+
         ui.row().gap(6).children(|ui| {
-            ui.switch(&mut self.show, "本局纠正");
+            ui.switch(&mut self.show, "补录或纠正");
             ui.switch(&mut s.manual_shop, "常看出装");
-            ui.text(if s.paused {
-                "已选自动更新暂停"
-            } else {
-                "手动补录或纠正"
-            });
+            if s.paused {
+                ui.text("已选自动更新暂停");
+            }
         });
-        ui.text(format!(
-            "已选 {}  ·  {}",
-            if s.current.held.is_empty() {
-                "未确认".into()
-            } else {
-                names(d, &s.current.held).join("、")
-            },
-            s.last()
-        ));
+        let selected = if s.current.held.is_empty() {
+            "未确认".into()
+        } else {
+            names(d, &s.current.held).join("、")
+        };
+        ui.row().items_center().gap(12).children(|ui| {
+            ui.text(format!("已选 {selected}")).font_semibold();
+            let last = s.last();
+            if !last.is_empty() {
+                ui.text(last).muted();
+            }
+        });
+        if !self.show {
+            s.mage_panel(ui, job.lease.hero());
+        }
+        s.board_panel(ui, job, d, network);
         if !self.show {
             return;
         }
@@ -718,10 +766,17 @@ impl Controls {
             }
             self.message = if s.apply(d, held, true) {
                 self.slot = None;
-                "已更新，核对后可恢复自动追踪".into()
+                if s.current.mage.is_some() {
+                    self.show = false;
+                }
+                String::new()
             } else {
                 "已满、重复或无效，请核对槽位和 ID".into()
             };
+        }
+        s.mage_panel(ui, job.lease.hero());
+        if !self.show {
+            return;
         }
         if !self.history
             && let Some(c) = s.history.iter_mut().rev().find(|c| c.markable)
@@ -1071,7 +1126,8 @@ impl Session {
         self.recall = None;
         self.transition(None);
         self.auto.invalidate();
-        self.current.round = None;
+        self.current = Progress::default();
+        self.inventory.revoke();
         self.history.clear();
         self.board.stop("本局已结束");
     }
@@ -1412,6 +1468,7 @@ mod tests {
             epoch,
             Instant::now(),
             Ok(league_bridge::inventory::Snapshot {
+                skills: Default::default(),
                 level: Some(level),
                 dead: Some(dead),
                 seconds,
@@ -1837,6 +1894,7 @@ mod tests {
                 1,
                 Instant::now(),
                 Ok(league_bridge::inventory::Snapshot {
+                    skills: Default::default(),
                     ids,
                     seconds,
                     level: Some(7),
@@ -2097,5 +2155,208 @@ mod tests {
         l.header = parse_crop("-155 80 310 36").unwrap();
         assert_eq!(reserved(&l, WIN)[2].y, 78);
         assert!(parse_crop("0 0 1920 1080").is_none());
+    }
+    #[test]
+    fn archmage_live() -> crate::Result<()> {
+        use serde_json::json;
+        let mut d = fixture().dict.clone();
+        for (id, name) in [(2087, "大法师"), (2088, "小法师")] {
+            d.assets.push(core_model::Asset {
+                id,
+                name: name.into(),
+                ..d.assets[0].clone()
+            });
+        }
+        let rows=(0..10).map(|i|json!({"riotId":format!("旅人#{i}"),"isBot":false,"championName":"艾希","level":16,"items":[]})).collect::<Vec<_>>();
+        let sample = |seconds: f64, hero: &str| {
+            let v = json!({"activePlayer":{"riotId":"旅人#1","level":16,"championStats":{"abilityHaste":200.0},"abilities":{"Q":{"abilityLevel":0},"W":{"abilityLevel":5},"E":{"abilityLevel":4},"R":{"abilityLevel":3}}},"gameData":{"gameTime":seconds},"allPlayers":rows});
+            league_bridge::inventory::parse(&v, "旅人#1", &[hero])
+        };
+        struct Panel(Session, i64);
+        impl cpui::App for Panel {
+            fn ui(&mut self, ui: &mut Ui) {
+                ui.scroll()
+                    .both_axes()
+                    .w_fill()
+                    .max_h(320)
+                    .gap(6)
+                    .children(|ui| self.0.mage_panel(ui, self.1));
+            }
+        }
+        let mut panel = Panel(Session::default(), 22);
+        let mut ctx = cpui::Context::new(crate::palette(true));
+        let mut buf = cpui::Offscreen::new(1080., 640., 1.)?;
+        macro_rules! labels {
+            () => {{
+                for _ in 0..5 {
+                    ctx.frame(&mut buf, &mut panel);
+                }
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().or(n.value()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }};
+        }
+        macro_rules! click {
+            ($label:expr) => {{
+                let b = ctx
+                    .accessibility()
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label().or(n.value()) == Some($label))
+                    .and_then(|(_, n)| n.bounds())
+                    .expect($label);
+                ctx.input.pointer =
+                    Some((((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32));
+                ctx.frame(&mut buf, &mut panel);
+                ctx.input.down = true;
+                ctx.input.pressed = true;
+                ctx.frame(&mut buf, &mut panel);
+                ctx.input.down = false;
+                ctx.input.released = true;
+                labels!()
+            }};
+        }
+        let s = &mut panel.0;
+        s.transition(Some(WIN));
+        s.live = Some((Instant::now(), WIN, vec![2087, 1047, 1048]));
+        assert!(!labels!().contains("大法师"));
+        let s = &mut panel.0;
+        s.inventory.set(Some(vec![3158]));
+        s.inventory.finish(2, Instant::now(), sample(132.5, "艾希"));
+        assert!(s.inventory.current_skills(WIN).is_some());
+        s.inventory.focus(None);
+        assert!(s.inventory.current_skills(WIN).is_none());
+        s.transition(None);
+        assert!(!labels!().contains("大法师"));
+        assert!(panel.0.apply(&d, vec![2088], true));
+        assert!(!labels!().contains("大法师"));
+        assert!(panel.0.apply(&d, vec![2087], true));
+        let text = labels!();
+        for part in [
+            "游戏 2:12",
+            "16 级",
+            "普通急速 200",
+            "ER",
+            "还差 34 通用急速",
+            "Q 未学习",
+            "QW",
+            "QE",
+            "QR",
+            "WE",
+            "WR",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(click!("试算").contains("恢复本局自动"));
+        ctx.input.pointer = Some((340., 180.));
+        ctx.input.scroll = 1200.;
+        let _ = labels!();
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
+            n.label()
+                .or(n.value())
+                .is_some_and(|v| v.starts_with("R  "))
+                && n.bounds().is_some_and(|b| b.y0 >= 0. && b.y1 <= 320.)
+        }));
+        ctx.input.scroll = -1200.;
+        let _ = labels!();
+        assert!(click!("恢复本局自动").contains("普通急速 200"));
+        assert!(click!("ER  +").contains("返还 18 秒"));
+        if let Some(dir) = std::env::var_os("FRAME_DIR") {
+            let mut p = b"P6\n1080 640\n255\n".to_vec();
+            p.extend(
+                buf.snapshot()
+                    .pixels
+                    .iter()
+                    .flat_map(|v| [(v >> 16) as u8, (v >> 8) as u8, *v as u8]),
+            );
+            std::fs::write(std::path::PathBuf::from(dir).join("live-1080x640.ppm"), p)?;
+        }
+        assert!(click!("+34").contains("双向可刷新"));
+        assert!(click!("恢复本局自动").contains("还差 34"));
+        assert!(click!("+34").contains("双向可刷新"));
+        panel.0.undo();
+        assert!(!labels!().contains("大法师"));
+        let s = &mut panel.0;
+        s.inventory.finish(3, Instant::now(), sample(133., "艾希"));
+        assert!(s.inventory.review.is_none());
+        s.board.enabled = true;
+        s.board.bound = Some(WIN);
+        s.paused = false;
+        s.slots(&d, [Some(2087), None, None, None]);
+        assert_eq!(s.current.mage, Some(2087));
+        assert!(!labels!().contains("恢复本局自动"));
+        let s = &mut panel.0;
+        s.inventory.focus(Some(WIN));
+        s.inventory.finish(5, Instant::now(), sample(134., "艾希"));
+        assert!(s.inventory.review.is_some());
+        s.inventory.finish(5, Instant::now(), sample(135., "安妮"));
+        assert!(s.inventory.review.is_none());
+        assert!(s.inventory.level.is_none());
+        assert!(labels!().contains("切回游戏重试"));
+        let s = &mut panel.0;
+        s.inventory.finish(6, Instant::now(), sample(136., "艾希"));
+        assert!(s.inventory.review.is_some());
+        s.inventory.finish(6, Instant::now(), sample(1., "艾希"));
+        assert!(s.inventory.review.is_none());
+        s.close();
+        panel = Panel(Session::default(), 1);
+        let rows=(0..10).map(|i|json!({"riotId":format!("旅人#{i}"),"isBot":false,"championName":"安妮","level":16,"items":[]})).collect::<Vec<_>>();
+        let sample = |seconds: f64, hero: &str| {
+            let v = json!({"activePlayer":{"riotId":"旅人#1","level":16,"championStats":{"abilityHaste":42.123456789},"abilities":{"Q":{"abilityLevel":5},"W":{"abilityLevel":3},"E":{"abilityLevel":4},"R":{"abilityLevel":3}}},"gameData":{"gameTime":seconds},"allPlayers":rows});
+            league_bridge::inventory::parse(&v, "旅人#1", &[hero])
+        };
+        let s = &mut panel.0;
+        s.transition(Some(WIN));
+        s.live = Some((Instant::now(), WIN, vec![2087, 1047, 1048]));
+        assert!(!labels!().contains("大法师"));
+        let s = &mut panel.0;
+        s.inventory.set(Some(vec![3158]));
+        s.inventory.finish(2, Instant::now(), sample(132.5, "安妮"));
+        assert!(s.inventory.current_skills(WIN).is_some());
+        s.inventory.focus(None);
+        assert!(s.inventory.current_skills(WIN).is_none());
+        s.transition(None);
+        assert!(!labels!().contains("大法师"));
+        assert!(panel.0.apply(&d, vec![2088], true));
+        assert!(!labels!().contains("大法师"));
+        assert!(panel.0.apply(&d, vec![2087], true));
+        let text = labels!();
+
+        assert!(text.contains("安妮") && !text.contains("艾希"));
+        assert_eq!(text.matches("还差 ").count(), 6, "{text}");
+        assert!(crate::archmage::closest(1, panel.0.inventory.review.unwrap().1).is_some());
+        assert!(click!("试算").contains("恢复本局自动"));
+        panel.0.transition(Some(WIN));
+        let mut next = sample(145., "安妮").unwrap();
+        next.skills.haste = Some(0.);
+        next.skills.ranks[2] = Some(5);
+        panel.0.inventory.finish(4, Instant::now(), Ok(next));
+        assert!(labels!().contains("42.123457"));
+        assert_eq!(panel.0.inventory.review.unwrap().1.ranks[2], Some(5));
+        let text = click!("恢复本局自动");
+        assert!(
+            text.contains("游戏 2:25")
+                && text.contains("普通急速 0")
+                && !text.contains("42.123457")
+        );
+        assert!(panel.0.apply(&d, vec![1047], true));
+        assert!(!panel.0.has_mage() && panel.0.inventory.review.is_none());
+        panel.0.undo();
+        assert!(panel.0.has_mage() && panel.0.inventory.review.is_none());
+        let mut duplicate = d.assets.iter().find(|a| a.id == 2087).unwrap().clone();
+        duplicate.id = 9919;
+        d.assets.push(duplicate);
+        assert_eq!(resolve(&d, "大法师"), None);
+        let s = &mut panel.0;
+        s.close();
+        d.assets.pop();
+        assert!(s.current.mage.is_none());
+        d.assets.iter_mut().find(|a| a.id == 2087).unwrap().id = 9999;
+        assert!(s.apply(&d, vec![9999], true));
+        assert_eq!(s.current.mage, Some(9999));
+        Ok(())
     }
 }

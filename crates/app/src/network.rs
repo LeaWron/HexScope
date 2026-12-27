@@ -91,7 +91,7 @@ impl Dashboard {
         let edited = state.mode == 2
             && ui
                 .text_input(&mut state.address)
-                .placeholder("127.0.0.1:端口（不支持账号密码）")
+                .placeholder("127.0.0.1:8080")
                 .w(360)
                 .changed();
         if changed || edited {
@@ -99,7 +99,6 @@ impl Dashboard {
             state.report.clear();
         }
         if state.pending() {
-            ui.text("连接设置待保存，请保存后再测试或同步");
             if self.sync_rx.is_some() || state.probe.is_some() {
                 ui.text("请等待当前任务结束后保存").muted();
             } else if ui.button("保存连接设置").clicked() {

@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod sidebar;
+mod skin;
+use skin::palette;
 #[cfg(any(windows, test))]
 mod tray;
 #[cfg(windows)]
@@ -70,8 +72,11 @@ fn region_labels() {
     }
 }
 
+mod archmage;
 mod bench;
 mod draft_assist;
+mod hero_form;
+mod local_profile;
 mod release;
 mod selection_tips;
 mod settings;
@@ -294,6 +299,7 @@ struct Dashboard {
     assist: choice_assist::Assist,
     comparison: metaui::Comparison,
     paging: AugmentPager,
+    mage: archmage::Calculator,
     queries: [String; 2],
     page: usize,
     index: usize,
@@ -416,6 +422,7 @@ impl Dashboard {
                 size_index: cfg.size.min(3),
                 ..Default::default()
             },
+            mage: Default::default(),
             queries: Default::default(),
             page: 2,
             index: 0,
@@ -488,7 +495,7 @@ impl Dashboard {
 fn main() -> Result<()> {
     let dir = dirs::data_local_dir()
         .ok_or("无法定位数据目录")?
-        .join("lolhelper");
+        .join(local_profile::DIRECTORY);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("history.db");
     let mut app = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
@@ -500,7 +507,7 @@ fn main() -> Result<()> {
     )?);
     overlay_ocr::NativeOverlay.present(&Default::default());
     cpui::run(
-        Options::new("HexScope · 海克斯大乱斗")
+        Options::new(local_profile::TITLE)
             .themes(palette(false), palette(true))
             .size(1500, 920)
             .min_size(1080, 640),
@@ -526,19 +533,6 @@ mod matches {
 }
 use cpui::{Color, IconName as I, Rect, Theme};
 use matches::Comparison;
-fn palette(dark: bool) -> Theme {
-    let mut t = if dark { Theme::dark() } else { Theme::light() };
-    if dark {
-        t.background = Color::hex(0x090f1d);
-        t.surface = Color::hex(0x121c30);
-        t.muted = Color::hex(0x1d2b44);
-        t.border = Color::hex(0x263652);
-        t.success = Color::hex(0x39d6a1);
-        t.danger = Color::hex(0xff7086);
-    }
-    t.accent = Color::hex(if dark { 0x508cff } else { 0x225eca });
-    t
-}
 fn chip(ui: &mut Ui, label: impl std::fmt::Display, c: Color) {
     ui.row()
         .rounded(9)
@@ -766,11 +760,11 @@ impl App for Dashboard {
         }
         let privacy_frame = std::time::Instant::now();
         self.visual.apply(ui);
+        ui.set_appearance(self.mode);
         let t = ui.theme();
         let before = self.automation.clone();
         let previous_ui = (self.mode, self.paging, self.min);
 
-        ui.set_appearance(self.mode);
         self.reset_client_view();
         self.poll_sync();
         #[cfg(windows)]
@@ -788,106 +782,66 @@ impl App for Dashboard {
             self.comparison.history = Default::default();
         }
         self.prepare_tips(ui);
-        let (state, detail) = if self.connected.is_some() {
-            (self.client_hint().0, String::new())
-        } else {
-            ("离线模式", self.client_hint().0.into())
-        };
         if !cfg!(test) {
             self.icons
                 .poll(ui, &self.dict.patch_version, self.network.saved.clone());
         }
-        let pages = [
-            (0, I::Award, "英雄数据"),
-            (1, I::Users, "对局"),
-            (2, I::Archive, "战绩"),
-            (4, I::Settings, "设置"),
-        ];
-        let content_width = (ui.available_width() - 194.).max(1.);
-        ui.row().fill().bg(t.background).children(|ui| {
-            ui.column()
-                .w(194)
-                .h_fill()
-                .p(12)
-                .gap(10)
-                .bg(t.surface)
-                .children(|ui| {
-                    ui.row().items_center().gap(9).py(15).children(|ui| {
-                        ui.icon(I::Shield).size(34).text_color(t.accent);
-                        ui.column().children(|ui| {
-                            ui.heading("HexScope");
-                            ui.text("海克斯大乱斗").muted().text_size(12);
-                        });
-                    });
-                    let previous = self.page;
-                    for (i, icon, title) in pages {
-                        ui.sidebar_item(&mut self.page, i, title).icon(icon);
-                    }
-                    let mut shortcut = false;
-                    ui.sidebar_item(
-                        &mut shortcut,
-                        true,
-                        format!("自动化 {} 项", self.automation.enabled()),
-                    )
-                    .icon(I::Zap);
-                    if shortcut {
-                        self.page = 4;
-                        self.settings_nav = settings::Navigation::default();
-                    }
-                    self.on_page_change(previous);
-                    ui.spacer();
-                    ui.card().w_fill().p(10).gap(8).children(|ui| {
-                        ui.text(format!("● {state}"))
-                            .text_color(if self.connected.is_some() {
-                                t.accent
-                            } else {
-                                t.warning
-                            });
-                        if let Some(card) = &mut self.connected {
-                            card.show(ui, &self.db);
-                        } else {
-                            ui.text(detail).muted();
-                        }
-                    });
-                });
+        let content_width = ui.available_width();
+        ui.column().fill().bg(t.background).children(|ui| {
+            self.navigation(ui);
+            let inset = if self.page == 4 {
+                ((content_width - 960.) / 2.).max(16.)
+            } else {
+                14.
+            };
             ui.column()
                 .fill()
                 .max_w(content_width)
                 .gap(12)
-                .px(14)
+                .px(inset)
+                .py(12)
                 .children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .h(50)
-                        .items_center()
-                        .gap(10)
-                        .children(|ui| {
-                            if self.origin.is_some()
-                                && ui
-                                    .button(if self.from_live {
-                                        "返回实时"
+                    if self.origin.is_some() || matches!(self.page, 0 | 4) {
+                        ui.row()
+                            .w_fill()
+                            .h(36)
+                            .items_center()
+                            .gap(10)
+                            .children(|ui| {
+                                if self.origin.is_some()
+                                    && ui
+                                        .button(if self.from_live {
+                                            "返回实时"
+                                        } else {
+                                            "返回对局"
+                                        })
+                                        .clicked()
+                                {
+                                    self.from_live = false;
+                                    self.back();
+                                }
+                                if matches!(self.page, 0 | 4) {
+                                    ui.text(if self.page == 4 {
+                                        "偏好设置"
                                     } else {
-                                        "返回对局"
+                                        "英雄榜单"
                                     })
-                                    .clicked()
-                            {
-                                self.from_live = false;
-                                self.back();
-                            }
-                            ui.heading(pages.iter().find(|p| p.0 == self.page).unwrap().2);
-                            ui.spacer();
-                            if self.page == 4 {
-                                self.settings_nav.search(ui);
-                            } else if self.page == 0 {
-                                ui.text_input(&mut self.queries[0])
-                                    .icon(I::Search)
-                                    .placeholder("搜索英雄")
-                                    .clearable()
-                                    .w(220)
-                                    .response();
-                            }
-                            ui.spacer();
-                        });
+                                    .font_semibold()
+                                    .text_size(22);
+                                }
+                                ui.spacer();
+                                if self.page == 4 {
+                                    self.settings_nav.search(ui);
+                                } else if self.page == 0 {
+                                    ui.text_input(&mut self.queries[0])
+                                        .icon(I::Search)
+                                        .placeholder("搜索英雄")
+                                        .clearable()
+                                        .w(220)
+                                        .response();
+                                }
+                            });
+                    }
                     if let Some(msg) = &self.save_error {
                         ui.text(msg).text_color(t.danger);
                     }
@@ -910,9 +864,18 @@ impl App for Dashboard {
                         self.release.banner(ui);
                     }
                     if self.page == 1 {
-                        self.draft_panel(ui);
-                        self.bench_panel(ui, content_width - 28.);
-                        self.with_pick_key(|app| app.assist_panel(ui));
+                        if self.live.is_none() && self.bench.is_empty() && self.games.is_empty() {
+                            ui.text("等待对局开始").font_semibold().text_size(22);
+                            skin::section(ui, I::Users, "选人", |ui| self.draft_panel(ui));
+                            self.bench_panel(ui, content_width - 28.);
+                            skin::section(ui, I::Zap, "局内", |ui| {
+                                self.with_pick_key(|app| app.assist_panel(ui));
+                            });
+                        } else {
+                            self.draft_panel(ui);
+                            self.bench_panel(ui, content_width - 28.);
+                            self.with_pick_key(|app| app.assist_panel(ui));
+                        }
                     }
                     // Disable immediately, but never queue from an unsaved enable click.
                     let mut enable = false;
@@ -924,11 +887,10 @@ impl App for Dashboard {
                     }
                     match self.page {
                         0 => self.heroes(ui, content_width - 28.),
+                        3 => self.mage.show(ui),
                         4 => self.settings(ui),
                         1 if self.live.is_some() || !self.bench.is_empty() => self.live_view(ui),
-                        _ if self.games.is_empty() && self.page != 2 => {
-                            ui.heading("暂无对局");
-                        }
+                        1 if self.games.is_empty() => {}
                         1 => self.versus(ui),
                         _ => self.review(ui),
                     }
@@ -1063,9 +1025,9 @@ impl Dashboard {
             && !stats_rows(&self.meta, 0).is_empty();
         ui.row().gap(8).children(|ui| {
             self.sync_button(ui);
-            ui.badge("海克斯大乱斗").primary();
+            ui.text("海克斯大乱斗").font_semibold();
             if valid {
-                ui.badge(format!("版本 {version}"));
+                ui.text(format!("版本 {version}")).muted();
             }
         });
         self.sync_feedback(ui);
@@ -1091,6 +1053,7 @@ impl Dashboard {
                 .position(|h| Some(h.id) == selected)
                 .unwrap_or(0);
         }
+        let query = self.queries[0].trim();
         let champions = stats_rows(&self.meta, self.band);
         if champions.is_empty() {
             ui.heading("当前分段暂无数据");
@@ -1100,8 +1063,9 @@ impl Dashboard {
             .iter()
             .enumerate()
             .filter(|(_, h)| {
-                self.names("champion", &[h.id])
-                    .contains(self.queries[0].trim())
+                query.is_empty()
+                    || Self::hero_search(h.id, query)
+                    || self.names("champion", &[h.id]).contains(query)
             })
             .map(|(i, _)| i)
             .collect();
@@ -1116,6 +1080,7 @@ impl Dashboard {
         let mut comparison = std::mem::take(&mut self.comparison);
         let mut paging = self.paging;
         let mut rarity = self.rarity;
+        let mut trial = None;
         let compact = width < 1040.;
         let list_width = if compact { width } else { 620. };
         let detail = compact && self.hero_detail;
@@ -1125,8 +1090,9 @@ impl Dashboard {
         }
         ui.row().fill().gap(16).children(|ui| {
             if !detail {
-                ui.scroll().w(list_width).h_fill().gap(6).children(|ui| {
-                    ui.row().p(12).gap(10).children(|ui| {
+                ui.scroll().w(list_width).h_fill().gap(2).children(|ui| {
+                    let sampled = champions.iter().any(|h| h.games > 0);
+                    ui.row().p(8).gap(10).children(|ui| {
                         for (l, w) in [
                             ("排名", 50),
                             ("英雄", 120),
@@ -1138,7 +1104,15 @@ impl Dashboard {
                             if width < 620. && matches!(l, "选取率" | "场次") {
                                 continue;
                             }
-                            ui.text(l).w(w).muted();
+                            if !sampled && l == "场次" {
+                                continue;
+                            }
+                            let label = if !sampled && l == "选取率" {
+                                "平衡调整"
+                            } else {
+                                l
+                            };
+                            ui.text(label).w(w).muted();
                         }
                     });
                     for i in rows {
@@ -1149,16 +1123,16 @@ impl Dashboard {
                             .w_fill()
                             .items_center()
                             .gap(10)
-                            .p(12)
-                            .rounded(10)
+                            .p(8)
+                            .rounded(6)
                             .bg(if active { t.muted } else { t.surface })
-                            .border(1, if active { t.accent } else { t.border })
+                            .border(1, if active { t.accent } else { t.surface })
                             .hover(|s| s.bg(t.muted))
                             .children_with_response(|ui| {
                                 ui.column().w(50).children(|ui| {
                                     let rank = if h.rank > 0 { h.rank } else { i + 1 };
                                     if rank <= 3 {
-                                        chip(ui, format!("#{rank}"), t.warning);
+                                        ui.text(rank).text_color(t.accent).font_bold();
                                     } else {
                                         ui.text(rank).muted();
                                     }
@@ -1197,7 +1171,7 @@ impl Dashboard {
                                     ui.text(format!("{:.2}%", h.pick_rate)).w(65);
                                     ui.text(games_label(h.games));
                                 } else {
-                                    chip(ui, &h.balance, t.accent);
+                                    ui.text(&h.balance).muted();
                                 }
                             })
                             .1
@@ -1218,9 +1192,9 @@ impl Dashboard {
                 return;
             }
             ui.scroll().fill().gap(12).children(|ui| {
-                ui.card().w_fill().p(14).gap(8).children(|ui| {
-                    ui.row().items_center().gap(10).children(|ui| {
-                        self.icon(ui, "champion", h.id, 60);
+                ui.card().w_fill().p(12).gap(8).children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        self.icon(ui, "champion", h.id, 48);
                         ui.column().children(|ui| {
                             ui.heading(self.names("champion", &[h.id]));
                             if let Some(a) = self
@@ -1232,22 +1206,27 @@ impl Dashboard {
                                 ui.text(&a.description).muted();
                             }
                         });
-                        ui.badge(BAND_NAMES[self.band]);
+                        ui.text(BAND_NAMES[self.band]).muted();
+                        ui.spacer();
+                        if ui.button("试算大法师").primary().clicked() {
+                            trial = Some(h.id);
+                        }
                     });
-                    ui.text(format!(
-                        "#{}   胜率 {:.2}%   选取 {:.2}%   {}",
-                        if h.rank > 0 { h.rank } else { hero + 1 },
-                        h.win_rate,
-                        h.pick_rate,
-                        games_label(h.games)
-                    ))
-                    .font_bold();
                     if h.games > 0 {
-                        ui.text("档位按排名推算").muted();
+                        ui.text(format!(
+                            "#{}   胜率 {:.2}%   选取 {:.2}%   {}",
+                            if h.rank > 0 { h.rank } else { hero + 1 },
+                            h.win_rate,
+                            h.pick_rate,
+                            games_label(h.games)
+                        ))
+                        .font_bold();
                     } else {
-                        chip(ui, &h.balance, t.success);
+                        ui.text(format!("胜率 {:.2}%", h.win_rate));
+                        ui.text(&h.balance).muted();
                     }
                 });
+                self.hero_form(ui, h.id);
                 if h.games > 0 {
                     self.suggestions(ui, h);
                 }
@@ -1296,6 +1275,11 @@ impl Dashboard {
                             paging.page = (page + 1).min(pages - 1);
                         }
                     });
+                    if comparison.has_mage_candidate(&self.dict)
+                        && ui.button("离线试算大法师").clicked()
+                    {
+                        trial = Some(h.id);
+                    }
                     comparison.summary(self, ui, h);
                     if filtered.is_empty() {
                         ui.text("当前条件下暂无海克斯数据").muted();
@@ -1315,6 +1299,13 @@ impl Dashboard {
                 }
             });
         });
+        if let Some(id) = trial {
+            if self.mage.select_id(id) {
+                self.page = 3;
+            } else {
+                self.save_error = Some("缺少该英雄技能数据，请选择其他英雄".into());
+            }
+        }
         self.hero = hero;
         self.hero_detail = next_detail;
         self.comparison = comparison;
@@ -1363,10 +1354,11 @@ fn system_appearance() {
         ctx.set_appearance(mode);
         for dark in [true, false] {
             ctx.set_system_dark(dark);
-            assert_eq!(
-                ctx.theme().is_dark(),
-                mode == Appearance::Dark || (mode == Appearance::System && dark)
-            );
+            let expected =
+                palette(mode == Appearance::Dark || (mode == Appearance::System && dark));
+            assert_eq!(ctx.theme().background, expected.background);
+            assert_eq!(ctx.theme().surface, expected.surface);
+            assert_eq!(ctx.theme().accent, expected.accent);
         }
     }
 }

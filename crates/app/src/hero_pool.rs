@@ -42,6 +42,20 @@ impl Hero<'_> {
     }
 }
 
+impl Dashboard {
+    pub(crate) fn hero_search(id: i64, query: &str) -> bool {
+        known(id).is_some_and(|(id, title, name, keys)| {
+            Hero {
+                id,
+                title,
+                name,
+                keys,
+            }
+            .rank(&normalize(query))
+            .is_some()
+        })
+    }
+}
 fn known(id: i64) -> Option<(i64, &'static str, &'static str, &'static str)> {
     INDEX
         .binary_search_by_key(&id, |r| r.0)
@@ -187,6 +201,10 @@ impl Dashboard {
         if changed {
             page = 0
         }
+        if hits.is_empty() {
+            ui.text("没有可添加的英雄").muted();
+            return;
+        }
         ui.text(format!("可添加 {} 位英雄", hits.len())).muted();
         if pages > 1 {
             ui.row().gap(6).children(|ui| {
@@ -207,11 +225,9 @@ impl Dashboard {
     fn icon_row(&self, ui: &mut Ui, h: &Hero, pool: &mut Vec<i64>) {
         ui.row().gap(6).children(|ui| {
             self.icon(ui, "champion", h.id, 30);
-            if ui
-                .button(format!("+ {}  #{}", h.label(), h.id))
-                .w_fill()
-                .clicked()
-            {
+            ui.text(h.label()).w_fill();
+            ui.text(format!("#{}", h.id)).muted();
+            if ui.button("添加").clicked() {
                 pool.push(h.id)
             }
         });
@@ -367,18 +383,18 @@ fn hero_offscreen() -> Result<()> {
         click!(SEARCH);
         ctx.input.text = "J S".into();
         settle!();
-        click!("+ 无极剑圣 · 易  #11");
+        click!("添加");
         assert_eq!(app.1, [11]);
         app.0.pool_query = "888".into();
         settle!();
-        click!("+ 炼金男爵 · 烈娜塔·戈拉斯克  #888");
+        click!("添加");
         assert_eq!(app.1, [11, 888]);
         click!("上移");
         assert_eq!(app.1, [888, 11]);
         app.0.pool_query = "龙王".into();
         settle!();
         locate!("1  炼金男爵 · 烈娜塔·戈拉斯克  #888");
-        locate!("+ 铸星龙王 · 奥瑞利安·索尔  #136");
+        locate!("铸星龙王 · 奥瑞利安·索尔");
         if let Some(dir) = std::env::var_os("HERO_QA") {
             std::fs::write(
                 std::path::PathBuf::from(dir).join(format!("{width}-{dark}.rgb")),

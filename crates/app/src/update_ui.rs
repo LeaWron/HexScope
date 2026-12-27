@@ -290,13 +290,13 @@ impl Updates {
             }
         });
         if let Some(db) = db {
-            if self.job.as_ref().is_some_and(|j| j.install) {
-                ui.text("更新期间无法更改测试版设置").muted();
-            } else {
-                let mut enabled = self.include_rc;
-                if ui.switch(&mut enabled, "接收测试版更新").changed() {
-                    self.set_rc(db, enabled);
-                }
+            let mut enabled = self.include_rc;
+            if ui
+                .switch(&mut enabled, "接收测试版更新")
+                .disabled(self.job.as_ref().is_some_and(|j| j.install))
+                .changed()
+            {
+                self.set_rc(db, enabled);
             }
         }
         if !self.message.is_empty() {
@@ -311,6 +311,13 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Updates {
+        pub(crate) fn assert_unscheduled(&self) {
+            assert!(self.schedule.is_none());
+            assert!(self.job.is_none());
+        }
+    }
+
     fn complete(u: &mut Updates, outcome: Outcome) {
         let (tx, rx) = mpsc::channel();
         u.job.as_mut().unwrap().rx = rx;
@@ -453,13 +460,17 @@ mod tests {
         for _ in 0..3 {
             ctx.frame(&mut buf, &mut app);
         }
+        let updates = &app.release.updates;
+        assert!(updates.notify);
+        assert_eq!(updates.available.as_deref(), Some("0.2.3"));
+        assert!(updates.job.is_none());
         for label in ["立即更新", "稍后"] {
-            assert!(
-                ctx.accessibility()
-                    .nodes
-                    .iter()
-                    .any(|(_, n)| n.label().or(n.value()) == Some(label))
-            );
+            let visible = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label().or(n.value()) == Some(label));
+            assert_eq!(visible, !crate::local_profile::PREVIEW, "{label}");
         }
         Ok(())
     }
