@@ -49,6 +49,9 @@ pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
 pub(super) struct State {
     pub privacy: privacy::Cache,
+    pub live_ready: Option<Box<dyn FnOnce() + Send>>,
+    pub profile_pending: bool,
+    pub profile_tx: std::sync::Weak<mpsc::Sender<(u64, Command)>>,
     pub panel: game_roster::Panel,
     pub search: player_search::Gate,
     pub connection: u64,
@@ -110,6 +113,7 @@ impl State {
         self.restricted_until.clear();
         self.enabling = false;
         self.generation += 1;
+        self.profile_pending = false;
         self.sources.clear();
         self.games = Default::default();
         self.scope = None;
@@ -350,21 +354,19 @@ impl Job {
         if state.lock().unwrap().cooling_down() {
             return Err("战绩查询限频，请稍后重试");
         }
-        let games = client
-            .and_then(|c| c.fetch_match_history(&self.player, self.count))
-            .map_err(|e| {
-                if state.lock().unwrap().throttle(e.as_ref()) {
-                    return "战绩查询限频，请稍后重试";
+        let games = match client.and_then(|c| c.fetch_match_history(&self.player, self.count)) {
+            Ok(games) => games,
+            Err(e) => {
+                let mut st = state.lock().unwrap();
+                if !self.allowed(&st, &cfg) {
+                    return Ok(());
                 }
-                if let Some(status) = denial(e.as_ref()) {
-                    let mut st = state.lock().unwrap();
-                    if self.connection == st.connection && self.active.load(Ordering::Acquire) {
-                        if self.live == Some(st.generation) && self.allowed(&st, &cfg) {
-                            st.deny(&self.player, status, self.session.expires_at);
-                        } else {
-                            st.deny(&self.player, status, 0);
-                        }
-                    }
+                if st.throttle(e.as_ref()) {
+                    return Err("战绩查询限频，请稍后重试");
+                }
+                return Err(if let Some(status) = denial(e.as_ref()) {
+                    let expiry = self.live.map_or(0, |_| self.session.expires_at);
+                    st.deny(&self.player, status, expiry);
                     if status == 401 {
                         "登录已失效，请重新登录客户端"
                     } else {
@@ -372,8 +374,9 @@ impl Job {
                     }
                 } else {
                     "战绩请求失败"
-                }
-            })?;
+                });
+            }
+        };
         self.check_session(db)?;
         if games.len() > self.count {
             return Err("战绩数量异常");

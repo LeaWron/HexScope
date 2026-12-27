@@ -389,7 +389,8 @@ impl Comparison {
             for (i, (id, score)) in self.ids.clone().into_iter().zip(scores).enumerate() {
                 if let Some(a) = h.augments.iter().find(|a| a.id == id) {
                     ui.row().items_center().gap(6).children(|ui| {
-                        ui.text(format!("{} · {}", i + 1, score.label)).font_bold();
+                        ui.text(format!("{} · {}", i + 1, score.caption()))
+                            .font_bold();
                         app.scoped_icon(app.band, ui, "augment", id, 24, Some(h.id));
                         let label = title(&app.dict, id)
                             .map(str::to_owned)

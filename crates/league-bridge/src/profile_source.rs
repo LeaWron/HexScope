@@ -117,14 +117,7 @@ pub(super) fn disclosure(v: &Value, id: &str) -> Check {
     if !identity(id) {
         return Err(Ambiguous);
     }
-    if v["puuid"] != id
-        || ["playerPuuid", "summonerPuuid", "obfuscatedPuuid"]
-            .iter()
-            .any(|k| {
-                v.get(*k)
-                    .is_some_and(|x| *k == "obfuscatedPuuid" || x != id)
-            })
-    {
+    if v["puuid"] != id || !roster::consistent_ids(v, id) {
         return Err(Ambiguous);
     }
     // Missing optional profile fields cannot establish PUBLIC or revoke

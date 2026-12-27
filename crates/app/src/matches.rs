@@ -3723,8 +3723,16 @@ fn ui_preview() -> Result<()> {
                 .find(|(_, n)| n.label().or(n.value()) == Some(&shortcut))
                 .and_then(|(_, n)| n.bounds())
                 .unwrap();
-            assert!(bounds.x0 >= 0. && bounds.x1 <= width as f64);
-            assert!(bounds.y0 >= 0. && bounds.y1 <= 56.);
+            let settings = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("设置"))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap();
+            assert!(bounds.x0 == settings.x0 && bounds.x1 == settings.x1);
+            assert!(settings.x1 < width as f64 && settings.y1 <= 680.);
+            assert!(bounds.y0 >= 0. && bounds.y1 <= settings.y0);
             assert!(bounds.width() > 32. && bounds.height() >= 32.);
             ctx.input.pointer = Some((
                 (bounds.x0 + bounds.x1) as f32 / 2.,

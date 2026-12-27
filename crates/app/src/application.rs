@@ -417,6 +417,7 @@ impl Dashboard {
             visual: metaui::Preferences::load(&db)?,
             visual_error: None,
             mode: MODES[cfg.theme.min(2)].0,
+            assist: choice_assist::Assist::load(&db),
             db,
             players: Default::default(),
             previous_player: None,
@@ -432,7 +433,6 @@ impl Dashboard {
             replay: Default::default(),
             account: session.map(|s| s.puuid).unwrap_or_default(),
             draft: Default::default(),
-            assist: Default::default(),
             comparison: Default::default(),
             paging: AugmentPager {
                 size_index: cfg.size.min(3),
@@ -816,6 +816,8 @@ impl App for Dashboard {
         ui.request_repaint_after(std::time::Duration::from_secs(1));
 
         if let Some(w) = &self.worker {
+            let wake = ui.waker();
+            w.on_live_ready(move || wake.wake());
             let events = w.pending_events().collect::<Vec<_>>();
             self.apply_events(events);
         }
@@ -830,9 +832,11 @@ impl App for Dashboard {
             self.icons
                 .poll(ui, &self.dict.patch_version, self.network.saved.clone());
         }
-        let content_width = ui.available_width();
-        ui.column().fill().bg(t.background).children(|ui| {
-            self.navigation(ui);
+        let width = ui.available_width();
+        let nav_width = (width * 0.13).clamp(168., 184.);
+        let content_width = width - nav_width;
+        ui.row().fill().bg(t.background).children(|ui| {
+            self.navigation(ui, nav_width);
             let inset = if self.page == 4 {
                 ((content_width - 960.) / 2.).max(16.)
             } else {
@@ -1252,6 +1256,13 @@ impl Dashboard {
                             games_label(h.games)
                         ))
                         .font_bold();
+                        let balance = meta_data::mayhem_balance(&self.meta, &self.dict, h.id);
+                        if !balance.is_empty() {
+                            ui.text("海克斯大乱斗 · 平衡调整").font_semibold();
+                            for line in balance.lines() {
+                                ui.text(line).w_fill().text_size(13);
+                            }
+                        }
                     } else {
                         ui.text(format!("胜率 {:.2}%", h.win_rate));
                         ui.text(&h.balance).muted();

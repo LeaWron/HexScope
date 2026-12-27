@@ -33,6 +33,7 @@ fn actions(c: &AutomationConfig) -> String {
     for (enabled, name) in [
         (c.grab, "抢选英雄"),
         (c.spells, "同步双召"),
+        (c.borderless, "自动无边框"),
         (c.honor, "赛后点赞"),
         (c.auto_play_again, "返回房间"),
         (c.auto_play_again && c.search, "重新匹配"),
@@ -102,6 +103,19 @@ impl Dashboard {
             ui.text("Ctrl + Shift + F9  显隐浮窗    Ctrl + Shift + F10  收折或展开")
                 .text_sm()
                 .muted();
+        });
+        skin::section(ui, I::Users, "海克斯大乱斗 · 局内浮窗", |ui| {
+            ui.flow().w_fill().items_center().gap(18).children(|ui| {
+                self.idle_assist_switch(ui);
+                self.health_switch(ui);
+            });
+            action(
+                ui,
+                paused,
+                &mut c.borderless,
+                "选人时将全屏改为无边框并保存",
+            );
+            self.shop_settings(ui);
         });
         skin::section(ui, I::Clock, "对局流程", |ui| {
             if let Some(msg) = self.worker.as_ref().and_then(|w| w.automation_warning()) {

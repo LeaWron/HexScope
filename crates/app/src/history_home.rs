@@ -350,7 +350,7 @@ impl Dashboard {
         );
         let old = h.filters.clone();
         let f = &mut h.filters;
-        ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.flow().w_fill().items_center().gap(8).children(|ui| {
             ui.select(&mut f.day, &data.days).w(136);
             ui.select(&mut f.hero, &data.heroes).w(120);
             ui.select(&mut f.mode, &data.modes).w(136);
@@ -459,6 +459,8 @@ impl Dashboard {
                     ui.heading("没有符合筛选的战绩");
                     return;
                 }
+                let content = width - if wide || h.roster { 236. } else { 0. };
+                let compact = content < 600.;
                 let (_, area) = ui.scroll().fill().gap(4).children_with_response(|ui| {
                     for &key in rows.iter().skip(h.page * size).take(size) {
                         let r = &data.rows[key];
@@ -474,7 +476,7 @@ impl Dashboard {
                             .w_fill()
                             .items_center()
                             .rounded(6)
-                            .gap(12)
+                            .gap(if compact { 6 } else { 12 })
                             .p(9)
                             .bg(t.surface)
                             .hover(|s| s.bg(t.muted))
@@ -491,7 +493,7 @@ impl Dashboard {
                                     }
                                     ui.text(&r.date).muted().text_size(12);
                                 });
-                                ui.column().w(72).children(|ui| {
+                                ui.column().w(if compact { 54 } else { 72 }).children(|ui| {
                                     ui.text(label).font_bold().text_color(color);
                                     ui.text(duration(m).trim_start_matches("时长 "))
                                         .muted()
@@ -510,7 +512,6 @@ impl Dashboard {
                                         .muted()
                                         .text_size(12);
                                 });
-                                let content = width - if wide || h.roster { 236. } else { 0. };
                                 if content > 932. {
                                     ui.column().w(110).children(|ui| {
                                         ui.text(records.gpm(m, q)).font_bold();

@@ -74,7 +74,7 @@ pub(super) struct Cache {
     generation: u64,
     frame: u64,
     retry: HashMap<String, (u8, Instant)>,
-    next_start: Option<Instant>,
+    pending: HashMap<String, thread::JoinHandle<()>>,
     values: HashMap<String, SoloRank>,
 }
 fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
@@ -84,7 +84,8 @@ fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
     let Some((_, frame, seats)) = &st.roster_view else {
         return false;
     };
-    if st.generation != g
+    if st.history_paused
+        || st.generation != g
         || region != &m.platform_id
         || owner.is_empty()
         || frame != m
@@ -112,6 +113,11 @@ fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
         && (owner == id || st.privacy.visible_public(id))
 }
 impl Cache {
+    #[cfg(all(test, not(windows)))]
+    pub(super) fn take_pending(&mut self) -> HashMap<String, thread::JoinHandle<()>> {
+        std::mem::take(&mut self.pending)
+    }
+
     pub(super) fn snapshot(
         &self,
         st: &history::State,
@@ -154,6 +160,7 @@ impl Cache {
         if self.generation != g {
             self.frame = frame;
             self.generation = g;
+            self.pending.clear();
             self.values.clear();
             self.retry.clear();
         } else if self.frame != frame {
@@ -161,8 +168,8 @@ impl Cache {
             self.values.retain(|id, _| allowed(st, g, m, id));
             self.retry.retain(|id, _| self.values.contains_key(id));
         }
-        if self.next_start.is_some_and(|t| now < t)
-            || m.platform_id.trim().is_empty()
+        self.pending.retain(|_, h| !h.is_finished());
+        if m.platform_id.trim().is_empty()
             || m.platform_id.eq_ignore_ascii_case("DEMO")
             || m.participants.len() > 32
         {
@@ -171,7 +178,7 @@ impl Cache {
         let uid = m
             .participants
             .iter()
-            .filter(|p| allowed(st, g, m, &p.puuid))
+            .filter(|p| !self.pending.contains_key(&p.puuid) && allowed(st, g, m, &p.puuid))
             .filter(|p| {
                 !self.values.contains_key(&p.puuid)
                     || self.retry.get(&p.puuid).is_some_and(|(_, t)| now >= *t)
@@ -179,82 +186,102 @@ impl Cache {
             .min_by_key(|p| self.values.contains_key(&p.puuid))?
             .puuid
             .clone();
-        self.next_start = Some(now + Duration::from_secs(1));
+
         Some(uid)
     }
 }
 pub(super) struct Loader {
     cache: Shared,
-    pending: Option<thread::JoinHandle<()>>,
 }
 impl Loader {
     pub(super) fn new(cache: Shared) -> Self {
-        Self {
-            cache,
-            pending: None,
-        }
+        Self { cache }
     }
     pub(super) fn tick(&mut self, c: &LcuClient, state: &history::Shared, g: u64, m: &MatchRecord) {
-        if cfg!(test) || self.pending.as_ref().is_some_and(|h| !h.is_finished()) {
+        if cfg!(test) {
             return;
         }
-        let guard = state.lock().unwrap();
-        if guard.generation != g {
-            return;
-        }
-        let Some(uid) = self
-            .cache
-            .lock()
-            .unwrap()
-            .next(g, m, Instant::now(), &guard)
-        else {
-            return;
-        };
-        let Some((frame, _, _)) = &guard.roster_view else {
-            return;
-        };
-        let frame = *frame;
-        let connection = guard.connection;
-        let Some(session) = guard
-            .privacy
-            .current()
-            .filter(|s| Arc::ptr_eq(&s.active, &c.active))
-            .cloned()
-        else {
-            return;
-        };
-        let m = m.clone();
-        let started = Instant::now();
-        drop(guard);
-        let cache = self.cache.clone();
-        let state = state.clone();
-        self.pending = Some(thread::spawn(move || {
-            let current = |st: &history::State| {
-                st.connection == connection
-                    && st.roster_view.as_ref().map(|v| v.0) == Some(frame)
-                    && st
-                        .privacy
-                        .current()
-                        .is_some_and(|c| Arc::ptr_eq(c, &session))
-                    && !st.privacy.revoked_since(&uid, started)
-                    && allowed(st, g, &m, &uid)
+        self.dispatch(c, state, g, m);
+    }
+    pub(super) fn dispatch(
+        &mut self,
+        c: &LcuClient,
+        state: &history::Shared,
+        g: u64,
+        m: &MatchRecord,
+    ) {
+        loop {
+            let guard = state.lock().unwrap();
+            if guard.generation != g {
+                return;
+            }
+            let Some(uid) = self
+                .cache
+                .lock()
+                .unwrap()
+                .next(g, m, Instant::now(), &guard)
+            else {
+                return;
             };
-            if !current(&state.lock().unwrap()) {
+            let connection = guard.connection;
+            let owner = guard.owner.clone();
+            let own = owner.as_ref().is_some_and(|(id, _)| id == &uid);
+            let lease = guard.privacy.history_lease(&uid);
+            let Some(session) = guard
+                .privacy
+                .current()
+                .filter(|s| Arc::ptr_eq(&s.active, &c.active))
+                .cloned()
+            else {
                 return;
-            }
-            let (result, denied) = fetch(&uid, |path| session.read(path));
-            let mut guard = state.lock().unwrap();
-            if denied && guard.connection == connection {
-                guard.rank_denied.insert(uid.clone());
-                return;
-            }
-            if current(&guard) {
-                cache
-                    .lock()
-                    .unwrap()
-                    .record(uid, result, denied, Instant::now());
-            }
-        }));
+            };
+            let m = m.clone();
+            let started = Instant::now();
+            drop(guard);
+            let cache = self.cache.clone();
+            let state = state.clone();
+            self.cache.lock().unwrap().pending.insert(
+                uid.clone(),
+                thread::spawn(move || {
+                    let current = |st: &history::State| {
+                        st.connection == connection
+                            && st.owner == owner
+                            && (own || st.privacy.history_lease(&uid) == lease)
+                            && st
+                                .privacy
+                                .current()
+                                .is_some_and(|c| Arc::ptr_eq(c, &session))
+                            && !st.privacy.revoked_since(&uid, started)
+                            // A name arriving for a different participant must
+                            // not discard this player's in-flight rank.
+                            && st.roster_view.as_ref().is_some_and(|(_, live, _)| {
+                                live.game_id == m.game_id
+                                    && live.queue_id == m.queue_id
+                                    && live.platform_id == m.platform_id
+                                    && live.participants.iter().find(|p| p.puuid == uid)
+                                        == m.participants.iter().find(|p| p.puuid == uid)
+                                    && allowed(st, g, live, &uid)
+                            })
+                    };
+                    if !current(&state.lock().unwrap()) {
+                        return;
+                    }
+                    let (result, denied) = fetch(&uid, |path| session.read(path));
+                    let mut guard = state.lock().unwrap();
+                    if !current(&guard) {
+                        return;
+                    }
+                    if denied {
+                        guard.rank_denied.insert(uid.clone());
+                    } else {
+                        cache
+                            .lock()
+                            .unwrap()
+                            .record(uid, result, denied, Instant::now());
+                    }
+                }),
+            );
+        }
     }
 }
 
@@ -364,6 +391,9 @@ mod tests {
         st.rank_denied.insert("p".into());
         blocked(&st);
         st.rank_denied.clear();
+        st.history_paused = true;
+        blocked(&st);
+        st.history_paused = false;
         st.roster_view.as_mut().unwrap().2[0].identity = SeatIdentity::Hidden;
         blocked(&st);
         st = ready(&m, 1);
@@ -435,8 +465,7 @@ mod tests {
         let st = ready(&m, 1);
         for (secs, id) in [
             (0, "b"),
-            (0, ""),
-            (1, "a"),
+            (0, "a"),
             (14, ""),
             (15, "b"),
             (75, "b"),

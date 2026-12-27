@@ -178,6 +178,9 @@ impl Dashboard {
                                 .when_some(full, |el, text| el.tooltip(text));
                             ui.text(summary(x)).text_size(13);
                         });
+                        for line in meta_data::mayhem_balance(&self.meta, &self.dict, x).lines() {
+                            ui.text(line).w_fill().text_size(13).muted();
+                        }
                     }
                     ui.heading("常见海克斯 · 结算持有场次");
                     let augs = hero(id)

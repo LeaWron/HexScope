@@ -409,6 +409,10 @@ impl Dashboard {
             return false;
         }
         let l = &mut self.players.lookup;
+        if let Some(worker) = &self.worker {
+            let wake = ui.waker();
+            worker.on_history_ready(move || wake.wake());
+        }
         l.poll();
         let secs = self.worker.as_ref().map_or(0, |w| w.search_cooldown_secs());
         if let Some(h) = l.chosen.clone() {

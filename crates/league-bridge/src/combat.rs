@@ -90,10 +90,10 @@ pub(super) fn parse(v: &Value, me: &str) -> Option<Vec<Row>> {
     let mut same = 0;
     let mut out = Vec::new();
     for p in rows {
-        let team = match p["team"].as_str()? {
-            "ORDER" => 100,
-            "CHAOS" => 200,
-            _ => return None,
+        let team = match p["team"].as_str() {
+            Some("ORDER") => 100,
+            Some("CHAOS") => 200,
+            _ => 0,
         };
         let id = identity(p, false);
         if id.is_some_and(|(n, _)| n.to_lowercase() == name.to_lowercase()) {
@@ -108,9 +108,18 @@ pub(super) fn parse(v: &Value, me: &str) -> Option<Vec<Row>> {
     }
     if (line.is_none() && same != 1)
         || out.iter().filter(|p| p.owner).count() != 1
-        || out.iter().filter(|p| p.team == 100).count() != 5
+        || out.iter().any(|p| p.owner && p.team == 0)
     {
         return None;
+    }
+    // A broken team list cannot support joins for other players. Only
+    // keep the explicitly identified local row with a complete active ID.
+    if [100, 200]
+        .iter()
+        .any(|team| out.iter().filter(|p| p.team == *team).count() != 5)
+    {
+        line?;
+        out.retain(|p| p.owner);
     }
     Some(out)
 }
@@ -146,6 +155,7 @@ pub(super) fn join(
                     .find(|(index, _, _)| *index == i)
                     .map_or(&p.puuid, |(_, _, id)| id);
                 if *blocked
+                    || st.privacy.withheld_number(i)
                     || s.identity == SeatIdentity::Hidden
                     || (!id.is_empty()
                         && (st.denied.contains(id)
@@ -157,12 +167,15 @@ pub(super) fn join(
                 {
                     return Err(CombatGap::Restricted);
                 }
+                if s.is_self {
+                    return mine.stats.clone();
+                }
                 if p.champion_id <= 0 {
                     return Err(CombatGap::MissingChampion);
                 }
                 let mut hits = rows
                     .iter()
-                    .filter(|r| r.team == p.team_id && r.hero == Some(p.champion_id));
+                    .filter(|r| !r.owner && r.team == p.team_id && r.hero == Some(p.champion_id));
                 let hit = hits.next().ok_or(CombatGap::MissingChampion)?;
                 if hits.next().is_some()
                     || m.participants

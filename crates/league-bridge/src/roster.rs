@@ -137,6 +137,13 @@ const LABELS: [&str; 7] = [
     "riotIdTagLine",
     "riotIdTagline",
 ];
+pub(super) fn normalized_labels(row: &Value) -> std::borrow::Cow<'_, Value> {
+    let mut value = std::borrow::Cow::Borrowed(row);
+    if LABELS.iter().any(|k| row[*k].is_u64()) {
+        normalize_numbers(value.to_mut());
+    }
+    value
+}
 pub(super) fn normalize_numbers(row: &mut Value) {
     for key in LABELS {
         if let Some(n) = row[key].as_u64() {
@@ -308,6 +315,30 @@ pub(super) fn parse_live(
     let owner = account.and_then(|m| m["puuid"].as_str());
     let owner_present =
         owner.is_some() && rows.iter().flatten().any(|q| q["puuid"].as_str() == owner);
+    let own_number = account.and_then(plain_number).filter(|n| {
+        !select
+            && !owner_present
+            && v["phase"] == "InProgress"
+            && current_game(v)
+            && live.game_id > 0
+            && live.queue_id > 0
+            && v.get("queueId")
+                .is_none_or(|q| pick::number(q) == Some(live.queue_id))
+            && v["queue"]
+                .get("id")
+                .is_none_or(|q| pick::number(q) == Some(live.queue_id))
+            && rows
+                .iter()
+                .flatten()
+                .filter(|p| pick::number(&p["summonerId"]) == Some(*n))
+                .count()
+                == 1
+            && rows.iter().flatten().all(|p| {
+                ["playerPuuid", "summonerPuuid", "obfuscatedPuuid"]
+                    .iter()
+                    .all(|k| p[*k].as_str() != owner)
+            })
+    });
     let teams = rows.each_ref().map(|side| {
         let mut ids = side
             .iter()
@@ -334,15 +365,17 @@ pub(super) fn parse_live(
             (i as i64 + 1) * 100
         };
         for p in side {
-            let mut normalized;
-            let p = if LABELS.iter().any(|k| p[*k].is_u64()) {
-                normalized = (*p).clone();
-                normalize_numbers(&mut normalized);
-                &normalized
+            let normalized = normalized_labels(p);
+            let p = normalized.as_ref();
+            let by_number = own_number.is_some()
+                && own_number == plain_number(p)
+                && (p["puuid"].is_null() || p["puuid"] == "")
+                && !game_roster::restricted(p);
+            let id = if by_number {
+                owner.unwrap().to_owned()
             } else {
-                *p
+                string(&p["puuid"])
             };
-            let id = string(&p["puuid"]);
             let mut seat = ParticipantRecord {
                 team_id: team,
                 platform_id: region.into(),
@@ -354,9 +387,10 @@ pub(super) fn parse_live(
                 identity: SeatIdentity::Hidden,
                 is_self: false,
             };
-            let missing = p.get("puuid").is_none_or(|x| x.is_null() || x == "");
-            let unique =
-                ordinary_id(&id) && rows.iter().flatten().filter(|q| q["puuid"] == id).count() == 1;
+            let missing = !by_number && p.get("puuid").is_none_or(|x| x.is_null() || x == "");
+            let unique = by_number
+                || ordinary_id(&id)
+                    && rows.iter().flatten().filter(|q| q["puuid"] == id).count() == 1;
             let explicit = [
                 "nameVisibilityType",
                 "visibilityType",
@@ -380,6 +414,16 @@ pub(super) fn parse_live(
                 && let Some((mut bare, mut tag)) = checked_name(p, false)
                 && (select || consistent_label(p,(bare,tag)))
             {
+                if by_number
+                    && !bare.is_empty()
+                    && !account
+                        .and_then(|m| checked_name(m, true))
+                        .is_some_and(|(n, t)| n == bare && (tag.is_empty() || tag == t))
+                {
+                    seats.push(view);
+                    live.participants.push(seat);
+                    continue;
+                }
                 let cell = p["cellId"].as_i64();
                 let at_local = unique_cell && cell == local && i == 0;
                 let cell_conflict = select
@@ -426,6 +470,12 @@ pub(super) fn parse_live(
                             || !tag.is_empty())))
                     && public_identity(&id, bare)
                 {
+                    if !select && profile_allowed(p) {
+                        seat.premade_group_id = p["premadeGroupId"]
+                            .as_str()
+                            .filter(|id| ordinary_id(id) && *id != "0")
+                            .map(str::to_owned);
+                    }
                     seat.puuid = id;
                     seat.riot_name = bare.into();
                     seat.riot_tag = tag.into();
@@ -734,6 +784,22 @@ pub(super) fn candidates(
     seats: &[LiveSeat],
     me: &Value,
 ) -> Vec<(usize, i64, String)> {
+    sources(game, live, seats, me).0
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Numbers {
+    pub slots: Vec<(usize, i64, i64)>,
+    // A numeric profile may not claim another row's directly supplied ID.
+    pub occupied: std::collections::HashSet<String>,
+}
+
+pub(super) fn sources(
+    game: &Value,
+    live: &MatchRecord,
+    seats: &[LiveSeat],
+    me: &Value,
+) -> (Vec<(usize, i64, String)>, Numbers) {
     let d = &game["gameData"];
     let region = &live.platform_id;
     if live.game_id <= 0
@@ -743,58 +809,98 @@ pub(super) fn candidates(
         || !consistent_ids(me, me["puuid"].as_str().unwrap_or_default())
         || ![game, d, me].iter().all(|v| {
             profile_source::local_region(v, region)
-                && profile_allowed(v)
+                && !game_roster::restricted(v)
                 && v.get("visibility").is_none_or(|x| x == "VISIBLE")
         })
         || !seats
             .iter()
             .any(|v| v.is_self && v.identity == SeatIdentity::Public)
     {
-        return vec![];
+        return Default::default();
     }
     let rows: Vec<_> = ["teamOne", "teamTwo"]
         .into_iter()
         .flat_map(|key| d[key].as_array().into_iter().flatten())
         .collect();
-    rows.iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            let id = p["puuid"].as_str()?;
-            let team = live.participants.get(i)?.team_id;
-            // Missing visibility permits disclosure checks only. profile_allowed rejects masks.
-            if seats.get(i)?.identity != SeatIdentity::Pending
-                || !ordinary_id(id)
-                || !profile_allowed(p)
-                || !profile_source::local_region(p, region)
-                || p.get("visibility").is_some_and(|v| v != "VISIBLE")
-                || [
-                    "name",
-                    "internalName",
-                    "tagLine",
-                    "riotIdTagLine",
-                    "riotIdTagline",
-                ]
+    let mut direct = vec![];
+    let mut numbers = Numbers::default();
+    let ids = ["puuid", "playerPuuid", "summonerPuuid", "obfuscatedPuuid"];
+    for (i, p) in rows.iter().enumerate() {
+        let Some(player) = live.participants.get(i) else {
+            continue;
+        };
+        let team = player.team_id;
+        // A match-provided identifier can request a disclosure check only.
+        // No matching by name, side, champion or position.
+        if !seats
+            .get(i)
+            .is_some_and(|s| s.identity == SeatIdentity::Pending && !s.is_self)
+            || game_roster::restricted(p)
+            || !profile_source::local_region(p, region)
+            || p.get("visibility").is_some_and(|v| v != "VISIBLE")
+            || [
+                "name",
+                "internalName",
+                "tagLine",
+                "riotIdTagLine",
+                "riotIdTagline",
+            ]
+            .iter()
+            .any(|k| !p[*k].is_null() && p[*k] != "")
+            || ["teamId", "team"]
                 .iter()
-                .any(|k| !p[*k].is_null() && p[*k] != "")
-                || ["teamId", "team"]
-                    .iter()
-                    .any(|k| p.get(*k).is_some_and(|v| pick::number(v) != Some(team)))
-                || checked_name(p, false)? != ("", "")
-                || rows
-                    .iter()
-                    .filter(|q| {
-                        ["puuid", "playerPuuid", "summonerPuuid", "obfuscatedPuuid"]
-                            .iter()
-                            .any(|k| q[*k] == id)
-                    })
-                    .count()
-                    != 1
+                .any(|k| p.get(*k).is_some_and(|v| pick::number(v) != Some(team)))
+            || checked_name(p, false) != Some(("", ""))
+        {
+            continue;
+        }
+        if let Some(id) = p["puuid"].as_str().filter(|id| ordinary_id(id)) {
+            if rows
+                .iter()
+                .filter(|q| ids.iter().any(|k| q[*k] == id))
+                .count()
+                == 1
             {
-                return None;
+                direct.push((i, team, id.to_owned()));
             }
-            Some((i, team, id.to_owned()))
-        })
-        .collect()
+        } else if game["phase"] == "InProgress"
+            && current_game(game)
+            && pick::queue(d) == Some(live.queue_id)
+            && game
+                .get("queueId")
+                .is_none_or(|q| pick::number(q) == Some(live.queue_id))
+            && game["queue"]
+                .get("id")
+                .is_none_or(|q| pick::number(q) == Some(live.queue_id))
+            && (p["puuid"].is_null() || p["puuid"] == "")
+            && consistent_ids(p, "")
+            && let Some(number) = plain_number(p)
+            && Some(number) != pick::number(&me["summonerId"])
+            && rows
+                .iter()
+                .filter(|q| pick::number(&q["summonerId"]) == Some(number))
+                .count()
+                == 1
+        {
+            numbers.slots.push((i, team, number));
+        }
+    }
+    if !numbers.slots.is_empty() {
+        for row in rows.into_iter().chain([me]) {
+            for key in ids {
+                if let Some(id) = row[key].as_str().filter(|s| !s.is_empty()) {
+                    numbers.occupied.insert(id.into());
+                }
+            }
+        }
+    }
+    (direct, numbers)
+}
+
+pub(super) fn plain_number(p: &Value) -> Option<i64> {
+    let id = pick::number(&p["summonerId"]).filter(|n| *n > 0)?;
+    let clear = |v: &Value| v.is_null() || v == "" || pick::number(v) == Some(0);
+    (clear(&p["obfuscatedSummonerId"]) && clear(&p["encryptedSummonerId"])).then_some(id)
 }
 
 #[test]
@@ -853,4 +959,22 @@ fn numeric_live_champions_and_reversed_sides() {
         .map(|p| (p.team_id, p.champion_id))
         .collect();
     assert_eq!(rows, [(200, 6), (100, 1), (100, 0)]);
+}
+
+#[test]
+fn public_group_only() {
+    let game = serde_json::json!({"gameData":{"gameId":42,"teamOne":[
+{"puuid":"a","gameName":"Alpha","premadeGroupId":"group-a"},
+{"puuid":"b","gameName":"Bravo","premadeGroupId":"group-a","isHidden":true},
+{"puuid":"c","gameName":"Charlie","premadeGroupId":"0"}],"teamTwo":[]}});
+    let (m, _) = parse_live("HN1", &game, false, None);
+    assert_eq!(
+        m.participants[0].premade_group_id.as_deref(),
+        Some("group-a")
+    );
+    assert!(
+        m.participants[1..]
+            .iter()
+            .all(|p| p.premade_group_id.is_none())
+    );
 }

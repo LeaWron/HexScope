@@ -40,6 +40,7 @@ pub(crate) struct Assist {
     folded: bool,
     expanded: Option<(f32, f32)>,
     focus: Option<i64>,
+    balance: Option<i64>,
     #[cfg(windows)]
     polling: bool,
     #[cfg(windows)]
@@ -61,10 +62,12 @@ impl Assist {
         self.expanded = None;
         self.request = false;
         self.focus = None;
+        self.balance = None;
     }
     fn advance(&mut self, game: Option<i64>, auto: bool) {
         let changed = self.game != game;
         if changed {
+            self.balance = None;
             self.focus = None;
             self.folded = false;
             self.visible = game.is_some()
@@ -395,7 +398,7 @@ impl Dashboard {
                         self.draft.folded = !self.draft.folded
                     }
                 });
-                let detail = |ui: &mut Ui, id, label: &str, current: bool| {
+                let mut detail = |ui: &mut Ui, id, label: &str, current: bool| {
                     let h = book.heroes.get(&id);
                     ui.column()
                         .w_fill()
@@ -409,7 +412,12 @@ impl Dashboard {
                                 self.icons
                                     .draft_portrait(ui, id, h.map_or("?", |h| &h.name), 42);
                                 ui.column().gap(2).children(|ui| {
-                                    ui.text(label).text_size(12).muted();
+                                    ui.text(h.and_then(|h| h.rank).map_or_else(
+                                        || label.to_string(),
+                                        |rank| format!("{label} · #{rank}"),
+                                    ))
+                                    .text_size(12)
+                                    .muted();
                                     ui.text(
                                         compact_name(h.map_or(
                                             if id > 0 {
@@ -441,6 +449,24 @@ impl Dashboard {
                             if let Some(h) = h
                                 && !self.draft.folded
                             {
+                                let balance = meta_data::mayhem_balance(&self.meta, &self.dict, id);
+                                if let Some(summary) = balance.lines().next() {
+                                    ui.row().w_fill().items_center().gap(5).children(|ui| {
+                                        let mut compact = t;
+                                        compact.control_height = 24.;
+                                        if ui.with_theme(compact, |ui| {
+                                            ui.button("平衡 ›").ghost().clicked()
+                                        }) {
+                                            self.draft.balance = Some(id);
+                                            ui.open_dialog("draft-balance");
+                                        }
+                                        ui.flow().w_fill().items_center().gap(7).children(|ui| {
+                                            for part in summary.split(" · ") {
+                                                ui.text(part).text_size(12).tooltip(balance);
+                                            }
+                                        });
+                                    });
+                                }
                                 if !h.build.is_empty() {
                                     ui.row().items_center().gap(5).children(|ui| {
                                         ui.text("出装").muted().text_size(12);
@@ -528,12 +554,16 @@ impl Dashboard {
                                 .bg(t.surface)
                                 .border(1, if selected { t.accent } else { t.border })
                                 .children(|ui| {
-                                    ui.text(format!("{:02}", index + 1)).muted().text_size(12);
                                     if id <= 0 {
-                                        ui.text("空位").muted();
+                                        ui.text(format!("{:02}  空位", index + 1)).muted();
                                         return;
                                     }
                                     let hero = book.heroes.get(&id);
+                                    if let Some(rank) = hero.and_then(|h| h.rank) {
+                                        ui.text(format!("#{rank}"))
+                                            .text_color(t.accent)
+                                            .text_size(12);
+                                    }
                                     let title = hero.map_or("待同步", |h| &h.name);
                                     self.icons.draft_portrait(ui, id, title, 30);
                                     let (name, full) = compact_name(title);
@@ -568,6 +598,37 @@ impl Dashboard {
                 });
             });
         self.draft.focus = focus;
+        if let Some(id) = self.draft.balance {
+            let balance = meta_data::mayhem_balance(&self.meta, &self.dict, id);
+            if !self.draft.folded
+                && (d.current == id || focus == Some(id))
+                && !balance.is_empty()
+                && let Some(hero) = book.heroes.get(&id)
+            {
+                let width = (ui.window_size().0 - 20.).clamp(260., 410.);
+                ui.sheet("draft-balance")
+                    .title(format!("{} · 平衡调整", hero.name))
+                    .size(width)
+                    .children(|ui| {
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.text(format!("海克斯大乱斗 · {}", self.meta.patch_version))
+                                .muted();
+                            ui.spacer();
+                            if ui.button("返回").clicked() {
+                                ui.close_dialog("draft-balance");
+                            }
+                        });
+                        ui.scroll().fill().gap(9).children(|ui| {
+                            for line in balance.lines() {
+                                ui.text(line).w_fill().text_size(13);
+                            }
+                        });
+                    });
+            } else {
+                ui.close_dialog("draft-balance");
+                self.draft.balance = None;
+            }
+        }
     }
 }
 

@@ -225,7 +225,7 @@ fn manual_override_and_spells() -> Result<()> {
             ..Default::default()
         }
         .enabled(),
-        0
+        1
     );
     Ok(())
 }

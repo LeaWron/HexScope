@@ -63,8 +63,8 @@ impl Worker {
     pub fn post(&self, f: Option<Frame>, size: Option<(i32, i32)>) {
         let mut m = self.mail.lock().unwrap();
         if f.is_none()
-            || m.latest.as_ref().map(|(_, a)| (a.mode, a.context))
-                != f.as_ref().map(|a| (a.mode, a.context))
+            || m.latest.as_ref().map(|(_, a)| (a.mode, a.context, &a.tabs))
+                != f.as_ref().map(|a| (a.mode, a.context, &a.tabs))
         {
             m.epoch += 1;
         }
@@ -350,7 +350,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         let y = (msg.lParam >> 16) as i16 as i32;
                         match msg.message {
                             WM_LBUTTONDOWN => {
-                                if let Some(mut event) = plan.hit(x) {
+                                if let Some(mut event) = plan.hit_at(x, y) {
                                     match event {
                                         Event::Collapsed(c) => {
                                             p.folded = c;
@@ -360,6 +360,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                                             p.page = (p.page + d) % plan.pages;
                                             event = Event::Page(p.page)
                                         }
+                                        Event::Tab(_) => {}
                                         Event::Moved => {
                                             SetCapture(msg.hwnd);
                                             drag = Some((x, y));
@@ -465,6 +466,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         tiles: vec![Tile { rect, lines }],
                         font,
                         pages: 1,
+                        tabs: vec![],
                         limits: (0, 0),
                     };
                     if !visible(t, &plan, &ws, &[]) {
@@ -649,6 +651,28 @@ fn render(
                 }
             };
             let compact = head && r.w == 6 * p.font;
+            if head && !p.tabs.is_empty() {
+                bounds.bottom /= 2;
+                for (i, tab) in p.tabs.iter().enumerate() {
+                    let b = p.tab_rect(i);
+                    let area = RECT {
+                        left: b.x,
+                        top: b.y,
+                        right: b.x + b.w,
+                        bottom: b.y + b.h,
+                    };
+                    if tab.selected {
+                        SetDCBrushColor(dc, 0x55432a);
+                        FillRect(dc, &area, GetStockObject(DC_BRUSH) as HBRUSH);
+                    }
+                    draw(
+                        tab.label,
+                        area,
+                        if tab.selected { 0xdbef71 } else { 0xdab8a0 },
+                        DT_CENTER,
+                    );
+                }
+            }
             if head && !compact {
                 for (i, c) in ["−", "›", "‹"]
                     .iter()
@@ -669,7 +693,7 @@ fn render(
                     );
                 }
             }
-            let h = r.h / tile.lines.len() as i32;
+            let h = bounds.bottom / tile.lines.len() as i32;
             for (i, line) in tile.lines.iter().enumerate() {
                 let y = i as i32 * h;
                 draw(
@@ -712,6 +736,16 @@ mod tests {
     fn hidden_hud() {
         let frame = Frame {
             mode: Mode::Game,
+            meter: Some("估算 · 承伤 300  回血 100".into()),
+            tabs: ["出门装", "热门装备", "鞋子", "核心组合"]
+                .into_iter()
+                .enumerate()
+                .map(|(id, label)| Tab {
+                    id,
+                    label,
+                    selected: id == 1,
+                })
+                .collect(),
             rows: vec![
                 Row {
                     text: "HUD".into(),
@@ -727,8 +761,9 @@ mod tests {
                 ..Default::default()
             };
             let p = plan(&frame, &pos, 1280, 720, 96).unwrap();
-            assert_eq!(p.tiles.len(), 2);
+            assert_eq!(p.tiles.len(), 3);
             let r = p.tiles[0].rect;
+            assert_eq!(p.hit_at(r.w * 3 / 8, r.h - 1), Some(Event::Tab(1)));
             assert_eq!((r.x, r.y), if edge < 0. { (0, 0) } else { p.limits });
             assert!(p.pages > 1);
             assert_eq!(p.hit(-1), None);

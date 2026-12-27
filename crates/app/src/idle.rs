@@ -83,6 +83,7 @@ impl Dashboard {
                     }
                 });
                 if self.idle_settings {
+                    self.health_switch(ui);
                     self.tips_switch(ui);
                     if self.sidebar_verified && self.connected.is_some() {
                         let mut history = self.automation.history;

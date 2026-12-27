@@ -41,80 +41,70 @@ pub(super) fn section(ui: &mut Ui, icon: I, title: &str, body: impl FnOnce(&mut 
         });
 }
 
-fn destination(ui: &mut Ui, label: &str, icon: Option<I>, active: bool) -> bool {
-    let mut t = ui.theme();
-    t.secondary = t
-        .surface
-        .mix(t.accent, if t.is_dark() { 0.14 } else { 0.10 });
-    t.secondary_foreground = if t.is_dark() {
-        t.accent
-    } else {
-        t.accent_hover
-    };
-    ui.with_theme(t, |ui| {
-        let button = ui.button(label);
-        let button = if let Some(icon) = icon {
-            button.icon(icon)
-        } else {
-            button
-        };
-        (if active { button } else { button.ghost() }).clicked()
-    })
-}
-
 impl Dashboard {
-    pub(super) fn navigation(&mut self, ui: &mut Ui) {
+    pub(super) fn navigation(&mut self, ui: &mut Ui, width: f32) {
         let t = ui.theme();
-        let compact = ui.available_width() < 960.;
         let previous = self.page;
         let mut group = None;
-        ui.row()
-            .w_fill()
-            .h(56)
-            .px(if compact { 8 } else { 16 })
-            .gap(if compact { 4 } else { 8 })
-            .items_center()
+        let mut nav = t;
+        nav.row_height = 40.;
+        nav.radius_sm = 8.;
+        nav.muted = t
+            .surface
+            .mix(t.accent, if t.is_dark() { 0.14 } else { 0.10 });
+        nav.muted_foreground = t.foreground;
+        let item = |ui: &mut Ui, page: &mut usize, id, icon, label: &str| {
+            let mut theme = nav;
+            if *page == id {
+                theme.foreground = if t.is_dark() {
+                    t.accent
+                } else {
+                    t.accent_hover
+                };
+            }
+            ui.with_theme(theme, |ui| {
+                ui.sidebar_item(page, id, label).icon(icon);
+            });
+        };
+        ui.column()
+            .w(width)
+            .h_fill()
+            .px(10)
+            .py(12)
+            .gap(6)
             .bg(t.surface)
             .children(|ui| {
-                ui.row()
-                    .items_center()
-                    .gap(6)
-                    .px(if compact { 0 } else { 8 })
-                    .children(|ui| {
-                        ui.icon(I::Layers).size(24).text_color(t.accent);
-                        ui.text("HexScope").font_bold().text_size(18);
-                    });
+                ui.row().items_center().gap(6).px(8).h(44).children(|ui| {
+                    ui.icon(I::Layers).size(24).text_color(t.accent);
+                    ui.text("HexScope").font_bold().text_size(18);
+                });
                 for (id, icon, label) in [
                     (2, I::Archive, "战绩"),
                     (1, I::Users, "对局"),
                     (3, I::Clock, "大法师计算器"),
                     (0, I::Award, "英雄数据"),
                 ] {
-                    if destination(ui, label, (!compact).then_some(icon), self.page == id) {
-                        self.page = id;
-                    }
+                    item(ui, &mut self.page, id, icon, label);
                 }
                 ui.spacer();
-                if !compact
-                    && self.connected.is_none()
-                    && ui
-                        .button(format!("● {}", self.client_hint().0))
-                        .ghost()
-                        .clicked()
-                {
-                    group = Some(1);
-                }
                 let shortcut = match self.automation.enabled() {
                     _ if self.client.paused => "自动化已暂停".to_owned(),
                     0 => "自动化".to_owned(),
                     n => format!("自动化 {n} 项"),
                 };
-                let action = ui.button(shortcut).ghost();
-                if (if compact { action } else { action.icon(I::Zap) }).clicked() {
-                    group = Some(0);
-                }
-                if destination(ui, "设置", Some(I::Settings), self.page == 4) {
-                    self.page = 4;
+                ui.with_theme(nav, |ui| {
+                    ui.sidebar_item(&mut group, Some(0), shortcut).icon(I::Zap);
+                });
+                item(ui, &mut self.page, 4, I::Settings, "设置");
+                ui.separator();
+                let state = format!("● {}", self.client_hint().0);
+                if let Some(card) = &mut self.connected {
+                    ui.column().w_fill().px(6).gap(6).children(|ui| {
+                        card.show(ui, &self.db);
+                        ui.text(state).text_size(13).text_color(t.accent);
+                    });
+                } else {
+                    ui.sidebar_item(&mut group, Some(1), state);
                 }
             });
         if group.is_some() {
@@ -125,25 +115,12 @@ impl Dashboard {
             self.settings_nav = Default::default();
             self.settings_nav.group = group;
         }
-        let state = self.client_hint().0;
-        if let Some(card) = &mut self.connected {
-            ui.row()
-                .w_fill()
-                .px(16)
-                .gap(12)
-                .items_center()
-                .bg(t.surface)
-                .children(|ui| {
-                    card.show(ui, &self.db);
-                    ui.text(format!("● {state}")).text_color(t.accent);
-                });
-        }
     }
 }
 
 #[test]
 fn shell_frames() -> Result<()> {
-    for (w, h) in [(1080, 640), (1500, 920)] {
+    for (w, h, scale) in [(1080, 640, 1.), (1280, 720, 1.5), (1500, 920, 1.)] {
         for dark in [false, true] {
             let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
             app.mode = if dark {
@@ -154,19 +131,16 @@ fn shell_frames() -> Result<()> {
             let mut ctx = cpui::Context::new(palette(dark));
             ctx.set_themes(palette(false), palette(true));
             ctx.set_appearance(app.mode);
-            let mut buf = cpui::Offscreen::new(w as f32, h as f32, 1.)?;
-            for (page, label) in [
-                (2, "暂无本地战绩"),
-                (4, "工具箱"),
-                (1, "打开选人窗口"),
-                (3, "恢复表值"),
+            let mut buf = cpui::Offscreen::new(w as f32, h as f32, scale)?;
+            let mut now = std::time::Instant::now();
+            for (page, title, label) in [
+                (2, "战绩", "暂无本地战绩"),
+                (4, "设置", "工具箱"),
+                (1, "对局", "打开选人窗口"),
+                (3, "大法师计算器", "恢复表值"),
+                (0, "英雄数据", "英雄榜单"),
             ] {
                 if page != 2 {
-                    let title = match page {
-                        4 => "设置",
-                        1 => "对局",
-                        _ => "大法师计算器",
-                    };
                     let r = ctx
                         .accessibility()
                         .nodes
@@ -183,26 +157,48 @@ fn shell_frames() -> Result<()> {
                     ctx.input.down = false;
                     ctx.input.released = true;
                 }
-                for _ in 0..3 {
+                for _ in 0..4 {
+                    now += std::time::Duration::from_millis(100);
+                    ctx.input.time = Some(now);
                     ctx.frame(&mut buf, &mut app);
+                    ctx.input.pointer = None;
                 }
                 assert_eq!(app.page, page);
                 let tree = ctx.accessibility();
-                for name in ["战绩", "设置", "对局", "英雄数据", "大法师计算器", label]
-                {
-                    let r = tree
-                        .nodes
+                let node = |name: &str| {
+                    tree.nodes
                         .iter()
                         .find(|(_, n)| n.label().or(n.value()) == Some(name))
-                        .and_then(|(_, n)| n.bounds())
-                        .expect(name);
+                        .map(|(_, n)| n)
+                        .expect(name)
+                };
+                let first = node("战绩").bounds().unwrap();
+                let mut bottom = node("HexScope").bounds().unwrap().y1;
+                for name in ["战绩", "对局", "大法师计算器", "英雄数据", "设置"] {
+                    let entry = node(name);
+                    let r = entry.bounds().unwrap();
+                    assert_eq!(entry.aria_current().is_some(), name == title, "{name}");
                     assert!(
-                        r.x0 >= 0. && r.x1 <= w as f64 && r.y1 <= h as f64,
+                        r.x0 == first.x0
+                            && r.x1 == first.x1
+                            && r.x0 >= 0.
+                            && r.y0 >= bottom
+                            && r.y1 <= h as f64,
                         "{name} {r:?}"
                     );
+                    bottom = r.y1;
+                }
+                let r = node(label).bounds().unwrap();
+                assert!(
+                    r.x0 >= first.x1 && r.x1 <= w as f64 && r.y0 >= 0. && r.y1 <= h as f64,
+                    "{label} {r:?}"
+                );
+                if page == 3 {
+                    assert!(node("+34").bounds().unwrap().x1 <= w as f64);
                 }
                 if let Some(dir) = std::env::var_os("SHELL_QA") {
-                    let mut data = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    let mut data = format!("P6\n{} {}\n255\n", w as f32 * scale, h as f32 * scale)
+                        .into_bytes();
                     data.extend(
                         buf.snapshot()
                             .pixels
@@ -216,6 +212,27 @@ fn shell_frames() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_keyboard() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let mut ctx = cpui::Context::new(palette(false));
+    let mut buf = cpui::Offscreen::new(1080., 640., 1.25)?;
+    ctx.frame(&mut buf, &mut app);
+    for (page, key) in [
+        (2, cpui::Key::Enter),
+        (1, cpui::Key::Space),
+        (3, cpui::Key::Enter),
+        (0, cpui::Key::Space),
+    ] {
+        ctx.input.keys.push(cpui::Key::Tab);
+        ctx.frame(&mut buf, &mut app);
+        ctx.input.keys.push(key);
+        ctx.frame(&mut buf, &mut app);
+        assert_eq!(app.page, page);
     }
     Ok(())
 }

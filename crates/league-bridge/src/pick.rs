@@ -73,13 +73,56 @@ pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Optio
             own = Some(n);
         }
     }
+    // Only the signed-in player's complete Riot ID can supplement a missing
+    // key. This comparison never populates a roster or grants profile access.
+    let me = roster::normalized_labels(me);
+    let local = roster::checked_name(&me, true).filter(|(n, t)| {
+        !game_roster::restricted(&me) && game_names::full_id(&riot_id(n, t)) == Some((*n, *t))
+    });
     let mut hero = None;
     let mut seen = [false; 2];
     for (kind, r) in team
         .map(|r| (0, r))
         .chain(selections.iter().map(|r| (1, r)))
     {
-        if !direct(r) && !(own.is_some() && number(&r["summonerId"]) == own) {
+        let keyed = direct(r) || (own.is_some() && number(&r["summonerId"]) == own);
+        let normalized = roster::normalized_labels(r);
+        let r = normalized.as_ref();
+        let label = roster::checked_name(r, false);
+        let exact = local.is_some() && label == local;
+        // A key can stand alone. Supplied Riot ID fields must agree with it.
+        if keyed && let Some((name, tag)) = local {
+            for key in ["tagLine", "riotIdTagLine", "riotIdTagline"] {
+                if let Some(value) = r.get(key).filter(|v| !v.is_null()) {
+                    let t = value.as_str()?.trim();
+                    if !t.is_empty() && t.strip_prefix('#').unwrap_or(t) != tag {
+                        return None;
+                    }
+                }
+            }
+            for key in ["riotId", "gameName", "riotIdGameName", "summonerName"] {
+                let raw = r[key].as_str().unwrap_or_default().trim();
+                if raw.contains('#') {
+                    if game_names::full_id(raw) != local {
+                        return None;
+                    }
+                } else if key != "summonerName" && !raw.is_empty() && raw != name {
+                    return None;
+                }
+            }
+        }
+        if exact
+            && !keyed
+            && (game_roster::restricted(r)
+                || sid(r)?.is_some()
+                || !roster::consistent_label(r, local?)
+                || !["puuid", "playerPuuid", "summonerPuuid", "obfuscatedPuuid"]
+                    .iter()
+                    .all(|k| r[*k].is_null() || r[*k] == ""))
+        {
+            return None;
+        }
+        if !keyed && !exact {
             continue;
         }
         if seen[kind]
@@ -241,4 +284,70 @@ fn roster_binding() {
             assert!(!next.current());
         }
     }
+}
+
+#[test]
+fn own_full_id_only() {
+    use serde_json::json;
+    let me = json!({"puuid":"owner","gameName":"Local","tagLine":"TEST"});
+    for side in ["teamOne", "teamTwo"] {
+        let mut g = json!({"gameData":{"gameId":12,"queueId":2400,"teamOne":[],"teamTwo":[]}});
+        g["gameData"][side] = json!([{"riotId":"Local#TEST","championId":7},{"championId":7}]);
+        let check = |g: &Value| checked_pick("InProgress", g, &me, "HN1");
+        assert_eq!(check(&g), Some((7, false)));
+        for (k, v) in [
+            ("riotId", json!("Local")),
+            ("riotId", json!("Local#OTHER")),
+            ("puuid", json!("other")),
+            ("isHidden", json!(true)),
+            ("summonerId", json!(21)),
+        ] {
+            let mut bad = g.clone();
+            bad["gameData"][side][0][k] = v;
+            assert!(check(&bad).is_none(), "{k}");
+        }
+        g["gameData"][side][1]["riotId"] = json!("Local#TEST");
+        assert!(check(&g).is_none());
+    }
+}
+
+#[test]
+fn ekko_in_progress() {
+    use serde_json::json;
+    let me = json!({"puuid":"owner","gameName":"Local","tagLine":"12345"});
+    let check = |g: &Value| checked_pick("InProgress", g, &me, "HN1");
+    let rows = vec![json!({"championId":245}); 5];
+    let mut g =
+        json!({"gameData":{"queue":{"id":"2400"},"gameId":"123","teamOne":rows,"teamTwo":rows}});
+    for row in [
+        json!({"riotId":"Local#12345"}),
+        json!({"riotIdGameName":"Local","riotIdTagLine":12345}),
+        json!({"gameName":"Local","tagLine":12345}),
+    ] {
+        g["gameData"]["teamTwo"][3] = row;
+        g["gameData"]["teamTwo"][3]["championId"] = json!("245");
+        assert_eq!(check(&g), Some((245, false)));
+    }
+    g["gameData"]["teamTwo"][3]["riotId"] = json!("Local#012345");
+    assert!(check(&g).is_none());
+}
+
+#[test]
+fn conflicting_own_sources() {
+    use serde_json::json;
+    let me = json!({"puuid":"owner","riotId":"Local#TEST","summonerId":51});
+    let check = |g: &Value| checked_pick("InProgress", g, &me, "HN1");
+    let mut g = json!({"gameData":{"gameId":123,"queueId":2400,"teamTwo":[{"puuid":"owner","championId":245}],"playerChampionSelections":[{"riotId":"Local#TEST","championId":7}]}});
+    assert!(check(&g).is_none());
+    g["gameData"]["playerChampionSelections"] = json!([]);
+    g["gameData"]["teamTwo"][0] = json!({"summonerId":51,"riotId":"Other#TEST","championId":245});
+    assert!(check(&g).is_none());
+    g["gameData"]["teamTwo"][0] = json!({"puuid":"owner","riotId":"Local#TEST","gameName":"Other","tagLine":"TEST","championId":245});
+    assert!(check(&g).is_none());
+    g["gameData"]["teamTwo"][0] = json!({"puuid":"owner","tagLine":"TEST","championId":245});
+    assert_eq!(check(&g), Some((245, false)));
+    g["gameData"]["teamTwo"] = json!([]);
+    g["gameData"]["playerChampionSelections"] =
+        json!([{"riotIdGameName":"Local","riotIdTagline":"TEST","championId":245}]);
+    assert_eq!(check(&g), Some((245, false)));
 }

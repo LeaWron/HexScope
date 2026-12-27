@@ -6,6 +6,7 @@ use std::{
     time::Instant,
 };
 
+mod numeric;
 const VISIBLE: Duration = Duration::from_secs(2);
 const LEASE: Duration = Duration::from_secs(15);
 #[derive(Default)]
@@ -13,11 +14,13 @@ pub(super) struct Cache {
     pub(super) raw_slots: Vec<(i64, String, String)>,
     pub(super) expires_at: i64,
     pub(super) candidates: Vec<(usize, i64, String)>,
+    numbers: numeric::Lookup,
     names: HashMap<String, (String, String)>,
     automatic: std::collections::HashSet<String>,
     client: Option<(Arc<LcuClient>, Instant)>,
     live: Option<(HashMap<String, String>, Instant)>,
     visible_live: HashMap<String, (Instant, Instant)>,
+    signal: Option<mpsc::SyncSender<()>>,
     queue: VecDeque<(String, Instant)>,
     revoked: HashMap<String, Instant>,
     results: HashMap<String, (Outcome, Instant)>,
@@ -42,6 +45,8 @@ impl Cache {
     }
     pub fn invalidate(&mut self) {
         *self = Self {
+            signal: self.signal.take(),
+            numbers: self.numbers.reset(),
             retry: self.retry,
             revoked: std::mem::take(&mut self.revoked),
             retryable: std::mem::take(&mut self.retryable),
@@ -51,6 +56,7 @@ impl Cache {
     }
     pub(super) fn disconnect(&mut self) {
         self.revoked.clear();
+        self.numbers.withheld.clear();
         self.failures.clear();
         self.retryable.clear();
     }
@@ -109,6 +115,7 @@ impl Cache {
         self.automatic.clear();
         for (p, seat) in m.participants.iter_mut().zip(seats.iter_mut()) {
             if self.identity_stopped(&p.puuid) {
+                p.premade_group_id = None;
                 p.puuid.clear();
                 p.riot_name.clear();
                 p.riot_tag.clear();
@@ -298,7 +305,10 @@ impl Cache {
         if let Some((_, t)) = self.queue.iter_mut().find(|(p, _)| p == id) {
             *t = now
         } else if self.queue.len() < 32 {
-            self.queue.push_back((id.into(), now))
+            self.queue.push_back((id.into(), now));
+            if let Some(signal) = &self.signal {
+                let _ = signal.try_send(());
+            }
         }
         false
     }
@@ -444,7 +454,7 @@ impl BridgeWorker {
         let cache = &st.privacy;
         cache.current()?;
         let Some((_, _, id)) = cache.candidates.iter().find(|(i, _, _)| *i == index) else {
-            return Some(NoVerifiedId);
+            return Some(numeric::status(&st, index));
         };
         Some(
             if !cache.authorized(id)
@@ -494,15 +504,20 @@ impl BridgeWorker {
     }
 
     pub fn can_retry_pending_name(&self, account: &str, frame: u64, index: usize) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|st| Self::retry_target(&st, account, frame, index).is_some())
+        self.state.lock().is_ok_and(|st| {
+            Self::retry_target(&st, account, frame, index).is_some()
+                || numeric::retry(&st, account, frame, index).is_some()
+        })
     }
 
     pub fn retry_pending_name(&self, account: &str, frame: u64, index: usize) -> bool {
         let Ok(mut st) = self.state.lock() else {
             return false;
         };
+        if let Some(n) = numeric::retry(&st, account, frame, index) {
+            numeric::retry_now(&mut st.privacy, n);
+            return true;
+        }
         let Some(id) = Self::retry_target(&st, account, frame, index) else {
             return false;
         };
@@ -625,14 +640,21 @@ fn parse(id: &str, v: &Value) -> Outcome {
 }
 fn fetch(c: &LcuClient, id: &str, name: &mut Option<(String, String)>) -> Outcome {
     let path = format!("/lol-summoner/v2/summoners/puuid/{id}");
-    let response = match c.raw_request(&path, false) {
-        Ok(r) if r.status().as_u16() == 429 => return Outcome::Limited(history::retry_at(&r)),
+    let data = match profile_bytes(c, &path) {
+        Ok(data) => data,
+        Err(err) => return err,
+    };
+    decode_named(id, &c.c.platform_id, &data, name)
+}
+fn profile_bytes(c: &LcuClient, path: &str) -> std::result::Result<Vec<u8>, Outcome> {
+    let response = match c.raw_request(path, false) {
+        Ok(r) if r.status().as_u16() == 429 => return Err(Outcome::Limited(history::retry_at(&r))),
         other => other.and_then(|r| Ok(r.error_for_status()?)),
     };
     let response = match response {
         Ok(r) if r.status().as_u16() == 200 && r.url().path() == path => r,
         Err(e) => {
-            return match history::denial(e.as_ref()) {
+            return Err(match history::denial(e.as_ref()) {
                 Some(code) => Outcome::Denied(code),
                 _ => match e.downcast_ref::<reqwest::Error>() {
                     Some(err)
@@ -646,18 +668,18 @@ fn fetch(c: &LcuClient, id: &str, name: &mut Option<(String, String)>) -> Outcom
                     }
                     _ => Outcome::Failure(Failure::ProfileUnavailable),
                 },
-            };
+            });
         }
-        _ => return Outcome::Failure(Failure::ProfileInvalid),
+        _ => return Err(Outcome::Failure(Failure::ProfileInvalid)),
     };
     let mut data = Vec::new();
     if response.take(65537).read_to_end(&mut data).is_err() {
-        return Outcome::Failure(Failure::ProfileRetrying);
+        return Err(Outcome::Failure(Failure::ProfileRetrying));
     }
     if data.len() > 65536 {
-        return Outcome::Failure(Failure::ProfileInvalid);
+        return Err(Outcome::Failure(Failure::ProfileInvalid));
     }
-    decode_named(id, &c.c.platform_id, &data, name)
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -671,87 +693,195 @@ fn decode_named(
     name: &mut Option<(String, String)>,
 ) -> Outcome {
     match serde_json::from_slice::<profile_source::Row>(data) {
-        Ok(profile_source::Row(v)) if !profile_source::local_region(&v, platform) => {
-            Outcome::Failure(Failure::CrossRegion)
-        }
-        Ok(profile_source::Row(mut v)) => {
-            let result = parse(id, &v);
-            roster::normalize_numbers(&mut v);
-            if result == Outcome::Known(false)
-                && let Some((n, t)) = roster::checked_name(&v, true)
-                && roster::consistent_label(&v, (n, t))
-                && profile_source::visible(n)
-                && v.get("visibility").is_none_or(|x| x == "VISIBLE")
-                && public_identity(id, n)
-            {
-                *name = Some((n.into(), t.into()));
-            }
-            result
-        }
+        Ok(profile_source::Row(v)) => named_row(id, platform, v, name),
         Err(_) => Outcome::Failure(Failure::ProfileInvalid),
     }
 }
 
+fn named_row(
+    id: &str,
+    platform: &str,
+    mut v: Value,
+    name: &mut Option<(String, String)>,
+) -> Outcome {
+    if !profile_source::local_region(&v, platform) {
+        return Outcome::Failure(Failure::CrossRegion);
+    }
+    // Normalize numeric labels before validating the profile, as in gameflow.
+    roster::normalize_numbers(&mut v);
+    let result = parse(id, &v);
+    if result == Outcome::Known(false)
+        && let Some((n, t)) = roster::checked_name(&v, true)
+        && roster::consistent_label(&v, (n, t))
+        && profile_source::visible(n)
+        && v.get("visibility").is_none_or(|x| x == "VISIBLE")
+        && public_identity(id, n)
+    {
+        *name = Some((n.into(), t.into()));
+    }
+    result
+}
+
+/// A newly verified name changes the UI frame, not the observed game.
+/// Rebuild only the supplemented slots, without polling LCU or renewing OCR.
+pub(super) fn publish_names(
+    st: &mut history::State,
+    session: &SessionCache,
+    live: &mut MatchRecord,
+    picks: &PickFeed,
+) -> Option<u64> {
+    let (previous, registered, seats) = st.roster_view.as_ref()?;
+    if st.history_paused
+        || session.expires_at <= now()
+        || st.privacy.candidates.is_empty()
+        || live != registered
+        || !st
+            .owner
+            .as_ref()
+            .is_some_and(|(a, r)| a == &session.puuid && r == &session.platform_id)
+        || st.scope.as_ref() != Some(&scope(&session.puuid, live))
+        || st.privacy.current()?.c.platform_id != session.platform_id
+    {
+        return None;
+    }
+    let previous = *previous;
+    let mut next = registered.clone();
+    let mut view = seats.clone();
+    for (i, _, id) in &st.privacy.candidates {
+        let p = next.participants.get_mut(*i)?;
+        let seat = view.get_mut(*i)?;
+        if !p.puuid.is_empty() {
+            if p.puuid != *id || seat.identity != SeatIdentity::Public {
+                return None;
+            }
+            p.puuid.clear();
+            p.riot_name.clear();
+            p.riot_tag.clear();
+            seat.identity = SeatIdentity::Pending;
+        }
+    }
+    // New requests are already queued by the gameflow tick. Only consume
+    // results here so one completion cannot schedule the other requests twice.
+    st.privacy.complete(&mut next, &mut view, &st.denied, true);
+    st.privacy.roster(&next);
+    st.privacy.sustain(&next, &st.denied, true);
+    if next == *registered && &view == seats {
+        return None;
+    }
+    st.scope = Some(scope(&session.puuid, &next));
+    st.prune_games();
+    let mut feed = picks.lock().unwrap();
+    let frame = game_roster::publish(st, &next, view);
+    if let Some(f) = feed.as_mut()
+        && f.frame == previous
+        && (f.key.0, f.key.1) == (st.connection, st.generation)
+        && let Some((id, projected, token)) = &mut f.projection
+        && id == &session.puuid
+        && projected == live
+        && Arc::ptr_eq(token, &st.pick_frame)
+    {
+        *projected = next.clone();
+        f.frame = frame;
+    }
+    *live = next;
+    Some(frame)
+}
+
 pub(super) fn start(state: &history::Shared) {
+    let (signal, ready) = mpsc::sync_channel(1);
+    // Include requests queued before startup. One token drains the entire queue.
+    signal.try_send(()).unwrap();
+    state.lock().unwrap().privacy.signal = Some(signal);
     let weak = Arc::downgrade(state);
     thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_millis(300));
+        while ready.recv().is_ok() {
             let Some(state) = weak.upgrade() else { break };
             let started = Instant::now();
-            let (job, owner, connection) = {
+            let (jobs, numbers, owner, connection, generation) = {
                 let mut st = state.lock().unwrap();
                 if st.cooling_down() {
                     st.privacy.queue.clear();
                     continue;
                 }
-                (st.privacy.next(), st.owner.clone(), st.connection)
+                let jobs = std::iter::from_fn(|| st.privacy.next()).collect::<Vec<_>>();
+                let numbers = numeric::take(&mut st);
+                (
+                    jobs,
+                    numbers,
+                    st.owner.clone(),
+                    st.connection,
+                    st.generation,
+                )
             };
-            if let Some((client, id)) = job {
-                if !owner
-                    .as_ref()
-                    .is_some_and(|(a, r)| !a.is_empty() && r == &client.c.platform_id)
-                {
-                    continue;
+            thread::scope(|scope| {
+                for number in numbers {
+                    let state = &state;
+                    scope.spawn(move || number.run(state));
                 }
-                {
-                    let st = state.lock().unwrap();
-                    if st.cooling_down()
-                        || st.connection != connection
-                        || st.owner != owner
-                        || st.denied.contains(&id)
-                        || !st
+                for (client, id) in jobs {
+                    let owner = owner.clone();
+                    let state = &state;
+                    scope.spawn(move || {
+                        if !owner
+                            .as_ref()
+                            .is_some_and(|(a, r)| !a.is_empty() && r == &client.c.platform_id)
+                        {
+                            return;
+                        }
+                        {
+                            let st = state.lock().unwrap();
+                            if st.cooling_down()
+                                || st.generation != generation
+                                || st.connection != connection
+                                || st.owner != owner
+                                || st.denied.contains(&id)
+                                || !st
+                                    .privacy
+                                    .current()
+                                    .is_some_and(|c| Arc::ptr_eq(c, &client))
+                            {
+                                return;
+                            }
+                        }
+                        let mut name = None;
+                        let result = fetch(&client, &id, &mut name);
+                        let mut st = state.lock().unwrap();
+                        if st.generation != generation
+                            || st.connection != connection
+                            || st.owner != owner
+                        {
+                            return;
+                        }
+                        if !st
                             .privacy
                             .current()
                             .is_some_and(|c| Arc::ptr_eq(c, &client))
-                    {
-                        continue;
-                    }
+                        {
+                            return;
+                        }
+                        if let Outcome::Denied(code) = result {
+                            st.deny(&id, code, 0);
+                        } else if let Outcome::Limited(end) = result {
+                            st.summary_retry = st.summary_retry.max(Some(end));
+                        }
+                        if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
+                            || !st.privacy.revoked_since(&id, started)
+                        {
+                            let public = result == Outcome::Known(false)
+                                && st.privacy.automatic.contains(&id);
+                            st.privacy.finish_named(&client, id, result, name);
+                            if public
+                                && !st.profile_pending
+                                && let Some(tx) = st.profile_tx.upgrade()
+                            {
+                                st.profile_pending = true;
+                                drop(st);
+                                let _ = tx.send((generation, Command::ProfileReady));
+                            }
+                        }
+                    });
                 }
-                let mut name = None;
-                let result = fetch(&client, &id, &mut name);
-                let mut st = state.lock().unwrap();
-                if st.connection != connection || st.owner != owner {
-                    continue;
-                }
-                if !st
-                    .privacy
-                    .current()
-                    .is_some_and(|c| Arc::ptr_eq(c, &client))
-                {
-                    continue;
-                }
-                if let Outcome::Denied(code) = result {
-                    st.deny(&id, code, 0);
-                } else if let Outcome::Limited(end) = result {
-                    st.summary_retry = st.summary_retry.max(Some(end));
-                }
-                if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
-                    || !st.privacy.revoked_since(&id, started)
-                {
-                    st.privacy.finish_named(&client, id, result, name);
-                }
-            }
+            });
         }
     });
 }
@@ -760,6 +890,51 @@ pub(super) fn start(state: &history::Shared) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn public_numeric_labels_and_absent_identifier_aliases() {
+        for label in [
+            json!({"gameName":1234, "tagLine":5678}),
+            json!({"gameName":"1234", "tagLine":"5678", "playerPuuid":null}),
+            json!({"gameName":"1234", "tagLine":"5678", "summonerPuuid":""}),
+            json!({"gameName":"1234", "tagLine":"5678", "obfuscatedPuuid":"00000000-0000-0000-0000-000000000000"}),
+        ] {
+            let mut row = json!({"puuid":"lab","privacy":"PUBLIC","platformId":"HN1"});
+            row.as_object_mut()
+                .unwrap()
+                .extend(label.as_object().unwrap().clone());
+            let check = |value: &Value| {
+                let mut name = None;
+                let result =
+                    decode_named("lab", "HN1", &serde_json::to_vec(value).unwrap(), &mut name);
+                (result, name)
+            };
+            assert_eq!(
+                check(&row),
+                (Outcome::Known(false), Some(("1234".into(), "5678".into()))),
+                "{label}"
+            );
+            for (key, conflict) in [
+                ("puuid", json!("other")),
+                ("privacy", json!("PRIVATE")),
+                ("privacy", Value::Null),
+                ("isHidden", json!(true)),
+                ("platformId", json!("HN2")),
+                ("obfuscatedPuuid", json!("non-empty")),
+                ("playerPuuid", json!("other")),
+                ("summonerPuuid", json!(false)),
+                ("gameName", json!(0)),
+            ] {
+                let mut bad = row.clone();
+                bad[key] = conflict;
+                let (status, name) = check(&bad);
+                assert!(
+                    status != Outcome::Known(false) && name.is_none(),
+                    "{key} {status:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn incomplete_and_conflicting_disclosures() {
@@ -1074,7 +1249,12 @@ mod tests {
         Ok(())
     }
 
-    fn fixture() -> (BridgeWorker, LcuClient, MatchRecord) {
+    #[cfg(not(windows))]
+    mod withdrawal {
+        include!("withdrawal.rs");
+    }
+
+    pub(super) fn fixture() -> (BridgeWorker, LcuClient, MatchRecord) {
         let w = BridgeWorker {
             commands: CommandSender::channel().0,
             state: Default::default(),
@@ -1089,6 +1269,34 @@ mod tests {
         .unwrap();
         (w, c, m)
     }
+    #[test]
+    fn live_notifications_are_coalesced_and_rearmed_outside_lock() {
+        let (w, _, _) = fixture();
+        let (tx, rx) = mpsc::channel();
+        for i in 0..2 {
+            let weak = Arc::downgrade(&w.state);
+            let tx = tx.clone();
+            w.on_live_ready(move || {
+                assert!(weak.upgrade().unwrap().try_lock().is_ok());
+                tx.send(i).unwrap();
+            });
+            notify_live(&w.state);
+            notify_live(&w.state);
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [i]);
+        }
+    }
+
+    #[test]
+    fn profile_queue_signals_after_invalidation_without_polling() {
+        let (mut cache, (tx, rx)) = (Cache::default(), mpsc::sync_channel(1));
+        cache.signal = Some(tx);
+        cache.invalidate();
+        cache.demand("one");
+        cache.demand("two");
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(cache.queue.len(), 2);
+    }
+
     #[test]
     fn hidden_profile_withdraws_complete_live_seat_in_same_frame() {
         let (w, c, m) = fixture();

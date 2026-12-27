@@ -47,7 +47,7 @@ impl Paging {
             End => "已到末页",
             Repeated => "批次重复，已停止",
             Forbidden => "无权加载更多",
-            Hidden => "身份已隐藏",
+            Hidden => "无法加载该玩家的战绩",
             Unverified => "暂未确认身份",
             ProfileRetrying => "资料加载失败，将自动重试",
             ProfileUnavailable => "无法加载资料",
@@ -794,7 +794,7 @@ fn member_page_navigation() -> Result<()> {
         std::fs::write(std::path::Path::new(&dir).join("member.ppm"), bytes)?;
     }
     for (err, label) in [
-        (PageError::Hidden, "身份已隐藏"),
+        (PageError::Hidden, "无法加载该玩家的战绩"),
         (PageError::Unverified, "暂未确认"),
         (PageError::ProfileRetrying, "自动重试"),
         (PageError::ProfileMismatch, "身份不一致"),

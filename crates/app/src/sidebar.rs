@@ -89,7 +89,7 @@ impl Card {
         let (base, tag) = core_model::riot_id_parts(&self.name, "");
         if !base.is_empty() {
             let full = core_model::riot_id(&self.name, "");
-            ui.row().max_w(158).gap(4).items_center().children(|ui| {
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
                 ui.text(base)
                     .text_size(14)
                     .font_semibold()
@@ -111,7 +111,7 @@ impl Card {
                 .collect();
             let mut selected = self.choice.as_str();
             let changed = ui.key((platform, &self.key), |ui| {
-                ui.select(&mut selected, &options).w(146).changed()
+                ui.select(&mut selected, &options).w_fill().changed()
             });
             if self.failed {
                 ui.text("区服偏好读写失败，请重新选择")

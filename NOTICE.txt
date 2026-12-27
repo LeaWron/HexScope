@@ -5,6 +5,9 @@ HexScope isn't endorsed by Riot Games and doesn't reflect the views or opinions 
 《英雄联盟》游戏文本版权归 Riot Games, Inc. 所有。
 游戏数据与本地化文本来源：CommunityDragon（https://raw.communitydragon.org/）
 强化、装备与英雄统计数据来源：AramHex（https://github.com/czgreat/aramhex-data）
+海克斯大乱斗 16.24 英雄调整表根据 League of Legends Wiki 贡献者的 ARAM 和 ARAM: Mayhem 表整理并译写，按模式合并修正，另核对 Riot 版本公告。该数据表沿用 CC BY-SA 3.0（https://creativecommons.org/licenses/by-sa/3.0/）。
+https://wiki.leagueoflegends.com/en-us/ARAM
+https://wiki.leagueoflegends.com/en-us/ARAM%3A_Mayhem
 
 以下 MITNC-1.0 许可适用于 HexScope 自有内容。第三方组件和资料保留各自的许可与权利声明。
 

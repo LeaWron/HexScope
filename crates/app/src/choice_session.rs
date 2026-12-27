@@ -105,6 +105,8 @@ pub(super) struct Session {
     paused: bool,
     board: Board,
     manual_shop: bool,
+    shop_options: loadout::Options,
+    selected_tab: Option<metaui::tactics::ShopPage>,
     inventory: inventory::Inventory,
     layout: Layout,
     shop: Option<(Instant, Window)>,
@@ -113,6 +115,23 @@ pub(super) struct Session {
     pub(super) live: Option<(Instant, Window, Vec<i64>)>,
 }
 impl Session {
+    pub(super) fn measure(&mut self, on: bool) {
+        self.inventory.measure(on);
+    }
+    pub(super) fn carry_meter(&self) -> Option<health::Totals> {
+        let mut counts = self.inventory.meter.clone()?;
+        // Never charge a difference across a reader switch.
+        counts.observe(None);
+        Some(counts)
+    }
+    pub(super) fn restore_meter(&mut self, counts: health::Totals) {
+        if let Some(target) = self.inventory.meter.as_mut() {
+            *target = counts;
+        }
+    }
+    pub(super) fn meter_label(&self) -> Option<String> {
+        self.inventory.meter.as_ref()?.label()
+    }
     pub(super) fn has_mage(&self) -> bool {
         self.current.mage.is_some()
     }
@@ -230,8 +249,23 @@ impl Session {
         self.history.last_mut().unwrap().hint = hint;
         true
     }
+    pub(super) fn set_shop(&mut self, options: loadout::Options) {
+        self.shop_options = options;
+        self.selected_tab = None;
+    }
+    fn shop_tab(&mut self, win: Window, id: usize) {
+        if self.window == Some(win)
+            && self.gear(win)
+            && let Some(tab) = self.shop_options.select(id)
+        {
+            self.selected_tab = Some(tab);
+        }
+    }
     fn accept(&mut self, s: Snapshot, at: Instant, win: Window, version: u64) {
         if self.revision == version && at.elapsed() < Duration::from_millis(800) {
+            if !self.manual_shop && (!s.shop_open || !self.shop_open(win)) {
+                self.selected_tab = None;
+            }
             if s.shop_open && !self.shop_open(win) {
                 // Invalidate even a capture spanning an entire shop visit.
                 self.revision += 1;
@@ -340,6 +374,44 @@ fn reserved(l: &Layout, (_, w, h): Window) -> Vec<Rect> {
         })
         .collect()
 }
+const HEARTBEAT_MS: u64 = 240;
+
+// The same sampler and foreground checks work without OCR or downloaded statistics.
+pub(super) fn meter_only(job: Weak<Job>, title: String) {
+    let hud = Hud::default();
+    let screen = Screen::new();
+    let mut poll = inventory::Poll::default();
+    while let Some(active) = job.upgrade().filter(|j| j.current()) {
+        let start = Instant::now();
+        let window = foreground(&screen);
+        poll.tick(&job, &title, window);
+        let frame = window.and_then(|win| {
+            let mut state = active.session.lock().unwrap();
+            state.transition(Some(win));
+            let line = state.meter_label()?;
+            Some(Frame {
+                mode: Mode::Game,
+                context: 1,
+                title: line,
+                reserved: reserved(&state.layout, win),
+                ..Default::default()
+            })
+        });
+        if let Some(f) = frame
+            && active.current()
+            && window == foreground(&screen)
+        {
+            hud.update(f);
+        } else {
+            hud.clear();
+        }
+        while hud.poll().is_some() {}
+        drop(active);
+        std::thread::sleep(Duration::from_millis(HEARTBEAT_MS).saturating_sub(start.elapsed()));
+    }
+    hud.clear();
+}
+
 fn wait(work: &Work, start: Instant, ms: u64) {
     while start.elapsed() < Duration::from_millis(ms) && work.valid() {
         std::thread::sleep(Duration::from_millis(40))
@@ -395,8 +467,8 @@ impl Work {
             .map(|(c, p)| Hint {
                 x: c.x + c.width / 2.,
                 y: 0.18,
-                preferred: false,
-                text: p.label.into(),
+                preferred: p.cue == metaui::tactics::Cue::First,
+                text: p.caption(),
             })
             .collect()
     }
@@ -409,7 +481,7 @@ impl Work {
         while self.valid() {
             let start = Instant::now();
             let window = foreground(&screen);
-            poll.tick(self, window);
+            poll.tick(&self.job, &self.title, window);
             {
                 let mut s = self.session.lock().unwrap();
                 s.transition(window);
@@ -448,6 +520,14 @@ impl Work {
                 }
             }
             if let Some(win) = window {
+                while let Some(event) = hud.poll() {
+                    if let overlay_ocr::companion::Event::Tab(id) = event
+                        && self.valid()
+                        && foreground(&screen) == Some(win)
+                    {
+                        self.session.lock().unwrap().shop_tab(win, id);
+                    }
+                }
                 let frame = self.frame(win, context);
                 if self.valid() && foreground(&screen) == Some(win) {
                     hud.update(frame)
@@ -457,8 +537,7 @@ impl Work {
             } else {
                 hud.clear();
             }
-            while hud.poll().is_some() {}
-            wait(self, start, 240)
+            wait(self, start, HEARTBEAT_MS)
         }
         hud.clear();
         let mut s = self.session.lock().unwrap();
@@ -467,6 +546,7 @@ impl Work {
     fn frame(&self, win: Window, context: u64) -> Frame {
         let s = self.session.lock().unwrap();
         let gear = s.gear(win);
+        let shop_page = gear.then_some(s.selected_tab.unwrap_or(s.shop_options.home));
         let ids = s.ids(win).to_vec();
         let p = s.progress(Some(win), &ids);
         let (ids_owned, inventory_status) = s.inventory.view(Some(win));
@@ -476,7 +556,11 @@ impl Work {
         let status = s.board.enabled.then(|| s.board.status.clone());
         let mut f = Frame {
             mode: Mode::Game,
+            meter: s.meter_label(),
             context: context + gear as u64,
+            tabs: shop_page
+                .map(|page| s.shop_options.tabs(page))
+                .unwrap_or_default(),
             title: format!(
                 "{} · {} · {}",
                 self.title,
@@ -489,7 +573,7 @@ impl Work {
         drop(s);
         let a = self
             .context
-            .advise(&ids, &p.held, p.round, owned.as_deref());
+            .advise_page(&ids, &p.held, p.round, owned.as_deref(), shop_page);
         let owned = owned.unwrap_or_default();
         let mut row = |text: String, tone| {
             // Keep each line within the HUD's 28-em body.
@@ -501,17 +585,15 @@ impl Work {
                 })
             }
         };
-        if let Some(msg) = status {
-            row(msg, Tone::Reference)
-        }
         if !self.context.compatible {
             row("版本或分段不符，请同步统计和词典".into(), Tone::LowSample)
         } else if gear {
-            row(inventory_status, Tone::Reference);
             if a.equipment.is_empty() {
                 row("暂无适用装备数据或已购齐".into(), Tone::Reference)
             }
-            for g in a.equipment.iter().take(6) {
+            let mut group = None;
+            let mut line = String::new();
+            for g in &a.equipment {
                 let items = g
                     .row
                     .ids
@@ -524,6 +606,43 @@ impl Work {
                             .unwrap_or_else(|| format!("#{id}"))
                     })
                     .collect::<Vec<_>>();
+                // Keep adjacent items with the same source and confidence
+                // together. Never split an item name or detach its sample note.
+                let special = g.row.augment.is_some() && g.row.group == "海克斯专属出装";
+                let key = (
+                    if special {
+                        g.reason.as_str()
+                    } else {
+                        g.row.group.as_str()
+                    },
+                    g.row.low_sample,
+                );
+                let compact = g.row.ids.len() == 1 && (g.reason == "通用" || special);
+                if !line.is_empty()
+                    && (!compact
+                        || group != Some(key)
+                        || line.chars().count() + 1 + items[0].chars().count() > 25)
+                {
+                    row(std::mem::take(&mut line), Tone::Normal);
+                }
+                if compact {
+                    if line.is_empty() {
+                        if g.row.low_sample {
+                            line.push_str("低样本 · ");
+                        }
+                        if special {
+                            line.push_str(&g.reason);
+                            line.push_str("  ");
+                        } else if key.0 == "核心装备" {
+                            line.push_str("核心 · ");
+                        }
+                    } else {
+                        line.push('、');
+                    }
+                    group = Some(key);
+                    line.push_str(&items[0]);
+                    continue;
+                }
                 row(
                     format!(
                         "{} {}{}",
@@ -537,20 +656,24 @@ impl Work {
                     ),
                     Tone::Normal,
                 );
-                row(
-                    format!(
-                        "{} {}{}",
-                        g.reason,
-                        if g.row.augment.is_none() && g.row.ids.len() > 1 {
-                            format!("整套 {:.1}% · {}局 ", g.row.win_rate, g.row.games)
-                        } else {
-                            String::new()
-                        },
-                        if g.row.low_sample { "低样本" } else { "" }
-                    ),
-                    Tone::Reference,
-                )
+                let mut notes = vec![];
+                if g.reason != "通用" {
+                    notes.push(g.reason.clone());
+                }
+                if g.row.augment.is_none() && g.row.ids.len() > 1 {
+                    notes.push(format!("整套 {:.1}% · {}局", g.row.win_rate, g.row.games));
+                }
+                if g.row.low_sample {
+                    notes.push("低样本".into());
+                }
+                if !notes.is_empty() {
+                    row(notes.join(" · "), Tone::Reference)
+                }
             }
+            if !line.is_empty() {
+                row(line, Tone::Normal);
+            }
+            row(inventory_status, Tone::Reference);
         } else {
             if ids.is_empty() {
                 let summary = skills
@@ -565,9 +688,11 @@ impl Work {
             }
             for (i, p) in a.picks.iter().enumerate() {
                 row(
-                    format!("{} {} {}", i + 1, name(&self.dict, p.id), p.label),
-                    match p.label {
-                        "低样本" => Tone::LowSample,
+                    format!("{} {} {}", i + 1, name(&self.dict, p.id), p.caption()),
+                    match p.cue {
+                        metaui::tactics::Cue::First => Tone::Preferred,
+                        metaui::tactics::Cue::Reroll => Tone::LowSample,
+                        _ if p.label == "低样本" => Tone::LowSample,
                         _ => Tone::Normal,
                     },
                 );
@@ -578,6 +703,9 @@ impl Work {
                 }
             }
         }
+        if let Some(msg) = status {
+            row(msg, Tone::Reference)
+        }
         row(
             if p.held.is_empty() {
                 "已选未确认 · 对局页可补录".into()
@@ -586,7 +714,9 @@ impl Work {
             },
             Tone::Normal,
         );
-        row(last, Tone::Reference);
+        if !last.is_empty() {
+            row(last, Tone::Reference);
+        }
         if gear || !ids.is_empty() {
             row(
                 format!(
@@ -694,7 +824,9 @@ impl Controls {
 
         ui.row().gap(6).children(|ui| {
             ui.switch(&mut self.show, "补录或纠正");
-            ui.switch(&mut s.manual_shop, "常看出装");
+            if ui.switch(&mut s.manual_shop, "常看出装").changed() {
+                s.selected_tab = None;
+            }
             if s.paused {
                 ui.text("已选自动更新暂停");
             }
@@ -1128,6 +1260,7 @@ impl Session {
         self.auto.invalidate();
         self.current = Progress::default();
         self.inventory.revoke();
+        self.inventory.measure(false);
         self.history.clear();
         self.board.stop("本局已结束");
     }
@@ -1147,6 +1280,7 @@ impl Session {
             self.revision += 1;
             self.auto.focus(window);
             self.inventory.focus(window);
+            self.selected_tab = None;
             self.live = None;
             self.shop = None;
         }
@@ -1931,6 +2065,94 @@ mod tests {
         s.manual_shop = true;
         assert!(s.gear(WIN));
         assert!(Session::default().current.held.is_empty());
+    }
+    #[test]
+    fn meter_handoff_preserves_counts_without_bridging_a_gap() {
+        use league_bridge::inventory::Health;
+        let mut session = Session::default();
+        session.measure(true);
+        let step = |s: &mut Session, time, current| {
+            s.inventory.meter.as_mut().unwrap().observe(Some(Health {
+                time,
+                current,
+                maximum: 1600.,
+                dead: false,
+                deaths: Some(1),
+            }))
+        };
+        step(&mut session, 1., 1300.);
+        step(&mut session, 1.3, 1100.);
+        let saved = session.carry_meter().unwrap();
+        session.close();
+        assert!(session.carry_meter().is_none());
+        let mut next = Session::default();
+        next.measure(true);
+        next.restore_meter(saved);
+        assert_eq!(next.meter_label(), None);
+        step(&mut next, 2., 440.);
+        step(&mut next, 2.4, 465.);
+        assert_eq!(
+            next.meter_label().as_deref(),
+            Some("估算 · 承伤 200  回血 25")
+        );
+        next.measure(false);
+        assert!(next.carry_meter().is_none());
+    }
+    #[test]
+    fn shop_picks_only_visible_tabs_and_restores_home() {
+        use metaui::tactics::ShopPage;
+        let w = fixture();
+        let accept = |open| {
+            let mut s = w.session.lock().unwrap();
+            let revision = s.revision;
+            s.accept(
+                Snapshot {
+                    shop_open: open,
+                    ..Default::default()
+                },
+                Instant::now(),
+                WIN,
+                revision,
+            );
+        };
+        let selected = || {
+            w.frame(WIN, 1)
+                .tabs
+                .into_iter()
+                .find(|t| t.selected)
+                .map(|t| t.label)
+        };
+        w.session.lock().unwrap().transition(Some(WIN));
+        assert_eq!(selected(), None);
+        accept(true);
+        assert_eq!(selected(), Some("热门装备"));
+        w.session
+            .lock()
+            .unwrap()
+            .shop_tab(WIN, ShopPage::Boots as usize);
+        accept(true);
+        assert_eq!(selected(), Some("鞋子"));
+        w.session.lock().unwrap().shop_tab((9, 1920, 1080), 0);
+        assert_eq!(selected(), Some("鞋子"));
+        accept(false);
+        w.session
+            .lock()
+            .unwrap()
+            .shop_tab(WIN, ShopPage::Boots as usize);
+        assert_eq!(selected(), None);
+        accept(true);
+        assert_eq!(selected(), Some("热门装备"));
+        let opts =
+            serde_json::from_str(r#"{"home":"Core","visible":[true,false,false,true]}"#).unwrap();
+        w.session.lock().unwrap().set_shop(opts);
+        w.session
+            .lock()
+            .unwrap()
+            .shop_tab(WIN, ShopPage::Popular as usize);
+        assert_eq!(selected(), Some("核心组合"));
+        assert_eq!(w.frame(WIN, 1).tabs.len(), 2);
+        w.session.lock().unwrap().transition(None);
+        assert_eq!(selected(), None);
     }
     #[test]
     fn batch_refreshes_gear_and_recommendation() {

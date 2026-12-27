@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Default)]
 struct Hero {
+    rank: Option<usize>,
     name: String,
     stat: Option<(f64, u64)>,
     build: Vec<(i64, String)>,
@@ -58,6 +59,7 @@ impl Book {
                 h.id,
                 Hero {
                     name: app.champion_name(h.id),
+                    rank: stat.and_then(|_| (h.rank > 0).then_some(h.rank)),
                     stat,
                     build,
                     augment,
@@ -123,6 +125,7 @@ fn fixture() -> Book {
                             "安妮",
                         ][id as usize - 1]
                             .into(),
+                        rank: (id != 4).then_some(112 - id as usize),
                         stat: (id != 4)
                             .then_some((45. + id as f64, if id == 16 { 10 } else { 800 })),
                         build: vec![(1, "装备甲".into()), (2, "装备乙".into())],
@@ -194,3 +197,30 @@ fn draft_switch_clicks() -> super::Result<()> {
 
 #[cfg(all(test, windows, feature = "draft-ci"))]
 pub(crate) use window::probe;
+
+#[test]
+fn source_rank_follows_band() -> super::Result<()> {
+    let mut app = Dashboard::load(super::Storage::open(":memory:")?, String::new())?;
+    app.meta.patch_version = "16.24".into();
+    let mut h = meta_data::sample().champions.remove(0);
+    h.id = 1;
+    h.games = 110872;
+    h.rank = 60;
+    h.win_rate = 50.7197;
+    app.meta.champions = vec![h.clone()];
+    assert_eq!(Book::new(&app).heroes[&1].rank, Some(60));
+    h.rank = 2;
+    let mut tie = h.clone();
+    tie.id = 2;
+    tie.win_rate = 51.;
+    let mut missing = h.clone();
+    missing.id = 3;
+    missing.rank = 0;
+    app.meta.bands.insert("high".into(), vec![tie, h, missing]);
+    app.band = 3;
+    let book = Book::new(&app);
+    assert_eq!(book.heroes[&1].rank, Some(2));
+    assert_eq!(book.heroes[&2].rank, Some(2));
+    assert_eq!(book.heroes[&3].rank, None);
+    Ok(())
+}

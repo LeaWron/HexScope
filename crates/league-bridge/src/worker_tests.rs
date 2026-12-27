@@ -23,6 +23,20 @@ pub(super) fn active() -> bool {
 }
 
 pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
+    if [
+        "/lol-ranked/v1/ranked-stats/",
+        "/lol-summoner/v2/summoners/puuid/",
+    ]
+    .iter()
+    .any(|prefix| {
+        matches!(
+            path.strip_prefix(prefix),
+            Some("withdraw-a" | "withdraw-b" | "withdraw-c")
+        )
+    }) {
+        assert!(!post && port != 0);
+        return format!("http://127.0.0.1:{port}{path}");
+    }
     if matches!(path, PROFILE | CONTROL_PROFILE) {
         assert!(!post && port != 0 && PORT.get().is_none());
         assert_eq!(port, PROFILE_PORT.load(Ordering::Acquire));
@@ -314,6 +328,7 @@ fn worker_loopback_lifecycle() -> Result<()> {
 fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
     use ProfileCase::*;
     for case in [
+        Public,
         DeniedBefore,
         Allowed,
         Reset,
@@ -334,6 +349,7 @@ fn live_profile_requires_explicit_signal_and_active_connection() -> Result<()> {
 
 #[derive(Clone, Copy, Debug)]
 enum ProfileCase {
+    Public,
     Cross,
     Response(u16),
     DeniedBefore,
@@ -385,6 +401,12 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
     } else {
         (PROFILE, "p")
     };
+    let (commands, ready) = CommandSender::channel();
+    if matches!(case, Public) {
+        let mut st = worker.state.lock().unwrap();
+        st.profile_tx = Arc::downgrade(&commands.tx);
+        st.privacy.sustain(&game, &["q".to_string()].into(), false);
+    }
     privacy::start(&worker.state);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut stream = loop {
@@ -531,9 +553,11 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
         }
         Disconnect => client.active.store(false, Ordering::Release),
         DeniedDuring => worker.state.lock().unwrap().deny("p", 403, now() + 30000),
-        Cross | Allowed | DeniedBefore => {}
+        Public | Cross | Allowed | DeniedBefore => {}
     }
-    let body = if matches!(case, Cross) {
+    let body = if matches!(case, Public) {
+        r#"{"puuid":"p","privacy":"PUBLIC","platformId":"HN1"}"#.into()
+    } else if matches!(case, Cross) {
         r#"{"puuid":"p","privacy":"PUBLIC","platformId":"HN2"}"#.into()
     } else {
         format!(r#"{{"puuid":"{id}","privacy":"PRIVATE","currentPlatformId":"TENCENT"}}"#)
@@ -543,6 +567,14 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )?;
+    if matches!(case, Public) {
+        let (generation, command) = ready.recv_timeout(Duration::from_secs(5))?;
+        assert!(matches!(command, Command::ProfileReady));
+        let st = worker.state.lock().unwrap();
+        assert_eq!(st.generation, generation);
+        assert!(st.privacy.history_lease("p").is_some());
+        assert!(ready.try_recv().is_err());
+    }
     // start holds the only other strong state reference from dequeue through finish.
     while Arc::strong_count(&worker.state) > 1 {
         assert!(std::time::Instant::now() < deadline);

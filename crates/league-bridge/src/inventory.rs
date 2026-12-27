@@ -40,6 +40,7 @@ impl Skills {
         }
     }
 }
+#[derive(Debug)]
 pub struct Snapshot {
     pub skills: Skills,
     pub ids: Vec<i64>,
@@ -87,7 +88,11 @@ fn identity(row: &Value) -> Option<String> {
     Some(id)
 }
 
-pub fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
+fn own_row<'a>(
+    v: &'a Value,
+    me: &str,
+    heroes: &[&str],
+) -> std::result::Result<&'a Value, &'static str> {
     if identity(&v["activePlayer"]).as_deref() != Some(me)
         || !v.as_object().is_some_and(|o| {
             o.keys().all(|k| {
@@ -113,14 +118,26 @@ pub fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
         .filter(|r| r.len() == 10)
         .ok_or(ID)?;
     let mut mine = None;
-    let mut seen = HashSet::new();
+    let key = me.to_lowercase();
     for row in rows {
-        let who = identity(row).ok_or(ID)?;
-        if !seen.insert(who.to_lowercase()) {
-            return Err(ID);
-        }
-        if who == me {
-            mine = Some(row)
+        // Other seats need not have names. A conflicting or restricted row that
+        // claims the active identity cannot be silently discarded.
+        let claims_me = ["riotId", "summonerName"]
+            .iter()
+            .any(|k| row[*k].as_str().is_some_and(|s| s.to_lowercase() == key))
+            || row["riotIdGameName"]
+                .as_str()
+                .zip(
+                    row["riotIdTagLine"]
+                        .as_str()
+                        .or_else(|| row["riotIdTagline"].as_str()),
+                )
+                .is_some_and(|(n, t)| format!("{n}#{t}").to_lowercase() == key);
+        if claims_me {
+            if mine.is_some() || identity(row).as_deref() != Some(me) {
+                return Err(ID);
+            }
+            mine = Some(row);
         }
     }
     let row = mine.ok_or(ID)?;
@@ -131,10 +148,19 @@ pub fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
     {
         return Err("本人英雄未核实");
     }
-    let seconds = v["gameData"]["gameTime"]
+    Ok(row)
+}
+fn game_time(v: &Value) -> Option<f64> {
+    v["gameData"]["gameTime"]
         .as_f64()
         .filter(|x| x.is_finite() && *x >= 0.)
-        .ok_or("缺少游戏时间")?;
+}
+pub fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
+    let row = own_row(v, me, heroes)?;
+    equipment(v, row)
+}
+fn equipment(v: &Value, row: &Value) -> Result {
+    let seconds = game_time(v).ok_or("缺少游戏时间")?;
     let mut ids = vec![];
     let mut slots = HashSet::new();
     for item in row["items"].as_array().ok_or(DATA)? {
@@ -155,7 +181,41 @@ pub fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
         dead: row["isDead"].as_bool(),
     })
 }
-fn read(mut response: reqwest::blocking::Response, me: &str, heroes: &[&str]) -> Result {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Health {
+    pub time: f64,
+    pub current: f64,
+    pub maximum: f64,
+    pub dead: bool,
+    pub deaths: Option<u64>,
+}
+fn health(v: &Value, row: &Value) -> Option<Health> {
+    let stats = &v["activePlayer"]["championStats"];
+    let maximum = stats["maxHealth"]
+        .as_f64()
+        .filter(|x| x.is_finite() && *x > 0.)?;
+    let current = stats["currentHealth"]
+        .as_f64()
+        .filter(|x| (0.0..=maximum).contains(x))?;
+    Some(Health {
+        time: game_time(v)?,
+        maximum,
+        current,
+        dead: row["isDead"].as_bool()?,
+        deaths: row["scores"]["deaths"].as_u64(),
+    })
+}
+pub type Reading = (Result, Option<Health>);
+fn sample(v: &Value, me: &str, heroes: &[&str], vitals: bool) -> Reading {
+    match own_row(v, me, heroes) {
+        Ok(row) => (
+            equipment(v, row),
+            if vitals { health(v, row) } else { None },
+        ),
+        Err(e) => (Err(e), None),
+    }
+}
+fn read(mut response: reqwest::blocking::Response) -> std::result::Result<Value, &'static str> {
     if response.status() != StatusCode::OK || response.content_length().is_some_and(|n| n > LIMIT) {
         return Err(OFF);
     }
@@ -167,21 +227,34 @@ fn read(mut response: reqwest::blocking::Response, me: &str, heroes: &[&str]) ->
     if bytes.len() as u64 > LIMIT {
         return Err(DATA);
     }
-    parse(
-        &serde_json::from_slice(&bytes).map_err(|_| DATA)?,
-        me,
-        heroes,
-    )
+    serde_json::from_slice(&bytes).map_err(|_| DATA)
+}
+#[derive(Clone)]
+pub struct Reader {
+    http: Option<Client>,
+}
+impl Reader {
+    pub fn connect() -> Self {
+        Self { http: client() }
+    }
+    pub fn fetch(&self, me: &str, heroes: &[&str], vitals: bool) -> Reading {
+        if !full(me) {
+            return (Err(ID), None);
+        }
+        let result = self
+            .http
+            .as_ref()
+            .ok_or(OFF)
+            .and_then(|http| http.get(URL).send().map_err(|_| OFF))
+            .and_then(read);
+        match result {
+            Ok(v) => sample(&v, me, heroes, vitals),
+            Err(e) => (Err(e), None),
+        }
+    }
 }
 pub fn fetch(me: &str, heroes: &[&str]) -> Result {
-    if !full(me) {
-        return Err(ID);
-    }
-    read(
-        client().ok_or(OFF)?.get(URL).send().map_err(|_| OFF)?,
-        me,
-        heroes,
-    )
+    Reader::connect().fetch(me, heroes, false).0
 }
 
 #[test]
@@ -218,7 +291,7 @@ fn inventory_http() {
         .get(format!("http://{addr}/liveclientdata/allgamedata"))
         .send()
         .unwrap();
-    let s = read(response, me, &["安妮"]).unwrap();
+    let s = parse(&read(response).unwrap(), me, &["安妮"]).unwrap();
     server.join().unwrap();
     assert_eq!((s.ids, s.level, s.seconds), (vec![1001], Some(3), 32.5));
     assert_eq!(s.dead, None);
@@ -254,4 +327,51 @@ fn inventory_http() {
     }
     v["allPlayers"][1]["items"] = json!([]);
     assert!(parse(&v, me, &["安妮"]).unwrap().ids.is_empty());
+}
+
+#[test]
+fn current_health_only_for_confirmed_self() {
+    use serde_json::json;
+    let me = "测试本人#108";
+    let mut rows = vec![json!({"isAnonymous":true}); 10];
+    rows[7] = json!({"riotId":me,"championName":"安妮","isBot":false,"isDead":false,"scores":{"deaths":2},"items":[]});
+    let mut v = json!({"gameData":{"gameTime":112.25},"activePlayer":{"riotId":me,"championStats":{"currentHealth":872.5,"maxHealth":1354.5}},"allPlayers":rows});
+    let get = |v: &Value| sample(v, me, &["安妮"], true).1;
+    let (items, h) = sample(&v, me, &["安妮"], true);
+    assert!(items.unwrap().ids.is_empty());
+    assert_eq!(
+        h,
+        Some(Health {
+            current: 872.5,
+            maximum: 1354.5,
+            time: 112.25,
+            dead: false,
+            deaths: Some(2)
+        })
+    );
+    assert_eq!(sample(&v, me, &["安妮"], false).1, None);
+    assert_eq!(sample(&v, me, &["艾克"], true).1, None);
+    for (key, bad) in [
+        ("/activePlayer/riotId", json!("其他#001")),
+        ("/activePlayer/championStats/currentHealth", json!(-1)),
+        ("/activePlayer/championStats/currentHealth", json!(1400)),
+        ("/activePlayer/championStats/maxHealth", json!(0)),
+        ("/allPlayers/7/isDead", Value::Null),
+        ("/allPlayers/0", json!({"riotId":me,"isAnonymous":true})),
+        ("/gameData/gameTime", json!(-1)),
+    ] {
+        let mut changed = v.clone();
+        *changed.pointer_mut(key).unwrap() = bad;
+        assert_eq!(get(&changed), None, "{key}");
+    }
+    let mut duplicate = v.clone();
+    let who = "Écho#021";
+    duplicate["activePlayer"]["riotId"] = json!(who);
+    duplicate["allPlayers"][7]["riotId"] = json!(who);
+    duplicate["allPlayers"][1] = json!({"riotId":"écho#021"});
+    assert_eq!(sample(&duplicate, who, &["安妮"], true).1, None);
+    v["allPlayers"][7]["items"] = Value::Null;
+    assert_eq!(get(&v), h);
+    v["allPlayers"][7]["isAnonymous"] = json!(true);
+    assert_eq!(get(&v), None);
 }

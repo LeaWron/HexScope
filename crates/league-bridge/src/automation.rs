@@ -24,6 +24,9 @@ pub struct AutomationConfig {
     pub history: bool,
     pub count: usize,
     pub archive: bool,
+    // Earlier builds serialized an unused "borderless" field. Require an
+    // explicit opt-in before the first write to the client's video settings.
+    #[serde(rename = "champ_select_borderless")]
     pub borderless: bool,
     pub theme: usize,
     pub size: usize,
@@ -56,6 +59,7 @@ impl AutomationConfig {
             self.bench_quick_swap,
             self.grab,
             self.spells,
+            self.borderless,
             self.history,
             self.archive,
         ]
@@ -126,6 +130,9 @@ pub(super) trait Actions {
     fn play_again(&self) -> Result<()>;
     fn accept_ready_check(&self) -> Result<()>;
     fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()>;
+    fn save_game_settings(&self) -> Result<()> {
+        self.post("/lol-game-settings/v1/save")
+    }
     fn automation_paused(&self) -> bool {
         false
     }
@@ -215,6 +222,17 @@ impl Actions for Guarded<'_> {
     }
     fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
         self.checked()?.write(path, method, body)
+    }
+    fn save_game_settings(&self) -> Result<()> {
+        if self
+            .checked()?
+            .request("/lol-game-settings/v1/save", true)?
+            .json::<bool>()?
+        {
+            Ok(())
+        } else {
+            Err("客户端未保存视频设置".into())
+        }
     }
     fn play_again(&self) -> Result<()> {
         self.checked()?.play_again()

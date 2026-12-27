@@ -1,3 +1,7 @@
+#[path = "choice_health.rs"]
+mod health;
+#[path = "choice_loadout.rs"]
+mod loadout;
 #[path = "choice_session.rs"]
 mod session;
 use super::{
@@ -15,6 +19,13 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Assist {
+    shop: loadout::Options,
+    // Cleared on either snapshot replacement. Ownership, round and cards
+    // remain live inputs and are never cached.
+    preview: std::cell::RefCell<Option<(i64, usize, metaui::tactics::Context)>>,
+    measure: bool,
+    meter_only: Option<Arc<Job>>,
+    handoff: Option<(PickLease, String, health::Totals)>,
     enabled: bool,
     controls: Controls,
     job: Option<Arc<Job>>,
@@ -39,6 +50,26 @@ struct Job {
     view: Mutex<View>,
 }
 impl Job {
+    fn new(lease: PickLease, me: String, patch: String) -> Arc<Self> {
+        Arc::new(Self {
+            unique_hero: lease.unique_hero(),
+            me,
+            patch,
+            lease,
+            probe: Mutex::new(()),
+            session: Default::default(),
+            stopped: Default::default(),
+            view: Mutex::new(View {
+                status: "等待候选",
+                ..Default::default()
+            }),
+        })
+    }
+    fn cancel(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.session.lock().unwrap().close();
+    }
     fn current(&self) -> bool {
         let _probe = self.probe.lock().unwrap();
         !self.stopped.load(std::sync::atomic::Ordering::Acquire) && self.lease.current()
@@ -59,12 +90,32 @@ struct Work {
     session: Arc<Mutex<Session>>,
     dict: MetaSnapshot,
 }
+const KEY: &str = "choice_assist_enabled";
+const METER: &str = "live_health_meter";
+
 impl Assist {
+    pub(super) fn load(db: &crate::Storage) -> Self {
+        let mut assist = Self::default();
+        assist.shop = loadout::Options::load(db);
+        assist.measure = matches!(db.setting(METER),Ok(Some(value)) if value=="1");
+        assist.enabled = matches!(db.setting(KEY), Ok(Some(value)) if value == "1");
+        assist
+    }
+
     pub(super) fn reset(&mut self) {
+        self.preview.get_mut().take();
+        self.handoff = None;
+        self.stop_meter();
+        self.clear_choices();
+    }
+    fn stop_meter(&mut self) {
+        if let Some(job) = self.meter_only.take() {
+            job.cancel();
+        }
+    }
+    fn clear_choices(&mut self) {
         if let Some(job) = self.job.take() {
-            job.stopped
-                .store(true, std::sync::atomic::Ordering::Release);
-            job.session.lock().unwrap().close();
+            job.cancel();
         }
         self.controls = Controls::default();
         self.retry = None;
@@ -73,7 +124,6 @@ impl Assist {
     fn start(
         &mut self,
         me: String,
-        unique_hero: bool,
         lease: PickLease,
         h: &ChampionMeta,
         dict: &MetaSnapshot,
@@ -82,19 +132,9 @@ impl Assist {
         items: std::collections::HashMap<i64, String>,
     ) {
         self.retry = Some(Instant::now() + Duration::from_secs(1));
-        let job = Arc::new(Job {
-            unique_hero,
-            me,
-            patch: dict.patch_version.clone(),
-            probe: Mutex::new(()),
-            lease,
-            session: Default::default(),
-            stopped: Default::default(),
-            view: Mutex::new(View {
-                status: "等待候选",
-                ..Default::default()
-            }),
-        });
+        let job = Job::new(lease, me, dict.patch_version.clone());
+        job.session.lock().unwrap().measure(self.measure);
+        job.session.lock().unwrap().set_shop(self.shop);
         let mut names = MetaSnapshot::default();
         names.assets = dict
             .assets
@@ -412,7 +452,19 @@ impl Dashboard {
         ids: &[i64],
         all: bool,
     ) -> metaui::tactics::Advice {
-        let ctx = metaui::tactics::Context::new(h, &self.dict, &self.meta);
+        let band = if all { 0 } else { self.band };
+        let mut current = self.assist.preview.borrow_mut();
+        if current
+            .as_ref()
+            .is_none_or(|(id, b, _)| (*id, *b) != (h.id, band))
+        {
+            *current = Some((
+                h.id,
+                band,
+                metaui::tactics::Context::new(h, &self.dict, &self.meta),
+            ));
+        }
+        let ctx = &current.as_ref().unwrap().2;
         if all
             && self.assist.enabled
             && self.sidebar_verified
@@ -423,13 +475,73 @@ impl Dashboard {
             && j.current()
             && j.lease.hero() == h.id
         {
-            return j.session.lock().unwrap().advice(&ctx, ids);
+            return j.session.lock().unwrap().advice(ctx, ids);
         }
         ctx.advise(ids, &[], None, None)
     }
+    fn assist_index(&self, hero: i64) -> Option<usize> {
+        let mut rows = self
+            .meta
+            .champions
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.id == hero);
+        let (index, _) = rows.next()?;
+        rows.next().is_none().then_some(index)
+    }
+
     pub(super) fn tick_assist(&mut self) {
+        self.tick_choices();
+        self.tick_meter();
+        if let Some((old, me, counts)) = self.assist.handoff.take()
+            && self.assist.measure
+            && let Some(job) = self.assist.job.as_ref().or(self.assist.meter_only.as_ref())
+            && job.me == me
+            && job.lease.same_binding(&old)
+        {
+            job.session.lock().unwrap().restore_meter(counts);
+        }
+    }
+    fn tick_meter(&mut self) {
+        if !self.assist.measure
+            || !cfg!(windows)
+            || !self.sidebar_verified
+            || self.connected.is_none()
+            || self.assist.job.is_some()
+        {
+            self.assist.stop_meter();
+            return;
+        }
+        let me = &self.connected.as_ref().unwrap().name;
+        if self
+            .assist
+            .meter_only
+            .as_ref()
+            .is_some_and(|j| j.current() && &j.me == me)
+        {
+            return;
+        }
+        self.assist.stop_meter();
+        if let Some(w) = &self.worker
+            && let Some(m) = &self.live
+            && let Some(lease) = w.pick_lease(&self.account, m, self.live_frame)
+        {
+            let title = self.champion_name(lease.hero());
+            let job = Job::new(lease, me.clone(), String::new());
+            job.session.lock().unwrap().measure(true);
+            let weak = Arc::downgrade(&job);
+            match std::thread::Builder::new()
+                .name("health".into())
+                .spawn(move || session::meter_only(weak, title))
+            {
+                Ok(_) => self.assist.meter_only = Some(job),
+                Err(_) => self.assist.status = "生命统计启动失败，请重新开启",
+            }
+        }
+    }
+    fn tick_choices(&mut self) {
         if !self.assist.enabled {
-            self.assist.reset();
+            self.assist.clear_choices();
             return;
         }
         if !self.sidebar_verified || self.connected.is_none() {
@@ -452,7 +564,7 @@ impl Dashboard {
         }) {
             return;
         }
-        self.assist.reset();
+        self.assist.clear_choices();
         let Some(w) = &self.worker else {
             self.assist.status = "客户端未连接";
             return;
@@ -475,8 +587,7 @@ impl Dashboard {
             self.assist.status = "词典与英雄统计版本不一致，请同步数据";
             return;
         }
-        let mut heroes = self.meta.champions.iter().filter(|h| h.id == lease.hero());
-        let Some(h) = heroes.next().filter(|_| heroes.next().is_none()) else {
+        let Some(index) = self.assist_index(lease.hero()) else {
             self.assist.status = "缺少当前英雄统计，请同步数据";
             return;
         };
@@ -484,6 +595,7 @@ impl Dashboard {
             self.assist.status = "仅 Windows 支持识别";
             return;
         }
+        let h = &self.meta.champions[index];
         let items = self
             .meta
             .equipment
@@ -495,7 +607,6 @@ impl Dashboard {
             .collect();
         self.assist.start(
             self.connected.as_ref().unwrap().name.clone(),
-            lease.unique_hero(),
             lease,
             h,
             &self.dict,
@@ -522,13 +633,50 @@ impl Dashboard {
             |worker| worker.in_progress(),
         )
     }
+    pub(super) fn health_switch(&mut self, ui: &mut Ui) {
+        let mut enabled = self.assist.measure;
+        if ui.switch(&mut enabled, "实时承伤与回血估算").changed() {
+            if let Err(e) = self.db.save_setting(METER, if enabled { "1" } else { "0" }) {
+                self.save_error = Some(format!("生命统计保存失败 · {e}"));
+                if enabled {
+                    return;
+                }
+            }
+            self.assist.measure = enabled;
+            if let Some(job) = &self.assist.job {
+                job.session.lock().unwrap().measure(enabled);
+            }
+            if !enabled {
+                self.assist.handoff = None;
+                self.assist.stop_meter();
+            }
+        }
+    }
     pub(super) fn idle_assist_switch(&mut self, ui: &mut Ui) {
-        if ui
-            .switch(&mut self.assist.enabled, "局内海克斯推荐")
-            .changed()
-            && !self.assist.enabled
-        {
-            self.assist.reset();
+        let mut on = self.assist.enabled;
+        if ui.switch(&mut on, "局内海克斯推荐").changed() {
+            let carry = self
+                .assist
+                .job
+                .as_ref()
+                .or(self.assist.meter_only.as_ref())
+                .filter(|j| self.assist.measure && j.current())
+                .and_then(|j| {
+                    Some((
+                        j.lease.clone(),
+                        j.me.clone(),
+                        j.session.lock().unwrap().carry_meter()?,
+                    ))
+                });
+            if !on {
+                self.assist.enabled = false;
+                self.assist.reset();
+            }
+            self.assist.handoff = carry;
+            match self.db.save_setting(KEY, if on { "1" } else { "0" }) {
+                Ok(()) => self.assist.enabled = on,
+                Err(e) => self.save_error = Some(format!("局内海克斯推荐保存失败 · {e}")),
+            }
         }
     }
     pub(super) fn live_toolbar(&mut self, ui: &mut Ui, width: f32, playing: bool) -> bool {
@@ -541,7 +689,7 @@ impl Dashboard {
         } else {
             "对局进行中 · 等待阵容"
         };
-        ui.row().items_center().gap(10).children(|ui| {
+        ui.flow().w_fill().items_center().gap(10).children(|ui| {
             ui.text(stage).font_bold().text_size(18);
             if !playing {
                 self.draft_launcher(ui);
@@ -576,7 +724,20 @@ impl Dashboard {
                 self.automation.history &= history;
             }
         });
+        if playing
+            && self.assist.measure
+            && let Some(job) = self
+                .assist
+                .job
+                .as_ref()
+                .or(self.assist.meter_only.as_ref())
+                .filter(|j| j.current())
+            && let Some(line) = job.session.lock().unwrap().meter_label()
+        {
+            ui.text(line).font_semibold();
+        }
         if self.live_tools == 1 {
+            self.health_switch(ui);
             self.draft_panel(ui);
         }
         if selecting && !self.draft.presenting() {
@@ -601,13 +762,13 @@ impl Dashboard {
 
     pub(super) fn assist_panel(&mut self, ui: &mut Ui) {
         ui.row().items_center().gap(8).children(|ui| {
-            ui.switch(&mut self.assist.enabled, "局内海克斯推荐");
+            self.idle_assist_switch(ui);
             if self.assist.enabled && ui.button("重置识别").clicked() {
                 self.assist.reset()
             }
         });
         if !self.assist.enabled {
-            self.assist.reset();
+            self.assist.clear_choices();
             return;
         }
         let mage = self
@@ -652,15 +813,19 @@ impl Dashboard {
                 status: self.assist.status,
                 ..Default::default()
             });
-        let index = job
-            .map(|j| j.lease.hero())
-            .or_else(|| {
-                self.worker
-                    .as_ref()?
-                    .pick_lease(&self.account, self.live.as_ref()?, self.live_frame)
-                    .map(|l| l.hero())
-            })
-            .and_then(|id| self.meta.champions.iter().position(|h| h.id == id));
+        let hero = job.map(|j| j.lease.hero()).or_else(|| {
+            self.worker
+                .as_ref()?
+                .pick_lease(&self.account, self.live.as_ref()?, self.live_frame)
+                .map(|l| l.hero())
+        });
+        let index = hero.and_then(|id| self.assist_index(id));
+        if let Some(id) = hero
+            && index.is_none()
+        {
+            ui.text(format!("{} · {}", self.champion_name(id), view.status));
+            return;
+        }
         if let Some(j) = job {
             self.assist
                 .controls
@@ -720,7 +885,7 @@ impl Dashboard {
                 let scores = self.choice_advice(h, &view.last_ids, true).picks;
                 ui.text("当前候选").muted();
                 for (n, (&id, s)) in view.last_ids.iter().zip(scores).enumerate() {
-                    let label = s.label;
+                    let label = s.caption();
                     let effect = s.reason;
                     ui.text(format!(
                         "{}  {}  {label}  {effect}",
@@ -736,6 +901,99 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn click_switch(app: &mut Dashboard) -> crate::Result<()> {
+        click_option(app, "局内海克斯推荐")
+    }
+    fn click_option(app: &mut Dashboard, label: &str) -> crate::Result<()> {
+        app.page = 1;
+        let mut ctx = cpui::Context::new(crate::palette(false));
+        let mut buf = cpui::Offscreen::new(1100., 800., 1.)?;
+        for _ in 0..3 {
+            ctx.frame(&mut buf, app);
+        }
+        let r = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                (n.label().or(n.value()) == Some(label))
+                    .then(|| n.bounds())
+                    .flatten()
+            })
+            .expect("assist switch");
+        ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+        ctx.frame(&mut buf, app);
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(&mut buf, app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut buf, app);
+        Ok(())
+    }
+
+    #[test]
+    fn meter_without_ocr() -> crate::Result<()> {
+        let mut app = Dashboard::load(crate::Storage::open(":memory:")?, String::new())?;
+        app.idle_settings = true;
+        click_option(&mut app, "实时承伤与回血估算")?;
+        assert!(app.assist.measure && Assist::load(&app.db).measure);
+        assert!(!app.assist.enabled && app.assist.tx.is_none());
+        app.tick_assist();
+        assert!(app.assist.meter_only.is_none());
+        click_option(&mut app, "实时承伤与回血估算")?;
+        assert!(!app.assist.measure && !Assist::load(&app.db).measure);
+        Ok(())
+    }
+    #[test]
+    fn assist_preference_restart() -> crate::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "hexscope-assist-{}-{}.sqlite",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let open = || Dashboard::load(crate::Storage::open(&path)?, String::new());
+        let key = "choice_assist_enabled";
+        {
+            let mut app = open()?;
+            assert!(!app.assist.enabled);
+            assert_eq!(app.db.setting(key)?, None);
+            click_switch(&mut app)?;
+            assert!(app.assist.enabled);
+            app.assist.controls.show = true;
+        }
+        {
+            let mut app = open()?;
+            assert!(app.assist.enabled);
+            assert!(!app.assist.controls.show);
+            app.tick_assist();
+            assert!(app.assist.job.is_none() && app.assist.tx.is_none());
+            assert_eq!(app.db.setting(key)?.as_deref(), Some("1"));
+            app.page = 0;
+            app.on_page_change(1);
+            assert!(app.assist.enabled);
+            app.live = Some(Default::default());
+            app.live_tools = 2;
+            app.assist.controls.show = true;
+            click_switch(&mut app)?;
+            assert!(app.live.is_some() && app.live_tools == 2);
+            assert!(!app.assist.enabled && !app.assist.controls.show);
+        }
+        {
+            let app = open()?;
+            assert!(!app.assist.enabled);
+            assert_eq!(app.db.setting(key)?.as_deref(), Some("0"));
+            app.db.save_setting(key, "invalid")?;
+        }
+        {
+            let app = open()?;
+            assert!(!app.assist.enabled);
+            assert_eq!(app.db.setting(key)?.as_deref(), Some("invalid"));
+        }
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
     #[test]
     fn offscreen_and_manual() -> crate::Result<()> {
         let mut app = Dashboard::load(crate::Storage::open(":memory:")?, String::new())?;

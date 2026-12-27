@@ -1,0 +1,318 @@
+// Relative *holding* frequency among heroes with data for this augment.
+// This is supporting evidence, never an estimate of win or selection chance.
+use super::{Pick, title};
+use core_model::{ChampionMeta, MetaSnapshot};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Cue {
+    #[default]
+    None,
+    First,
+    Reroll,
+}
+#[derive(Default, Clone, Copy)]
+pub(super) struct Signals {
+    pub phase: i8,
+    pub linked: bool,
+    pub gear: bool,
+    pub conflict: bool,
+}
+impl Signals {
+    fn support(self) -> i8 {
+        if self.conflict {
+            return -2;
+        }
+        self.phase + self.linked as i8 + self.gear as i8
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Range {
+    tier: u8,
+    lower: f64,
+    upper: f64,
+}
+#[derive(Default)]
+pub(super) struct Profile(HashMap<i64, Range>);
+
+// Wilson bounds keep small differences from breaking a tie on sample noise.
+fn bounds(count: u64, total: u64) -> Option<(f64, f64)> {
+    if count == 0 || count > total {
+        return None;
+    }
+    let z = 1.96;
+    let n = total as f64;
+    let p = count as f64 / n;
+    let middle = p + z * z / (2. * n);
+    let radius = z * ((p * (1. - p) + z * z / (4. * n)) / n).sqrt();
+    let scale = 1. + z * z / n;
+    Some(((middle - radius) / scale, (middle + radius) / scale))
+}
+
+impl Profile {
+    pub(super) fn new(
+        hero: &ChampionMeta,
+        dict: &MetaSnapshot,
+        stats: &MetaSnapshot,
+        band: &str,
+    ) -> Self {
+        let mut profile = Self::default();
+        if stats.source != "aramhex" || hero.games == 0 {
+            return profile;
+        }
+        let rows = if band.is_empty() {
+            &stats.champions
+        } else if let Some(rows) = stats.bands.get(band) {
+            rows
+        } else {
+            return profile;
+        };
+        let mut ids = HashSet::new();
+        let mut totals = HashMap::<i64, (u64, u64)>::new();
+        let mut invalid = HashSet::new();
+        for other in rows {
+            if other.id <= 0 || !ids.insert(other.id) {
+                return Self::default();
+            }
+            if other.id == hero.id || other.games == 0 {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            for a in &other.augments {
+                if !seen.insert(a.id) || a.games > other.games {
+                    invalid.insert(a.id);
+                    continue;
+                }
+                if a.games == 0 {
+                    continue;
+                }
+                let counter = totals.entry(a.id).or_default();
+                let (Some(count), Some(games)) = (
+                    counter.0.checked_add(a.games),
+                    counter.1.checked_add(other.games),
+                ) else {
+                    invalid.insert(a.id);
+                    continue;
+                };
+                *counter = (count, games);
+            }
+        }
+        for a in &hero.augments {
+            if a.low_sample || invalid.contains(&a.id) {
+                continue;
+            }
+            let Some(&(count, games)) = totals.get(&a.id) else {
+                continue;
+            };
+            let Some((lo, hi)) = bounds(a.games, hero.games) else {
+                continue;
+            };
+            let Some((peer_lo, peer_hi)) = bounds(count, games) else {
+                continue;
+            };
+            let entry = |s: &MetaSnapshot| {
+                let mut it = s
+                    .assets
+                    .iter()
+                    .filter(|x| x.id == a.id && x.icon.starts_with("augment/"));
+                let row = it.next()?;
+                let tier = match row.rarity.as_deref()? {
+                    "silver" => 1,
+                    "gold" => 2,
+                    "prismatic" => 3,
+                    _ => return None,
+                };
+                (it.next().is_none() && !row.name.trim().is_empty())
+                    .then_some((row.name.clone(), tier))
+            };
+            let Some((name, tier)) = entry(stats) else {
+                continue;
+            };
+            if entry(dict) != Some((name, tier)) || title(dict, a.id).is_none() {
+                continue;
+            }
+            profile.0.insert(
+                a.id,
+                Range {
+                    tier,
+                    lower: lo / peer_hi,
+                    upper: hi / peer_lo,
+                },
+            );
+        }
+        profile
+    }
+    pub(super) fn mark(&self, picks: &mut [Pick], signals: &[Signals]) {
+        if !matches!(picks.len(), 3 | 4) || picks.len() != signals.len() {
+            return;
+        }
+        let mut ids = HashSet::new();
+        let ranges = picks
+            .iter()
+            .map(|p| {
+                if p.games == 0 || !ids.insert(p.id) {
+                    return None;
+                }
+                self.0.get(&p.id).copied()
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(ranges) = ranges else { return };
+        if !ranges.iter().all(|x| x.tier == ranges[0].tier) {
+            return;
+        }
+        for (i, p) in picks.iter_mut().enumerate() {
+            let others = || (0..ranges.len()).filter(|&j| i != j);
+            let support = signals[i].support();
+            let stronger = others().all(|j| support > signals[j].support());
+            // A tie on mechanics can be resolved only by a clearly stronger
+            // affinity than both the peer baseline and each tied alternative.
+            let affinity = ranges[i].lower > 1.
+                && others().all(|j| {
+                    support > signals[j].support()
+                        || (support == signals[j].support() && ranges[i].lower > ranges[j].upper)
+                });
+            let weak_fit = ranges[i].upper < 1.
+                && others().all(|j| ranges[i].upper < ranges[j].lower)
+                && others().any(|j| signals[j].support() >= 0 && ranges[j].lower > 1.);
+            let mut why = None;
+            if support >= 0 && ((support > 0 && stronger) || affinity) {
+                p.cue = Cue::First;
+                if !stronger || support == 0 {
+                    why = Some("本英雄结算持有更常见");
+                }
+            } else if support < 0 && others().any(|j| signals[j].support() >= 0) {
+                p.cue = Cue::Reroll;
+            } else if support == 0 && weak_fit && !signals[i].linked && !signals[i].gear {
+                p.cue = Cue::Reroll;
+                why = Some("本英雄结算持有较少");
+            }
+            if let Some(why) = why {
+                if p.reason.is_empty() {
+                    p.reason = why.into();
+                } else {
+                    p.reason = format!("{why} · {}", p.reason);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Context;
+    use super::*;
+    use core_model::{Asset, AugmentMeta};
+    fn data() -> (MetaSnapshot, MetaSnapshot) {
+        let mut s = meta_data::sample();
+        s.champions.truncate(2);
+        s.patch_version = "16.24".into();
+        s.assets.clear();
+        for h in &mut s.champions {
+            h.games = 10_000;
+            h.augments.clear();
+        }
+        for (id, n, desc) in [
+            (1388, "无限循环往复", "每次参与击杀获得技能急速"),
+            (1004, "回归基本功", "封印终极技能"),
+            (3055, "终极循环往复", "终极技能"),
+            (1048, "珠光护手", "技能伤害可以暴击"),
+            (1047, "关键暴击", "获得暴击几率"),
+            (1068, "循环往复", "获得技能急速"),
+        ] {
+            s.assets.push(Asset {
+                id,
+                name: n.into(),
+                description: desc.into(),
+                rarity: Some("gold".into()),
+                icon: "augment/test".into(),
+                price: None,
+                summary: String::new(),
+            });
+            for h in &mut s.champions {
+                h.augments.push(AugmentMeta {
+                    id,
+                    games: 900,
+                    low_sample: false,
+                    win_rate: 40.,
+                });
+            }
+        }
+        let dict = MetaSnapshot {
+            patch_version: "16.24.1".into(),
+            assets: s.assets.clone(),
+            ..Default::default()
+        };
+        (s, dict)
+    }
+    fn cues(
+        s: &MetaSnapshot,
+        d: &MetaSnapshot,
+        ids: &[i64],
+        held: &[i64],
+        round: Option<u8>,
+    ) -> Vec<Cue> {
+        let c = Context::new(&s.champions[0], d, s);
+        let result = c.advise(ids, held, round, None);
+        assert_eq!(result.picks.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
+        result.picks.iter().map(|p| p.cue).collect()
+    }
+    #[test]
+    fn round_ownership_and_conflict_change_marks() {
+        let (s, d) = data();
+        let ids = [1388, 1047, 1068];
+        assert_eq!(cues(&s, &d, &ids, &[], None), [Cue::None; 3]);
+        assert_eq!(
+            cues(&s, &d, &ids, &[], Some(1)),
+            [Cue::First, Cue::None, Cue::None]
+        );
+        assert_eq!(
+            cues(&s, &d, &ids, &[], Some(4)),
+            [Cue::Reroll, Cue::None, Cue::None]
+        );
+        assert_eq!(
+            cues(&s, &d, &[3055, 1047, 1068, 1388], &[1004, 1048], Some(3)),
+            [Cue::Reroll, Cue::First, Cue::None, Cue::None]
+        );
+        assert_eq!(cues(&s, &d, &ids, &[1047], Some(1)), [Cue::None; 3]);
+        assert_eq!(
+            cues(&s, &d, &[1388, 1047, 1047], &[], Some(1)),
+            [Cue::None; 3]
+        );
+    }
+    #[test]
+    fn bands_rates_and_uncertainty() {
+        let (mut s, d) = data();
+        let ids = [1388, 1047, 1068];
+        s.bands.insert("high".into(), s.champions.clone());
+        let base = || [Cue::First, Cue::Reroll, Cue::None];
+        s.champions[0].augments[0].games = 3200;
+        s.champions[0].augments[4].games = 125;
+        assert_eq!(cues(&s, &d, &ids, &[], None), base());
+        for h in &mut s.champions {
+            for a in &mut h.augments {
+                a.win_rate = f64::NAN;
+            }
+            h.augments.reverse();
+        }
+        assert_eq!(cues(&s, &d, &ids, &[], None), base());
+        let high = Context::new(&s.bands["high"][0], &d, &s);
+        assert!(
+            high.advise(&ids, &[], None, None)
+                .picks
+                .iter()
+                .all(|p| p.cue == Cue::None)
+        );
+        for k in 0..5 {
+            let (mut copy, mut dict) = (s.clone(), d.clone());
+            match k {
+                0 => dict.patch_version = "16.25".into(),
+                1 => dict.assets[0].rarity = Some("silver".into()),
+                2 => copy.champions[0].augments[0].low_sample = true,
+                3 => dict.assets[0].name = "不同词条".into(),
+                _ => copy.assets.clear(),
+            }
+            assert_eq!(cues(&copy, &dict, &ids, &[], None), [Cue::None; 3]);
+        }
+    }
+}

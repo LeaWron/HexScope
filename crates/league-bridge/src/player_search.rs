@@ -47,9 +47,9 @@ pub(super) struct Gate {
     history_requests: usize,
     #[cfg(test)]
     profile_requests: usize,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     busy: bool,
     pub(super) retry: Option<Instant>,
-    last: Option<Instant>,
     serial: u64,
 }
 #[derive(Clone)]
@@ -138,15 +138,12 @@ impl Session {
         if g.retry.is_some_and(|t| t > Instant::now()) {
             return Err(RateLimited);
         }
-        if g.busy || (new && g.last.is_some_and(|t| t.elapsed() < Duration::from_secs(2))) {
+        if g.busy {
             return Err(Busy);
         }
         if new {
             g.serial += 1;
             self.serial = g.serial;
-            g.last = Some(Instant::now())
-        } else {
-            g.last = None
         }
         g.busy = true;
         drop(s);
@@ -166,11 +163,14 @@ impl Session {
                     state.search.serial += 1;
                 }
                 state.search.busy = false;
-                if !new {
-                    state.search.last = Some(Instant::now())
-                }
+                // Publish before reading the listener so registration followed by
+                // polling cannot miss a completion between the two operations.
+                let delivered = tx.send(result).is_ok();
+                let wake = state.search.wake.clone();
                 drop(state);
-                let _ = tx.send(result);
+                if delivered && let Some(wake) = wake {
+                    wake();
+                }
             })
             .is_err()
         {
@@ -395,6 +395,15 @@ fn candidate(v: &Value, r: &str, source: Source, n: &str, t: &str) -> Option<Pla
     })
 }
 impl BridgeWorker {
+    pub fn on_history_ready(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.state
+            .lock()
+            .unwrap()
+            .search
+            .wake
+            .get_or_insert_with(|| Arc::new(wake));
+    }
+
     pub fn search_players(
         &self,
         account: &str,
@@ -1319,6 +1328,7 @@ mod tests {
                 ),
                 me(),
             ]);
+            script.extend([me(), (FRIENDS, 200, json!([])), me()]);
             let s = server(script);
             let mut q = submit(&s, "owner", "LAB", name, tag).unwrap();
             let p = wait(|| q.poll()).unwrap().players.remove(0);
@@ -1330,6 +1340,9 @@ mod tests {
                 rows.iter()
                     .all(|m| m.participants.len() == 1 && m.participants[0].puuid == id)
             );
+            let mut next = submit(&s, "owner", "LAB", "", "001").unwrap();
+            assert!(wait(|| next.poll()).is_ok());
+            assert!(!h.valid() && !q.valid());
             s.lock().unwrap().owner = None;
             assert!(!h.valid() && !q.valid());
         }
@@ -1362,11 +1375,20 @@ mod tests {
             st.privacy.roster(&game);
         }
         assert!(worker.live_history("owner", &game, "hidden").is_err());
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::downgrade(&worker.state);
+        worker.on_history_ready(move || {
+            let state = state.upgrade().unwrap();
+            assert!(!state.lock().unwrap().search.busy);
+            tx.send(()).unwrap();
+        });
         let mut h = worker.live_history("owner", &game, "other").unwrap();
-        assert_eq!(wait(|| h.poll()).unwrap()[0].game_id, 17);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(h.poll().unwrap().unwrap()[0].game_id, 17);
         assert!(!h.ended());
         h.more().unwrap();
-        assert!(wait(|| h.poll()).unwrap().is_empty());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(h.poll().unwrap().unwrap().is_empty());
         assert!(h.ended());
         {
             let st = worker.state.lock().unwrap();

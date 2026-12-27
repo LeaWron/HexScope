@@ -83,6 +83,7 @@ fn current(st: &history::State, v: &View) -> bool {
 fn names_allowed(st: &history::State, v: &View) -> bool {
     let k = &v.key;
     k.names
+        && !st.privacy.has_withheld_number()
         && st.denied.is_empty()
         && st.expired.is_empty()
         && st.rank_denied.is_empty()
@@ -655,6 +656,7 @@ mod tests {
         };
         for (mode, history) in [(0, true), (1, true), (2, true), (1, false), (2, false)] {
             let (mut st, me, s, mut game) = fixture();
+            game["gameData"]["queueId"] = json!("2400");
             let mut rows = Vec::new();
             for (i, hero) in [
                 "安妮",
@@ -769,6 +771,13 @@ mod tests {
             let snap = worker.live_snapshot("owner", &live, f).unwrap();
             assert!(history || snap.game_players.is_empty());
             let mut st = worker.state.lock().unwrap();
+            // Concurrent history writes hold this mutex. New readers still
+            // need to start OCR on the current frame and reject other owners.
+            let lease = worker.pick_lease("owner", &live, f).unwrap();
+            assert_eq!(lease.hero(), 6);
+            assert!(lease.current());
+            assert!(worker.pick_lease("other", &live, f).is_none());
+            assert!(worker.pick_lease("owner", &live, f + 1).is_none());
             assert_eq!(snap.combat.len(), 10);
             for (i, r) in snap.combat.iter().enumerate() {
                 let p = r.as_ref().unwrap();
@@ -799,6 +808,11 @@ mod tests {
                 );
                 combat_snapshot(st)
             };
+            let mut partial = v.clone();
+            partial["allPlayers"][9] = json!({});
+            let only_me = update(&mut st, &partial);
+            assert_eq!(only_me.iter().flatten().count(), 1);
+            assert_eq!(only_me[5].as_ref().unwrap().kills, Some(5));
             v["allPlayers"][9]["privacy"] = json!("PRIVATE");
             v["allPlayers"][8]["scores"] = json!({"kills":-1});
             v["allPlayers"][8]["level"] = json!(0);
@@ -824,6 +838,8 @@ mod tests {
             assert!(update(&mut st, &v)[5].is_ok());
             st.scope.as_mut().unwrap().2 += 1;
             assert!(combat_snapshot(&st).iter().all(|r| r.is_err()));
+            st.reset();
+            assert!(!lease.current());
         }
     }
 }

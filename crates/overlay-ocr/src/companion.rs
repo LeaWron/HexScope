@@ -41,11 +41,19 @@ pub struct Tag {
     pub anchor: Option<Rect>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tab {
+    pub id: usize,
+    pub label: &'static str,
+    pub selected: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
     pub mode: Mode,
     pub context: u64,
     pub title: String,
     pub rows: Vec<Row>,
+    pub tabs: Vec<Tab>,
+    pub meter: Option<String>,
     pub tags: Vec<Tag>,
     pub reserved: Vec<Rect>,
 }
@@ -54,6 +62,7 @@ pub enum Event {
     Moved,
     Collapsed(bool),
     Page(usize),
+    Tab(usize),
 }
 #[derive(Default)]
 pub struct Hud {
@@ -92,7 +101,7 @@ impl Hud {
         FOLD[mode as usize].fetch_xor(true, Ordering::Relaxed);
     }
 
-    /// Max 64 rows and 32 tags. Reserve portraits and controls explicitly.
+    /// Shop tabs page through all equipment. Reserve portraits and controls explicitly.
     pub fn update(&self, frame: Frame) {
         #[cfg(windows)]
         self.inner.post(Some(frame), None);
@@ -308,10 +317,36 @@ mod layout {
     pub struct Plan {
         pub tiles: Vec<Tile>,
         pub pages: usize,
+        pub tabs: Vec<Tab>,
         pub font: i32,
         pub limits: (i32, i32),
     }
     impl Plan {
+        // Only the existing header accepts input. The shop tabs use its lower half.
+        pub fn tab_rect(&self, index: usize) -> Rect {
+            let header = self.tiles[0].rect;
+            let edge = |n: usize| (n * header.w as usize / self.tabs.len()) as i32;
+            Rect {
+                x: edge(index),
+                y: header.h / 2,
+                w: edge(index + 1) - edge(index),
+                h: header.h / 2,
+            }
+        }
+        pub fn hit_at(&self, x: i32, y: i32) -> Option<Event> {
+            let header = self.tiles[0].rect;
+            if y < 0 || y >= header.h {
+                return None;
+            }
+            if !self.tabs.is_empty() && y >= header.h / 2 {
+                let i = (0..self.tabs.len()).find(|&i| {
+                    let r = self.tab_rect(i);
+                    (r.x..r.x + r.w).contains(&x)
+                })?;
+                return Some(Event::Tab(self.tabs[i].id));
+            }
+            self.hit(x)
+        }
         pub fn hit(&self, x: i32) -> Option<Event> {
             let d = self.tiles[0].rect.w - x;
             if d <= 0 || x < 0 {
@@ -328,6 +363,151 @@ mod layout {
                 return Some(Event::Page(if d <= unit * 2 { 1 } else { self.pages - 1 }));
             }
             Some(Event::Moved)
+        }
+    }
+    #[test]
+    fn game_shop_hit_targets() {
+        let frame = Frame {
+            mode: Mode::Game,
+            tabs: ["出门装", "热门装备", "鞋子", "核心组合"]
+                .into_iter()
+                .enumerate()
+                .map(|(id, label)| Tab {
+                    id,
+                    label,
+                    selected: id == 1,
+                })
+                .collect(),
+            rows: vec![Row::default(); 9],
+            ..Default::default()
+        };
+        for (w, h, dpi) in [
+            (640, 480, 96),
+            (1280, 720, 120),
+            (1920, 1080, 144),
+            (3840, 2160, 192),
+        ] {
+            let normal = plan(&frame, &Position::default(), w, h, dpi).unwrap();
+            let header = normal.tiles[0].rect;
+            let mut x = 0;
+            for (i, t) in normal.tabs.iter().enumerate() {
+                let r = normal.tab_rect(i);
+                assert_eq!(r.x, x);
+                assert!(r.w >= normal.font * t.label.chars().count() as i32);
+                assert_eq!(normal.hit_at(r.x, r.y), Some(Event::Tab(i)));
+                assert_eq!(
+                    normal.hit_at(r.x + r.w - 1, r.y + r.h - 1),
+                    Some(Event::Tab(i))
+                );
+                x += r.w;
+            }
+            assert_eq!(x, header.w);
+            assert_eq!(normal.hit_at(0, 0), Some(Event::Moved));
+            assert_eq!(normal.hit_at(header.w - 1, 0), Some(Event::Collapsed(true)));
+            assert_eq!(
+                normal.hit_at(header.w - 3 * normal.font, 0),
+                Some(Event::Page(1))
+            );
+            assert_eq!(normal.hit_at(1, header.h), None);
+            let small = plan(
+                &frame,
+                &Position {
+                    folded: true,
+                    ..Default::default()
+                },
+                w,
+                h,
+                dpi,
+            )
+            .unwrap();
+            assert!(small.tabs.is_empty());
+            assert_eq!(small.hit_at(1, 1), Some(Event::Collapsed(false)));
+        }
+    }
+    #[test]
+    fn health_stays_on_every_shop_page() {
+        let text = "估算 · 承伤 13524  回血 6453";
+        let mut f = Frame {
+            mode: Mode::Game,
+            meter: Some(text.into()),
+            tabs: vec![Tab {
+                id: 0,
+                label: "出门装",
+                selected: true,
+            }],
+            rows: vec![row("守护者".into(), Tone::Normal); 10],
+            ..Default::default()
+        };
+        for (w, h, dpi) in [(640, 480, 96), (1280, 720, 144), (1920, 1080, 96)] {
+            for page in [0, 1, 2] {
+                let p = Position {
+                    page,
+                    ..Default::default()
+                };
+                let view = plan(&f, &p, w, h, dpi).unwrap();
+                let tile = &view.tiles[2];
+                assert_eq!(tile.lines[0].text, text);
+                assert!(
+                    tile.rect.x >= 0
+                        && tile.rect.x + tile.rect.w <= w
+                        && tile.rect.y + tile.rect.h <= h * 14 / 100
+                );
+                assert!(
+                    view.tiles[..2]
+                        .iter()
+                        .all(|t| !t.rect.intersects(tile.rect))
+                );
+                let small = plan(
+                    &f,
+                    &Position {
+                        folded: true,
+                        ..Default::default()
+                    },
+                    w,
+                    h,
+                    dpi,
+                )
+                .unwrap();
+                assert_eq!(small.tiles.len(), 1);
+            }
+        }
+        let p = Position::default();
+        let r = plan(&f, &p, 1280, 720, 96).unwrap().tiles[2].rect;
+        f.reserved.push(r);
+        assert!(
+            plan(&f, &p, 1280, 720, 96)
+                .unwrap()
+                .tiles
+                .iter()
+                .all(|t| !t.rect.intersects(r))
+        );
+    }
+    #[test]
+    fn all_shop_rows_are_reachable() {
+        let f = Frame {
+            mode: Mode::Game,
+            tabs: vec![Tab {
+                id: 1,
+                label: "热门装备",
+                selected: true,
+            }],
+            rows: (0..108)
+                .map(|i| row(format!("装备 {i}"), Tone::Normal))
+                .collect(),
+            ..Default::default()
+        };
+        for (w, h, dpi) in [(720, 480, 96), (1280, 720, 144), (1920, 1080, 96)] {
+            let mut pos = Position::default();
+            let mut actual = vec![];
+            loop {
+                let p = plan(&f, &pos, w, h, dpi).unwrap();
+                actual.extend_from_slice(&p.tiles[1].lines);
+                pos.page += 1;
+                if pos.page == p.pages {
+                    break;
+                }
+            }
+            assert_eq!(actual, f.rows);
         }
     }
     fn row(text: String, tone: Tone) -> Row {
@@ -390,7 +570,12 @@ mod layout {
                 );
             }
         }
-        let mut rows: Vec<_> = f.rows.iter().take(64).cloned().collect();
+        let shop = f.mode == Mode::Game && !f.tabs.is_empty();
+        let mut rows = if shop {
+            f.rows.clone()
+        } else {
+            f.rows.iter().take(64).cloned().collect()
+        };
         if !summary.is_empty() {
             rows.push(row(
                 if labels.is_empty() {
@@ -403,12 +588,12 @@ mod layout {
             ));
             rows.extend(summary);
         }
-        if f.tags.len() > 32 || f.rows.len() > 64 {
+        if f.tags.len() > 32 || (!shop && f.rows.len() > 64) {
             rows.push(row("内容过多，已截断".into(), Tone::Reference))
         }
         // choice_session::frame splits numbered reasons into 25-character rows.
         let slot = |r: &Row| match r.text.split_once(' ')? {
-            (id @ ("1" | "2" | "3"), _) if r.tone == Tone::Reference => id.chars().next(),
+            (id @ ("1" | "2" | "3" | "4"), _) if r.tone == Tone::Reference => id.chars().next(),
             _ => None,
         };
         let mut starts = vec![0];
@@ -441,6 +626,7 @@ mod layout {
         let pages = starts.len();
         starts.push(rows.len());
         let page = p.page % pages;
+        let meter_width = f.meter.as_ref().map(|m| width(m, font) + font);
         let width = if p.folded {
             6 * font
         } else {
@@ -501,6 +687,8 @@ mod layout {
             lines: vec![row(
                 if p.folded {
                     "展开 ＋".into()
+                } else if pages == 1 {
+                    f.title.clone()
                 } else {
                     format!("{}/{}  {}", page + 1, pages, f.title)
                 },
@@ -519,9 +707,44 @@ mod layout {
             });
             labels.retain(|l| !l.rect.intersects(rect));
         }
+        // A separate click-through tile keeps the meter visible on every
+        // shop page without taking a line from the recommendations.
+        if !p.folded
+            && f.mode == Mode::Game
+            && let (Some(meter), Some(mw)) = (&f.meter, meter_width)
+        {
+            let gap = font / 2;
+            let meter = [rect.x + rect.w + gap, rect.x - mw - gap, 0, w - mw]
+                .into_iter()
+                .map(|x| Rect {
+                    x,
+                    y: rect.y,
+                    w: mw,
+                    h: line * 2,
+                })
+                .find(|r| {
+                    r.x >= 0
+                        && r.x + r.w <= w
+                        && !r.intersects(rect)
+                        && !f.reserved.iter().any(|b| b.intersects(*r))
+                        && !labels.iter().any(|b| b.rect.intersects(*r))
+                })
+                .map(|r| Tile {
+                    rect: r,
+                    lines: vec![row(meter.clone(), Tone::Preferred)],
+                });
+            if let Some(tile) = meter {
+                tiles.push(tile);
+            }
+        }
         tiles.extend(labels);
         Some(Plan {
             tiles,
+            tabs: if !p.folded && f.mode == Mode::Game {
+                f.tabs.clone()
+            } else {
+                vec![]
+            },
             pages,
             font,
             limits,

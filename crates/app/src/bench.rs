@@ -183,9 +183,9 @@ fn bench_offscreen() -> Result<()> {
                     .and_then(|(_, n)| n.bounds())
                     .expect(&label);
                 assert!(
-                    bounds.x0 >= 0.
+                    bounds.x0 >= nav.x1
                         && bounds.x1 <= width as f64
-                        && bounds.y0 >= nav.y1
+                        && bounds.y0 >= 0.
                         && bounds.y1 <= 800.,
                     "{label} {bounds:?}"
                 );

@@ -353,6 +353,7 @@ impl Inputs {
         open: &mut Option<Pair>,
         editing: bool,
         floor: [Option<u8>; 4],
+        width: f32,
     ) -> bool {
         let mut optimized = false;
         let t = ui.theme();
@@ -402,8 +403,8 @@ impl Inputs {
                 }
             });
         }
-        let compact = ui.window_size().0 < 900.;
-        let extra = ((ui.window_size().0 - 1080.) / 5.).clamp(0., 74.);
+        let compact = width < 880.;
+        let extra = ((width - 880.) / 5.).clamp(0., 74.);
         for (index, result) in self.pairs().into_iter().enumerate() {
             let (i, j) = result.pair;
             let (a, b) = (KEYS[i], KEYS[j]);
@@ -412,7 +413,8 @@ impl Inputs {
                 continue;
             }
             let expanded = *open == Some(result.pair);
-            ui.row().items_center().gap(12).children(|ui| {
+            let spacing = if compact { 6 } else { 12 };
+            ui.row().items_center().gap(spacing).children(|ui| {
                 let action = if expanded {
                     "收起"
                 } else if editing {
@@ -441,7 +443,7 @@ impl Inputs {
                     None => "?".to_owned(),
                 };
                 ui.text(format!("{a} {}    {b} {}", rank(i), rank(j)))
-                    .w(if compact { 100. } else { 120. + extra })
+                    .w(if compact { 96. } else { 120. + extra })
                     .muted();
                 match &result.rows {
                     Ok([x, y]) => {
@@ -461,7 +463,7 @@ impl Inputs {
                             }
                         };
                         ui.text(status)
-                            .w(if compact { 100. } else { 118. + extra })
+                            .w(if compact { 86. } else { 118. + extra })
                             .text_color(if gap == 0 { t.accent } else { t.foreground });
                         for (key, need) in [(a, y.need), (b, x.need)] {
                             let label = if need == 0 {
@@ -483,12 +485,15 @@ impl Inputs {
                             let width =
                                 ui.theme().font_size * (6.5 + 0.7 * gap.to_string().len() as f32);
                             ui.text(&remaining)
-                                .w(width.max(if compact { 145. } else { 182. + extra }))
+                                .w(width.max(if compact { 130. } else { 182. + extra }))
                                 .font_semibold()
                                 .text_color(if index == 0 { t.accent } else { t.foreground });
                             if gap <= S
                                 && self.shared().is_some_and(|n| n + gap * H <= S * H)
-                                && ui.button(format!("+{gap}")).w(94).clicked()
+                                && ui
+                                    .button(format!("+{gap}"))
+                                    .w(if compact { 72 } else { 94 })
+                                    .clicked()
                             {
                                 if let Some(n) = &mut self.observation {
                                     *n += gap as f64;
@@ -774,11 +779,13 @@ impl Live {
         {
             ui.text("缺少对局数据，点试算补录急速和技能等级");
         }
+        let width = ui.available_width();
         if let Some(trial) = &mut self.trial {
-            trial.show(ui, h, &mut self.open, true, initial.ranks);
+            trial.show(ui, h, &mut self.open, true, initial.ranks, width);
         } else {
             let mut values = initial.clone();
-            if values.show(ui, h, &mut self.open, false, initial.ranks) || values != initial {
+            if values.show(ui, h, &mut self.open, false, initial.ranks, width) || values != initial
+            {
                 self.trial = Some(values);
             }
         }
@@ -832,8 +839,12 @@ impl Calculator {
         };
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
-        ui.row().fill().gap(12).children(|ui| {
-            ui.column().w(162).h_fill().gap(6).children(|ui| {
+        // Measure before the horizontal scroller can expand to fit the table.
+        let list_width = 162;
+        let gap = 12;
+        let width = ui.available_width() - (list_width + gap) as f32;
+        ui.row().fill().gap(gap).children(|ui| {
+            ui.column().w(list_width).h_fill().gap(6).children(|ui| {
                 ui.text_input(&mut self.query)
                     .placeholder("搜索英雄 / 别名")
                     .clearable()
@@ -868,8 +879,14 @@ impl Calculator {
                         *self = Self::default();
                     }
                 });
-                self.values
-                    .show(ui, &HEROES[self.hero], &mut self.open, true, [None; 4]);
+                self.values.show(
+                    ui,
+                    &HEROES[self.hero],
+                    &mut self.open,
+                    true,
+                    [None; 4],
+                    width,
+                );
                 ui.text("技能表 16.24.1 · 充能时间 16.24")
                     .muted()
                     .text_size(12);

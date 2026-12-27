@@ -1,8 +1,12 @@
 use super::{score_choices, title};
+#[path = "priority.rs"]
+mod priority;
 use core_model::{ChampionMeta, MetaSnapshot, Recommendation};
+pub(crate) use priority::Cue;
 
 pub(crate) struct Context {
     hero: ChampionMeta,
+    profile: priority::Profile,
     dict: MetaSnapshot,
     items: Vec<Recommendation>,
     pub band: String,
@@ -17,10 +21,39 @@ pub(crate) struct Advice {
 pub(crate) struct Pick {
     pub id: i64,
     pub label: &'static str,
-
+    pub cue: Cue,
     pub games: u64,
-
     pub reason: String,
+}
+impl Pick {
+    pub(crate) fn caption(&self) -> String {
+        match self.cue {
+            Cue::None => self.label.into(),
+            Cue::First if self.label == "可选" => "首选".into(),
+            Cue::Reroll if self.label == "可选" => "建议重随".into(),
+            Cue::First => format!("首选 · {}", self.label),
+            Cue::Reroll => format!("建议重随 · {}", self.label),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) enum ShopPage {
+    Starter,
+    Popular,
+    Boots,
+    Core,
+}
+impl ShopPage {
+    fn contains(self, r: &Recommendation) -> bool {
+        let section = match r.group.as_str() {
+            "出门装" => Self::Starter,
+            "鞋子" => Self::Boots,
+            "核心三件套" => Self::Core,
+            // Single core items, including augment-specific upgrades, belong with popular items.
+            _ => Self::Popular,
+        };
+        self == section
+    }
 }
 pub(crate) struct Gear {
     pub row: Recommendation,
@@ -249,8 +282,14 @@ impl Context {
                 .filter(|a| a.icon.starts_with("augment/") || a.icon.starts_with("item/"))
                 .cloned(),
         );
+        let profile = if compatible {
+            priority::Profile::new(h, d, s, band.unwrap_or(""))
+        } else {
+            Default::default()
+        };
         Self {
             hero,
+            profile,
             dict,
             items,
             band: band.unwrap_or("").into(),
@@ -265,6 +304,16 @@ impl Context {
         held: &[i64],
         round: Option<u8>,
         owned: Option<&[i64]>,
+    ) -> Advice {
+        self.advise_page(ids, held, round, owned, None)
+    }
+    pub(crate) fn advise_page(
+        &self,
+        ids: &[i64],
+        held: &[i64],
+        round: Option<u8>,
+        owned: Option<&[i64]>,
+        page: Option<ShopPage>,
     ) -> Advice {
         let d = &self.dict;
         let h = &self.hero;
@@ -284,11 +333,13 @@ impl Context {
             })
             .collect::<Vec<_>>();
         let mut picks = Vec::new();
+        let mut signals = Vec::new();
         for (&id, score) in ids.iter().zip(score_choices(h, d, ids)) {
+            let mut evidence = priority::Signals::default();
             let mut p = Pick {
                 id,
                 label: score.label,
-
+                cue: Cue::None,
                 games: 0,
 
                 reason: String::new(),
@@ -306,6 +357,7 @@ impl Context {
                 if let Some(name) = title(d, id) {
                     let mut reasons = vec![];
                     let (phase, t) = timing(d, id, name, round);
+                    evidence.phase = phase;
                     if !t.is_empty() {
                         p.label = if phase > 0 {
                             "早期成长"
@@ -352,12 +404,11 @@ impl Context {
                             for &(_, b) in &active {
                                 if let Some((w, msg)) = pair(name, b) {
                                     if w < 0 {
+                                        evidence.conflict = true;
                                         p.label = "机制冲突";
-                                        reasons.insert(
-                                            0,
-                                            format!("{b}：{msg}，重随会失去当前选项，新效果未知"),
-                                        );
+                                        reasons.insert(0, format!("{b}：{msg}"));
                                     } else {
+                                        evidence.linked = true;
                                         if p.label != "机制冲突" {
                                             p.label = "已选联动";
                                         }
@@ -378,6 +429,7 @@ impl Context {
                                     Some((&x.name, affinity(name, &x.name, &x.summary)?))
                                 })
                             {
+                                evidence.gear = true;
                                 reasons.insert(0, format!("已有{item}：{why}"));
                                 if !matches!(
                                     p.label,
@@ -394,19 +446,32 @@ impl Context {
                     p.reason = reasons.join(" · ");
                 }
             }
+            signals.push(evidence);
             picks.push(p);
         }
+        if self.compatible {
+            self.profile.mark(&mut picks, &signals);
+        }
         let equipment = if self.compatible {
-            self.gear(&known, &active, owned.unwrap_or_default())
+            self.gear(&known, &active, owned.unwrap_or_default(), page)
         } else {
             vec![]
         };
         Advice { picks, equipment }
     }
-    fn gear(&self, known: &[(i64, &str)], active: &[(i64, &str)], owned: &[i64]) -> Vec<Gear> {
+    fn gear(
+        &self,
+        known: &[(i64, &str)],
+        active: &[(i64, &str)],
+        owned: &[i64],
+        page: Option<ShopPage>,
+    ) -> Vec<Gear> {
         let mut rows = vec![];
         for r in &self.items {
-            if r.games == 0
+            // Deduplicate within the displayed page. A completed pair must not
+            // hide the same single item from the popular equipment page.
+            if page.is_some_and(|p| !p.contains(r))
+                || r.games == 0
                 || (r.augment.is_none() && !(0.0..=100.).contains(&r.win_rate))
                 || (r.group == "海克斯专属出装" && r.augment.is_none())
                 || r.ids.is_empty()
@@ -466,7 +531,7 @@ impl Context {
             if !seen.insert(key) {
                 continue;
             }
-            // One representative per group before repeats in the six-row HUD.
+            // Interleave groups only in the combined main-window overview.
             let n = depth
                 .entry((r.augment.is_some(), r.group.as_str()))
                 .or_insert(0usize);
@@ -479,7 +544,9 @@ impl Context {
             ));
             *n += 1;
         }
-        ranked.sort_by_key(|x| x.0);
+        if page.is_none() {
+            ranked.sort_by_key(|x| x.0);
+        }
         ranked.into_iter().map(|(_, g)| g).collect()
     }
 }
@@ -735,6 +802,19 @@ mod tests {
         assert_eq!(a[2].row.ids, [100, 200, 1]);
         assert_eq!(a[2].row.games, 501);
         assert_eq!(a[2].row.win_rate, 52.);
+        let page = |tab| {
+            c.advise_page(&[], &[1048], None, Some(&[100, 200]), Some(tab))
+                .equipment
+        };
+        assert_eq!(page(ShopPage::Starter)[0].row.ids, [21]);
+        assert_eq!(page(ShopPage::Boots)[0].row.ids, [23]);
+        assert_eq!(page(ShopPage::Core).len(), 9);
+        assert!(page(ShopPage::Core).iter().all(|g| g.row.ids.len() == 3));
+        let popular = page(ShopPage::Popular);
+        assert!(popular.iter().any(|g| g.row.ids == [1]));
+        assert!(popular.iter().all(|g| g.row.ids.len() == 1));
+        assert_eq!(popular[0].row.augment, Some(1048));
+        assert_eq!(popular.iter().filter(|g| g.row.ids == [11]).count(), 1);
         assert_eq!(a.iter().filter(|g| g.row.ids.ends_with(&[1])).count(), 1);
         let b = get(1098);
         assert_eq!(b[0].row.ids, [30]);
