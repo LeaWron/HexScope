@@ -1792,6 +1792,19 @@ mod tests {
         }
     }
     #[test]
+    fn app_manifest_hint() {
+        let manifest = include_bytes!("../../../crates/app/Cargo.toml");
+        let expected = option_env!("LOLHELPER_GH_VERSION").unwrap_or_else(|| {
+            std::str::from_utf8(manifest)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("version=\""))
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap()
+        });
+        assert_eq!(hint(manifest).as_deref(), Some(expected));
+    }
+    #[test]
     fn channel_boundaries() {
         let header = "[package]\nname=\"app\"\nversion=\"0.2.7\"";
         assert_eq!(hint(header.as_bytes()).as_deref(), Some("0.2.7"));

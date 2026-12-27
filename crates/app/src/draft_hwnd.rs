@@ -1,5 +1,5 @@
 #[cfg(windows)]
-include!("main.rs");
+include!("application.rs");
 
 #[cfg(windows)]
 fn main() -> Result<()> {

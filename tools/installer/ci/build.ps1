@@ -110,7 +110,7 @@ cargo test @common @launcher github:: | Tee-Object "$out/tests.txt"
 if ($LASTEXITCODE -ne 0) { throw 'GitHub tests failed' }
 $results = Get-Content "$out/tests.txt"
 if (!($results -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) { throw 'Expected passing GitHub tests' }
-foreach ($required in 'launcher_layout','startup_limits','redirects','package','strict_arguments','handoff','consent','signed_transfer') {
+foreach ($required in 'app_manifest_hint','launcher_layout','startup_limits','redirects','package','strict_arguments','handoff','consent','signed_transfer') {
     if ($results -cnotcontains "test github::tests::$required ... ok") { throw "Missing passing test $required" }
 }
 cargo build @common @launcher --release
@@ -124,7 +124,7 @@ function Invoke-DraftWindow([string]$Mode) {
     if ($Mode -eq 'true') { $draftArgs = @('--shell') }
     $expected = "PASS draft_hwnd shell=$Mode"
     $log = "$base/draft-$Mode.txt"
-    cargo test @common @appTarget --release -j3 -p app --features draft-ci --test draft_hwnd -- @draftArgs | Tee-Object $log
+    cargo test @common @appTarget --release -j3 -p draft-ci --features draft-ci --test draft_hwnd -- @draftArgs | Tee-Object $log
     if ($LASTEXITCODE -ne 0 -or (Get-Content $log) -cnotcontains $expected) {
         throw "Missing native window result $expected"
     }
