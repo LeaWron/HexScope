@@ -697,7 +697,7 @@ impl Request {
         let result = self.execute(db, state);
         self.finish(result, state);
     }
-    fn finish(self, result: Outcome<Page>, state: &history::Shared) {
+    pub(super) fn finish(self, result: Outcome<Page>, state: &history::Shared) {
         let mut lock = state.lock().unwrap();
         if self.parallel {
             lock.loading.remove(&self.target.player);
@@ -1010,6 +1010,33 @@ pub(crate) mod tests {
             rx,
         )
     }
+    #[test]
+    fn recent_missing_session_retries_once_per_revision() {
+        let (w, rx) = fixture();
+        let mut cursor = w.cursor("me", "HN1", "p", true, false).unwrap();
+        let missing = |cursor: &mut Cursor| {
+            cursor.request_recent(10, || {}).unwrap();
+            assert!(!cursor.retryable());
+            let Work::Page(req) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            req.finish(Err(Error::SessionMissing), &w.state);
+            assert!(matches!(
+                cursor.poll(),
+                Some((_, Err(Error::SessionMissing)))
+            ));
+        };
+        missing(&mut cursor);
+        assert!(cursor.retryable() && !cursor.session_updated());
+        w.state.lock().unwrap().session_revision += 1;
+        assert!(cursor.retryable() && cursor.session_updated());
+        missing(&mut cursor);
+        assert!(cursor.retryable() && !cursor.session_updated());
+        w.state.lock().unwrap().session_revision += 1;
+        cursor.offset = 10;
+        assert!(cursor.session_updated() && !cursor.retryable());
+    }
+
     #[test]
     fn history_access_is_scoped_and_temporary() {
         for (code, expiry, expected) in [

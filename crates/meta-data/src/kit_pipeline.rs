@@ -25,20 +25,22 @@ pub(super) fn run<T>(
     thread::scope(|scope| {
         let tx = tx;
         for _ in 0..2 {
-            thread::Builder::new().spawn_scoped(scope, || {
-                loop {
-                    let job = jobs.lock().unwrap().recv();
-                    let Ok(job) = job else { break };
-                    if failure.lock().unwrap().is_some() {
-                        break;
+            thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    loop {
+                        let job = jobs.lock().unwrap().recv();
+                        let Ok(job) = job else { break };
+                        if failure.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let result = cache.read_object(&job.path, job.retry);
+                        if let Err(e) = &result {
+                            failure.lock().unwrap().get_or_insert_with(|| e.clone());
+                        }
+                        let _ = job.reply.send(result);
                     }
-                    let result = cache.read_object(&job.path, job.retry);
-                    if let Err(e) = &result {
-                        failure.lock().unwrap().get_or_insert_with(|| e.clone());
-                    }
-                    let _ = job.reply.send(result);
-                }
-            })?;
+                })
+                .map_err(|e| format!("启动 ARAMKit 下载线程失败：{e}"))?;
         }
         let mut pending = VecDeque::new();
         let result = load(&mut |remaining, prepare| {

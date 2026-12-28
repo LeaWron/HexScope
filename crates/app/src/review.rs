@@ -140,7 +140,7 @@ impl Dashboard {
             }
         });
     }
-    fn review_event(&self, ui: &mut Ui, m: &MatchRecord, state: &mut MatchTimeline) {
+    fn review_event(&self, ui: &mut Ui, m: &MatchRecord, state: &mut MatchTimeline, player: &mut Option<P>) {
         let Some(data) = &state.data else { return };
         if !self.review_game(m) {
             return;
@@ -174,7 +174,7 @@ impl Dashboard {
                         f.expanded = Some(i);
                     }
                     if f.expanded == Some(i) {
-                        self.event_actor(ui, m, data, e.killer, false);
+                        self.event_actor(ui, m, data, e.killer, false, player);
                         ui.text(
                             EVENT_TYPES
                                 .iter()
@@ -182,7 +182,7 @@ impl Dashboard {
                                 .map_or("事件", |k| k.1),
                         );
                         if e.victim.is_some() {
-                            self.event_actor(ui, m, data, e.victim, false);
+                            self.event_actor(ui, m, data, e.victim, false, player);
                         }
                         if let Some((x, y)) = e.position {
                             ui.text(format!("位置 ({x}, {y})")).muted();
@@ -316,6 +316,7 @@ fn review_roundtrip() -> Result<()> {
         ctx.input.text = "团战前留好闪现".into();
         draw!();
         click!("‹ 返回战绩");
+        click!("筛选");
         click!("只看收藏");
         view.0.inspect(i, "review-0".into());
         let db = std::mem::replace(&mut view.0.db, Storage::open(":memory:")?);
@@ -371,6 +372,7 @@ fn review_roundtrip() -> Result<()> {
             assert_eq!(v[&301].note, if star { "团战前留好闪现" } else { "" });
         }
         click!("本人档案");
+        click!("筛选");
         click!("只看收藏");
         shot!("stars");
         assert_eq!(view.0.players.home.matching.len(), 1);

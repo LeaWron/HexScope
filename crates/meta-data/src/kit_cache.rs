@@ -123,7 +123,8 @@ impl KitCache {
         };
         let release = mirrors.fetch(MANIFEST, |url| fetch_manifest(&mirrors.client, url))?;
         let root = root.join("objects-v1");
-        fs::create_dir_all(&root).map_err(|e| format!("创建 ARAMKit 缓存失败：{e}"))?;
+        fs::create_dir_all(&root)
+            .map_err(|e| format!("创建 ARAMKit 缓存 {} 失败：{e}", root.display()))?;
         Ok(Self {
             root,
             release,
@@ -394,7 +395,7 @@ fn cached(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let mut bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("读取 ARAMKit 缓存失败：{e}")),
+        Err(e) => return Err(format!("读取 ARAMKit 缓存 {} 失败：{e}", path.display())),
     };
     let Some(len) = bytes.len().checked_sub(SHA256.output_len()) else {
         return Ok(None);
@@ -413,19 +414,28 @@ fn cached(path: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Relaxed)
-    ));
-    let mut file = File::create_new(&tmp)?;
+    // Only retry a temporary name collision left by a reused PID.
+    let (tmp, mut file) = loop {
+        let tmp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Relaxed)
+        ));
+        match File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时文件 {} 失败：{e}", tmp.display())),
+        }
+    };
     let result = (|| {
-        file.write_all(bytes)?;
-        file.write_all(digest(&SHA256, bytes).as_ref())?;
+        file.write_all(bytes)
+            .and_then(|_| file.write_all(digest(&SHA256, bytes).as_ref()))
+            .map_err(|e| format!("写入临时文件 {} 失败：{e}", tmp.display()))?;
         drop(file);
         fs::rename(&tmp, path)
+            .map_err(|e| format!("替换 {} → {} 失败：{e}", tmp.display(), path.display()))
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);

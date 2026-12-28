@@ -102,6 +102,7 @@ impl Dashboard {
         data: &Timeline,
         id: Option<i64>,
         compact: bool,
+        player: &mut Option<P>,
     ) {
         let t = ui.theme();
         let Some(p) = id
@@ -130,6 +131,7 @@ impl Dashboard {
                     });
             }
         });
+        if r.clicked() { *player = Some(p.clone()); }
         ui.tooltip(
             &r,
             format!(
@@ -143,7 +145,7 @@ impl Dashboard {
             ),
         );
     }
-    fn match_events(&self, ui: &mut Ui, m: &MatchRecord, state: &mut MatchTimeline) {
+    fn match_events(&self, ui: &mut Ui, m: &MatchRecord, state: &mut MatchTimeline, player: &mut Option<P>) {
         let t = ui.theme();
         let width = build_width(ui);
         ui.card().w(width).p(12).gap(8).children(|ui| {
@@ -277,10 +279,10 @@ impl Dashboard {
                     .children_with_response(|ui| {
                         ui.text(build_time(e.at_ms)).text_size(13);
                         ui.text(EVENT_TYPES[k].1).text_size(12).text_color(t.accent);
-                        self.event_actor(ui, m, data, e.killer, false);
+                        self.event_actor(ui, m, data, e.killer, false, player);
                         if let Some(id) = e.victim {
                             ui.text("→");
-                            self.event_actor(ui, m, data, Some(id), false);
+                            self.event_actor(ui, m, data, Some(id), false, player);
                         }
                         if k != 0 {
                             ui.text(event_target(e)).text_size(12);
@@ -288,14 +290,14 @@ impl Dashboard {
                         if !e.assists.is_empty() {
                             ui.text("助攻").text_size(11).muted();
                             for &id in &e.assists {
-                                self.event_actor(ui, m, data, Some(id), true)
+                                self.event_actor(ui, m, data, Some(id), true, player)
                             }
                         }
                         ui.text(if open { "收起" } else { "详情" })
                             .text_size(11)
                             .muted();
                     });
-                if r.clicked() {
+                if player.is_none() && r.clicked() {
                     f.expanded = (!open).then_some(idx)
                 }
                 if open {
@@ -307,8 +309,8 @@ impl Dashboard {
                     }
                     for h in &e.damage {
                         ui.row().gap(6).items_center().children(|ui| {
-                            self.event_actor(ui, m, data, h.source, true);
-                            ui.text(format!("{}  {}", h.name, h.spell)).text_size(12);
+                            self.event_actor(ui, m, data, h.source, true, player);
+                            ui.text(format!("{}  {}", Self::localized_title(&h.name), h.spell)).text_size(12);
                             ui.text(format!(
                                 "物理 {}    魔法 {}    真实 {}",
                                 h.physical, h.magic, h.true_damage

@@ -123,6 +123,7 @@ impl BridgeWorker {
             return Err(Hidden);
         }
         let ctx = Session {
+            summary: Default::default(),
             cancelled: Default::default(),
             queue: Default::default(),
             state: self.state.clone(),
@@ -131,7 +132,7 @@ impl BridgeWorker {
             connection: st.connection,
             serial: st.search.serial,
             live: None,
-            start: Instant::now(),
+            transient: true,
             attempt: Instant::now(),
         };
         drop(st);

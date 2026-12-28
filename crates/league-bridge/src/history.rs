@@ -306,7 +306,10 @@ impl Job {
         raw: &[u8],
         record: MatchRecord,
     ) -> Result<Option<MatchRecord>> {
-        let _guard = COMMIT.lock().unwrap();
+        // Read-only live jobs have independent connections. Decode outside both
+        // locks, then revalidate settings, session and lease before publication.
+        let stats = (!self.persist).then(|| core_model::details(raw));
+        let _guard = self.persist.then(|| COMMIT.lock().unwrap());
         let cfg = AutomationConfig::load(db)?;
         self.check_session(db)?;
         let mut state = state.lock().unwrap();
@@ -327,7 +330,7 @@ impl Job {
             {
                 return Err("invalid history player".into());
             }
-            let mut stats = core_model::details(raw)?;
+            let mut stats = stats.unwrap_or_else(|| core_model::details(raw))?;
             stats.retain(|id, _| id == &self.player);
             for row in stats.values_mut() {
                 row.retain(|k, _| {
@@ -389,6 +392,7 @@ impl Job {
         let mut offset = 0;
         let mut seen = std::collections::HashSet::new();
         let mut valid = 0;
+        let mut first_archive = true;
         let mut result = Ok(());
         let client = SgpClient::new(self.session.clone()).map_err(|_| "战绩请求失败")?;
         loop {
@@ -461,6 +465,10 @@ impl Job {
                         valid += usize::from(usable);
                         if let Some(record) = record {
                             emit(BridgeEvent::Archived(record));
+                            if self.live.is_none() && first_archive {
+                                first_archive = false;
+                                notify_live(state);
+                            }
                         }
                     }
                     Err(_) => result = Err("部分战绩解析或写库失败"),

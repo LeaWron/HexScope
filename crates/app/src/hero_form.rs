@@ -315,7 +315,7 @@ mod tests {
             assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
                 n.label()
                     .or(n.value())
-                    .is_some_and(|s| s.starts_with(&format!("{name} · ")))
+                    .is_some_and(|s| s == name)
             }));
         }
         Ok(())

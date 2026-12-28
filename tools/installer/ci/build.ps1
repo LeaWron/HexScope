@@ -33,7 +33,7 @@ $run = [bigint]$env:GITHUB_RUN_NUMBER
 $attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
 if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
 $seq = [uint64]($run * 1000000 + $attempt)
-if ($seq -le 40000001) { throw "Sequence must exceed v0.3.0-rc.6 (40000001)" }
+if ($seq -le 41000001) { throw "Sequence must exceed v0.3.0-rc.7 (41000001)" }
 $env:LOLHELPER_GH_SEQUENCE = "$seq"
 $nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 if (!(Test-Path $nsis)) {
@@ -101,7 +101,7 @@ foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.i
 }
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.3.0-rc.7' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.3.0-rc.8' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target)
 $appTarget = @('--target-dir',"$base/build")
@@ -137,6 +137,28 @@ if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -ne [IntPtr]::Zero) {
     'SKIP draft_hwnd shell=true (Shell_TrayWnd unavailable)' | Tee-Object "$out/tests.txt" -Append
 }
 cargo build @common @appTarget --release -p app --bin app
+# Exercise the Windows file lock. Leave live transfers and fixture replays ignored.
+$cacheCases = @(
+    'retention::refresh_lock_exclusive_and_reusable'
+    'retention::recover_index_and_keep_untracked_objects'
+    'retention::transport_failure_keeps_accepted_object'
+    'tests::rejects_bad_manifest'
+    'tests::loopback'
+    'tests::rollover_and_retry'
+    'tests::gzip_resume_probe_and_corruption'
+    'tests::stalled_body_preserves_prefix'
+)
+$kitLines = cargo test @common @appTarget --release --offline -p meta-data --lib '--' 'kit_cache::' --format pretty --color never
+if ($LASTEXITCODE -or
+    !($kitLines -match '^test result: ok\. [1-9][0-9]* passed; 0 failed;')) {
+    throw "Cache tests failed or missing $kitLines"
+}
+foreach ($cacheCase in $cacheCases) {
+    if ($kitLines -cnotcontains "test kit_cache::$cacheCase ... ok") {
+        throw "Missing passing cache test $cacheCase"
+    }
+}
+$kitLines | Tee-Object "$out/tests.txt" -Append
 # Keep the test binary outside payload and artifact. Select only this Cargo invocation.
 $messages = cargo test @common @appTarget --release -j3 -p overlay-ocr --lib --no-run --message-format=json |
     ForEach-Object { $_ | ConvertFrom-Json } |

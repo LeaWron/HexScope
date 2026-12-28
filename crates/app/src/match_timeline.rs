@@ -163,13 +163,15 @@ impl MatchTimeline {
             return;
         }
         ui.row().items_center().gap(12).children(|ui| {
-            ui.text(match self.error {
-                Some(TimelineError::Forbidden) => "当前账号无法查看时间线",
-                Some(TimelineError::Busy) => "查询繁忙",
-                Some(TimelineError::Failed) => "时间线加载失败",
-                _ => "暂无时间线",
-            })
-            .muted();
+            if app.page != 5 || self.error.is_some() {
+                ui.text(match self.error {
+                    Some(TimelineError::Forbidden) => "当前账号无法查看时间线",
+                    Some(TimelineError::Busy) => "查询繁忙",
+                    Some(TimelineError::Failed) => "时间线加载失败",
+                    _ => "暂无时间线",
+                })
+                .muted();
+            }
             let available = app.worker.is_some();
             #[cfg(test)]
             let available = available || self.synthetic_details.is_some();

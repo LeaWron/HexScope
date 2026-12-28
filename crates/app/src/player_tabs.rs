@@ -2,9 +2,11 @@ include!("player_search.rs");
 include!("older_ui.rs");
 include!("history_home.rs");
 include!("review.rs");
+include!("review_nav.rs");
 type GameKey = (String, i64);
 #[derive(Default)]
 pub(super) struct PlayerTabs {
+    nav: Navigation,
     reviews: std::cell::RefCell<Reviews>,
     recent: Recent,
     recent_by_game: std::collections::HashMap<GameKey, Recent>,
@@ -23,6 +25,8 @@ pub(super) struct PlayerTabs {
     pages: Paging,
 }
 struct PlayerView {
+    id: u64,
+    cutoff: Option<GameKey>,
     home: HistoryHome,
     lookup: Lookup,
     waiting: bool,
@@ -83,7 +87,8 @@ impl Dashboard {
     // a lookup, cursor, temporary result or parked view across login.
     pub(super) fn reset_history_session(&mut self) {
         let target =
-            (self.page == 2 && !self.players.dirty && self.players.lookup.history.is_none())
+            (self.page == 2 && !self.players.dirty && self.players.lookup.history.is_none()
+                && self.players.home.review_source.is_none())
                 .then(|| self.game_key(self.index).zip(self.selected.clone()))
                 .flatten()
                 .filter(|(key, _)| !self.players.pages.temporary.contains(key));
@@ -147,6 +152,8 @@ impl Dashboard {
         let previous = self.previous_player.take().and_then(|(i,id)| self.game_key(i).map(|k| (k,id)));
         let extra = self.detach();
         let view = PlayerView {
+            id: self.players.nav.current,
+            cutoff: self.players.nav.cutoff.take(),
             previous,
             home: std::mem::take(&mut self.players.home),
             lookup: std::mem::take(&mut self.players.lookup),
@@ -170,6 +177,7 @@ impl Dashboard {
             status: std::mem::take(&mut self.status),
         };
         self.players.parked.insert(self.players.active, view);
+        self.new_tab_id();
         self.players.active = self.players.parked.len();
         self.clear_view();
     }
@@ -210,6 +218,8 @@ impl Dashboard {
         let v = self.players.parked.remove(n);
         self.clear_view();
         self.players.active = n;
+        self.players.nav.current = v.id;
+        self.players.nav.cutoff = v.cutoff;
         self.players.waiting = v.waiting;
         if !v
             .pages
@@ -217,17 +227,8 @@ impl Dashboard {
         {
             self.players.pages = v.pages;
             self.players.pages.temporary.clear();
-            for m in v.extra {
-                let key = (m.platform_id.clone(), m.game_id);
-                if self.locate_game(&key).is_none() {
-                    self.players.pages.temporary.insert(key);
-                    self.games.push(m);
-                }
-            }
-            if !self.players.pages.temporary.is_empty() {
-                self.idle_latest = None;
-                self.games
-                    .sort_by_key(|m| std::cmp::Reverse(m.game_creation));
+            if !v.extra.is_empty() {
+                self.attach_records(v.extra);
             }
         }
         let found = v
@@ -298,7 +299,7 @@ impl Dashboard {
     }
     fn existing(&self, i: usize, id: &str) -> Option<usize> {
         self.players.parked.iter().position(|v| {
-            v.player.as_deref() == Some(id)
+            v.cutoff.is_none() && v.player.as_deref() == Some(id)
                 && v.game
                     .as_ref()
                     .is_some_and(|k| k.0 == self.games[i].platform_id)
@@ -320,9 +321,9 @@ impl Dashboard {
     }
 
     pub(super) fn open_review(&mut self, index: usize) {
-        self.index = index;
-        self.review_key = self.game_key(index);
-        self.analyze();
+        if let Some(key) = self.game_key(index) {
+            self.show_game(key, self.account.clone(), false);
+        }
     }
 
     pub(super) fn idle_record(&mut self) -> Option<usize> {
@@ -360,6 +361,15 @@ impl Dashboard {
     }
 
     fn strip(&mut self, ui: &mut Ui) {
+        let back = match self.players.nav.trail.last() {
+            Some(Destination::Match) => "返回对局",
+            Some(Destination::Review) => "返回复盘",
+            _ => "返回",
+        };
+        if !self.players.nav.trail.is_empty() && self.origin.is_none() && ui.button(back).clicked() {
+            self.navigate_back();
+            return;
+        }
         let mut switch = None;
         let mut close = None;
         let mut add = false;
@@ -395,7 +405,7 @@ impl Dashboard {
                         } else {
                             self.players.parked[n - usize::from(n > self.players.active)].waiting
                         };
-                        let (label, tip) = i
+                        let (mut label, tip) = i
                             .and_then(|i| self.games.get(i))
                             .and_then(|m| {
                                 let p = m.participants.iter().find(|p| Some(&p.puuid) == id)?;
@@ -423,6 +433,12 @@ impl Dashboard {
                                     q.clone(),
                                 )
                             });
+                        let cutoff = if active { &self.players.nav.cutoff } else {
+                            &self.players.parked[n - usize::from(n > self.players.active)].cutoff
+                        };
+                        if let Some((_, game)) = cutoff {
+                            label.push_str(&format!(" · 截至 #{game}"));
+                        }
                         if ui
                             .button(format!(
                                 "{}{}{}",
@@ -445,61 +461,95 @@ impl Dashboard {
                 && let Some(i) = self.local_owner_game()
                 && ui.button("本人档案").clicked(){
                     let key = self.game_key(i).unwrap();
-                    if self.selected.is_some() || !self.queries[1].is_empty() || self.players.dirty {
-                        self.park();
-                    }
+                    if !self.begin_player(&key.0, &self.account.clone()) { return; }
                     let Some(i) = self.locate_game(&key) else {return};
                     self.inspect(i,self.account.clone());
                     self.players.home.detail=false;
                 }
-            if inline && self.queries[1].is_empty() {
+            if inline && (self.queries[1].is_empty()
+                || self.selected.is_some() && self.players.lookup.history.is_none()) {
                 note = self.older_button(ui);
             }
-            if !self.search_visible() {
-                let open = &mut self.players.lookup.open;
-                if ui.button(if *open { "收起查找" } else { "查找玩家" }).clicked() {
-                    *open = !*open;
-                }
+            if !self.search_tab() {
+                add = ui.button("搜索玩家").clicked();
             }
-            add = ui.button("＋ 查询玩家").clicked();
         });
         if !note.is_empty() {
             ui.text(note).muted().text_size(12);
         }
         if add {
-            self.park()
+            self.open_search_tab()
         } else if let Some(n) = switch.filter(|n| *n != self.players.active) {
+            self.players.nav.trail.clear();
             self.park();
             self.activate(n)
         } else if let Some(n) = close {
-            if n == self.players.active {
-                if self.players.parked.is_empty() {
-                    self.clear_view();
-                    self.players.revealed = None;
-                    self.index = 0;
-                    self.players.home.restore = true;
-                    if self.connected.is_none() {
-                        if let Some(i) = self.local_owner_game() {
-                            self.inspect(i, self.account.clone());
-                            self.players.home.detail = false;
-                        }
-                    } else if self.review_region().is_some() {
-                        self.open_self_history();
+            self.close_player_tab(n);
+        }
+    }
+
+    fn search_tab(&self) -> bool {
+        self.selected.is_none() && self.players.lookup.chosen.is_none()
+            && !self.players.waiting && !self.players.dirty && self.search_visible()
+    }
+
+    fn open_search_tab(&mut self) {
+        if self.search_tab() { return; }
+        self.remember_player();
+        self.park();
+        if let Some(n) = self.players.parked.iter().position(|v| {
+            v.player.is_none() && v.lookup.chosen.is_none() && !v.waiting && !v.dirty
+                && v.query.is_empty() && v.lookup.name.is_empty() && v.lookup.tag.is_empty()
+                && (v.blank || self.games.is_empty())
+        }) {
+            self.activate(n);
+        }
+    }
+
+    fn close_player_tab(&mut self, n: usize) {
+        let id = if n == self.players.active { self.players.nav.current } else {
+            self.players.parked[n - usize::from(n > self.players.active)].id
+        };
+        self.players.nav.trail.retain(|d| *d != Destination::Player(id));
+        if self.players.nav.remote == Some(id) || self.players.home.review_source == Some(id)
+            || self.players.parked.iter().any(|v| v.home.review_source == Some(id))
+        {
+            let lookup = if n == self.players.active {
+                std::mem::take(&mut self.players.lookup)
+            } else {
+                std::mem::take(&mut self.players.parked[n - usize::from(n > self.players.active)].lookup)
+            };
+            self.players.nav.detached.insert(id, lookup);
+        }
+        if n == self.players.active {
+            if self.players.parked.is_empty() {
+                self.new_tab_id();
+                self.clear_view();
+                self.players.revealed = None;
+                self.index = 0;
+                self.players.home.restore = true;
+                if self.connected.is_none() {
+                    if let Some(i) = self.local_owner_game() {
+                        self.inspect(i, self.account.clone());
+                        self.players.home.detail = false;
                     }
-                } else {
-                    self.activate(n.saturating_sub(1))
+                } else if self.review_region().is_some() {
+                    self.open_self_history();
                 }
             } else {
-                self.players
-                    .parked
-                    .remove(n - usize::from(n > self.players.active));
-                if n < self.players.active {
-                    self.players.active -= 1
-                }
+                self.activate(n.saturating_sub(1))
+            }
+        } else {
+            self.players
+                .parked
+                .remove(n - usize::from(n > self.players.active));
+            if n < self.players.active {
+                self.players.active -= 1
             }
         }
     }
     pub(super) fn review(&mut self, ui: &mut Ui) {
+        if self.page == 5 { self.full_review(ui); return; }
         if let Some((region, owner, _)) = self.players.reviews.get_mut().scope.clone()
             && (owner != self.account || self.review_region().as_deref() != Some(&platform_code(&region)))
         {
@@ -509,8 +559,26 @@ impl Dashboard {
                 *self.players.reviews.get_mut() = Reviews::default();
             }
         }
+        if !self.refresh_remote_review(ui, self.players.home.review_source) {
+            self.clear_view();
+            self.players.nav.cutoff = None;
+        }
         self.players.waiting = self.waiting_for_self();
+        while self.players.nav.trail.last() == Some(&Destination::Player(self.players.nav.current)) {
+            self.players.nav.trail.pop();
+        }
+        let tab = self.players.nav.current;
         self.strip(ui);
+        if self.page != 2 || self.players.nav.current != tab {
+            // The outgoing strip may have a different height and widget path.
+            // Restore scroll only after the destination strip has been laid out.
+            ui.request_repaint();
+            return;
+        }
+        ui.key(("player-history", tab), |ui| self.player_content(ui));
+    }
+
+    fn player_content(&mut self, ui: &mut Ui) {
         if self.search_visible() || self.players.lookup.open {
             self.lookup_bar(ui);
         }
@@ -641,10 +709,9 @@ fn player_paging_clicks() -> Result<()> {
         }};
     }
     draw!();
-    click!("查找玩家");
-    assert!(view.0.players.lookup.open);
-    click!("收起查找");
-    assert!(!view.0.players.lookup.open);
+    click!("搜索玩家");
+    assert!(view.0.search_visible());
+    click!("返回");
     click!("添加备注");
     assert!(view.0.players.home.editing);
     click!("收起备注");
@@ -678,7 +745,7 @@ fn player_paging_clicks() -> Result<()> {
     assert_eq!(view.0.index, 20);
     view.0.profile.as_mut().unwrap().note = "draft".into();
     view.0.players.dirty = true;
-    click!("＋ 查询玩家");
+    click!("搜索玩家");
     view.0.submit_lookup("旅人".into(), String::new());
     draw!();
     click!("旅人#001");
@@ -707,7 +774,7 @@ fn player_paging_clicks() -> Result<()> {
     click!("旅人#001");
     assert_eq!(view.0.selected.as_deref(), Some("fixture-1"));
     click!("旅人#000");
-    click!("＋ 查询玩家");
+    click!("搜索玩家");
     view.0.submit_lookup("旅人#001".into(), String::new());
     draw!();
     click!("·  本地");
@@ -857,8 +924,8 @@ fn player_paging_clicks() -> Result<()> {
     assert!(view.0.profile.is_none() && view.0.selected.is_none());
     view.0.games.clear();
     draw!();
-    click!("＋ 查询玩家");
-    assert!(view.0.players.blank);
+    assert!(view.0.search_tab());
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.label() == Some("搜索")));
     assert!(view.0.begin_older_page().is_none());
     Ok(())
 }
@@ -1106,7 +1173,7 @@ fn login_landing() -> Result<()> {
     app.apply_events([connected("HN1")]);
     assert_eq!((app.page, app.index), (2, 2));
     assert!(app.filter.is_empty() && app.queries[1].is_empty());
-    draw(&mut app, "截至本局", Some("self.ppm"))?;
+    draw(&mut app, "最近比赛", Some("self.ppm"))?;
     assert_eq!(app.profile.as_ref().unwrap().puuid, "owner");
     assert_eq!(app.team_order(&app.games[2]), [200, 100]);
     app.inspect(2, "peer-0".into());
@@ -1156,7 +1223,7 @@ fn login_landing() -> Result<()> {
     );
     assert_eq!(app.selected.as_deref(), Some("fresh"));
     assert_eq!(app.games[app.index].game_id, 11);
-    draw(&mut app, "截至本局", Some("first.ppm"))?;
+    draw(&mut app, "最近比赛", Some("first.ppm"))?;
     assert_eq!(app.profile.as_ref().unwrap().puuid, "fresh");
     let late = app.begin_older_page().unwrap();
     app.apply_events([account("another"), connected("HN1")]);
@@ -1264,7 +1331,7 @@ fn close_last_history_tab() -> Result<()> {
     draw!();
     let offset = app.players.home.offset;
     assert!(offset > 0.);
-    click!("＋ 查询玩家", 0);
+    click!("搜索玩家", 0);
     assert!(app.selected.is_none() && app.players.blank);
     app.players.lookup.name = "玩家1".into();
     click!("搜索", 0);
@@ -1287,7 +1354,7 @@ fn close_last_history_tab() -> Result<()> {
     home(&app, "player-0");
     assert!(!app.finish_older_page(&late));
     assert!(app.players.lookup.rows.is_empty() && app.players.lookup.name.is_empty());
-    click!("＋ 查询玩家", 0);
+    click!("搜索玩家", 0);
     click!("×", 1);
     home(&app, "player-0");
     ctx.input.pointer = Some((620., 530.));
@@ -1304,9 +1371,9 @@ fn close_last_history_tab() -> Result<()> {
     draw!();
     click!("×", 0);
     home(&app, "player-0");
-    click!("＋ 查询玩家", 0);
-    click!("＋ 查询玩家", 0);
-    click!("×", 1);
+    click!("搜索玩家", 0);
+    assert_eq!(app.players.parked.len(), 1);
+    assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| n.label() == Some("搜索玩家")));
     click!("×", 0);
     assert!(app.players.parked.is_empty() && app.selected.is_none());
     click!("×", 0);

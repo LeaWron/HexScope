@@ -17,6 +17,7 @@ struct Paging {
     delivered: Option<(u64, std::result::Result<Batch, PageError>)>,
     pending: Option<OlderPage>,
     scope: Option<(String, String, String, bool)>,
+    displaced: Vec<MatchRecord>,
     temporary: std::collections::HashSet<GameKey>,
     note: String,
     stopped: bool,
@@ -145,6 +146,10 @@ impl Dashboard {
             .games
             .extract_if(.., |m| keys.contains(&(m.platform_id.clone(), m.game_id)))
             .collect();
+        if !self.players.pages.displaced.is_empty() {
+            self.games.append(&mut self.players.pages.displaced);
+            self.games.sort_by_key(|m| std::cmp::Reverse(m.game_creation));
+        }
         self.index = current
             .as_ref()
             .and_then(|k| self.locate_game(k))
@@ -165,6 +170,7 @@ impl Dashboard {
         removed
     }
     pub(super) fn permanent(&mut self, m: &MatchRecord) {
+        self.players.pages.displaced.retain(|g| g.platform_id != m.platform_id || g.game_id != m.game_id);
         self.players
             .pages
             .temporary
@@ -224,7 +230,7 @@ impl Dashboard {
                 label(&m.platform_id)
             ));
         }
-        let hint = "身份不完整，请点＋ 查询玩家，用名字#编号查当前区服";
+        let hint = "身份不完整，请点搜索玩家，用名字#编号查当前区服";
         let id = self.selected.as_ref().ok_or(hint)?;
         let p = m.participants.iter().find(|p| p.puuid == *id).ok_or(hint)?;
         if !league_bridge::public_identity(id, &p.riot_name) {
@@ -234,7 +240,7 @@ impl Dashboard {
             || (!p.platform_id.is_empty()
                 && concrete_platform(&p.platform_id).as_ref() != Some(&region))
         {
-            return Err("身份冲突，请点＋ 查询玩家，用名字#编号查当前区服".into());
+            return Err("身份冲突，请点搜索玩家，用名字#编号查当前区服".into());
         }
         Ok((
             owner.clone(),
@@ -244,6 +250,11 @@ impl Dashboard {
         ))
     }
     pub(super) fn poll_pages(&mut self) {
+        let nav = &mut self.players.nav;
+        nav.detached.retain(|&id, _| {
+            nav.remote == Some(id) || self.players.home.review_source == Some(id)
+                || self.players.parked.iter().any(|v| v.home.review_source == Some(id))
+        });
         // A player tab can change the selected match while the same comparison is parked.
         if !self.automation.history
             || self.players.recent.key.as_ref().is_some_and(|(owner, (region, _))| {
@@ -313,6 +324,10 @@ impl Dashboard {
         };
         let restore = self.archive_navigation();
         let checked = page.next_offset.saturating_sub(self.players.pages.offset);
+        if checked == 0 && !page.end {
+            self.players.pages.error(PageError::Repeated);
+            return;
+        }
         self.players.pages.offset = page.next_offset;
         let mut added = 0;
         let mut seen: std::collections::HashSet<_> = self
@@ -462,7 +477,7 @@ impl Dashboard {
             && secs == 0
         {
             pages.retry_after = None;
-            self.request_page();
+            self.request_history_page(ui);
         } else if request || auto || (pages.follow && !disabled) {
             if request {
                 pages.follow = pages.offset == 0
@@ -480,11 +495,19 @@ impl Dashboard {
             } else if !auto {
                 pages.follow = false;
             }
-            self.request_page();
+            self.request_history_page(ui);
         }
         note
     }
+    fn request_history_page(&mut self, ui: &Ui) {
+        let wake = ui.waker();
+        self.enqueue_history_page(move || wake.wake());
+    }
+    #[cfg(test)]
     fn request_page(&mut self) {
+        self.enqueue_history_page(|| {});
+    }
+    fn enqueue_history_page(&mut self, wake: impl FnOnce() + Send + 'static) {
         if self.players.pages.retry_after.is_some() {
             return;
         }
@@ -498,7 +521,7 @@ impl Dashboard {
             if pages.simulated {
                 return;
             }
-            if let Err(e) = pages.cursor.as_mut().unwrap().request(req.serial) {
+            if let Err(e) = pages.cursor.as_mut().unwrap().request_with_wake(req.serial, wake) {
                 pages.submission_failed(e);
             }
         }
@@ -812,7 +835,7 @@ fn member_page_navigation() -> Result<()> {
         "已到末页",
         "返回对局",
         "下页",
-        "＋ 查询玩家",
+        "搜索玩家",
     ] {
         let rect = tree
             .nodes
@@ -1096,6 +1119,12 @@ impl Dashboard {
             ui.request_repaint_after(std::time::Duration::from_secs(1));
             return;
         }
+        // A first page can run before the login token reaches storage.
+        // Retry only that missing session, once per newly saved revision.
+        cache.errors.retain(|id, error| {
+            *error != PageError::SessionMissing
+                || !cache.jobs.get(id).is_some_and(|job| job.retryable() && job.session_updated())
+        });
         if cache.errors.values().any(Recent::transient) && ui.button("重试未加载的战绩").clicked()
         {
             cache.errors.retain(|_, e| !Recent::transient(e));
@@ -1349,7 +1378,7 @@ fn history_connection_recovery() -> Result<()> {
     assert!(concrete_platform("CN-OTHER").is_none());
     app.games[0].participants[1].riot_name.clear();
     assert!(app.page_scope().is_none());
-    assert!(app.history_scope().unwrap_err().contains("＋ 查询玩家"));
+    assert!(app.history_scope().unwrap_err().contains("搜索玩家"));
     app.games[0].participants[1].riot_name = "合成".into();
     app.games[0].participants[2].puuid = "test-1".into();
     assert!(app.page_scope().is_none());

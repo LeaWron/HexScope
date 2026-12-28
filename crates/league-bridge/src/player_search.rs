@@ -51,8 +51,10 @@ pub(super) struct Gate {
     #[cfg(test)]
     profile_requests: usize,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    busy: bool,
     pub(super) retry: Option<Instant>,
+    // The client is bound to one platform. Never retain credentials here.
+    manual_summary: Option<(u64, String, std::sync::Weak<LcuClient>)>,
+    identity_floor: u64,
     serial: u64,
 }
 #[derive(Clone)]
@@ -65,10 +67,11 @@ struct LiveTarget {
     tag: String,
     lease: Option<Instant>,
     seeded: bool,
-    summary: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Clone)]
 struct Session {
+    // Scoped to one selected player and its subsequent pages.
+    summary: Arc<std::sync::atomic::AtomicBool>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     queue: std::sync::Weak<mpsc::SyncSender<older::Work>>,
     state: history::Shared,
@@ -77,7 +80,8 @@ struct Session {
     connection: u64,
     serial: u64,
     live: Option<LiveTarget>,
-    start: Instant,
+    // Only transient lookups are superseded by a new query or age out at 90s.
+    transient: bool,
     attempt: Instant,
 }
 struct Job<T> {
@@ -142,7 +146,7 @@ struct Batch {
 pub struct History {
     header: Option<HeaderRequest>,
     stats: std::cell::RefCell<core_model::Details>,
-    details: Vec<Job<(MatchRecord, Metrics)>>,
+    details: Vec<(i64, Job<(MatchRecord, Metrics)>)>,
     attempted: HashSet<i64>,
     terminal: Option<Error>,
     batches: HashSet<Vec<i64>>,
@@ -156,7 +160,9 @@ pub struct History {
 }
 impl Session {
     fn check(&self, s: &history::State) -> Outcome<()> {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.cancelled.load(Ordering::Acquire)
+            || self.transient && s.search.serial != self.serial
+        {
             return Err(Stale);
         }
         self.check_scope(s)
@@ -164,7 +170,8 @@ impl Session {
     // Dropping a page cancels data delivery, but in-flight denials and limits
     // still apply within the original session.
     fn check_scope(&self, s: &history::State) -> Outcome<()> {
-        if self.start.elapsed() >= Duration::from_secs(90)
+        if self.serial < s.search.identity_floor
+            || self.transient && self.attempt.elapsed() >= Duration::from_secs(90)
             || self.live.as_ref().is_some_and(|live| {
                 s.generation != live.generation
                     || s.scope.as_ref().is_none_or(|v| v.2 != live.game)
@@ -182,7 +189,6 @@ impl Session {
                                 && (live.lease.is_none()
                                     || s.privacy.history_lease(&live.id) != live.lease))
             })
-            || s.search.serial != self.serial
             || s.connection != self.connection
             || !s
                 .owner
@@ -235,14 +241,10 @@ impl Session {
         if g.retry.is_some_and(|t| t > Instant::now()) {
             return Err(RateLimited);
         }
-        if g.busy {
-            return Err(Busy);
-        }
         if new {
             g.serial += 1;
             self.serial = g.serial;
         }
-        g.busy = true;
         drop(s);
         // Each page owns its cancellation flag, independent of the previous job.
         self.cancelled = Default::default();
@@ -252,14 +254,11 @@ impl Session {
             .name("player-lookup".into())
             .spawn(move || {
                 let result = f(&ctx);
-                let mut state = ctx.state.lock().unwrap();
-                if matches!(result, Err(Stale))
-                    && !ctx.cancelled.load(Ordering::Acquire)
-                    && state.search.serial == ctx.serial
-                {
-                    state.search.serial += 1;
+                let state = ctx.state.lock().unwrap();
+                // A stale page cannot invalidate unrelated tabs.
+                if matches!(result, Err(Stale)) {
+                    ctx.cancelled.store(true, Ordering::Release);
                 }
-                state.search.busy = false;
                 // Publish before reading the listener so registration followed by
                 // polling cannot miss a completion between the two operations.
                 let delivered = tx.send(result).is_ok();
@@ -271,7 +270,6 @@ impl Session {
             })
             .is_err()
         {
-            self.state.lock().unwrap().search.busy = false;
             return Err(Unavailable);
         }
         Ok(Job {
@@ -355,6 +353,13 @@ impl Session {
             || !roster::consistent_ids(&me, &self.owner)
             || !same_region(&me, &self.client.c.platform_id)
         {
+            // A confirmed owner mismatch invalidates all older selections.
+            let mut state = self.state.lock().unwrap();
+            if self.check_scope(&state).is_ok() {
+                state.search.serial += 1;
+                state.search.identity_floor = state.search.serial;
+                state.search.manual_summary = None;
+            }
             return Err(Stale);
         }
         Ok(me)
@@ -593,6 +598,54 @@ impl BridgeWorker {
             .unwrap_or_default();
         Ok(search)
     }
+    pub fn participant_history(
+        &self,
+        account: &str,
+        region: &str,
+        id: &str,
+        label: &str,
+    ) -> Outcome<History> {
+        if !roster::ordinary_id(id) || !public_identity(id, label) || account.is_empty() {
+            return Err(Invalid);
+        }
+        let state = self.state.lock().unwrap();
+        let client = state.privacy.current().ok_or(Stale)?.clone();
+        if !same_platform(region, &client.c.platform_id) {
+            return Err(Stale);
+        }
+        let public = state.privacy.public(id);
+        if id != account && public == Some(false) {
+            return Err(Hidden);
+        }
+        let player = Player {
+            puuid: id.into(),
+            platform: client.c.platform_id.clone(),
+            riot_name: label.into(),
+            source: Source::Current,
+        };
+        let session = Session {
+            summary: Arc::new(std::sync::atomic::AtomicBool::new(public == Some(true))),
+            cancelled: Default::default(),
+            state: self.state.clone(),
+            client,
+            owner: account.into(),
+            connection: state.connection,
+            serial: state.search.serial,
+            live: None,
+            transient: false,
+            attempt: Instant::now(),
+            queue: self
+                .commands
+                .pages
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+        };
+        drop(state);
+        session.allowed(id)?;
+        History::start(session, &player)
+    }
+
     pub fn live_history(&self, account: &str, game: &MatchRecord, id: &str) -> Outcome<History> {
         self.live_history_with_archive(account, game, id, &[])
     }
@@ -621,6 +674,7 @@ impl BridgeWorker {
         let lease = s.privacy.history_lease(id);
         let reuse = !s.history_paused && (id == account || lease.is_some());
         let mut session = Session {
+            summary: Default::default(),
             cancelled: Default::default(),
             state: self.state.clone(),
             client: s.privacy.current().ok_or(Stale)?.clone(),
@@ -636,9 +690,8 @@ impl BridgeWorker {
                 tag: p.riot_tag.clone(),
                 lease,
                 seeded: false,
-                summary: Default::default(),
             }),
-            start: Instant::now(),
+            transient: false,
             attempt: Instant::now(),
             queue: self
                 .commands
@@ -664,7 +717,7 @@ impl BridgeWorker {
         let job = if let Some(batch) = seed {
             let live = session.live.as_mut().unwrap();
             live.seeded = true;
-            live.summary.store(true, Ordering::Release);
+            session.summary.store(true, Ordering::Release);
             session.allowed(id)?;
             Job::ready(session, batch)
         } else {
@@ -708,6 +761,7 @@ fn submit(
         return Err(Stale);
     }
     let session = Session {
+        summary: Default::default(),
         cancelled: Default::default(),
         queue: Default::default(),
         state: state.clone(),
@@ -716,7 +770,7 @@ fn submit(
         connection: s.connection,
         serial: s.search.serial,
         live: None,
-        start: Instant::now(),
+        transient: true,
         attempt: Instant::now(),
     };
     drop(s);
@@ -724,6 +778,16 @@ fn submit(
     let job = session.launch(true, move |ctx| {
         let me = ctx.me()?;
         let r = &ctx.client.c.platform_id;
+        // A complete Riot ID already verified by current-summoner is unique.
+        if !n.is_empty()
+            && !t.is_empty()
+            && let Some(player) = candidate(&me, r, Source::Current, &n, &t)
+        {
+            return Ok(Results {
+                players: vec![player],
+                warning: None,
+            });
+        }
         let mut players = vec![];
         let mut warning = None;
         let mut primary_hit = false;
@@ -806,8 +870,19 @@ impl Search {
         let p = player.clone();
         let ctx = &self.job.session;
         ctx.allowed(&p.puuid)?;
-        let job = ctx.clone().launch(false, move |s| s.matches(&p, 0))?;
+        let mut session = ctx.clone();
+        session.summary = Default::default();
+        session.transient = false;
+        let history = History::start(session, player)?;
         self.used.insert(player.puuid.clone());
+        Ok(history)
+    }
+}
+
+impl History {
+    fn start(session: Session, player: &Player) -> Outcome<Self> {
+        let p = player.clone();
+        let job = session.launch(false, move |s| s.matches(&p, 0))?;
         Ok(History {
             job,
             id: player.puuid.clone(),
@@ -860,39 +935,47 @@ impl Session {
         self.allowed(&p.puuid)?;
         self.verify_owner()?;
         self.allowed(&p.puuid)?;
-        // Only this live selection can remember a successful SUMMARY source.
-        let direct = self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.summary.load(Ordering::Acquire))
+        let learned = self.live.is_none() && {
+            let state = self.state.lock().unwrap();
+            state
+                .search
+                .manual_summary
+                .as_ref()
+                .is_some_and(|(connection, owner, client)| {
+                    *connection == self.connection
+                        && owner == &self.owner
+                        && client.ptr_eq(&Arc::downgrade(&self.client))
+                })
+        };
+        let direct = (self.summary.load(Ordering::Acquire) || learned)
             && self.queue.upgrade().is_some()
             && sgp_base_url(&p.platform).is_some()
             && self.state.lock().unwrap().privacy.public(&p.puuid) == Some(true);
-        let result = if direct {
-            Ok(None)
-        } else {
-            self.read_route(
+        let lcu = || {
+            let result = self.read_route(
                 &format!(
                     "/lol-match-history/v1/products/lol/{}/matches?begIndex={start}&endIndex={}",
                     p.puuid,
                     start + 19
                 ),
                 None,
-            )
-        };
-        if matches!(result, Err(Forbidden | Unauthorized)) {
-            let mut s = self.state.lock().unwrap();
-            self.check_scope(&s)?;
-            s.deny(
-                &p.puuid,
-                if matches!(result, Err(Forbidden)) {
-                    403
-                } else {
-                    401
-                },
-                0,
             );
-        }
+            if matches!(result, Err(Forbidden | Unauthorized)) {
+                let mut s = self.state.lock().unwrap();
+                self.check_scope(&s)?;
+                s.deny(
+                    &p.puuid,
+                    if matches!(result, Err(Forbidden)) {
+                        403
+                    } else {
+                        401
+                    },
+                    0,
+                );
+            }
+            result
+        };
+        let mut result = if direct { Ok(None) } else { lcu() };
         // SUMMARY retains its independent, explicit public-profile requirement.
         if matches!(result, Ok(None))
             && self.state.lock().unwrap().privacy.public(&p.puuid) == Some(true)
@@ -926,15 +1009,37 @@ impl Session {
                     }
                 }
             }
-            let result = rx
+            let response = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| Timeout)??;
-            self.verify_owner()?;
-            self.allowed(&p.puuid)?;
-            if let Some(live) = &self.live {
-                live.summary.store(true, Ordering::Release);
+                .map_err(|_| Timeout)?;
+            if direct && self.live.is_none() && matches!(response, Err(NotFound | Unavailable)) {
+                let mut state = self.state.lock().unwrap();
+                self.check(&state)?;
+                state.search.manual_summary = None;
+                self.summary.store(false, Ordering::Release);
             }
-            return Ok(result);
+            // Only a confirmed missing endpoint permits one sequential LCU read.
+            // Never retry a denial, timeout or ambiguous player-level 404.
+            if direct && self.live.is_none() && matches!(response, Err(NotFound)) {
+                self.verify_owner()?;
+                self.allowed(&p.puuid)?;
+                result = lcu();
+            } else {
+                let batch = response.map_err(|e| if e == NotFound { Unavailable } else { e })?;
+                self.verify_owner()?;
+                self.allowed(&p.puuid)?;
+                if !direct && self.live.is_none() {
+                    let mut state = self.state.lock().unwrap();
+                    self.check(&state)?;
+                    state.search.manual_summary = Some((
+                        self.connection,
+                        self.owner.clone(),
+                        Arc::downgrade(&self.client),
+                    ));
+                }
+                self.summary.store(true, Ordering::Release);
+                return Ok(batch);
+            }
         }
         let data = result?.ok_or(Unavailable)?;
         self.verify_owner()?;
@@ -967,6 +1072,14 @@ pub(super) struct Summary {
     tx: mpsc::Sender<Outcome<Batch>>,
 }
 impl Summary {
+    pub(super) fn run_with_storage(self, db: Result<Storage>) {
+        match db {
+            Ok(db) => self.run(&db),
+            Err(_) => {
+                let _ = self.tx.send(Err(Unavailable));
+            }
+        }
+    }
     pub(super) fn run(self, db: &Storage) {
         let _ = self.tx.send(self.fetch(db));
     }
@@ -999,6 +1112,9 @@ impl Summary {
                 }
                 if st.throttle(err.as_ref()) {
                     return RateLimited;
+                }
+                if err.is::<MissingSummaryRoute>() {
+                    return NotFound;
                 }
                 if let Some(status) = history::denial(err.as_ref()) {
                     st.deny(&self.id, status, expiry);
@@ -1073,7 +1189,7 @@ impl History {
     pub fn stats(&self) -> std::cell::Ref<'_, core_model::Details> {
         self.stats.borrow()
     }
-    pub fn prune(&mut self, games: &mut [MatchRecord]) {
+    pub fn prune<'a>(&mut self, games: impl IntoIterator<Item = &'a mut MatchRecord>) {
         let ctx = &self.job.session;
         let state = ctx.state.lock().unwrap();
         for game in games {
@@ -1126,35 +1242,50 @@ impl History {
             let (mut matches, stats) = parse_matches(&data, &p)?;
             Ok((matches.pop().ok_or(Malformed)?, stats))
         })?;
-        self.details.push(job);
+        self.details.push((game, job));
         self.attempted.insert(game);
         Ok(())
     }
     pub fn poll_detail(&mut self, games: &mut [MatchRecord]) -> Option<Outcome<()>> {
+        self.poll_game_detail(games).map(|(_, result)| result)
+    }
+    pub fn poll_game_detail(&mut self, games: &mut [MatchRecord]) -> Option<(i64, Outcome<()>)> {
         let (i, reply) = self
             .details
             .iter_mut()
             .enumerate()
-            .find_map(|(i, job)| job.poll().map(|r| (i, r)))?;
-        self.details.swap_remove(i);
-        Some(self.access().and(reply).and_then(|(game, stats)| {
-            let old = games
-                .iter_mut()
-                .find(|m| {
-                    m.game_id == game.game_id
-                        && m.platform_id == game.platform_id
-                        && m.game_creation == game.game_creation
-                })
-                .ok_or(Malformed)?;
-            if game.participants.len() > old.participants.len() {
-                for (id, values) in stats {
-                    self.save_metrics(id, values);
+            .find_map(|(i, (_, job))| job.poll().map(|r| (i, r)))?;
+        let (id, _) = self.details.swap_remove(i);
+        Some((
+            id,
+            self.access().and(reply).and_then(|(game, stats)| {
+                let old = games
+                    .iter_mut()
+                    .find(|m| {
+                        m.game_id == game.game_id
+                            && m.platform_id == game.platform_id
+                            && m.game_creation == game.game_creation
+                    })
+                    .ok_or(Malformed)?;
+                if game.participants.len() > old.participants.len() {
+                    for (id, values) in stats {
+                        self.save_metrics(id, values);
+                    }
+                    *old = game;
+                    self.prune(games);
                 }
-                *old = game;
-                self.prune(games);
-            }
-            Ok(())
-        }))
+                Ok(())
+            }),
+        ))
+    }
+
+    pub fn matches_selection(&self, worker: &BridgeWorker, owner: &str, player: &Player) -> bool {
+        let ctx = &self.job.session;
+        Arc::ptr_eq(&worker.state, &ctx.state)
+            && ctx.owner == owner
+            && ctx.live.is_none()
+            && &self.player == player
+            && self.valid()
     }
 
     pub fn matches_live(
@@ -1621,6 +1752,37 @@ mod tests {
         assert_eq!(wait(|| search.poll()).unwrap().warning, Some(Unavailable));
     }
     #[test]
+    fn new_search_overtakes_old_work_without_reviving_it() {
+        let state = server(vec![me(), me()]);
+        let mut initial = submit(&state, "owner", "LAB", "Local", "001").unwrap();
+        wait(|| initial.poll()).unwrap();
+        let (release, blocked) = mpsc::channel();
+        let mut old = initial
+            .job
+            .session
+            .clone()
+            .launch(false, move |ctx| {
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                ctx.allowed("owner")
+            })
+            .unwrap();
+        let mut next = submit(&state, "owner", "LAB", "Local", "001").unwrap();
+        wait(|| next.poll()).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(old.rx.take().unwrap().recv().unwrap(), Err(Stale));
+        assert!(!initial.valid());
+        assert!(next.valid());
+    }
+    #[test]
+    fn exact_self_uses_current_identity_only() {
+        let state = server(vec![me()]);
+        let mut q = submit(&state, "owner", "LAB", "Local", "001").unwrap();
+        let rows = wait(|| q.poll()).unwrap();
+        assert_eq!(rows.warning, None);
+        assert_eq!(rows.players.len(), 1);
+        assert_eq!(rows.players[0].source, Source::Current);
+    }
+    #[test]
     fn partial_self_does_not_suppress_exact_friend() {
         let mut owner = me();
         owner.2["gameName"] = "晨星！".into();
@@ -1848,7 +2010,8 @@ mod tests {
             );
             let mut next = submit(&s, "owner", "LAB", "", "001").unwrap();
             assert!(wait(|| next.poll()).is_ok());
-            assert!(!h.valid() && !q.valid());
+            assert_eq!(s.lock().unwrap().search.history_requests, 1);
+            assert!(h.valid() && !q.valid());
             s.lock().unwrap().owner = None;
             assert!(!h.valid() && !q.valid());
         }
@@ -2007,20 +2170,51 @@ mod tests {
 
     #[test]
     fn live_missing_route_probes_once_for_two_pages() -> Result<()> {
+        missing_route_pages(true)
+    }
+
+    #[test]
+    fn selected_missing_route_probes_once_for_two_pages() -> Result<()> {
+        missing_route_pages(false)
+    }
+
+    fn missing_route_pages(live: bool) -> Result<()> {
         let (mut worker, _) = older::tests::fixture();
         let (tx, rx) = mpsc::sync_channel(1);
         worker.commands.pages = Some(Arc::new(tx));
-        worker.state = regional_server(
-            "HN1",
-            vec![
+        let mut script = vec![];
+        if !live {
+            script.extend([me(), (ALIAS, 200, json!([other()])), me()]);
+        }
+        script.extend([
+            me(),
+            (GAMES, 404, json!({"errorCode":"ROUTE_NOT_FOUND"})),
+            me(),
+            me(),
+            me(),
+            me(),
+        ]);
+        if !live {
+            // Fresh selection on this connection, then a new connection.
+            script.extend([me(), (ALIAS, 200, json!([other()])), me(), me(), me()]);
+            script.extend([
                 me(),
-                (GAMES, 404, json!({"errorCode":"ROUTE_NOT_FOUND"})),
+                (ALIAS, 200, json!([other()])),
                 me(),
                 me(),
                 me(),
+                (GAMES, 200, json!({"games":{"gameCount":0,"games":[]}})),
                 me(),
-            ],
-        );
+            ]);
+            script.extend([
+                me(),
+                (ALIAS, 200, json!([other()])),
+                me(),
+                me(),
+                (GAMES, 403, json!({})),
+            ]);
+        }
+        worker.state = regional_server("HN1", script);
         let game = parse_sgp_match_json(
             "HN1",
             br#"{"gameId":100,"participants":[{"puuid":"other","riotIdGameName":"New User"}]}"#,
@@ -2031,7 +2225,15 @@ mod tests {
             st.privacy.roster(&game);
             st.privacy.seed_public("other");
         }
-        let mut h = worker.live_history("owner", &game, "other").unwrap();
+        let mut h = if live {
+            worker.live_history("owner", &game, "other").unwrap()
+        } else {
+            let mut search = worker
+                .search_players("owner", "HN1", "New User", "00X")
+                .unwrap();
+            let player = wait(|| search.poll()).unwrap().players.remove(0);
+            search.history(&player).unwrap()
+        };
         for start in [0, 1] {
             if start > 0 {
                 h.more().unwrap();
@@ -2054,6 +2256,51 @@ mod tests {
         }
         assert!(h.ended());
         assert_eq!(worker.state.lock().unwrap().search.history_requests, 1);
+        if !live {
+            let select = || {
+                let mut search = worker
+                    .search_players("owner", "HN1", "New User", "00X")
+                    .unwrap();
+                let player = wait(|| search.poll()).unwrap().players.remove(0);
+                (search.history(&player).unwrap(), search)
+            };
+            let (mut again, _search) = select();
+            let older::Work::Lookup(req) = rx.recv_timeout(Duration::from_secs(3))? else {
+                panic!()
+            };
+            assert_eq!(req.start, 0);
+            req.tx
+                .send(Ok(Batch {
+                    ids: vec![100],
+                    rows: vec![game],
+                    end: true,
+                    stats: Default::default(),
+                }))
+                .unwrap();
+            assert_eq!(wait(|| again.poll()).unwrap().len(), 1);
+            assert_eq!(worker.state.lock().unwrap().search.history_requests, 1);
+            let (mut recovered, _search) = select();
+            let older::Work::Lookup(req) = rx.recv_timeout(Duration::from_secs(3))? else {
+                panic!()
+            };
+            req.tx.send(Err(NotFound)).unwrap();
+            assert!(wait(|| recovered.poll()).unwrap().is_empty());
+            let mut state = worker.state.lock().unwrap();
+            assert!(state.search.manual_summary.is_none());
+            assert_eq!(state.search.history_requests, 2);
+            // Restore the old hint to independently exercise connection isolation.
+            state.search.manual_summary = Some((
+                state.connection,
+                "owner".into(),
+                Arc::downgrade(state.privacy.current().unwrap()),
+            ));
+            drop(state);
+            worker.state.lock().unwrap().connection += 1;
+            let (mut fresh, _search) = select();
+            assert!(matches!(wait(|| fresh.poll()), Err(Forbidden)));
+            assert_eq!(worker.state.lock().unwrap().search.history_requests, 3);
+            assert!(rx.try_recv().is_err());
+        }
         Ok(())
     }
 
@@ -2068,6 +2315,7 @@ mod tests {
             vec![
                 me(),
                 (GAMES, 200, json!({"games":{"gameCount":1,"games":[row]}})),
+                me(),
                 me(),
                 me(),
                 (
@@ -2089,13 +2337,20 @@ mod tests {
         let state = Arc::downgrade(&worker.state);
         worker.on_history_ready(move || {
             let state = state.upgrade().unwrap();
-            assert!(!state.lock().unwrap().search.busy);
+            drop(state.lock().unwrap());
             tx.send(()).unwrap();
         });
         let mut h = worker.live_history("owner", &game, "other").unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(h.poll().unwrap().unwrap()[0].game_id, 17);
         assert!(!h.ended());
+        let mut next = worker
+            .search_players("owner", "HN1", "Local", "001")
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(next.poll().unwrap().is_ok());
+        assert!(h.matches_live(&worker, "owner", &game, "other"));
+        assert_eq!(worker.state.lock().unwrap().search.history_requests, 1);
         h.more().unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(h.poll().unwrap().unwrap().is_empty());
@@ -2255,6 +2510,73 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn participant_summary_first() -> Result<()> {
+        let (mut worker, _) = older::tests::fixture();
+        let (tx, rx) = mpsc::sync_channel(1);
+        worker.commands.pages = Some(Arc::new(tx));
+        worker.state = regional_server("HN1", vec![me()]);
+        worker.state.lock().unwrap().privacy.seed_public("other");
+        let mut h = worker
+            .participant_history("owner", "CN_HN1", "other", "New User")
+            .unwrap();
+        let older::Work::Lookup(request) = rx.recv_timeout(Duration::from_secs(5))? else {
+            panic!("expected summary")
+        };
+        assert_eq!(request.id, "other");
+        let mut state = worker.state.lock().unwrap();
+        assert_eq!(state.search.history_requests, 0);
+        let client = state.privacy.current().unwrap().clone();
+        state.privacy.hide(&client, "other");
+        drop(state);
+        assert_eq!(h.access(), Err(Hidden));
+        assert!(
+            worker
+                .participant_history("owner", "HN1", "other", "New User")
+                .is_err()
+        );
+        drop(request);
+        assert!(wait(|| h.poll()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn participant_direct_loopback() {
+        let (mut worker, _) = older::tests::fixture();
+        worker.state = server(vec![
+            me(),
+            (
+                GAMES,
+                200,
+                json!({"platformId":"LAB","games":{
+                    "totalCount":1,"gameCount":1,"games":[{"gameId":42,"gameDuration":300,"gameCreation":1000,
+                    "participantIdentities":[{"player":{"puuid":"other","platformId":"LAB"},"participantId":2}],
+                    "participants":[{"participantId":2,"championId":11,"stats":{"kills":9,"win":true}}]}]
+                }}),
+            ),
+            me(),
+        ]);
+        for (account, region, id) in [
+            ("owner", "NA1", "other"),
+            ("wrong", "LAB", "other"),
+            ("owner", "LAB", "../other"),
+        ] {
+            assert!(
+                worker
+                    .participant_history(account, region, id, "New User")
+                    .is_err()
+            );
+        }
+        let mut h = worker
+            .participant_history("owner", "LAB", "other", "New User")
+            .unwrap();
+        let games = wait(|| h.poll()).unwrap();
+        assert_eq!(games[0].game_id, 42);
+        assert_eq!(games[0].participants[0].puuid, "other");
+        worker.state.lock().unwrap().deny("other", 403, 0);
+        assert!(h.access().is_err());
+    }
+
+    #[test]
     fn public_pages_retry_overlap_and_end() {
         let next = "/lol-match-history/v1/products/lol/other/matches?begIndex=20&endIndex=39";
         let last = "/lol-match-history/v1/products/lol/other/matches?begIndex=40&endIndex=59";
@@ -2306,7 +2628,9 @@ mod tests {
         let mut game = json!({"gameId":7,"platformId":"LAB","gameDuration":300,"gameCreation":1000,
             "participantIdentities":[{"player":{"puuid":"other"},"participantId":2}],
             "participants":[{"participantId":2,"championId":11,"teamId":100,"stats":{"kills":9,"win":true}}]});
-        let page = json!({"games":{"games":[game]}});
+        let mut failed = game.clone();
+        failed["gameId"] = json!(9);
+        let page = json!({"games":{"games":[game, failed]}});
         for (seat, uid, visibility) in [(3, "peer", "VISIBLE"), (4, "masked", "HIDDEN")] {
             game["participantIdentities"].as_array_mut().unwrap().push(json!({
                 "participantId":seat,"player":{"puuid":uid,"gameName":"Ally","nameVisibilityType":visibility}}));
@@ -2330,6 +2654,8 @@ mod tests {
             ("/lol-ranked/v1/ranked-stats/other", 200, ranks),
             me(),
             me(),
+            ("/lol-match-history/v1/games/9", 404, json!({})),
+            me(),
             ("/lol-match-history/v1/games/7", 200, game.clone()),
             me(),
         ]);
@@ -2345,19 +2671,26 @@ mod tests {
         assert!(matches!(header.solo, SoloRank::Ranked { lp: 15, .. }));
         assert!(matches!(header.flex, SoloRank::Ranked { lp: 39, .. }));
         assert_eq!(s.lock().unwrap().search.history_requests, 1);
+        h.expand(9).unwrap();
+        let (failed_id, failure) = wait(|| h.poll_game_detail(&mut rows).map(Ok)).unwrap();
+        assert_eq!((failed_id, failure), (9, Err(NotFound)));
+        assert!(!h.needs_detail(9));
         assert!(h.needs_detail(7));
         assert!(!h.needs_detail(8));
         assert_eq!(h.expand(8), Err(Invalid));
         h.expand(7).unwrap();
         h.expand(7).unwrap();
-        wait(|| h.poll_detail(&mut rows)).unwrap();
-        assert_eq!(rows, full);
+        let (id, result) = wait(|| h.poll_game_detail(&mut rows).map(Ok)).unwrap();
+        assert_eq!(id, 7);
+        result.unwrap();
+        assert_eq!(rows[0], full[0]);
+        assert_eq!(rows[1].participants.len(), 1);
         assert!(!h.needs_detail(7));
         assert_eq!(h.stats()["3:LAB:7:other"]["historyCount"], 3.);
         assert_eq!(h.stats()["3:LAB:7:peer"]["totalMinionsKilled"], 121.);
         assert!(!h.stats()["3:LAB:7:peer"].contains_key("kills"));
         h.expand(7).unwrap();
-        assert_eq!(s.lock().unwrap().search.history_requests, 2);
+        assert_eq!(s.lock().unwrap().search.history_requests, 3);
         s.lock().unwrap().denied.insert("peer".into());
         h.prune(&mut rows);
         assert_eq!(rows[0].participants.len(), 1);
@@ -2366,6 +2699,25 @@ mod tests {
         assert!(h.header().is_none());
     }
 
+    #[test]
+    fn owner_mismatch_expires_previous_selection() {
+        let s = server(vec![
+            me(),
+            (ALIAS, 200, json!([other()])),
+            me(),
+            me(),
+            (GAMES, 200, json!({"games":{"games":[]}})),
+            me(),
+            (ME, 200, other()),
+        ]);
+        let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
+        let p = wait(|| q.poll()).unwrap().players.remove(0);
+        let mut h = q.history(&p).unwrap();
+        wait(|| h.poll()).unwrap();
+        let mut next = submit(&s, "owner", "LAB", "Local", "001").unwrap();
+        assert_eq!(wait(|| next.poll()).err(), Some(Stale));
+        assert_eq!(h.access(), Err(Stale));
+    }
     #[test]
     fn selected_only() {
         let games = json!({"platformId":"LAB","games":{"games":[{"platformId":"LAB","gameId":7,"gameDuration":300,"gameCreation":1000,"participantIdentities":[{"player":{"puuid":"other"},"participantId":2}],"participants":[{"participantId":1},{"participantId":2,"championId":11,"stats":{"kills":9,"win":true}}]}]}});
@@ -2388,7 +2740,7 @@ mod tests {
         assert_eq!(rows[0].participants.len(), 1);
         assert_eq!(rows[0].participants[0].kills, 9);
         assert!(s.lock().unwrap().scope.is_none());
-        q.job.session.start -= Duration::from_secs(91);
+        q.job.session.attempt -= Duration::from_secs(91);
         assert!(!q.valid());
     }
     #[test]
@@ -2443,8 +2795,8 @@ mod tests {
         assert_eq!(worker.search_cooldown_secs(), 0);
         h.more().unwrap();
         assert!(wait(|| h.poll()).unwrap().is_empty());
-        h.job.session.start -= Duration::from_secs(91);
-        assert_eq!(h.access(), Err(Stale));
+        h.job.session.attempt -= Duration::from_secs(91);
+        assert_eq!(h.access(), Ok(()));
         let st = worker.state.lock().unwrap();
         assert_eq!(
             (st.search.history_requests, st.search.profile_requests),

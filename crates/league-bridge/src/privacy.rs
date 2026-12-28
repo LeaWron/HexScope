@@ -23,6 +23,8 @@ pub(super) struct Cache {
     visible_live: HashMap<String, (Instant, Instant)>,
     signal: Option<mpsc::SyncSender<()>>,
     queue: VecDeque<(String, Instant)>,
+    // A roster re-entry issues a different lease even for the same PUUID.
+    fetching: HashMap<String, (Option<Instant>, std::sync::Weak<()>)>,
     revoked: HashMap<String, Instant>,
     results: HashMap<String, (Outcome, Instant)>,
     pub(super) retry: Option<Instant>,
@@ -317,6 +319,11 @@ impl Cache {
             return result == Outcome::Known(true);
         }
         if self.retry.is_some_and(|end| now < end) {
+            return false;
+        }
+        if self.fetching.get(id).is_some_and(|(lease, token)| {
+            *lease == self.automatic.get(id).copied() && token.strong_count() != 0
+        }) {
             return false;
         }
         self.queue.retain(|(_, t)| t.elapsed() < VISIBLE);
@@ -822,9 +829,16 @@ pub(super) fn start(state: &history::Shared) {
                     continue;
                 }
                 let mut jobs = Vec::new();
+                st.privacy
+                    .fetching
+                    .retain(|_, (_, token)| token.strong_count() != 0);
                 while let Some((client, id)) = st.privacy.next() {
                     let issued = st.privacy.automatic.get(&id).copied();
-                    jobs.push((client, id, issued));
+                    let token = Arc::new(());
+                    st.privacy
+                        .fetching
+                        .insert(id.clone(), (issued, Arc::downgrade(&token)));
+                    jobs.push((client, id, issued, token));
                 }
                 let numbers = numeric::take(&mut st);
                 (
@@ -835,77 +849,76 @@ pub(super) fn start(state: &history::Shared) {
                     st.generation,
                 )
             };
-            thread::scope(|scope| {
-                for number in numbers {
-                    let state = &state;
-                    scope.spawn(move || number.run(state));
-                }
-                for (client, id, issued) in jobs {
-                    let owner = owner.clone();
-                    let state = &state;
-                    scope.spawn(move || {
-                        if !owner
-                            .as_ref()
-                            .is_some_and(|(a, r)| !a.is_empty() && r == &client.c.platform_id)
-                        {
-                            return;
-                        }
-                        {
-                            let st = state.lock().unwrap();
-                            if st.cooling_down()
-                                || st.generation != generation
-                                || st.connection != connection
-                                || st.owner != owner
-                                || st.denied.contains(&id)
-                                || st.privacy.automatic.get(&id).copied() != issued
-                                || !st
-                                    .privacy
-                                    .current()
-                                    .is_some_and(|c| Arc::ptr_eq(c, &client))
-                            {
-                                return;
-                            }
-                        }
-                        let mut name = None;
-                        let result = fetch(&client, &id, &mut name);
-                        let mut st = state.lock().unwrap();
-                        if st.generation != generation
-                            || st.privacy.automatic.get(&id).copied() != issued
+            for number in numbers {
+                let state = state.clone();
+                thread::spawn(move || number.run(&state));
+            }
+            for (client, id, issued, token) in jobs {
+                let owner = owner.clone();
+                let state = state.clone();
+                thread::spawn(move || {
+                    let _flight = token;
+                    if !owner
+                        .as_ref()
+                        .is_some_and(|(a, r)| !a.is_empty() && r == &client.c.platform_id)
+                    {
+                        return;
+                    }
+                    {
+                        let st = state.lock().unwrap();
+                        if st.cooling_down()
+                            || st.generation != generation
                             || st.connection != connection
                             || st.owner != owner
+                            || st.denied.contains(&id)
+                            || st.privacy.automatic.get(&id).copied() != issued
+                            || !st
+                                .privacy
+                                .current()
+                                .is_some_and(|c| Arc::ptr_eq(c, &client))
                         {
                             return;
                         }
-                        if !st
-                            .privacy
-                            .current()
-                            .is_some_and(|c| Arc::ptr_eq(c, &client))
+                    }
+                    let mut name = None;
+                    let result = fetch(&client, &id, &mut name);
+                    let mut st = state.lock().unwrap();
+                    if st.generation != generation
+                        || st.privacy.automatic.get(&id).copied() != issued
+                        || st.connection != connection
+                        || st.owner != owner
+                    {
+                        return;
+                    }
+                    if !st
+                        .privacy
+                        .current()
+                        .is_some_and(|c| Arc::ptr_eq(c, &client))
+                    {
+                        return;
+                    }
+                    if let Outcome::Denied(code) = result {
+                        st.deny(&id, code, 0);
+                    } else if let Outcome::Limited(end) = result {
+                        st.summary_retry = st.summary_retry.max(Some(end));
+                    }
+                    if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
+                        || !st.privacy.revoked_since(&id, started)
+                    {
+                        let public = result == Outcome::Known(false)
+                            && st.privacy.automatic.contains_key(&id);
+                        st.privacy.finish_named(&client, id, result, name);
+                        if public
+                            && !st.profile_pending
+                            && let Some(tx) = st.profile_tx.upgrade()
                         {
-                            return;
+                            st.profile_pending = true;
+                            drop(st);
+                            let _ = tx.send((generation, Command::ProfileReady));
                         }
-                        if let Outcome::Denied(code) = result {
-                            st.deny(&id, code, 0);
-                        } else if let Outcome::Limited(end) = result {
-                            st.summary_retry = st.summary_retry.max(Some(end));
-                        }
-                        if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
-                            || !st.privacy.revoked_since(&id, started)
-                        {
-                            let public = result == Outcome::Known(false)
-                                && st.privacy.automatic.contains_key(&id);
-                            st.privacy.finish_named(&client, id, result, name);
-                            if public
-                                && !st.profile_pending
-                                && let Some(tx) = st.profile_tx.upgrade()
-                            {
-                                st.profile_pending = true;
-                                drop(st);
-                                let _ = tx.send((generation, Command::ProfileReady));
-                            }
-                        }
-                    });
-                }
-            });
+                    }
+                });
+            }
         }
     });
 }
@@ -914,6 +927,25 @@ pub(super) fn start(state: &history::Shared) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn profile_demand_joins_only_the_same_roster_lease() {
+        let mut cache = Cache::default();
+        let token = Arc::new(());
+        cache
+            .fetching
+            .insert("p".into(), (None, Arc::downgrade(&token)));
+        cache.demand("p");
+        assert!(cache.queue.is_empty());
+        cache.automatic.insert("p".into(), Instant::now());
+        cache.demand("p");
+        assert_eq!(cache.queue.len(), 1);
+        cache.queue.clear();
+        cache.automatic.clear();
+        drop(token);
+        cache.demand("p");
+        assert_eq!(cache.queue.len(), 1);
+    }
 
     #[test]
     fn public_numeric_labels_and_absent_identifier_aliases() {

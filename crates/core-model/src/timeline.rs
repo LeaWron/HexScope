@@ -58,17 +58,20 @@ pub fn perks(summary: &str, puuid: &str) -> Vec<i64> {
     runes(summary, puuid).unwrap_or_default()
 }
 fn read(raw: &str) -> Option<V> {
-    if raw.len() > 8 * 1024 * 1024
-        || raw
-            .bytes()
-            .filter(|b| matches!(b, b',' | b'[' | b'{'))
-            .take(500001)
-            .count()
-            > 500000
-    {
+    if !within_limits(raw.as_bytes()) {
         return None;
     }
     serde_json::from_str(raw).ok()
+}
+fn within_limits(raw: &[u8]) -> bool {
+    raw.len() <= 8 * 1024 * 1024
+        && raw
+            .iter()
+            .copied()
+            .filter(|b| matches!(b, b',' | b'[' | b'{'))
+            .take(500001)
+            .count()
+            <= 500000
 }
 fn body(v: &V) -> &V {
     v.get("json").or_else(|| v.get("info")).unwrap_or(v)
@@ -287,7 +290,18 @@ fn event(e: &V) -> Option<Event> {
 }
 fn counts(raw: &str, id: i64) -> [Option<i64>; 6] {
     let Some(v) = read(raw) else { return [None; 6] };
-    let mut teams = rows(&body(&v)["teams"]).filter(|t| positive(&t["teamId"]) == Some(id));
+    objective_counts(&v, id)
+}
+
+pub fn archive_objectives(raw: &[u8], root: &V) -> [[Option<i64>; 6]; 2] {
+    if !within_limits(raw) {
+        return [[None; 6]; 2];
+    }
+    [100, 200].map(|id| objective_counts(root, id))
+}
+
+fn objective_counts(v: &V, id: i64) -> [Option<i64>; 6] {
+    let mut teams = rows(&body(v)["teams"]).filter(|t| positive(&t["teamId"]) == Some(id));
     let Some(t) = teams.next() else {
         return [None; 6];
     };

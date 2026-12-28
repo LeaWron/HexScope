@@ -69,6 +69,12 @@ impl Book {
                 },
             );
         }
+        for (id, title) in Dashboard::indexed_titles() {
+            heroes.entry(id).or_insert_with(|| Hero {
+                name: title.to_owned(),
+                ..Default::default()
+            });
+        }
         for a in &app.dict.assets {
             if a.icon.starts_with("champion/") {
                 heroes.entry(a.id).or_insert_with(|| Hero {
@@ -306,4 +312,23 @@ fn attached_rows_keep_holes_and_identity() {
     assert_eq!(b.attached(&d).draft[4].text, "B 51.0%\n我·第106/173");
     b.heroes.get_mut(&6).unwrap().stat = None;
     assert!(!b.attached(&d).draft.iter().any(|t| t.me));
+}
+
+#[test]
+fn titles_without_band_or_dictionary() -> super::Result<()> {
+    let mut app = Dashboard::load(super::Storage::open(":memory:")?, String::new())?;
+    app.band = 3;
+    app.meta.bands.clear();
+    app.dict.assets.clear();
+    let book = Book::new(&app);
+    assert_eq!(book.total, 0);
+    for (id, title) in Dashboard::indexed_titles() {
+        assert_eq!(book.heroes[&id].name, title);
+        assert!(book.heroes[&id].stat.is_none());
+        assert_ne!(app.champion_personal_name(id).unwrap(), title);
+    }
+    assert_eq!(book.heroes[&11].name, "无极剑圣");
+    assert_eq!(app.champion_personal_name(11), Some("易"));
+    assert_eq!(app.champion_personal_name(9999), None);
+    Ok(())
 }

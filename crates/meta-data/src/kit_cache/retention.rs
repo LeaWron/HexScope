@@ -34,12 +34,17 @@ pub(crate) struct Refresh<'a> {
 
 impl KitCache {
     pub(crate) fn begin(&self, active: Option<(&str, &str)>) -> Result<Refresh<'_>, String> {
+        let path = self.root.join("refresh.lock");
+        // Windows LockFileEx rejects append-only handles.
         let lock = File::options()
             .create(true)
-            .append(true)
-            .open(self.root.join("refresh.lock"))
-            .map_err(|e| e.to_string())?;
-        lock.lock().map_err(|e| e.to_string())?;
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("打开同步锁 {} 失败：{e}", path.display()))?;
+        lock.lock()
+            .map_err(|e| format!("获取同步锁 {} 失败：{e}", path.display()))?;
         let file = self.root.join("batches-v1");
         // Without a verified index we have no evidence of ownership. Relearn
         // paths on access, leaving existing objects and partial downloads intact.
@@ -72,14 +77,7 @@ impl KitCache {
 impl Refresh<'_> {
     fn persist(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec(&self.index).map_err(|e| e.to_string())?;
-        loop {
-            match save(&self.file, &bytes) {
-                // A reused PID can collide with a crashed writer's temporary
-                // file. Each save reserves a fresh sequence number.
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                result => return result.map_err(|e| format!("写入 ARAMKit 缓存索引失败：{e}")),
-            }
-        }
+        save(&self.file, &bytes).map_err(|e| format!("写入 ARAMKit 缓存索引失败：{e}"))
     }
 
     fn prune(&mut self) -> Result<(), String> {
@@ -95,10 +93,10 @@ impl Refresh<'_> {
             }
             let object = self.cache.root.join(cache_key(path));
             for file in [object.with_extension("part"), object] {
-                if let Err(e) = fs::remove_file(file)
+                if let Err(e) = fs::remove_file(&file)
                     && e.kind() != io::ErrorKind::NotFound
                 {
-                    failure = Some(e);
+                    failure = Some(format!("清理 ARAMKit 旧缓存 {} 失败：{e}", file.display()));
                     return true;
                 }
             }
@@ -106,7 +104,7 @@ impl Refresh<'_> {
         });
         index.retry.retain(|p| index.paths.contains(p));
         if let Some(e) = failure {
-            return Err(format!("清理 ARAMKit 旧缓存失败：{e}"));
+            return Err(e);
         }
         self.persist()
     }
@@ -230,7 +228,7 @@ fn recover_index_and_keep_untracked_objects() {
     let tx = cache.begin(None).unwrap();
     fs::remove_file(&file).unwrap();
     fs::create_dir(&file).unwrap();
-    assert!(tx.finish(true).is_err());
+    assert!(tx.finish(true).unwrap_err().contains("替换"));
     assert!(cache.begin(None).is_err());
     fs::remove_dir_all(cache.root).unwrap();
 }
@@ -258,4 +256,33 @@ fn transport_failure_keeps_accepted_object() {
     assert!(!tx.prepare(failed).unwrap());
     drop(tx);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn refresh_lock_exclusive_and_reusable() {
+    let cache = test_cache("refresh-lock");
+    let path = cache.root.join("refresh.lock");
+    fs::write(&path, b"existing").unwrap();
+    #[cfg(windows)]
+    {
+        // RC.7 opened this exact file for append only.
+        let old = File::options().append(true).open(&path).unwrap();
+        assert_eq!(old.lock().unwrap_err().raw_os_error(), Some(5));
+    }
+    let other = File::options().read(true).write(true).open(&path).unwrap();
+    let refresh = cache.begin(None).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    refresh.finish(true).unwrap();
+    other.try_lock().unwrap();
+    drop(other);
+    cache.begin(None).unwrap().finish(true).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"existing");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let error = cache.begin(None).err().unwrap();
+    assert!(error.contains("打开同步锁") && error.contains(&path.display().to_string()));
+    fs::remove_dir_all(cache.root).unwrap();
 }

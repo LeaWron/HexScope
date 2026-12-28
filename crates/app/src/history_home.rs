@@ -1,6 +1,7 @@
 include!("history_cards.rs");
 #[derive(Default)]
 struct HistoryHome {
+    review_source: Option<u64>,
     header: Option<lookup::HeaderRequest>,
     cards: HistoryCards,
     remote: RemoteHistory,
@@ -11,6 +12,9 @@ struct HistoryHome {
     offset: f32,
     page: usize,
     filters: HistoryFilters,
+    filters_open: bool,
+    advance: bool,
+    fill_size: bool,
     query: String,
     roster: bool,
     data: Option<HistoryData>,
@@ -18,6 +22,7 @@ struct HistoryHome {
     matching: Vec<usize>,
     wins: usize,
     losses: usize,
+    remakes: usize,
     searched: Option<String>,
     people: Vec<usize>,
 }
@@ -31,6 +36,25 @@ struct HistoryFilters {
     peer: String,
     ally: Option<bool>,
 }
+impl HistoryFilters {
+    fn accepts_day(&self, date: &str) -> bool {
+        if let Some((from, to)) = self.day.split_once("..") {
+            return date.get(..10).is_some_and(|day| from <= day && day <= to);
+        }
+        date.starts_with(&self.day)
+    }
+
+    fn accepts_result(&self, outcome: Option<bool>, remake: bool) -> bool {
+        match self.result {
+            0 => true,
+            1 => outcome == Some(true),
+            2 => outcome == Some(false),
+            3 => outcome.is_none() && !remake,
+            4 => remake,
+            _ => false,
+        }
+    }
+}
 struct HistoryRow {
     starred: bool,
     i: usize,
@@ -39,6 +63,7 @@ struct HistoryRow {
     hero: String,
     mode: String,
     outcome: Option<bool>,
+    remake: bool,
     peers: Vec<(String, bool)>,
 }
 impl HistoryRow {
@@ -47,16 +72,10 @@ impl HistoryRow {
     }
     fn matches(&self, f: &HistoryFilters) -> bool {
         (!f.stars || self.starred)
-            && (f.day.is_empty() || self.date.starts_with(&f.day))
+            && f.accepts_day(&self.date)
             && (f.hero.is_empty() || self.hero == f.hero)
             && (f.mode.is_empty() || self.mode == f.mode)
-            && (f.result == 0
-                || self.outcome
-                    == match f.result {
-                        1 => Some(true),
-                        2 => Some(false),
-                        _ => None,
-                    })
+            && f.accepts_result(self.outcome, self.remake)
             && (f.peer.is_empty()
                 || self
                     .relation(&f.peer)
@@ -102,7 +121,137 @@ fn history_visible(m: &MatchRecord, q: &P) -> bool {
             || platform_code(&q.platform_id) == platform_code(&m.platform_id))
 }
 
+fn history_modes() -> std::collections::BTreeSet<String> {
+    [420, 440, 430, 450, 2400, 0].into_iter()
+        .map(|queue_id| match_mode(&MatchRecord { queue_id, ..Default::default() }))
+        .collect()
+}
+
+fn history_date_input(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let format = match raw.len() {
+        8 => "%Y%m%d",
+        10 => "%Y-%m-%d",
+        _ => return None,
+    };
+    chrono::NaiveDate::parse_from_str(raw, format).ok()
+        .filter(|d| d.format(format).to_string() == raw)
+        .map(|d| d.to_string())
+}
+
+fn history_date_select(ui: &mut Ui, day: &mut String, days: &[(String, String)]) {
+    let today = chrono::Local::now().date_naive();
+    let ranges = [7, 30].map(|n| {
+        (format!("{}..{today}", today - chrono::Days::new(n - 1)), format!("近 {n} 天"))
+    });
+    let label = if day.is_empty() { "全部日期" } else {
+        ranges.iter().find(|(key, _)| key == day).map_or(day.as_str(), |(_, label)| label)
+    };
+    let trigger = ui.button(label).outline().icon_end(cpui::IconName::ChevronDown)
+        .w_fill().response();
+    ui.popover(&trigger).w(224).children(|ui| {
+        let mut draft = ui.local("history-date", String::new);
+        if trigger.clicked() {
+            draft.clear();
+        }
+        let input = ui.text_input(&mut draft).placeholder("YYYY-MM-DD").clearable().w_fill().response();
+        if trigger.clicked() {
+            ui.focus(&input);
+        }
+        if !draft.is_empty() {
+            if let Some(date) = history_date_input(&draft) {
+                if ui.menu_item(format!("选择 {date}")).clicked() {
+                    *day = date;
+                    ui.close_popover();
+                }
+            } else {
+                ui.text("请输入有效日期 YYYY-MM-DD").muted();
+            }
+        }
+        ui.local_mut("history-date", String::new, |s| *s = draft);
+        ui.scroll().w_fill().h(32 * (days.len() + ranges.len()).min(7) as i32).children(|ui| {
+            for (key, label) in days.iter().take(1).chain(&ranges).chain(days.iter().skip(1)) {
+                if ui.menu_item(label).clicked() {
+                    day.clone_from(key);
+                    ui.close_popover();
+                }
+            }
+        });
+    });
+}
+
 impl Dashboard {
+    fn history_filter_controls(&self, ui: &mut Ui, f: &mut HistoryFilters,
+        expanded: &mut bool, data: &HistoryData, allowed: bool) {
+        let t = ui.theme();
+        let count = [!f.day.is_empty(), !f.hero.is_empty(), !f.mode.is_empty(),
+            f.result != 0, f.stars, !f.peer.is_empty()].into_iter().filter(|v| *v).count();
+        ui.row().items_center().gap(6).children(|ui| {
+            if ui.button(if *expanded { "收起筛选" } else { "筛选" }).clicked() {
+                *expanded = !*expanded;
+            }
+            if count > 0 {
+                ui.text(format!("{count} 项")).text_color(t.accent);
+                if ui.button("清除筛选").clicked() {
+                    *f = Default::default();
+                }
+            }
+        });
+        if !*expanded {
+            return;
+        }
+        ui.column()
+            .w_fill()
+            .p(8)
+            .gap(5)
+            .bg(t.surface)
+            .rounded(6)
+            .children(|ui| {
+                history_date_select(ui, &mut f.day, &data.days);
+                self.history_hero_select(ui, &mut f.hero, &data.heroes);
+                ui.select(&mut f.mode, &data.modes).w_fill();
+                ui.select(
+                    &mut f.result,
+                    &[(0, "全部结果"), (1, "胜利"), (2, "失败"), (4, "重开"), (3, "未知")],
+                )
+                .w_fill();
+                ui.row().gap(4).children(|ui| {
+                    if allowed {
+                        let mut r = self.players.reviews.borrow_mut();
+                        if r.failed {
+                            r.retry(ui);
+                        } else if ui
+                            .button(if f.stars {
+                                "全部战绩"
+                            } else {
+                                "只看收藏"
+                            })
+                            .clicked()
+                        {
+                            f.stars = !f.stars;
+                        }
+                    }
+                });
+            });
+        if !f.peer.is_empty() {
+            ui.row().items_center().gap(8).children(|ui| {
+                for (value, label) in
+                    [(None, "全部"), (Some(true), "同队"), (Some(false), "对手")]
+                {
+                    let button = ui.button(label);
+                    if (if f.ally == value {
+                        button.primary()
+                    } else {
+                        button
+                    })
+                    .clicked()
+                    {
+                        f.ally = value;
+                    }
+                }
+            });
+        }
+    }
     fn history_data(
         &self,
         scope: (String, String, String, usize),
@@ -116,7 +265,7 @@ impl Dashboard {
         let mut index = std::collections::HashMap::<String, usize>::new();
         let mut heroes = std::collections::BTreeSet::new();
         let mut days = std::collections::BTreeSet::new();
-        let mut modes = std::collections::BTreeSet::new();
+        let mut modes = history_modes();
         for (i, m) in self.games.iter().enumerate() {
             if m.platform_id != data.scope.0 {
                 continue;
@@ -160,6 +309,7 @@ impl Dashboard {
                 }
                 peers.push((q.puuid.clone(), ally));
             }
+            let (outcome, remake) = history_result(records, m, p);
             data.rows.push(HistoryRow {
                 starred: false,
                 i,
@@ -167,7 +317,8 @@ impl Dashboard {
                 date,
                 hero,
                 mode,
-                outcome: records.outcome(m, p.team_id),
+                outcome,
+                remake,
                 peers,
             });
         }
@@ -278,6 +429,31 @@ impl Dashboard {
             worker.on_history_ready(move || wake.wake());
             h.header = worker.archived_header(&self.account, g, &p.puuid).ok();
         }
+        let refresh = |f: &HistoryFilters,
+                       applied: &mut Option<HistoryFilters>,
+                       matching: &mut Vec<usize>,
+                       wins: &mut usize,
+                       losses: &mut usize,
+                       remakes: &mut usize| {
+            if applied.as_ref() == Some(f) {
+                return;
+            }
+            matching.clear();
+            *wins = 0;
+            *losses = 0;
+            *remakes = 0;
+            for (i, r) in data.rows.iter().enumerate().filter(|(_, r)| r.matches(f)) {
+                matching.push(i);
+                match r.outcome {
+                    Some(true) => *wins += 1,
+                    Some(false) => *losses += 1,
+                    None if r.remake => *remakes += 1,
+                    None => {}
+                }
+            }
+            *applied = Some(f.clone());
+        };
+        refresh(&h.filters, &mut h.applied, &mut h.matching, &mut h.wins, &mut h.losses, &mut h.remakes);
         let header = h.header.as_mut().and_then(lookup::HeaderRequest::current);
         ui.row().w_fill().items_center().gap(12).children(|ui| {
             if let Some(icon) = header.and_then(|r| r.icon) {
@@ -289,10 +465,10 @@ impl Dashboard {
                     .font_bold()
                     .text_size(22);
                 let region = crate::region_label(&g.platform_id);
-                ui.text(if data.rows.is_empty() {
+                ui.text(if h.matching.is_empty() {
                     region.to_string()
                 } else {
-                    format!("{region} · 已加载 {} 场", data.rows.len())
+                    format!("{region} · 已加载 {} 场", h.matching.len())
                 })
                 .muted()
                 .text_size(12);
@@ -301,20 +477,20 @@ impl Dashboard {
             if allowed && p.puuid == self.account {
                 ui.text("我").text_color(t.accent);
             }
-            if let Some(latest) = data.rows.first() {
+            if let Some(latest) = h.matching.first().map(|&i| &data.rows[i]) {
                 ui.column().gap(2).children(|ui| {
-                    ui.text("截至本局").muted().text_size(12);
+                    ui.text(if self.players.nav.cutoff.is_some() { "截至本局" } else { "最近比赛" }).muted().text_size(12);
                     ui.text(if latest.date.is_empty() {
-                        format!("#{}", g.game_id)
+                        format!("#{}", self.games[latest.i].game_id)
                     } else {
                         latest.date.clone()
                     })
                     .font_bold();
                 });
             }
-            if wide && data.rows.iter().take(10).any(|row| row.outcome.is_some()) {
+            if wide && h.matching.iter().take(10).map(|&i| &data.rows[i]).any(|row| row.outcome.is_some()) {
                 ui.row().gap(4).children(|ui| {
-                    for row in data.rows.iter().take(10) {
+                    for row in h.matching.iter().take(10).map(|&i| &data.rows[i]) {
                         let color = match row.outcome {
                             Some(true) => t.success,
                             Some(false) => t.danger,
@@ -359,7 +535,7 @@ impl Dashboard {
         });
         let back = Self::profile_editor(
             ui,
-            &mut self.players,
+            &mut self.players.dirty,
             &mut self.profile,
             &mut self.status,
             &self.db,
@@ -371,33 +547,17 @@ impl Dashboard {
         let f = &mut h.filters;
 
         let mut open = None;
+        let mut player_target = None;
         let mut profile = None;
         if self.players.size == 0 {
             self.players.size = 20;
         }
         let size = self.players.size;
         let mut new_size = size;
-        let refresh = |f: &HistoryFilters,
-                       applied: &mut Option<HistoryFilters>,
-                       matching: &mut Vec<usize>,
-                       wins: &mut usize,
-                       losses: &mut usize| {
-            if applied.as_ref() == Some(f) {
-                return;
-            }
-            matching.clear();
-            *wins = 0;
-            *losses = 0;
-            for (i, r) in data.rows.iter().enumerate().filter(|(_, r)| r.matches(f)) {
-                matching.push(i);
-                match r.outcome {
-                    Some(true) => *wins += 1,
-                    Some(false) => *losses += 1,
-                    None => {}
-                }
-            }
-            *applied = Some(f.clone());
-        };
+        let pages = &self.players.pages;
+        let more = pages.available() && !pages.stopped;
+        let ready = more && pages.note.is_empty() && pages.pending.is_none()
+            && pages.retry_after.is_none() && self.worker.as_ref().is_none_or(|w| w.history_cooldown_secs() == 0);
         let rail = 254;
         let content = width - rail as f32 - 24.;
         ui.row().fill().gap(10).children(|ui| {
@@ -447,8 +607,11 @@ impl Dashboard {
                                 })
                                 .hover(|s| s.bg(t.muted))
                                 .children_with_response(|ui| {
-                                    ui.text(format!("{} · {} 场", a.label, a.ally + a.enemy))
-                                        .font_bold();
+                                    let (_, person) = ui.row().children_with_response(|ui| {
+                                        ui.text(format!("{} · {} 场", a.label, a.ally + a.enemy))
+                                            .font_bold();
+                                    });
+                                    if person.clicked() { profile = Some(a.id.clone()); }
                                     if !a.context.is_empty() {
                                         ui.text(&a.context).muted().text_size(12);
                                     }
@@ -462,7 +625,7 @@ impl Dashboard {
                                     ui.text(tags.join("  ·  ")).muted().text_size(12);
                                 })
                                 .1
-                                .clicked()
+                                .clicked() && profile.is_none()
                             {
                                 f.ally = None;
                                 f.peer = if f.peer == a.id {
@@ -483,82 +646,38 @@ impl Dashboard {
                         &mut h.matching,
                         &mut h.wins,
                         &mut h.losses,
+                        &mut h.remakes,
                     );
                     h.page = h.page.min(h.matching.len().saturating_sub(1) / size);
                     return;
                 }
                 ui.scroll().fill().gap(6).children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .p(8)
-                        .gap(5)
-                        .bg(t.surface)
-                        .rounded(6)
-                        .children(|ui| {
-                            ui.select(&mut f.day, &data.days).w_fill();
-                            ui.select(&mut f.hero, &data.heroes).w_fill();
-                            ui.select(&mut f.mode, &data.modes).w_fill();
-                            ui.select(
-                                &mut f.result,
-                                &[(0, "全部结果"), (1, "胜利"), (2, "失败"), (3, "未知")],
-                            )
-                            .w_fill();
-                            ui.row().gap(4).children(|ui| {
-                                if allowed {
-                                    let mut r = self.players.reviews.borrow_mut();
-                                    if r.failed {
-                                        r.retry(ui);
-                                    } else if ui
-                                        .button(if f.stars {
-                                            "全部战绩"
-                                        } else {
-                                            "只看收藏"
-                                        })
-                                        .clicked()
-                                    {
-                                        f.stars = !f.stars;
-                                    }
-                                }
-                                if *f != HistoryFilters::default()
-                                    && ui.button("清除筛选").clicked()
-                                {
-                                    *f = Default::default();
-                                }
-                            });
-                        });
-                    if !f.peer.is_empty() {
-                        ui.row().items_center().gap(8).children(|ui| {
-                            for (value, label) in
-                                [(None, "全部"), (Some(true), "同队"), (Some(false), "对手")]
-                            {
-                                let button = ui.button(label);
-                                if (if f.ally == value {
-                                    button.primary()
-                                } else {
-                                    button
-                                })
-                                .clicked()
-                                {
-                                    f.ally = value;
-                                }
-                            }
-                        });
-                    }
+                    self.history_filter_controls(ui, f, &mut h.filters_open, data, allowed);
                     refresh(
                         f,
                         &mut h.applied,
                         &mut h.matching,
                         &mut h.wins,
                         &mut h.losses,
+                        &mut h.remakes,
                     );
                     let rows = &h.matching;
                     let (wins, losses) = (h.wins, h.losses);
-                    let unknown = rows.len() - wins - losses;
+                    let remakes = h.remakes;
+                    let unknown = rows.len() - wins - losses - remakes;
                     if old != *f {
                         h.page = 0;
                         h.offset = 0.;
                         h.restore = true;
+                        h.advance = false;
                     }
+                    if h.advance && rows.len() > (h.page + 1) * size {
+                        h.page += 1;
+                        h.advance = false;
+                        h.offset = 0.;
+                        h.restore = true;
+                    }
+                    if !more { h.advance = false; }
                     h.page = h.page.min(rows.len().saturating_sub(1) / size);
 
                     if !rows.is_empty() {
@@ -570,16 +689,21 @@ impl Dashboard {
                             .w(96);
                             let prev = h.page;
                             if ui.button("上页").disabled(h.page == 0).clicked() {
+                                h.advance = false;
                                 h.page = h.page.saturating_sub(1);
                             }
-                            ui.text(format!("{}/{}", h.page + 1, rows.len().div_ceil(size)))
+                            ui.text(if more { format!("第{}页", h.page + 1) } else { format!("{}/{}", h.page + 1, rows.len().div_ceil(size)) })
                                 .text_size(12);
                             if ui
                                 .button("下页")
-                                .disabled((h.page + 1) * size >= rows.len())
+                                .disabled((h.page + 1) * size >= rows.len() && !ready)
                                 .clicked()
                             {
-                                h.page += 1;
+                                if (h.page + 1) * size < rows.len() {
+                                    h.page += 1;
+                                } else {
+                                    h.advance = true;
+                                }
                             }
                             if new_size != size {
                                 h.page = 0;
@@ -603,6 +727,9 @@ impl Dashboard {
                                     100. * wins as f64 / (wins + losses) as f64
                                 ))
                                 .font_semibold();
+                            }
+                            if remakes > 0 {
+                                ui.text(format!("{remakes} 重开")).muted();
                             }
                             if unknown > 0 {
                                 ui.text(format!("{unknown} 未知")).muted();
@@ -636,7 +763,13 @@ impl Dashboard {
                     });
                 }
                 if h.matching.is_empty() {
-                    ui.heading("没有符合筛选的战绩");
+                    ui.heading(if !more {
+                        "没有符合筛选的战绩"
+                    } else if pages.note.is_empty() || pages.pending.is_some() || pages.retry_after.is_some() {
+                        "正在筛选…"
+                    } else {
+                        "已加载的战绩中暂无匹配"
+                    });
                     return;
                 }
                 let (_, area) = ui
@@ -664,7 +797,7 @@ impl Dashboard {
                                     };
                                     let expanded = h.cards.expanded == Some(m.game_id);
                                     if self
-                                        .history_card(ui, &records, m, q, content, marker, expanded)
+                                        .history_card(ui, &records, m, q, content, marker, expanded, &mut player_target)
                                     {
                                         h.cards.expanded = (!expanded).then_some(m.game_id);
                                         h.cards.compare = None;
@@ -678,6 +811,7 @@ impl Dashboard {
                                             &mut h.cards.compare,
                                             content,
                                             true,
+                                            &mut player_target,
                                         )
                                     {
                                         open = Some(r.i);
@@ -694,44 +828,65 @@ impl Dashboard {
         });
         drop(records);
         self.players.size = new_size;
+        if old != h.filters || size != new_size {
+            self.players.pages.cancel_forward();
+            h.advance = false;
+        }
+        if old != h.filters {
+            h.fill_size = false;
+        }
+        if new_size != size {
+            h.fill_size = true;
+        }
+        let short = h.matching.len() < (h.page + 1) * new_size;
+        h.fill_size &= short && more;
+        let fill = h.advance || h.fill_size || short && (h.filters != HistoryFilters::default() || h.page > 0);
+        if fill && ready && h.applied.as_ref() == Some(&h.filters) && open.is_none() && profile.is_none() && !back {
+            self.request_history_page(ui);
+        }
         self.players.home = h;
         if back && let Some((i, id)) = self.previous_player.take() {
             self.inspect(i, id);
             return;
         }
         if let Some(i) = open {
-            self.index = i;
-            self.players.home.detail = true;
-            self.analyze();
+            if let Some(j) = self.focus(&self.games[i]) {
+                self.show_game(self.game_key(i).unwrap(), self.games[i].participants[j].puuid.clone(), false);
+            }
+            return;
         }
         if let Some(id) = profile {
-            let target = self
-                .games
-                .iter()
-                .find(|m| {
-                    m.platform_id == self.games[idx].platform_id
-                        && !self
-                            .players
-                            .pages
-                            .temporary
-                            .contains(&(m.platform_id.clone(), m.game_id))
-                        && m.participants
-                            .iter()
-                            .any(|q| q.puuid == id && history_visible(m, q))
-                })
-                .map(|m| (m.platform_id.clone(), m.game_id));
-            let existing = self.existing(idx, &id);
-            if existing.is_none() && target.is_none() {
-                self.status = "请用名字和编号搜索该玩家".into();
-            } else {
-                let old = self.players.active;
-                self.park();
-                if let Some(n) = existing {
-                    self.activate(n + usize::from(n >= old));
-                } else if let Some(i) = target.and_then(|k| self.locate_game(&k)) {
-                    self.inspect(i, id);
-                    self.players.home.detail = false;
-                }
+            let region = platform_code(&self.games[idx].platform_id);
+            player_target = self.games.iter()
+                .filter(|m| platform_code(&m.platform_id) == region)
+                .find_map(|m| m.participants.iter()
+                    .find(|q| q.puuid == id && history_visible(m, q))
+                    .and_then(|q| participant_hit(m, q)));
+        }
+        if let Some(hit) = player_target { self.open_hit(hit); }
+    }
+}
+
+#[test]
+fn history_remakes_are_distinct_from_missing_results() {
+    let player = P { puuid: "local".into(), ..Default::default() };
+    let stats = std::cell::RefCell::new(Details::new());
+    for archived_at in [0, 1] {
+        let game = MatchRecord { archived_at, ..Default::default() };
+        for remake in [false, true] {
+            stats.borrow_mut().clear();
+            if remake {
+                let mut details = stats.borrow_mut();
+                let row = details.entry(participant_key(&player)).or_default();
+                row.insert("gameEndedInEarlySurrender".into(), 1.);
+                row.insert("win".into(), 0.);
+            }
+            let (outcome, marked) = history_result(&Records(stats.borrow()), &game, &player);
+            assert_eq!((outcome, marked), (None, remake));
+            for result in 0..=4 {
+                let filter = HistoryFilters { result, ..Default::default() };
+                assert_eq!(filter.accepts_result(outcome, marked),
+                    result == 0 || result == if remake { 4 } else { 3 });
             }
         }
     }
@@ -743,7 +898,7 @@ fn history_home_flow() -> Result<()> {
     impl App for Review {
         fn ui(&mut self, ui: &mut Ui) {
             self.0.icons.poll(ui, "演示", None);
-            self.0.review(ui);
+            if self.0.page == 5 { self.0.full_review(ui); } else { self.0.review(ui); }
         }
     }
     for (w, height, dark) in [
@@ -930,6 +1085,7 @@ fn history_home_flow() -> Result<()> {
             peer: "player-1".into(),
             ..Default::default()
         };
+        view.0.players.home.filters_open = true;
         draw!("shared");
         for (label, count) in [("同队", 2), ("对手", 1), ("全部", 3)] {
             let r = ctx
@@ -1007,7 +1163,17 @@ fn history_home_flow() -> Result<()> {
                         .and_then(|_| n.bounds())
                 })
                 .expect("阵容队友");
-            click!(((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32);
+            let y = ((r.y0 + r.y1) / 2.) as f32;
+            for x in [r.x0 + 5., r.x0 - 12.] {
+                click!(x as f32, y);
+                assert_eq!(view.0.selected.as_deref(), Some("player-2"));
+                assert!(!view.0.players.home.detail);
+                assert!(view.0.navigate_back());
+                draw!("back-from-player");
+                assert_eq!(view.0.players.home.cards.expanded, expanded);
+                assert_eq!(view.0.players.home.cards.compare, None);
+            }
+            click!((r.x0 + 115.) as f32, y);
             assert_eq!(view.0.players.home.cards.compare, Some(2));
             draw!("compare");
             for (label, stage) in [("队均对比", "radar"), ("关闭", "radar-closed")] {
@@ -1056,7 +1222,7 @@ fn history_home_flow() -> Result<()> {
         draw!("restored");
         assert_eq!(view.0.players.home.offset, pos);
         if height == 640 {
-            for label in ["最近同局", "玩家1#CN1 · 3 场", "查看档案"] {
+            for label in ["最近同局", "玩家1#CN1 · 3 场"] {
                 let r = ctx
                     .accessibility()
                     .nodes
@@ -1084,8 +1250,213 @@ fn history_home_flow() -> Result<()> {
             assert_eq!(view.0.selected.as_deref(), Some("player-1"));
             assert_eq!(view.0.players.home.data.as_ref().unwrap().rows.len(), 3);
         }
+        if height > 640 {
+            for dx in [4., -10.] {
+                draw!("before-roster");
+                let r = ctx.accessibility().nodes.iter().find_map(|(_, n)| {
+                    n.label().or(n.value()).filter(|v| *v == "玩家3")
+                        .and_then(|_| n.bounds()).filter(|r| r.x0 > 900. && r.y0 > 100. && r.y1 < 900.)
+                }).expect("卡片右侧名单");
+                ctx.input.pointer = Some(((r.x0 + dx) as f32, ((r.y0 + r.y1) / 2.) as f32));
+                ctx.frame(&mut buf, &mut view);
+                ctx.input.down = true;
+                ctx.input.pressed = true;
+                ctx.frame(&mut buf, &mut view);
+                ctx.input.down = false;
+                ctx.input.released = true;
+                ctx.frame(&mut buf, &mut view);
+                assert_eq!(view.0.selected.as_deref(), Some("player-3"));
+                assert_eq!(view.0.players.parked.len(), 1);
+                assert!(view.0.navigate_back());
+                assert!(view.0.players.home.cards.expanded.is_none());
+            }
+        }
         view.0.reset_players();
         assert!(view.0.players.home.data.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn unseen_history_dates() {
+    assert_eq!(history_date_input("20240229").as_deref(), Some("2024-02-29"));
+    assert!(history_date_input("2025-02-29").is_none());
+    assert!(history_date_input("2025-02-").is_none());
+    let f = HistoryFilters { day: "2025-12-26..2026-01-01".into(), ..Default::default() };
+    assert!(f.accepts_day("2025-12-26 00:00"));
+    assert!(f.accepts_day("2026-01-01 23:59"));
+    assert!(!f.accepts_day("2026-01-02 00:00"));
+    assert!(!f.accepts_day(""));
+}
+
+#[test]
+fn sparse_filtered_pages() -> Result<()> {
+    struct View(Dashboard, Option<Hit>);
+    impl App for View {
+        fn ui(&mut self, ui: &mut Ui) {
+            if let Some(hit) = &self.1 {
+                self.0.remote_history_panel(ui, hit, None);
+            } else {
+                self.0.history_home(ui);
+            }
+        }
+    }
+    for player in [0, 1] {
+        let mut app = manual_selection_fixture()?;
+        app.selected = Some(format!("test-{player}"));
+        app.players.pages.scope = app.page_scope();
+        app.players.home.detail = false;
+        app.players.size = 20;
+        let seed = app.games[0].clone();
+        let game = |n: i64| {
+            let mut m = seed.clone();
+            m.game_id = 10000 - n;
+            m.game_creation = 1770000000000 - n * 1000 - if n >= 60 { 86400000 } else { 0 };
+            m.queue_id = if n >= 60 { 450 } else { 420 };
+            for p in &mut m.participants {
+                p.game_id = m.game_id;
+            }
+            m.participants[player].champion_id = if n >= 60 && n % 5 == 4 { 1 } else { 2 };
+            m
+        };
+        app.players.home.filters.hero = app.champion_name(1);
+        let mut view = View(app, None);
+        let mut theme = crate::palette(true);
+        theme.motion = 0.;
+        let mut ctx = cpui::Context::new(theme);
+        let mut buf = cpui::Offscreen::new(1280., 800., 1.)?;
+        macro_rules! draw {
+            () => { for _ in 0..3 { ctx.frame(&mut buf, &mut view); } };
+        }
+        macro_rules! click {
+            ($label:expr) => {{
+                draw!();
+                let r = ctx.accessibility().nodes.iter().find_map(|(_, n)|
+                    (n.label().or(n.value()) == Some($label)).then(|| n.bounds()).flatten())
+                    .unwrap_or_else(|| panic!("missing {}", $label));
+                ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
+                ctx.frame(&mut buf, &mut view);
+                ctx.input.down = true;
+                ctx.input.pressed = true;
+                ctx.frame(&mut buf, &mut view);
+                ctx.input.down = false;
+                ctx.input.released = true;
+                draw!();
+            }};
+        }
+        macro_rules! shot {
+            ($name:literal) => {
+                if let Some(dir) = std::env::var_os("FILTER_QA") {
+                    let mut bytes = b"P6\n1280 800\n255\n".to_vec();
+                    bytes.extend(buf.snapshot().pixels.iter().flat_map(|p|
+                        [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                    let panel = if view.1.is_some() { 2 } else { player };
+                    std::fs::write(std::path::Path::new(&dir).join(format!("{}-{panel}.ppm", $name)), bytes)?;
+                }
+            };
+        }
+        let date = start_label(game(60).game_creation, false)[..10].to_owned();
+        macro_rules! select_unseen {
+            () => {{
+                click!("全部英雄");
+                shot!("roster");
+                ctx.input.text = "huo nv".into();
+                draw!();
+                shot!("search");
+                click!("黑暗之女");
+                click!("全部日期");
+                ctx.input.text = date.clone();
+                draw!();
+                shot!("date");
+                click!(&format!("选择 {date}"));
+                click!("全部模式");
+                shot!("mode");
+                click!("极地大乱斗");
+            }};
+        }
+        // Clear while a sparse query is still in flight. Reuse its unfiltered
+        // batch, but never let the old target advance the replacement view.
+        view.0.games = (0..21).map(game).collect();
+        for _ in 0..3 { ctx.frame(&mut buf, &mut view); }
+        let serial = view.0.players.pages.pending.as_ref().unwrap().serial;
+        click!("清除筛选");
+        assert_eq!(view.0.players.home.matching.len(), 21);
+        view.0.complete_batch(serial, Ok(Batch {
+            records: (21..41).map(game).collect(), next_offset: 41, end: false, archived: player == 0,
+        }));
+        ctx.frame(&mut buf, &mut view);
+        assert_eq!(view.0.players.home.matching.len(), 41);
+        assert_eq!(view.0.players.home.page, 0);
+        assert!(view.0.players.pages.pending.is_none());
+        // Select three values absent from all 41 cached games, before returning any batch.
+        view.0.players.home.filters_open = true;
+        select_unseen!();
+        let filters = view.0.players.home.filters.clone();
+        assert_eq!(filters.hero, "黑暗之女");
+        assert_eq!(filters.day, date);
+        assert_eq!(filters.mode, "极地大乱斗");
+        assert!(view.0.players.home.matching.is_empty());
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)|
+            n.label().or(n.value()) == Some("正在筛选…")));
+        shot!("pending");
+        let mut start = 41;
+        for (page, hits) in [20, 40, 43].into_iter().enumerate() {
+            if page > 0 { click!("下页"); }
+            loop {
+                ctx.frame(&mut buf, &mut view);
+                let Some(req) = view.0.players.pages.pending.clone() else { break };
+                assert!(start < 275);
+                let end = (start + 20).min(275);
+                let records = (start..end).map(game).collect();
+                view.0.complete_batch(req.serial, Ok(Batch {
+                    records, next_offset: end as usize, end: end == 275, archived: player == 0,
+                }));
+                start = end;
+            }
+            assert_eq!(view.0.players.home.matching.len(), hits);
+            assert_eq!(view.0.players.home.page, page);
+            assert_eq!(view.0.players.pages.stopped, page == 2);
+            eprintln!("player={player} page={} scanned={start} hits={hits}", page + 1);
+            for _ in 0..3 { ctx.frame(&mut buf, &mut view); }
+            if page == 1 {
+                view.0.park();
+                view.0.activate(0);
+                ctx.frame(&mut buf, &mut view);
+                assert_eq!(view.0.players.home.page, 1);
+                assert_eq!(view.0.players.home.matching.len(), 40);
+                assert!(view.0.players.home.filters == filters);
+                assert!(view.0.players.pages.pending.is_none());
+            }
+            if page == 0 { shot!("loaded"); }
+            if player == 0 && let Some(dir) = std::env::var_os("FILTER_QA") {
+                let mut bytes = b"P6\n1280 800\n255\n".to_vec();
+                bytes.extend(buf.snapshot().pixels.iter().flat_map(|p|
+                    [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                std::fs::write(std::path::Path::new(&dir).join(format!("page-{}.ppm", page+1)), bytes)?;
+            }
+        }
+        view.0.players.home.filters.hero = "不存在".into();
+        ctx.frame(&mut buf, &mut view);
+        assert!(view.0.players.home.matching.is_empty());
+        assert!(view.0.players.pages.pending.is_none());
+
+        if player == 1 {
+            view.1 = Some(Hit {
+                region: "HN1".into(), id: "test-1".into(), label: "测试".into(),
+                source: "好友", online: None,
+            });
+            view.0.players.lookup.records = (0..41).map(game).collect();
+            click!("筛选");
+            select_unseen!();
+            assert!(view.0.players.home.remote.filters == filters);
+            view.0.players.lookup.records.extend((41..161).map(game));
+            draw!();
+            assert!(ctx.accessibility().nodes.iter().any(|(_, n)|
+                n.label().or(n.value()) == Some("第 1 / 1 页 · 20 场")));
+            shot!("loaded");
+            click!("清除筛选");
+            assert!(view.0.players.home.remote.filters == HistoryFilters::default());
+        }
     }
     Ok(())
 }

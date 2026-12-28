@@ -632,7 +632,7 @@ impl Dashboard {
                         } else {
                             self.reset_tips();
                         }
-                        if !first || !self.account.is_empty() {
+                        if !first || !self.account.is_empty() || self.has_remote_review() {
                             self.reset_players();
                         }
                         self.replay.clear();
@@ -923,6 +923,7 @@ impl App for Dashboard {
                         3 => self.mage.show(ui),
                         4 => self.settings(ui),
                         1 => enable = self.match_page(ui),
+                        5 => self.full_review(ui),
                         _ => self.review(ui),
                     }
                     self.automation.history |= enable;
@@ -931,7 +932,7 @@ impl App for Dashboard {
         if let Some(worker) = &self.worker {
             worker.finish_privacy_frame(privacy_frame);
         }
-        if self.page != 2 {
+        if !matches!(self.page, 2 | 5) {
             self.timeline.take();
         }
         self.automation.theme = MODES
@@ -959,6 +960,7 @@ impl Dashboard {
             if self.page == 4 {
                 self.settings_nav = settings::Navigation::default();
             }
+            if previous == 5 { self.leave_review(); }
             if previous == 2 {
                 self.leave_players();
             }
@@ -968,6 +970,7 @@ impl Dashboard {
             self.previous_player = None;
             self.selected = None;
         }
+        if previous != 5 && self.page == 5 { self.resume_review(); }
         if previous != 2 && self.page == 2 {
             self.resume_players();
         }
@@ -1095,9 +1098,7 @@ impl Dashboard {
             .iter()
             .enumerate()
             .filter(|(_, h)| {
-                query.is_empty()
-                    || Self::hero_search(h.id, query)
-                    || self.names("champion", &[h.id]).contains(query)
+                query.is_empty() || self.champion_matches(h.id, query)
             })
             .map(|(i, _)| i)
             .collect();
@@ -1173,10 +1174,8 @@ impl Dashboard {
                                     self.icon(ui, "champion", h.id, 32);
                                     ui.column().children(|ui| {
                                         ui.text(self.names("champion", &[h.id])).font_bold();
-                                        if let Some(a) = self.dict.assets.iter().find(|a| {
-                                            a.id == h.id && a.icon.starts_with("champion")
-                                        }) {
-                                            ui.text(&a.description).muted().text_size(12);
+                                        if let Some(name) = self.champion_personal_name(h.id) {
+                                            ui.text(name).muted().text_size(12);
                                         }
                                     });
                                 });
@@ -1229,13 +1228,8 @@ impl Dashboard {
                         self.icon(ui, "champion", h.id, 48);
                         ui.column().children(|ui| {
                             ui.heading(self.names("champion", &[h.id]));
-                            if let Some(a) = self
-                                .dict
-                                .assets
-                                .iter()
-                                .find(|a| a.id == h.id && a.icon.starts_with("champion/"))
-                            {
-                                ui.text(&a.description).muted();
+                            if let Some(name) = self.champion_personal_name(h.id) {
+                                ui.text(name).muted();
                             }
                         });
                         ui.text(BAND_NAMES[self.band]).muted();

@@ -175,11 +175,12 @@ fn game_names_panel(ui: &mut Ui, players: &[league_bridge::InGamePlayer], card_w
                         if p.is_self {
                             ui.text("本人").font_bold();
                         }
-                        ui.text(&p.champion_name)
+                        let title = Dashboard::localized_title(&p.champion_name);
+                        ui.text(title)
                             .w(card_width - 64)
                             .muted()
                             .truncate()
-                            .tooltip(&p.champion_name);
+                            .tooltip(title);
                     });
                 });
             }
@@ -211,7 +212,7 @@ impl Dashboard {
         }
         // Portrait, rank and two gaps stay fixed. The player name takes the rest.
         let width = ui.available_width().min(510.);
-        ui.row().items_start().gap(8).children(|ui| {
+        let (_, identity) = ui.row().items_start().gap(8).children_with_response(|ui| {
             if p.champion_id > 0 {
                 self.icon(ui, "champion", p.champion_id, 42);
             }
@@ -264,6 +265,7 @@ impl Dashboard {
         if !public {
             return;
         }
+        if identity.clicked() { *public_player = Some(p.clone()); }
         let hist = player_games(games, &p.puuid, self.automation.count);
         if !self.automation.history || self.account.is_empty() {
             return;
@@ -312,11 +314,10 @@ impl Dashboard {
             }
             ui.text(line).text_size(13).muted();
         }
-        if let Some((saved, _)) = hist.iter().find(|(row, _)| row.temporary.is_none())
+        if self.worker.is_none() && hist.iter().any(|(row, _)| row.temporary.is_none())
             && ui.button("玩家档案与战绩").clicked()
-            && let Some(idx) = saved_target(&self.games, *saved, &p.puuid)
         {
-            *jump = Some((idx, p.puuid.clone()))
+            *public_player = Some(p.clone());
         }
         let mut recent = |ui: &mut Ui| {
             for &(i, q) in hist.iter().take(3) {
@@ -337,7 +338,7 @@ impl Dashboard {
                 );
                 let preview = self.automation.history && !self.account.is_empty();
                 if preview && ui.is_dialog_open(key) {
-                    self.result_sheet(ui, key, p, i.game, q, &date, outcome, &records);
+                    self.result_sheet(ui, key, p, i.game, q, &date, outcome, &records, public_player);
                 }
                 let label = format!(
                     "#{} · {outcome} · {} · {}",
@@ -366,7 +367,8 @@ impl Dashboard {
                 });
             }
         };
-        let relations = |ui: &mut Ui| {
+        let mut related_player = None;
+        let mut relations = |ui: &mut Ui| {
             let mut heading = false;
             for other in live
                 .participants
@@ -411,7 +413,10 @@ impl Dashboard {
                         );
                         ui.text(&relation).w(182).font_semibold();
                         let label = format!("与 {}", name(other));
-                        ui.text(&label).w(190).truncate().tooltip(&label);
+                        let (_, person) = ui.row().children_with_response(|ui| {
+                            ui.text(&label).w(190).truncate().tooltip(&label);
+                        });
+                        if person.clicked() { related_player = Some(other.clone()); }
                     });
                 }
             }
@@ -428,6 +433,7 @@ impl Dashboard {
             recent(ui);
             relations(ui);
         }
+        if related_player.is_some() { *public_player = related_player; }
     }
     fn result_sheet(
         &self,
@@ -439,23 +445,30 @@ impl Dashboard {
         date: &str,
         outcome: &str,
         records: &Records<'_>,
+        target: &mut Option<P>,
     ) {
         ui.sheet(key).title("单场结算").size(400.).children(|ui| {
             if ui.button("返回阵容").clicked() {
                 ui.close_dialog(key);
             }
-            ui.text(name(p))
-                .font_bold()
-                .w(336)
-                .truncate()
-                .tooltip(name(p));
-            ui.text(format!("#{}  {date}", game.game_id)).muted();
-            ui.row().items_center().gap(8).children(|ui| {
-                self.icon(ui, "champion", q.champion_id, 36);
-                ui.text(self.champion_name(q.champion_id));
-                ui.heading(outcome);
-                ui.text(records.score(q));
+            let (_, person) = ui.column().children_with_response(|ui| {
+                ui.text(name(p))
+                    .font_bold()
+                    .w(336)
+                    .truncate()
+                    .tooltip(name(p));
+                ui.text(format!("#{}  {date}", game.game_id)).muted();
+                ui.row().items_center().gap(8).children(|ui| {
+                    self.icon(ui, "champion", q.champion_id, 36);
+                    ui.text(self.champion_name(q.champion_id));
+                    ui.heading(outcome);
+                    ui.text(records.score(q));
+                });
             });
+            if person.clicked() {
+                ui.close_dialog(key);
+                *target = Some(p.clone());
+            }
             ui.scroll().fill().gap(8).children(|ui| {
                 if records.ratio(q).is_some() {
                     ui.text(records.kda_label(q));
@@ -579,6 +592,7 @@ impl Dashboard {
         form: &CardForm<'_>,
         lines: usize,
         ranked: bool,
+        target: &mut Option<P>,
     ) -> bool {
         let public = disclosed(live, p);
 
@@ -622,7 +636,7 @@ impl Dashboard {
         };
         let mut preview = None;
         let (_, hit) = card.children_with_response(|ui| {
-            ui.row().items_center().gap(6).children(|ui| {
+            let (_, identity) = ui.row().items_center().gap(6).children_with_response(|ui| {
                 self.icon(ui, "champion", p.champion_id, 30);
                 ui.column().w(width - 54).gap(0).children(|ui| {
                     if !label.is_empty() {
@@ -650,6 +664,7 @@ impl Dashboard {
                     });
                 });
             });
+            if public && identity.clicked() { *target = Some(p.clone()); }
             self.combat_line(ui, snapshot, index, false);
             if !public {
                 return;
@@ -728,7 +743,7 @@ impl Dashboard {
                             Some(false) => "负",
                             None => "—",
                         };
-                        self.result_sheet(ui, key, p, r.game, q, &date, result, &stats);
+                        self.result_sheet(ui, key, p, r.game, q, &date, result, &stats, target);
                     }
                 }
                 ui.list(hist.len())
@@ -779,7 +794,7 @@ impl Dashboard {
             ui.open_dialog(key);
             return false;
         }
-        public && hit.clicked()
+        public && target.is_none() && hit.clicked()
     }
 
     fn render_live(
@@ -1094,6 +1109,7 @@ impl Dashboard {
                                     form,
                                     lines,
                                     ranked,
+                                    &mut public_player,
                                 ) {
                                     selected = Some((
                                         self.account.clone(),
@@ -1110,12 +1126,11 @@ impl Dashboard {
             });
         });
         if let Some(p) = public_player {
-            self.open_live_history(&live, &p);
+            self.open_player(&live, &p);
             ui.request_repaint();
         } else if let Some((i, id)) = jump {
             self.previous_player = None;
-            self.inspect(i, id);
-            self.from_live = true;
+            self.show_game(self.game_key(i).unwrap(), id, false);
         }
     }
 }
@@ -1338,6 +1353,7 @@ mod live_tests {
                     && !text.contains("仅有英雄")
                     && !text.contains("仅展示")
             );
+            assert!(text.contains("黑暗之女") && text.contains("狂战士"), "{text}");
             assert_eq!(text.matches("模拟队员").count(), 10, "{text}");
         }
         let mut ctx = cpui::Context::new(palette(false));
@@ -1857,7 +1873,13 @@ mod live_tests {
             )?;
         }
         assert!(!labels.contains("复盘 #11"));
-        let detail = click!("访客0");
+        click!("访客0");
+        assert_eq!(app.page, 2);
+        assert_eq!(app.selected.as_deref(), Some("test-0"));
+        assert!(!app.players.home.detail);
+        click!("返回");
+        assert_eq!(app.page, 1);
+        let detail = click!("2胜 0负");
         for token in ["2 连胜", "可能开黑", "复盘 #11"] {
             assert!(detail.contains(token), "{detail}");
         }
@@ -1866,7 +1888,7 @@ mod live_tests {
         ctx.input.keys.push(cpui::Key::Escape);
         assert!(!draw!().contains("返回阵容"));
         click!("复盘 #11");
-        assert_eq!(app.page, 2);
+        assert_eq!(app.page, 5);
         assert_eq!(app.games[app.index].game_id, 11);
         assert_eq!(app.selected.as_deref(), Some("test-0"));
         let restore = app.archive_navigation();
@@ -1878,13 +1900,13 @@ mod live_tests {
         });
         app.refresh_archive(restore);
         assert_eq!(app.games[app.index].game_id, 11);
-        click!("返回实时");
+        click!("返回");
         assert_eq!(app.page, 1);
         assert_eq!(app.games[app.index].game_id, 13);
         click!("玩家档案与战绩");
         assert_eq!(app.games[app.index].game_id, 12);
         assert_eq!(app.profile.as_ref().unwrap().puuid, "test-0");
-        click!("返回实时");
+        click!("返回");
         ctx = cpui::Context::new(palette(true));
         app.mode = Appearance::Dark;
         app.bench = vec![16];

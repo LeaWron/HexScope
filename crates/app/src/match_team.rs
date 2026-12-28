@@ -4,12 +4,9 @@ fn objective_key(m: &MatchRecord, team: i64) -> String {
     format!("team:{team}:{}", record_key(&m.platform_id, m.game_id, ""))
 }
 
-fn cache_objectives(summary: &mut Details, m: &MatchRecord, bytes: &[u8]) {
-    let Ok(s) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    for team in [100, 200] {
-        let values = core_model::timeline::objectives(s, team);
+fn cache_objectives(summary: &mut Details, m: &MatchRecord, bytes: &[u8], root: &serde_json::Value) {
+    let objectives = core_model::timeline::archive_objectives(bytes, root);
+    for (team, values) in [100, 200].into_iter().zip(objectives) {
         for (name, n) in OBJECTIVE_NAMES.into_iter().zip(values) {
             if let Some(n) = n {
                 summary
@@ -146,7 +143,8 @@ fn team_summary_cases() {
     assert_eq!(efficiency(1., -1.), None);
     let m = MatchRecord::default();
     let mut data = Details::new();
-    cache_objectives(&mut data,&m,br#"{"info":{"teams":[{"teamId":200,"towerKills":0},{"teamId":100,"towerKills":1,"inhibitorKills":2,"dragonKills":3,"baronKills":4,"hordeKills":5,"riftHeraldKills":6}]}}"#);
+    let raw = br#"{"info":{"teams":[{"teamId":200,"towerKills":0},{"teamId":100,"towerKills":1,"inhibitorKills":2,"dragonKills":3,"baronKills":4,"hordeKills":5,"riftHeraldKills":6}]}}"#;
+    cache_objectives(&mut data, &m, raw, &serde_json::from_slice(raw).unwrap());
     assert_eq!(
         OBJECTIVE_NAMES.map(|k| data[&objective_key(&m, 100)][k]),
         [1., 2., 3., 4., 5., 6.]

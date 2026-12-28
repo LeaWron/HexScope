@@ -220,8 +220,14 @@ impl Request {
         self.ticket.state.lock().unwrap().timeline.busy = false;
         let _ = self.tx.send(result);
     }
-    pub(super) fn run(self, db: &Storage) {
-        self.run_with(db, Self::get);
+    pub(super) fn run_with_storage(self, db: Result<Storage>) {
+        match db {
+            Ok(db) => self.run_with(&db, Self::get),
+            Err(_) => {
+                self.ticket.state.lock().unwrap().timeline.busy = false;
+                let _ = self.tx.send(Err(Unavailable));
+            }
+        }
     }
     fn get(client: &SgpClient, url: &str) -> Out<(u16, Vec<u8>)> {
         let mut response = client

@@ -3050,7 +3050,7 @@ mod tests {
         assert!(panel.0.apply(&d, vec![2087], true));
         let text = labels!();
 
-        assert!(text.contains("安妮") && !text.contains("艾希"));
+        assert!(text.contains("黑暗之女") && !text.contains("寒冰射手"));
         assert_eq!(text.matches("还差 ").count(), 6, "{text}");
         assert!(crate::archmage::closest(1, panel.0.inventory.review.unwrap().1).is_some());
         assert!(click!("试算").contains("恢复本局自动"));

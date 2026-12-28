@@ -196,19 +196,27 @@ fn idle_review_clicks() -> crate::Result<()> {
         crate::AutomationConfig::load(&app.db)?.history,
         app.automation.history
     );
+    let recent = click!("复盘");
+    assert!(recent.contains("最近比赛") && recent.contains("#421"), "{recent}");
+    assert!(click!("完整复盘").contains("总览"));
+    let roster = click!("历史阵容");
+    assert!(roster.contains("历史对局") && roster.contains("小队") && !roster.contains("explicit-party"),"{roster}");
+    assert!(click!("合成队员1").contains("返回对局"));
+    assert!(click!("返回对局").contains("历史对局"));
+    assert!(click!("返回对局").contains("查看上局"));
     let review = click!("查看上局");
     assert!(
-        review.contains("历史对局") && review.contains("#421"),
+        review.contains("总览") && review.contains("#421"),
         "{review}"
     );
-    assert!(review.contains("小队") && !review.contains("explicit-party"));
+    assert_eq!(app.page, 5);
     assert_eq!(app.games[app.index].participants[0].premade_group_id.as_deref(), Some("explicit-party"));
     click!("设置");
     assert_eq!(app.page, 4);
-    assert!(click!("对局").contains("#421"));
-    let profile = click!("合成队员1");
-    assert!(profile.contains("返回对局"));
-    assert!(click!("返回对局").contains("历史对局"));
+    assert!(click!("对局").contains("查看上局"));
+    assert!(click!("复盘").contains("#421"));
+    assert!(click!("返回对局").contains("查看上局"));
+    assert!(click!("复盘").contains("#421"));
     let mut newer = game.clone();
     newer.game_creation += 1;
     newer.game_id = 422;
@@ -220,8 +228,7 @@ fn idle_review_clicks() -> crate::Result<()> {
     click!("战绩");
     assert_eq!(app.page, 2);
     app.index = 0;
-    assert!(click!("对局").contains("#421"));
-    assert!(!click!("返回对局").contains("#421"));
+    assert!(click!("对局").contains("查看上局"));
     click!("设置");
     assert!(!click!("对局").contains("历史对局"));
     assert!(click!("查看上局").contains("#422"));

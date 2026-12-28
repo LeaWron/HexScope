@@ -20,6 +20,7 @@ struct Lookup {
     expanded: Option<usize>,
     offset: usize,
     message: &'static str,
+    detail_errors: std::collections::HashMap<i64, &'static str>,
 }
 #[derive(Clone)]
 struct Hit {
@@ -55,17 +56,14 @@ impl Lookup {
             games.sort_by_key(|m| std::cmp::Reverse(key(m)));
         }
         let newest = key(&games[0]);
-        let mut first = self.records.len();
         if self.live_origin.is_some() && self.records.last().is_some_and(|m| key(m) < newest) {
             let expanded = self.expanded.and_then(|i| self.records.get(i)).map(|m| m.game_id);
             self.records.extend(games);
             self.records.sort_by_key(|m| std::cmp::Reverse(key(m)));
-            first = self.records.partition_point(|m| key(m) > newest);
             self.expanded = expanded.and_then(|id| self.records.iter().position(|m| m.game_id == id));
         } else {
             self.records.extend(games);
         }
-        self.offset = first / 5 * 5;
     }
 
     fn cancel_queue(&mut self) {
@@ -108,7 +106,7 @@ impl Lookup {
     }
 
     fn poll(&mut self) {
-        if self.search.as_ref().is_some_and(|s| !s.valid()) {
+        if self.history.is_none() && self.search.as_ref().is_some_and(|s| !s.valid()) {
             self.expire();
             return;
         }
@@ -131,17 +129,18 @@ impl Lookup {
                 Ok(games) => {
                     self.retryable = false;
                     let first = self.records.len();
-                    self.message = if games.is_empty() && first == 0 {
+                    self.message = if games.is_empty() && first == 0 && self.history.as_ref().is_some_and(|j| j.ended()) {
                         "暂无战绩"
                     } else {
                         ""
                     };
+                    // The visible offset belongs to the filtered list, never the raw batch.
                     self.append_page(games);
                 }
             }
         }
         if let Some(job) = &mut self.history {
-            while let Some(reply) = job.poll_detail(&mut self.records) {
+            while let Some((id, reply)) = job.poll_game_detail(&mut self.records) {
                 match reply {
                     Ok(()) => (),
                     Err(e @ (lookup::Error::IdentityUnavailable | lookup::Error::Stale |
@@ -149,15 +148,15 @@ impl Lookup {
                         self.history_error(e);
                         return;
                     }
-                    Err(e) => self.message = lookup_error(e),
+                    Err(e) => { self.detail_errors.insert(id, lookup_error(e)); }
                 }
             }
             job.prune(&mut self.records);
         }
         // The worker can register a denial just before delivering the exact HTTP error.
         // A pending later page may already have visible records.
-        if !self.records.is_empty()
-            && let Some(h) = &self.history
+        if let Some(h) = &self.history
+            && (!self.records.is_empty() || !h.pending())
         {
             match h.access() {
                 Err(lookup::Error::RateLimited) => (),
@@ -174,6 +173,7 @@ impl Lookup {
         self.message = "";
         self.expanded = None;
         self.offset = 0;
+        self.detail_errors.clear();
         self.saved.clear();
         self.search = None;
         self.history = None;
@@ -203,6 +203,7 @@ impl Lookup {
                 | lookup::Error::Unauthorized
         ) {
             self.records.clear();
+            self.detail_errors.clear();
             self.expanded = None;
             self.offset = 0;
             if let Some(h) = &self.chosen {
@@ -213,9 +214,29 @@ impl Lookup {
         self.message = lookup_error(e);
     }
 }
+fn participant_hit(game: &MatchRecord, p: &P) -> Option<Hit> {
+    let region = concrete_platform(&game.platform_id)?;
+    if !visible_identity(game, p)
+        || !p.platform_id.is_empty() && concrete_platform(&p.platform_id)? != region
+        || p.game_id != 0 && p.game_id != game.game_id
+    {
+        return None;
+    }
+    Some(Hit {
+        region: game.platform_id.clone(),
+        id: p.puuid.clone(),
+        label: name(p),
+        source: "对局",
+        online: None,
+    })
+}
+
 impl Dashboard {
     fn lookup_bar(&mut self, ui: &mut Ui) {
         let l = &mut self.players.lookup;
+        if l.chosen.is_some() && l.rows.is_empty() {
+            return;
+        }
         let mut submit = false;
         ui.row().w_fill().items_center().gap(8).children(|ui| {
             let previous = l.name.chars().count();
@@ -264,6 +285,20 @@ impl Dashboard {
         } else {
             format!("{n}#{t}")
         };
+        let current = &self.players.lookup;
+        if !n.is_empty() && !t.is_empty()
+            && let Some(hit) = &current.chosen
+            && let Some(player) = &hit.online
+            && player.puuid == hit.id && player.platform == hit.region
+            && player.riot_name.eq_ignore_ascii_case(&query)
+            && let Some(history) = &current.history
+            && (history.pending() || history.ended() || !current.records.is_empty())
+            && self.sidebar_verified
+            && self.connected.as_ref().is_some_and(|c| c.region == player.platform)
+            && self.worker.as_ref().is_some_and(|w| history.matches_selection(w, &self.account, player))
+        {
+            return;
+        }
         if self.players.lookup.pending
             && self.players.lookup.chosen.is_none()
             && self.queries[1] == query
@@ -290,6 +325,18 @@ impl Dashboard {
             return;
         }
         let region = self.connected.as_ref().map(|c| c.region.as_str());
+        if let (Some(w), Some(r), true) = (&self.worker, region, self.sidebar_verified) {
+            match w.search_players(&self.account, r, n, t) {
+                Ok(s) => {
+                    l.pending = true;
+                    l.search = Some(s);
+                }
+                Err(e) => l.note = lookup_error(e),
+            }
+        } else {
+            l.note = "客户端未连接 · 搜索本地玩家"
+        }
+        let folded = n.to_lowercase();
         let mut seen = std::collections::HashSet::new();
         for (m, source) in self
             .live
@@ -310,9 +357,9 @@ impl Dashboard {
                 }
                 let (base, tag) = core_model::riot_id_parts(&p.riot_name, &p.riot_tag);
                 let matches = if !n.is_empty() && !t.is_empty() {
-                    base.to_lowercase() == n.to_lowercase() && tag.eq_ignore_ascii_case(t)
+                    base.to_lowercase() == folded && tag.eq_ignore_ascii_case(t)
                 } else {
-                    base.to_lowercase().contains(&n.to_lowercase())
+                    base.to_lowercase().contains(&folded)
                         && tag.to_ascii_lowercase().contains(&t.to_ascii_lowercase())
                 };
                 if matches && seen.insert((r.clone(), &p.puuid)) {
@@ -325,17 +372,6 @@ impl Dashboard {
                     });
                 }
             }
-        }
-        if let (Some(w), Some(r), true) = (&self.worker, region, self.sidebar_verified) {
-            match w.search_players(&self.account, r, n, t) {
-                Ok(s) => {
-                    l.pending = true;
-                    l.search = Some(s);
-                }
-                Err(e) => l.note = lookup_error(e),
-            }
-        } else {
-            l.note = "客户端未连接 · 搜索本地玩家"
         }
     }
     fn open_live_history(&mut self, game: &MatchRecord, p: &P) {
@@ -386,39 +422,63 @@ impl Dashboard {
         self.queries[1] = label;
         self.players.lookup = lookup;
     }
+    fn open_player(&mut self, game: &MatchRecord, p: &P) {
+        if let Some(hit) = participant_hit(game, p) {
+            self.open_hit(hit);
+        }
+    }
+
     fn open_hit(&mut self, h: Hit) {
+        let Some(region) = concrete_platform(&h.region) else { return };
+        if self.connected.as_ref().is_some_and(|c| concrete_platform(&c.region).as_ref() != Some(&region))
+            || !self.begin_player(&h.region, &h.id)
+        {
+            return;
+        }
         let local = self.games.iter().position(|m| {
-            platform_code(&m.platform_id) == platform_code(&h.region)
-                && m.participants
-                    .iter()
-                    .any(|p| p.puuid == h.id && visible_identity(m, p))
+            concrete_platform(&m.platform_id).as_ref() == Some(&region)
+                && m.participants.iter().any(|p| p.puuid == h.id && participant_hit(m, p).is_some())
         });
-        // An online selection must not open a separate cached player page.
-        if h.online.is_none() {
+        let direct = self.sidebar_verified && self.connected.is_some() && self.worker.is_some()
+            && region != "DEMO";
+        if let Some(i) = local
+            && (h.id == self.account || !direct && h.online.is_none())
+        {
+            self.inspect(i, h.id.clone());
+            if self.players.lookup.rows.iter().any(|row| row.id == h.id && row.region == h.region) {
+                self.queries[1] = h.label.clone();
+                self.players.lookup.chosen = Some(h);
+            } else {
+                self.players.lookup = Lookup::default();
+            }
+            self.players.home = HistoryHome::default();
+            return;
+        }
+        if h.online.is_none() && direct {
             if let Some(game) = self.live.clone()
-                && platform_code(&game.platform_id) == platform_code(&h.region)
-                && let Some(p) = game
-                    .participants
-                    .iter()
-                    .find(|p| p.puuid == h.id && visible_identity(&game, p) && name(p) == h.label)
+                && concrete_platform(&game.platform_id).as_ref() == Some(&region)
+                && let Some(p) = game.participants.iter().find(|p| p.puuid == h.id && visible_identity(&game, p))
             {
                 self.open_live_history(&game, p);
                 return;
             }
-            if let Some(i) = local {
-                if let Some(n) = self.existing(i, &h.id) {
-                    self.activate(n);
-                    return;
-                }
-                let query = self.queries[1].clone();
-                self.inspect(i, h.id.clone());
-                self.players.home = HistoryHome::default();
-                self.queries[1] = query;
+            let mut lookup = Lookup {
+                chosen: Some(h.clone()),
+                message: "正在加载战绩…",
+                ..Default::default()
+            };
+            match self.worker.as_ref().unwrap().participant_history(&self.account, &h.region, &h.id, &h.label) {
+                Ok(job) => lookup.history = Some(job),
+                Err(e) => lookup.history_error(e),
             }
+            self.queries[1] = h.label;
+            self.players.lookup = lookup;
+            return;
         }
         let l = &mut self.players.lookup;
         l.cancel_queue();
         l.records.clear();
+        l.detail_errors.clear();
         l.expanded = None;
         l.offset = 0;
         l.history = None;
@@ -485,7 +545,7 @@ impl Dashboard {
         if let Some(h) = l.chosen.clone() {
             let mut back = false;
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if self.from_live && self.selected.is_none() {
+                if self.from_live && self.selected.is_none() && self.players.nav.trail.is_empty() {
                     if ui.button("返回对局").clicked() {
                         self.page = 1;
                         self.from_live = false;
@@ -497,7 +557,7 @@ impl Dashboard {
                         self.queries[1].clear();
                         return;
                     }
-                } else if !self.players.dirty {
+                } else if !self.players.dirty && !l.rows.is_empty() {
                     back = ui.button("重选玩家").clicked();
                 }
                 ui.text(format!("{} · {}", h.label, crate::region_label(&h.region)));
@@ -521,7 +581,8 @@ impl Dashboard {
                         .disabled(queued || secs > 0)
                         .clicked();
                     if secs == 0
-                        && (clicked && !queued
+                        && (l.records.is_empty() && l.message.is_empty() && !queued && l.history.is_some()
+                            || clicked && !queued
                             || l.retry_after
                                 .is_some_and(|t| t <= std::time::Instant::now()))
                     {
@@ -532,6 +593,10 @@ impl Dashboard {
                             let start =
                                 if let (Some(search), Some(player)) = (&mut l.search, &h.online) {
                                     search.history(player)
+                                } else if let Some(w) = &self.worker
+                                    && l.live_origin.is_none() && h.online.is_none()
+                                {
+                                    w.participant_history(&self.account, &h.region, &h.id, &h.label)
                                 } else if let (Some(w), Some(game)) = (&self.worker, &self.live)
                                     && self.from_live
                                     && game.platform_id == h.region
@@ -564,6 +629,9 @@ impl Dashboard {
                     ui.text(wait).muted();
                 } else if !l.message.is_empty() {
                     ui.text(l.message).muted();
+                } else if let Some(&error) = l.expanded.and_then(|i| l.records.get(i))
+                    .and_then(|m| l.detail_errors.get(&m.game_id)) {
+                    ui.text(error).muted();
                 }
             });
             if self.page != 2 {
@@ -685,7 +753,7 @@ fn player_lookup_remote_view() -> Result<()> {
                 .find_map(|(_, n)| {
                     n.label()
                         .or(n.value())
-                        .filter(|x| x.contains($label))
+                        .filter(|x| if $label == "搜索" { *x == $label } else { x.contains($label) })
                         .and_then(|_| n.bounds())
                 })
                 .expect($label);
@@ -878,6 +946,43 @@ fn player_lookup_remote_view() -> Result<()> {
         .filter(|s| matches!(*s, "控制" | "金币" | "双杀")).take(3).collect();
     assert_eq!(pills, ["控制", "金币", "双杀"]);
     capture!("performance.ppm");
+    // The summary may arrive before the full roster and the final result.
+    let previous = std::mem::take(&mut v.0.players.lookup.records);
+    v.0.players.lookup.records = (0..215).map(|i| {
+        let mut m = previous[0].clone();
+        m.game_id = 500 - i;
+        m.game_creation -= i * 1800000;
+        m.participants.truncate(1);
+        m.participants[0].game_id = m.game_id;
+        m.participants[0].team_id = 100;
+        m.archived_at = 0;
+        m.winning_team_id = if i % 5 == 0 { 100 } else { 200 };
+        m
+    }).collect();
+    v.0.players.home.remote.size = 20;
+    v.0.players.home.remote.filters.result = 1;
+    click!("筛选");
+    assert!(v.0.players.home.remote.filters_open);
+    capture!("remote-open.ppm");
+    click!("收起筛选");
+    assert!(!v.0.players.home.remote.filters_open);
+    assert_eq!(v.0.players.home.remote.filters.result, 1);
+    for page in 1..=3 {
+        if page > 1 { click!("下一组"); }
+        assert_eq!(v.0.players.lookup.offset, (page - 1) * 20);
+        let text = format!("第 {page} / 3 页 · 43 场");
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some(text.as_str())));
+    }
+    capture!("remote-end.ppm");
+    for m in v.0.players.lookup.records.iter_mut().skip(200) {
+        m.winning_team_id = 200;
+    }
+    draw!();
+    assert_eq!(v.0.players.lookup.offset, 20);
+    click!("清除筛选");
+    assert_eq!(v.0.players.lookup.offset, 0);
+    assert_eq!(v.0.players.home.remote.filters.result, 0);
+    v.0.players.lookup.records = previous;
     v.0.leave_players();
     v.0.resume_players();
     assert_eq!(v.0.players.lookup.records.len(), 20);
@@ -931,8 +1036,40 @@ fn live_page_fills_gap_before_expanded_match() {
     let row = |game_id| MatchRecord { game_id, game_creation: game_id * 1000, ..Default::default() };
     lookup.append_page((33..=50).rev().chain([1]).map(row).collect());
     lookup.expanded = Some(18);
+    lookup.offset = 10;
     lookup.append_page((2..=32).rev().map(row).collect());
     assert!(lookup.records.iter().map(|m| m.game_id).eq((1..=50).rev()));
     assert_eq!(lookup.expanded, Some(49));
-    assert_eq!(lookup.offset, 15);
+    assert_eq!(lookup.offset, 10);
+}
+
+#[test]
+fn participant_identity_scope() -> Result<()> {
+    let mut app = Dashboard::demo_fixture()?;
+    let mut game = app.games[0].clone();
+    game.platform_id = "HN1".into();
+    let p = &mut game.participants[0];
+    p.platform_id = "CN_HN1".into();
+    p.puuid = "fixture-hero".into();
+    p.riot_name = "旅人".into();
+    let valid = p.clone();
+    assert!(participant_hit(&game, &valid).is_some());
+    for (id, region) in [("", "HN1"), ("fixture-hero", "HN2"), ("fixture-hero", "TENCENT")] {
+        let mut p = valid.clone();
+        p.puuid = id.into();
+        p.platform_id = region.into();
+        assert!(participant_hit(&game, &p).is_none());
+    }
+    game.participants.push(valid.clone());
+    assert!(participant_hit(&game, &valid).is_none());
+    game.participants.pop();
+    app.apply_events([
+        BridgeEvent::Account("owner".into()),
+        BridgeEvent::Connected("HN2".into(), "本人".into()),
+    ]);
+    app.page = 1;
+    app.open_player(&game, &valid);
+    assert_eq!(app.page, 1);
+    assert!(app.players.lookup.chosen.is_none());
+    Ok(())
 }

@@ -4,7 +4,7 @@ use super::Ui;
 use serde::Deserialize;
 use std::sync::LazyLock;
 
-include!("hero_index.rs");
+use super::Dashboard;
 const KEYS: [&str; 4] = ["Q", "W", "E", "R"];
 #[derive(Deserialize)]
 struct Spell {
@@ -24,13 +24,15 @@ static HEROES: LazyLock<Vec<Hero>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("archmage.json")).expect("embedded spell table")
 });
 impl Hero {
+    fn label(&self) -> &str {
+        if self.title.trim().is_empty() { &self.name } else { &self.title }
+    }
+
     fn matches(&self, q: &str) -> bool {
-        self.name.contains(q)
+        Dashboard::hero_search(self.id, q)
+            || self.name.contains(q)
             || self.title.contains(q)
-            || self.key.to_lowercase().contains(q)
-            || INDEX
-                .iter()
-                .any(|(id, _, _, aliases)| *id == self.id && aliases.contains(q))
+            || self.key.to_ascii_lowercase().contains(q)
     }
 }
 
@@ -748,7 +750,7 @@ impl Live {
         let initial = Inputs::new(h, review.map(|v| v.1).unwrap_or_default());
         let theme = ui.theme();
         ui.row().items_center().gap(12).children(|ui| {
-            ui.text(format!("大法师 · {}", h.name))
+            ui.text(format!("大法师 · {}", h.label()))
                 .font_semibold()
                 .text_size(18);
             if let Some(n) = level {
@@ -856,7 +858,7 @@ impl Calculator {
                     for (i, h) in HEROES.iter().enumerate().filter(|(_, h)| h.matches(&q)) {
                         found = true;
                         let mut selected = self.hero;
-                        if ui.sidebar_item(&mut selected, i, &h.name).changed() {
+                        if ui.sidebar_item(&mut selected, i, h.label()).changed() {
                             self.select(i);
                         }
                     }
@@ -868,14 +870,14 @@ impl Calculator {
             ui.scroll().both_axes().fill().gap(5).children(|ui| {
                 let h = &HEROES[self.hero];
                 ui.row().items_center().gap(4).children(|ui| {
-                    ui.heading(format!("{} · {}", h.name, h.title));
+                    ui.heading(h.label());
                     ui.spacer();
                     if ui.button("恢复表值").clicked() {
                         for i in 0..4 {
                             self.values.rank(h, i, self.values.ranks[i]);
                         }
                     }
-                    if ui.button("重置为艾希").clicked() {
+                    if ui.button("重置为寒冰射手").clicked() {
                         *self = Self::default();
                     }
                 });

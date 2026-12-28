@@ -61,7 +61,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if (!(Select-String -Quiet -SimpleMatch 'version="0.3.0-rc.7"' crates/app/Cargo.toml)) { return }
+          if (!(Select-String -Quiet -SimpleMatch 'version="0.3.0-rc.8"' crates/app/Cargo.toml)) { return }
           if ([DateTimeOffset]::UtcNow -ge [DateTimeOffset]::Parse('2026-12-29T11:08:48Z')) {
             Write-Warning 'SKIP original RC.1 #29 expired'
             return

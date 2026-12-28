@@ -333,7 +333,7 @@ fn selection_sheet_clicks() -> Result<()> {
         window.0.tips = Tips::load(&window.0.db)?;
         draw!();
         let labels = click!("套路");
-        for token in ["关闭提示", "备战席 · 奥拉夫", "常见海克斯 · 选取场次"] {
+        for token in ["关闭提示", "备战席 · 狂战士", "常见海克斯 · 选取场次"] {
             let r = ctx
                 .accessibility()
                 .nodes
@@ -364,7 +364,7 @@ fn selection_sheet_clicks() -> Result<()> {
                     .collect::<Vec<_>>(),
             )?;
         }
-        click!("备战席 · 奥拉夫");
+        click!("备战席 · 狂战士");
         assert_eq!(window.0.tips.focus, Some(2));
         click!("关闭提示");
         window.0.apply_events([BridgeEvent::Bench(vec![2])]);

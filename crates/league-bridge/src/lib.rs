@@ -544,6 +544,14 @@ pub struct SgpClient {
     session: SessionCache,
     http: Client,
 }
+#[derive(Debug)]
+struct MissingSummaryRoute;
+impl std::fmt::Display for MissingSummaryRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SUMMARY route not found")
+    }
+}
+impl std::error::Error for MissingSummaryRoute {}
 impl SgpClient {
     pub fn new(session: SessionCache) -> Result<Self> {
         // Share only transport. Each SUMMARY request supplies its own bearer token.
@@ -609,6 +617,16 @@ impl SgpClient {
             .send()?;
         if response.status().as_u16() == 429 {
             return Err(history::RetryAt(history::retry_at(&response)).into());
+        }
+        if response.status().as_u16() == 404 {
+            let status = response.error_for_status_ref().unwrap_err();
+            if response
+                .json::<Value>()
+                .is_ok_and(|v| v["errorCode"] == "ROUTE_NOT_FOUND")
+            {
+                return Err(MissingSummaryRoute.into());
+            }
+            return Err(status.into());
         }
         let history = response.error_for_status()?.json::<History>()?;
         let end = history.meta.ended(start, history.games.len());
@@ -1810,7 +1828,6 @@ impl BridgeWorker {
         let settings = control.clone();
         let db = Storage::open(&path)?;
         let mut cfg = AutomationConfig::load(&db)?;
-        let mut archive = Storage::open(&path)?;
         let (mut commands, rx) = CommandSender::channel();
         let published = commands.published.clone();
         let pause_epoch = commands.pause_epoch.clone();
@@ -1829,39 +1846,40 @@ impl BridgeWorker {
         let simulated = driver.is_some();
         let _archive_thread = thread::spawn(move || {
             for work in queue {
-                let job = match work {
-                    older::Work::Auto(job) => job,
-                    older::Work::Lookup(request) => {
-                        request.run(&archive);
-                        continue;
-                    }
-                    older::Work::Timeline(request) => {
-                        request.run(&archive);
-                        continue;
-                    }
-                    older::Work::Page(page) => {
-                        page.run(&mut archive, &cache);
-                        continue;
-                    }
-                };
-                #[cfg(all(test, not(windows)))]
-                assert!(!simulated, "archive disabled in unit tests");
                 let cache = cache.clone();
                 let failed = failed.clone();
                 let updates = updates.clone();
                 let path = path.clone();
                 thread::spawn(move || {
-                    let result =
-                        Storage::open(path)
-                            .map_err(|_| "无法打开战绩库")
-                            .and_then(|mut db| {
-                                job.run_streaming(&mut db, &cache, |event| {
-                                    let _ = updates.send((job.active.clone(), event));
-                                })
-                            });
-                    if job.live.is_some() {
-                        notify_live(&cache);
-                    }
+                    // Keep the dispatcher free while a different user's page,
+                    // timeline or SUMMARY is waiting on the network.
+                    let db = Storage::open(path);
+                    let job = match work {
+                        older::Work::Lookup(request) => {
+                            request.run_with_storage(db);
+                            return;
+                        }
+                        older::Work::Timeline(request) => {
+                            request.run_with_storage(db);
+                            return;
+                        }
+                        older::Work::Page(page) => {
+                            match db {
+                                Ok(mut db) => page.run(&mut db, &cache),
+                                Err(_) => page.finish(Err(older::Error::Storage), &cache),
+                            }
+                            return;
+                        }
+                        older::Work::Auto(job) => job,
+                    };
+                    #[cfg(all(test, not(windows)))]
+                    assert!(!simulated, "archive disabled in unit tests");
+                    let result = db.map_err(|_| "无法打开战绩库").and_then(|mut db| {
+                        job.run_streaming(&mut db, &cache, |event| {
+                            let _ = updates.send((job.active.clone(), event));
+                        })
+                    });
+                    notify_live(&cache);
                     if let Err(msg) = result
                         && job.active.load(Ordering::Acquire)
                     {
@@ -2078,9 +2096,25 @@ impl BridgeWorker {
                     if !was_ready {
                         launch_platform.clone_from(&c.c.platform_id);
                     }
-                    let region = connection_platform(&launch_platform, |path| {
-                        c.request(path, false).ok()?.json().ok()
-                    });
+                    // Both reads are local. Consume the game only after binding the
+                    // current account, resolved platform and matching SGP session.
+                    let resolve = || {
+                        connection_platform(&launch_platform, |path| {
+                            c.request(path, false).ok()?.json().ok()
+                        })
+                    };
+                    let (region, prefetched) = if phase == "InProgress"
+                        && (launch_platform.trim().is_empty()
+                            || launch_platform.trim().eq_ignore_ascii_case("TENCENT"))
+                    {
+                        thread::scope(|scope| {
+                            let platform = scope.spawn(resolve);
+                            let game = c.read("/lol-gameflow/v1/session").ok();
+                            (platform.join().unwrap(), Some(game))
+                        })
+                    } else {
+                        (resolve(), None)
+                    };
                     if !active.load(Ordering::Acquire) {
                         continue;
                     }
@@ -2215,10 +2249,47 @@ impl BridgeWorker {
                         cb(data);
                     }
                     flow.draft_session = None;
-                    let session = (select || phase == "InProgress")
-                        .then(|| db.load_valid_session_cache(now()).ok().flatten())
-                        .flatten()
-                        .filter(|s| s.puuid == id && s.platform_id == region);
+                    let mut refresh_session = || {
+                        if now() >= refresh {
+                            refresh = now() + 15000;
+                            if let Ok(token) = c.league_session_token() {
+                                if let Some(exp) = decode_jwt_exp_ms(&token)
+                                    .filter(|&e| e > now() && sgp_base_url(&region).is_some())
+                                {
+                                    let s = SessionCache {
+                                        platform_id: region.clone(),
+                                        puuid: id.clone(),
+                                        expires_at: exp,
+                                        updated_at: now(),
+                                        sgp_token: token,
+                                    };
+                                    if active.load(Ordering::Acquire)
+                                        && db.save_session_cache(&s).is_ok()
+                                    {
+                                        shared.lock().unwrap().session_revision += 1;
+                                        notify_live(&shared);
+                                        refresh = std::cmp::min(exp - 30000, now() + 300000)
+                                            .max(now() + 15000);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let cached_session = || {
+                        db.load_valid_session_cache(now())
+                            .ok()
+                            .flatten()
+                            .filter(|s| s.puuid == id && s.platform_id == region)
+                    };
+                    let live_phase = select || phase == "InProgress";
+                    let mut session = live_phase.then(cached_session).flatten();
+                    // On first login a token obtained this tick must be usable
+                    // this tick. A warm roster never waits for a periodic refresh.
+                    let cold = live_phase && session.is_none();
+                    if cold {
+                        refresh_session();
+                        session = cached_session();
+                    }
                     if select
                         && previous_selection.is_some()
                         && previous_selection != flow.selection
@@ -2227,7 +2298,9 @@ impl BridgeWorker {
                         emit(BridgeEvent::Bench(vec![]));
                     }
                     let reread = select && session.is_some();
-                    let (session, game) = poll_live(&phase, session, |path| c.read(path).ok());
+                    let (session, game) = poll_live(&phase, session, |path| {
+                        prefetched.unwrap_or_else(|| c.read(path).ok())
+                    });
                     let binding = game
                         .as_ref()
                         .and_then(|g| local_pick(&phase, g, &me, &region));
@@ -2301,28 +2374,8 @@ impl BridgeWorker {
                         }
                         *at = (!next.is_empty()).then_some(bench_read);
                     }
-                    if now() >= refresh {
-                        refresh = now() + 15000;
-                        if let Ok(token) = c.league_session_token() {
-                            if let Some(exp) = decode_jwt_exp_ms(&token)
-                                .filter(|&e| e > now() && sgp_base_url(&region).is_some())
-                            {
-                                let s = SessionCache {
-                                    platform_id: region,
-                                    puuid: id,
-                                    expires_at: exp,
-                                    updated_at: now(),
-                                    sgp_token: token,
-                                };
-                                if active.load(Ordering::Acquire)
-                                    && db.save_session_cache(&s).is_ok()
-                                {
-                                    shared.lock().unwrap().session_revision += 1;
-                                    refresh = std::cmp::min(exp - 30000, now() + 300000)
-                                        .max(now() + 15000);
-                                }
-                            }
-                        }
+                    if !cold {
+                        refresh_session();
                     }
                 }
                 if !active.load(Ordering::Acquire) {

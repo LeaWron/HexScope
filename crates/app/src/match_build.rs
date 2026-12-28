@@ -42,7 +42,7 @@ fn build_width(ui: &Ui) -> i32 {
     (ui.window_size().0 as i32 - 522).clamp(600, 1056)
 }
 impl Dashboard {
-    fn match_build(&self, ui: &mut Ui, m: &MatchRecord, state: &mut MatchTimeline) {
+    fn match_build(&self, ui: &mut Ui, m: &MatchRecord, state: &mut MatchTimeline, player: &mut Option<P>) {
         let t = ui.theme();
         let width = build_width(ui);
         ui.card().w(width).p(12).gap(10).children(|ui| {
@@ -103,7 +103,10 @@ impl Dashboard {
                 ui.text(self.names("champion", &[p.champion_id]))
                     .font_bold()
                     .text_size(17);
-                ui.text(short_name(p)).tooltip(name(p));
+                let (_, person) = ui.row().children_with_response(|ui| {
+                    ui.text(short_name(p)).tooltip(name(p));
+                });
+                if person.clicked() { *player = Some(p.clone()); }
                 chip(ui, format!("{} 级", p.champion_level), t.accent);
                 for &id in &p.spells {
                     self.icon(ui, "spell", id, 24);

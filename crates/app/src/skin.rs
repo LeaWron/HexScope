@@ -81,6 +81,7 @@ impl Dashboard {
                 for (id, icon, label) in [
                     (2, I::Archive, "战绩"),
                     (1, I::Users, "对局"),
+                    (5, I::Clock, "复盘"),
                     (3, I::Clock, "大法师计算器"),
                     (0, I::Award, "英雄数据"),
                 ] {
@@ -225,6 +226,7 @@ fn sidebar_keyboard() -> Result<()> {
     for (page, key) in [
         (2, cpui::Key::Enter),
         (1, cpui::Key::Space),
+        (5, cpui::Key::Enter),
         (3, cpui::Key::Enter),
         (0, cpui::Key::Space),
     ] {

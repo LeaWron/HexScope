@@ -332,10 +332,24 @@ pub fn history_metrics(raw: &[u8]) -> serde_json::Result<Details> {
 
 fn extract_match(raw: &[u8], history: bool) -> serde_json::Result<(Details, RoleDetails)> {
     let root: serde_json::Value = serde_json::from_slice(raw)?;
+    Ok(extract_value(&root, history, |_| true))
+}
+
+/// Reuse the parsed archive and avoid allocating unused challenge fields.
+/// Keep the inputs of derived metrics even when the caller drops them later.
+pub fn history_metrics_from_value(root: &serde_json::Value, keep: fn(&str) -> bool) -> Details {
+    extract_value(root, true, keep).0
+}
+
+fn extract_value(
+    root: &serde_json::Value,
+    history: bool,
+    keep: fn(&str) -> bool,
+) -> (Details, RoleDetails) {
     let game = root
         .get("json")
         .or_else(|| root.get("info"))
-        .unwrap_or(&root);
+        .unwrap_or(root);
     let mut out = Details::new();
     let mut roles = RoleDetails::new();
     for p in game["participants"].as_array().into_iter().flatten() {
@@ -366,6 +380,19 @@ fn extract_match(raw: &[u8], history: bool) -> serde_json::Result<(Details, Role
         // SGP challenge fields override the corresponding base statistics.
         for src in [p, &p["PlayerBehavior"], &p["challenges"]] {
             for (k, v) in src.as_object().into_iter().flatten() {
+                if !keep(k)
+                    && !matches!(
+                        k.as_str(),
+                        "goldEarned"
+                            | "totalDamageDealtToChampions"
+                            | "gameLength"
+                            | "damagePerMinute"
+                            | "goldPerMinute"
+                            | "damageGoldEfficiency"
+                    )
+                {
+                    continue;
+                }
                 if let Some(n) = v.as_f64().or_else(|| v.as_bool().map(|b| b as u8 as f64)) {
                     row.insert(k.clone(), n);
                 }
@@ -415,7 +442,7 @@ fn extract_match(raw: &[u8], history: bool) -> serde_json::Result<(Details, Role
             }
         }
     }
-    Ok((out, roles))
+    (out, roles)
 }
 #[test]
 fn extract_details() {

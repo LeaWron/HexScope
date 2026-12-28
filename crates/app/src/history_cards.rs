@@ -8,18 +8,23 @@ struct HistoryCards {
 }
 
 // A list response may contain just the selected player.
-fn history_outcome(records: &Records, m: &MatchRecord, q: &P) -> Option<bool> {
-    if m.archived_at == 0 && let Some(row) = records.0.get(&participant_key(q)) {
-        return (row.get("gameEndedInEarlySurrender") != Some(&1.)).then(|| records.win(q)).flatten();
+fn history_result(records: &Records, m: &MatchRecord, q: &P) -> (Option<bool>, bool) {
+    let row = records.0.get(&participant_key(q));
+    if row.is_some_and(|r| r.get("gameEndedInEarlySurrender") == Some(&1.)) {
+        return (None, true);
     }
-    if m.participants.len() == 1
+    let outcome = if m.archived_at == 0 && row.is_some() {
+        records.win(q)
+    } else if m.participants.len() == 1
         && m.archived_at == 0
         && matches!(m.winning_team_id, 100 | 200)
         && matches!(q.team_id, 100 | 200)
     {
-        return Some(m.winning_team_id == q.team_id);
-    }
-    records.outcome(m, q.team_id)
+        Some(m.winning_team_id == q.team_id)
+    } else {
+        records.outcome(m, q.team_id)
+    };
+    (outcome, false)
 }
 
 impl Dashboard {
@@ -54,12 +59,14 @@ impl Dashboard {
         width: f32,
         marker: &str,
         expanded: bool,
+        target: &mut Option<Hit>,
     ) -> bool {
         let t = ui.theme();
-        let outcome = history_outcome(records, m, q);
+        let (outcome, remake) = history_result(records, m, q);
         let (label, color) = match outcome {
             Some(true) => ("胜利", Color::hex(0x428bff)),
             Some(false) => ("失败", t.danger),
+            None if remake => ("重开", t.accent),
             None => ("未知", t.accent),
         };
         let width = width.max(384.);
@@ -168,7 +175,7 @@ impl Dashboard {
                     for team in [100, 200] {
                         ui.column().w(90).gap(0).children(|ui| {
                             for p in m.participants.iter().filter(|p| p.team_id == team) {
-                                ui.row().items_center().gap(3).children(|ui| {
+                                let (_, person) = ui.row().items_center().gap(3).children_with_response(|ui| {
                                     self.history_portrait(ui, p, 16);
                                     let label = if history_visible(m, p) {
                                         name(p)
@@ -192,6 +199,7 @@ impl Dashboard {
                                         .line_height(16)
                                         .tooltip(label);
                                 });
+                                if person.clicked() { *target = participant_hit(m, p); }
                             }
                         });
                     }
@@ -200,7 +208,10 @@ impl Dashboard {
                         for team in [100, 200] {
                             ui.row().gap(2).children(|ui| {
                                 for p in m.participants.iter().filter(|p| p.team_id == team) {
-                                    self.history_portrait(ui, p, 18);
+                                    let (_, person) = ui.row().children_with_response(|ui| {
+                                        self.history_portrait(ui, p, 18);
+                                    });
+                                    if person.clicked() { *target = participant_hit(m, p); }
                                 }
                             });
                         }
@@ -209,7 +220,7 @@ impl Dashboard {
                 ui.text(if expanded { "收起" } else { "展开" })
                     .text_size(12);
             });
-        response.clicked()
+        target.is_none() && response.clicked()
     }
 
     fn history_breakdown(
@@ -221,6 +232,7 @@ impl Dashboard {
         compare: &mut Option<usize>,
         width: f32,
         local: bool,
+        target: &mut Option<Hit>,
     ) -> bool {
         let t = ui.theme();
         let mut open = false;
@@ -250,7 +262,7 @@ impl Dashboard {
                         self.asset_icon(ui, "augment", a, 20, Some(p.champion_id));
                     }
                 });
-            return false;
+            return ui.button("完整复盘").clicked();
         }
         ui.column()
             .w_fill()
@@ -283,9 +295,7 @@ impl Dashboard {
                         ui.open_dialog("history-radar");
                     }
                     ui.spacer();
-                    if local {
-                        open = ui.button("完整复盘").clicked();
-                    }
+                    open = ui.button("完整复盘").clicked();
                 });
                 if !side {
                     ui.dialog("history-radar").title(self.champion_name(p.champion_id).as_str()).children(|ui| {
@@ -349,7 +359,7 @@ impl Dashboard {
                                     .bg(outcome_bg(&t, records.outcome(m, team), i == index))
                                     .hover(|s| s.bg(t.muted))
                                     .children_with_response(|ui| {
-                                        ui.row().w(122).gap(2).items_center().children(|ui| {
+                                        let (_, person) = ui.row().w(122).gap(2).items_center().children_with_response(|ui| {
                                             self.history_portrait(ui, q, 23);
                                             let label = if history_visible(m, q) {
                                                 name(q)
@@ -360,6 +370,7 @@ impl Dashboard {
                                                 .text_size(12)
                                                 .tooltip(label);
                                         });
+                                        if person.clicked() { *target = participant_hit(m, q); }
                                         ui.text(records.score(q)).w(66).text_size(12);
                                         if kp {
                                             ui.text(records.participation(m, q)).w(47).text_size(12);
@@ -392,7 +403,7 @@ impl Dashboard {
                                             );
                                         }
                                     });
-                                if r.clicked() {
+                                if target.is_none() && r.clicked() {
                                     *compare = Some(i);
                                 }
                             }
@@ -645,9 +656,9 @@ impl Dashboard {
 #[derive(Default)]
 struct RemoteHistory {
     owner: (String, String),
-    hero: String,
-    mode: String,
-    result: usize,
+    filters: HistoryFilters,
+    filters_open: bool,
+    advance: bool,
     compare: Option<usize>,
     compared_id: Option<String>,
     size: usize,
@@ -670,12 +681,23 @@ impl Dashboard {
         let l = &self.players.lookup;
         let mut requests = Vec::new();
         let mut offset = l.offset;
+        let mut player_target = None;
         let mut expanded = l.expanded;
+        let mut review = None;
         let mut restore = self.players.home.restore;
         let empty = std::cell::RefCell::new(Details::new());
         let records = Records(l.history.as_ref().map_or_else(|| empty.borrow(), lookup::History::stats));
         let mut heroes = std::collections::BTreeSet::new();
-        let mut modes = std::collections::BTreeSet::new();
+        let mut modes = history_modes();
+        let mut days = std::collections::BTreeSet::new();
+        let allowed = self.review_region().as_deref() == Some(&platform_code(&h.region));
+        let mut reviews = self.players.reviews.borrow_mut();
+        if allowed {
+            reviews.read(self, &h.region);
+        }
+        if !allowed || reviews.failed {
+            state.filters.stars = false;
+        }
         let mut rows = Vec::new();
         for (i, m) in l.records.iter().enumerate() {
             let Some(j) = m.participants.iter().position(|q| q.puuid == h.id) else {
@@ -684,12 +706,23 @@ impl Dashboard {
             let q = &m.participants[j];
             let hero = self.champion_name(q.champion_id);
             let mode = match_mode(m);
-            let outcome = history_outcome(&records, m, q);
-            if (state.hero.is_empty() || state.hero == hero)
-                && (state.mode.is_empty() || state.mode == mode)
-                && (state.result == 0 || outcome == Some(state.result == 1))
-            {
+            let (outcome, remake) = history_result(&records, m, q);
+            let date = start_label(records.start(m), false);
+            if let Some(day) = date.get(..10) {
+                days.insert(day.to_string());
+            }
+            let f = &state.filters;
+            let starred = allowed && reviews.saved.get(&m.game_id).is_some_and(|r| r.starred)
+                && m.participants.iter().any(|p| p.puuid == self.account && history_visible(m, p));
+            let candidate = f.accepts_day(&date)
+                && (f.hero.is_empty() || f.hero == hero)
+                && (f.mode.is_empty() || f.mode == mode);
+            if candidate && (!f.stars || starred) && f.accepts_result(outcome, remake) {
                 rows.push((i, j, q, outcome));
+            }
+            if candidate && (f.result != 0 && outcome.is_none() && !remake || f.stars && reviews.saved.get(&m.game_id).is_some_and(|r| r.starred))
+                && m.participants.len() == 1 && l.history.as_ref().is_some_and(|job| job.needs_detail(m.game_id)) {
+                requests.push(m.game_id);
             }
             heroes.insert(hero);
             modes.insert(mode);
@@ -699,12 +732,26 @@ impl Dashboard {
                 .chain(values.into_iter().map(|s| (s.clone(), s)))
                 .collect::<Vec<_>>()
         };
-        let before = (
-            state.hero.clone(),
-            state.mode.clone(),
-            state.result,
-            state.size,
-        );
+        drop(reviews);
+        let mut days = options("全部日期", days);
+        days[1..].reverse();
+        let data = HistoryData {
+            days, heroes: options("全部英雄", heroes), modes: options("全部模式", modes),
+            ..Default::default()
+        };
+        let before = (state.filters.clone(), state.size);
+        let more = l.history.as_ref().is_some_and(|job| !job.ended());
+        let ready = more && l.message.is_empty() && l.retry_after.is_none()
+            && !l.history.as_ref().unwrap().pending()
+            && self.worker.as_ref().is_none_or(|w| w.search_cooldown_secs() == 0);
+        if state.advance && rows.len() > offset + state.size {
+            offset += state.size;
+            state.advance = false;
+        }
+        if !more {
+            state.advance = false;
+        }
+        offset = offset.min(rows.len().saturating_sub(1) / state.size * state.size);
         let content = if wide { width - 272. } else { width - 12. };
         let navigation = |ui: &mut Ui, state: &mut RemoteHistory, offset: &mut usize| {
             ui.row().items_center().gap(4).children(|ui| {
@@ -716,14 +763,19 @@ impl Dashboard {
                     .w(94);
                 }
                 if ui.button("上一组").disabled(*offset == 0).clicked() {
+                    state.advance = false;
                     *offset = offset.saturating_sub(state.size);
                 }
                 if ui
                     .button("下一组")
-                    .disabled(*offset + state.size >= rows.len())
+                    .disabled(*offset + state.size >= rows.len() && !ready)
                     .clicked()
                 {
-                    *offset += state.size;
+                    if *offset + state.size < rows.len() {
+                        *offset += state.size;
+                    } else {
+                        state.advance = true;
+                    }
                 }
             });
         };
@@ -746,21 +798,14 @@ impl Dashboard {
         };
         if !wide {
             if header.is_some() { identity(ui); }
+            self.history_filter_controls(ui, &mut state.filters, &mut state.filters_open, &data, allowed);
             navigation(ui, &mut state, &mut offset);
         }
         ui.row().fill().gap(10).children(|ui| {
             if wide {
                 ui.scroll().w(248).h_fill().gap(6).children(|ui| {
                     identity(ui);
-                    ui.select(&mut state.mode, &options("全部模式", modes))
-                        .w_fill();
-                    ui.select(&mut state.hero, &options("全部英雄", heroes))
-                        .w_fill();
-                    ui.select(
-                        &mut state.result,
-                        &[(0, "全部结果"), (1, "胜利"), (2, "失败")],
-                    )
-                    .w_fill();
+                    self.history_filter_controls(ui, &mut state.filters, &mut state.filters_open, &data, allowed);
                     navigation(ui, &mut state, &mut offset);
                     if !rows.is_empty() {
                         let (wins, known) = rows
@@ -775,12 +820,12 @@ impl Dashboard {
                             ))
                             .font_semibold();
                         }
-                        ui.text(format!(
-                            "第 {} / {} 页 · {} 场",
-                            offset / state.size + 1,
-                            rows.len().div_ceil(state.size),
-                            rows.len()
-                        ))
+                        let page_no = offset / state.size + 1;
+                        ui.text(if more {
+                            format!("第 {page_no} 页 · 已加载 {} 场", rows.len())
+                        } else {
+                            format!("第 {page_no} / {} 页 · {} 场", rows.len().div_ceil(state.size), rows.len())
+                        })
                         .muted();
                         let page: Vec<_> = rows
                             .iter()
@@ -789,19 +834,13 @@ impl Dashboard {
                             .map(|r| (r.2, r.3))
                             .collect();
                         if let Some(hero) = self.history_summary(ui, &records, &page) {
-                            state.hero = hero;
+                            state.filters.hero = if state.filters.hero == hero { String::new() } else { hero };
                         }
                     }
                 });
             }
-            if before
-                != (
-                    state.hero.clone(),
-                    state.mode.clone(),
-                    state.result,
-                    state.size,
-                )
-            {
+            if before.0 != state.filters || before.1 != state.size {
+                state.advance = false;
                 offset = 0;
                 restore = true;
                 state.offset = 0.;
@@ -819,7 +858,14 @@ impl Dashboard {
                     .gap(5)
                     .children(|ui| {
                         if rows.is_empty() {
-                            ui.heading("没有符合筛选的战绩");
+                            ui.heading(if !more {
+                                "没有符合筛选的战绩"
+                            } else if l.message.is_empty() || l.retry_after.is_some()
+                                || l.history.as_ref().is_some_and(|job| job.pending()) {
+                                "正在筛选…"
+                            } else {
+                                "已加载的战绩中暂无匹配"
+                            });
                         }
                         for &(i, j, q, _) in rows.iter().skip(offset).take(state.size) {
                             let m = &l.records[i];
@@ -834,6 +880,7 @@ impl Dashboard {
                                 content,
                                 "",
                                 expanded == Some(i),
+                                &mut player_target,
                             ) {
                                 expanded = (expanded != Some(i)).then_some(i);
                                 state.compare = None;
@@ -842,7 +889,7 @@ impl Dashboard {
                             if expanded == Some(i) {
                                 state.compare = state.compared_id.as_ref().and_then(|id|
                                     m.participants.iter().position(|p| &p.puuid == id));
-                                self.history_breakdown(
+                                if self.history_breakdown(
                                     ui,
                                     &records,
                                     m,
@@ -850,7 +897,10 @@ impl Dashboard {
                                     &mut state.compare,
                                     content,
                                     false,
-                                );
+                                    &mut player_target,
+                                ) {
+                                    review = Some((m.platform_id.clone(), m.game_id));
+                                }
                                 state.compared_id = state.compare.map(|k| m.participants[k].puuid.clone());
                             }
                         }
@@ -864,16 +914,32 @@ impl Dashboard {
         });
         drop(records);
         self.players.home.restore = false;
+        let changed = before.0 != state.filters || before.1 != state.size;
+        let fill = state.advance || rows.len() < offset + state.size;
         self.players.home.remote = state;
+        if changed {
+            requests.clear();
+            self.players.lookup.cancel_queue();
+        } else if fill && ready {
+            let l = &mut self.players.lookup;
+            if let Err(e) = l.history.as_mut().unwrap().more() {
+                l.history_error(e);
+            }
+        }
         if let Some(job) = &mut self.players.lookup.history {
+            requests.sort_unstable();
+            requests.dedup();
             for id in requests {
                 if let Err(e) = job.expand(id) {
-                    self.players.lookup.message = lookup_error(e);
-                    break;
+                    self.players.lookup.detail_errors.insert(id, lookup_error(e));
                 }
             }
         }
         self.players.lookup.expanded = expanded;
         self.players.lookup.offset = offset;
+        if let Some(hit) = player_target { self.open_hit(hit); }
+        if let Some(key) = review {
+            self.show_game(key, h.id.clone(), true);
+        }
     }
 }
