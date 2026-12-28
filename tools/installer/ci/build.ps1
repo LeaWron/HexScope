@@ -168,7 +168,7 @@ $ocrHarness = $messages.executable
 function Invoke-WindowTest([string]$hudCase, [switch]$Ignored) {
     $extra = @()
     if ($Ignored) { $extra = @('--ignored') }
-    $hudLines = & $ocrHarness --exact $hudCase --format pretty --color never @extra
+    & $ocrHarness --exact $hudCase --format pretty --color never @extra | Tee-Object -Variable hudLines
     if ($LASTEXITCODE -or $hudLines -cnotcontains "test $hudCase ... ok" -or
         !($hudLines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
         throw "Window test failed ($hudCase) $hudLines"
@@ -177,8 +177,11 @@ function Invoke-WindowTest([string]$hudCase, [switch]$Ignored) {
 }
 Invoke-WindowTest 'companion::win::tests::hidden_hud'
 Invoke-WindowTest 'companion::draft_edges'
-Invoke-WindowTest 'companion::win::draft_first_show_order'
-Invoke-WindowTest 'companion::win::tests::synthetic_header_drag' -Ignored
+try {
+    Invoke-WindowTest 'companion::win::draft_first_show_order'
+} finally {
+    Invoke-WindowTest 'companion::win::tests::synthetic_header_drag' -Ignored
+}
 # Reuse release dependencies. A successful cargo exit alone permits zero tests.
 function Invoke-TrayTest([string]$Case) {
     $filter = "tray::native::tests::$Case"
