@@ -46,6 +46,7 @@ pub(crate) fn probe() -> crate::Result<()> {
     }
     // Observe the cpui -> winit handoff, stopping before DefWindowProc's
     // modal move loop (which needs a physical mouse button).
+    static CAPTURED: AtomicBool = AtomicBool::new(false);
     static CAPTION: AtomicBool = AtomicBool::new(false);
     unsafe extern "system" fn caption(
         h: isize,
@@ -64,7 +65,13 @@ pub(crate) fn probe() -> crate::Result<()> {
         if msg == 0x2a3 || (msg == 0x200 && l != point(h, 32, 22) && l != point(h, 80, 112)) {
             return 0;
         }
-        unsafe { DefSubclassProc(h, msg, w, l) }
+        let result = unsafe { DefSubclassProc(h, msg, w, l) };
+        // Capture belongs to the window thread. Sample it as winit handles
+        // the press, before returning control to the desktop message loop.
+        if msg == 0x201 {
+            CAPTURED.store(unsafe { GetCapture() } == h, Relaxed);
+        }
+        result
     }
     fn point(h: isize, x: isize, y: isize) -> isize {
         let dpi = unsafe { GetDpiForWindow(h) } as isize;
@@ -162,7 +169,7 @@ pub(crate) fn probe() -> crate::Result<()> {
                 assert_eq!(ui.window(), Window::named("draft"));
                 self.helper = h;
                 self.app.draft_window(ui);
-                if self.step == 29 && unsafe { GetCapture() } == h {
+                if self.step == 29 && CAPTURED.load(Relaxed) {
                     assert!(
                         ui.pointer()
                             .is_some_and(|(x, y)| (x - 32.).abs() < 2. && (y - 22.).abs() < 2.)
@@ -434,7 +441,12 @@ pub(crate) fn probe() -> crate::Result<()> {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(30));
         if !DONE.load(Relaxed) {
-            eprintln!("draft_hwnd timeout at step {}", STEP.load(Relaxed));
+            eprintln!(
+                "draft_hwnd timeout at step {} captured={} caption={}",
+                STEP.load(Relaxed),
+                CAPTURED.load(Relaxed),
+                CAPTION.load(Relaxed)
+            );
             std::process::exit(2)
         }
     });
