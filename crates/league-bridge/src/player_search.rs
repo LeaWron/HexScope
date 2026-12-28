@@ -194,10 +194,12 @@ impl Session {
                 .owner
                 .as_ref()
                 .is_some_and(|(a, r)| a == &self.owner && r == &self.client.c.platform_id)
-            || !s
-                .privacy
-                .current()
-                .is_some_and(|c| Arc::ptr_eq(c, &self.client))
+            || !s.privacy.current().is_some_and(|c| {
+                Arc::ptr_eq(c, &self.client)
+                    || self.live.is_none()
+                        && !self.transient
+                        && s.privacy.manual_current(self.attempt, &self.client)
+            })
         {
             return Err(Stale);
         }
@@ -598,6 +600,16 @@ impl BridgeWorker {
             .unwrap_or_default();
         Ok(search)
     }
+    pub fn player_connection_ready(&self, account: &str, region: &str) -> bool {
+        let s = self.state.lock().unwrap();
+        s.privacy.current().is_some_and(|c| {
+            same_platform(region, &c.c.platform_id)
+                && s.owner
+                    .as_ref()
+                    .is_some_and(|(id, r)| id == account && r == &c.c.platform_id)
+        })
+    }
+
     pub fn participant_history(
         &self,
         account: &str,
@@ -1277,6 +1289,22 @@ impl History {
                 Ok(())
             }),
         ))
+    }
+
+    // Data errors and confirmed account changes must never cause an automatic replay.
+    pub fn binding_changed(&self) -> bool {
+        let ctx = &self.job.session;
+        let s = ctx.state.lock().unwrap();
+        ctx.serial >= s.search.identity_floor
+            && s.owner
+                .as_ref()
+                .is_some_and(|(a, r)| a == &ctx.owner && r == &ctx.client.c.platform_id)
+            && (s.connection != ctx.connection
+                || !s.privacy.manual_current(ctx.attempt, &ctx.client)
+                || ctx.live.as_ref().is_some_and(|live| {
+                    s.generation != live.generation
+                        || s.privacy.history_lease(&live.id) != live.lease
+                }))
     }
 
     pub fn matches_selection(&self, worker: &BridgeWorker, owner: &str, player: &Player) -> bool {
@@ -2572,8 +2600,47 @@ mod tests {
         let games = wait(|| h.poll()).unwrap();
         assert_eq!(games[0].game_id, 42);
         assert_eq!(games[0].participants[0].puuid, "other");
+        // A gameflow transition resets roster privacy, then rebinds the same transport.
+        {
+            let mut state = worker.state.lock().unwrap();
+            let c = state.privacy.current().unwrap().clone();
+            state.reset();
+            state.privacy.bind(&c);
+        }
+        assert_eq!(h.access(), Ok(()));
+        assert_eq!(worker.state.lock().unwrap().search.history_requests, 1);
         worker.state.lock().unwrap().deny("other", 403, 0);
         assert!(h.access().is_err());
+    }
+
+    #[test]
+    fn direct_lease_rotation_drops_late_reply() {
+        let (mut worker, _) = older::tests::fixture();
+        let page = || (GAMES, 200, json!({"games":{"gameCount":0,"games":[]}}));
+        worker.state = scripted_server("LAB", vec![me(), page(), me(), page(), me()], |state| {
+            let c = state.privacy.current().unwrap().clone();
+            if state.search.history_requests == 1 {
+                state.privacy.expire_client();
+            }
+            state.reset();
+            state.privacy.bind(&c);
+        });
+        let open = || {
+            worker
+                .participant_history("owner", "LAB", "other", "New User")
+                .unwrap()
+        };
+        let mut old = open();
+        assert_eq!(wait(|| old.poll()).err(), Some(Stale));
+        assert!(old.binding_changed());
+        assert!(worker.player_connection_ready("owner", "LAB"));
+        assert!(!worker.player_connection_ready("owner", "NA1"));
+        assert!(!worker.player_connection_ready("next", "LAB"));
+        let mut fresh = open();
+        assert!(wait(|| fresh.poll()).unwrap().is_empty());
+        assert_eq!(worker.state.lock().unwrap().search.history_requests, 2);
+        assert_eq!(old.access(), Err(Stale));
+        assert_eq!(fresh.access(), Ok(()));
     }
 
     #[test]
@@ -2717,6 +2784,7 @@ mod tests {
         let mut next = submit(&s, "owner", "LAB", "Local", "001").unwrap();
         assert_eq!(wait(|| next.poll()).err(), Some(Stale));
         assert_eq!(h.access(), Err(Stale));
+        assert!(!h.binding_changed());
     }
     #[test]
     fn selected_only() {

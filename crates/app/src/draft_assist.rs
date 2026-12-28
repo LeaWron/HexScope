@@ -5,7 +5,7 @@ use overlay_ocr::companion::Hud;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -129,7 +129,7 @@ impl Book {
                     if me {
                         text.push('·')
                     }
-                    text.push_str(&format!("第{rank}/{}", self.total));
+                    text.push_str(&format!("英雄榜 #{rank}"));
                 }
             }
             frame.draft.push(DraftBadge { slot, text, me });
@@ -205,6 +205,7 @@ fn draft_positions() {
     for n in [10, 12, 42] {
         for cards in [vec![15, 16], vec![13, 15, 16]] {
             let mut d = Draft {
+                side: None,
                 team: vec![],
                 game: 10,
                 current: 2,
@@ -294,6 +295,7 @@ fn attached_rows_keep_holes_and_identity() {
     use overlay_ocr::companion::Slot;
     let mut b = fixture();
     let mut d = Draft {
+        side: None,
         game: 1,
         team: vec![(1, false), (2, false), (1, true), (6, false), (7, false)],
         current: 1,
@@ -305,11 +307,11 @@ fn attached_rows_keep_holes_and_identity() {
     assert_eq!(f.draft[0].slot, Slot::Bench(1));
     assert_eq!(f.draft[1].slot, Slot::Bench(3));
     assert_eq!(f.draft.iter().filter(|t| t.me).count(), 1);
-    assert_eq!(f.draft[4].text, "B 46.0%\n我·第111/173");
+    assert_eq!(f.draft[4].text, "B 46.0%\n我·英雄榜 #111");
     d.team[2].0 = 6;
     d.team[3].0 = 1;
     d.current = 6;
-    assert_eq!(b.attached(&d).draft[4].text, "B 51.0%\n我·第106/173");
+    assert_eq!(b.attached(&d).draft[4].text, "B 51.0%\n我·英雄榜 #106");
     b.heroes.get_mut(&6).unwrap().stat = None;
     assert!(!b.attached(&d).draft.iter().any(|t| t.me));
 }

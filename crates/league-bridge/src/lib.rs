@@ -299,6 +299,7 @@ fn platform_fallback_order() {
     }
 }
 
+const LCU_TIMEOUT: Duration = Duration::from_secs(5);
 impl LcuClient {
     pub fn new(c: LcuConfig) -> Result<Self> {
         Ok(Self {
@@ -306,7 +307,7 @@ impl LcuClient {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .danger_accept_invalid_certs(true)
-                .timeout(Duration::from_secs(5))
+                .timeout(LCU_TIMEOUT)
                 .build()?,
             c,
             active: Arc::new(true.into()),
@@ -346,9 +347,14 @@ impl LcuClient {
             .json()?)
     }
     pub fn gameflow_phase(&self) -> Result<String> {
-        Ok(self
-            .request("/lol-gameflow/v1/gameflow-phase", false)?
-            .json()?)
+        let response = self.raw_request("/lol-gameflow/v1/gameflow-phase", false)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return self.read("/lol-gameflow/v1/session")?["phase"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "阶段未知".into());
+        }
+        Ok(response.error_for_status()?.json()?)
     }
     pub fn champ_select_session(&self) -> Result<ChampSelectSession> {
         let v: Value = self
@@ -805,13 +811,22 @@ pub enum Command {
     Swap(i64),
     #[doc(hidden)]
     ProfileReady,
+    #[doc(hidden)]
+    RefreshLcu,
 }
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftSide {
+    Blue,
+    Red,
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct Draft {
+    pub side: Option<DraftSide>,
     /// Ordered myTeam slots. No player identifiers leave the bridge.
     pub team: Vec<(i64, bool)>,
     pub game: i64,
@@ -827,29 +842,34 @@ fn verified_draft(
     me: &str,
     mut get: impl FnMut(&str) -> Option<Value>,
 ) -> Option<Draft> {
-    let game = pick::number(&s["gameId"]).filter(|v| *v > 0)?;
+    let team = s["myTeam"].as_array()?;
     let cell = pick::number(&s["localPlayerCellId"]).filter(|v| *v >= 0)?;
-    let mut players = s["myTeam"]
-        .as_array()?
+    let mut players = team
         .iter()
         .filter(|p| pick::number(&p["cellId"]) == Some(cell));
     let local = players.next()?;
     if me.is_empty()
         || players.next().is_some()
-        || local["puuid"] != me
-        || s["timer"]["phase"] == "FINALIZATION"
+        || s["isSpectating"] == true
+        || (!local["puuid"].is_null() && local["puuid"] != "" && local["puuid"] != me)
+        || team
+            .iter()
+            .any(|p| !std::ptr::eq(p, local) && p["puuid"] == me)
     {
         return None;
     }
     let flow = get("/lol-gameflow/v1/session")?;
     if flow["phase"] != "ChampSelect"
-        || pick::number(&flow["gameData"]["gameId"]) != Some(game)
-        || pick::queue(&flow["gameData"]) != Some(2400)
+        || !automation::same_game(s, &flow)
+        || automation::queue_id(s, &flow) != Some(2400)
     {
         return None;
     }
+    let game = [&s["gameId"], &flow["gameData"]["gameId"]]
+        .into_iter()
+        .find_map(|id| pick::number(id).filter(|n| *n > 0))?;
     let inline = &s["inventoryDraft"]["subsetChampionIds"];
-    let list = if s["allowSubsetChampionPicks"] == false {
+    let list = if s["allowSubsetChampionPicks"] == false || s["timer"]["phase"] == "FINALIZATION" {
         Value::Null
     } else if inline.is_array() {
         inline.clone()
@@ -862,20 +882,38 @@ fn verified_draft(
         .flatten()
         .map(|id| pick::number(id).unwrap_or_default())
         .collect();
-    let team = s["myTeam"]
-        .as_array()?
+    // The independent current-champion resource is display-only. Never
+    // infer a swap target or spell write from a partial team snapshot.
+    let current = pick::number(&local["championId"])
+        .filter(|id| *id > 0)
+        .or_else(|| pick::number(&get("/lol-champ-select/v1/current-champion")?))
+        .unwrap_or_default();
+    let team = team
         .iter()
         .map(|row| {
-            (
-                pick::number(&row["championId"]).unwrap_or_default(),
-                std::ptr::eq(row, local),
-            )
+            if std::ptr::eq(row, local) {
+                (current, true)
+            } else {
+                (pick::number(&row["championId"]).unwrap_or_default(), false)
+            }
         })
         .collect();
+    let side = match (
+        s["benchEnabled"].as_bool(),
+        flow["map"]["gameMode"].as_str(),
+    ) {
+        (Some(true), Some("KIWI" | "ARAM")) => match pick::number(&local["team"]) {
+            Some(1) => Some(DraftSide::Blue),
+            Some(2) => Some(DraftSide::Red),
+            _ => None,
+        },
+        _ => None,
+    };
     Some(Draft {
+        side,
         team,
         game,
-        current: pick::number(&local["championId"]).unwrap_or_default(),
+        current,
         bench: if s["benchEnabled"] == false {
             vec![]
         } else {
@@ -889,6 +927,7 @@ fn verified_draft(
         cards,
     })
 }
+
 #[derive(Clone)]
 pub struct CommandSender {
     display: display_mode::Switch,
@@ -1070,6 +1109,8 @@ pub struct PickLease {
     frame: Arc<AtomicU64>,
     state: history::Shared,
 }
+const PICK_TTL: Duration = Duration::from_secs(3);
+
 fn matches_pick_frame(state: &history::State, frame: u64) -> bool {
     match &state.roster_view {
         Some((n, _, _)) => frame != 0 && *n == frame,
@@ -1111,7 +1152,7 @@ impl PickLease {
             Arc::ptr_eq(&self.epoch, &f.epoch)
                 && f.key == self.key
                 && f.active.load(Ordering::Acquire)
-                && f.at.elapsed() < Duration::from_secs(3)
+                && f.at.elapsed() < PICK_TTL
                 && !self.state.is_poisoned()
                 && self.frame.load(Ordering::Acquire) == f.frame
         })
@@ -1275,9 +1316,7 @@ fn publish_pick(
         let epoch = feed
             .as_ref()
             .filter(|old| {
-                old.key == key
-                    && old.at.elapsed() < Duration::from_secs(3)
-                    && Arc::ptr_eq(&old.active, active)
+                old.key == key && old.at.elapsed() < PICK_TTL && Arc::ptr_eq(&old.active, active)
             })
             .map(|old| old.epoch.clone())
             .unwrap_or_default();
@@ -1315,7 +1354,7 @@ fn local_frame(
 ) -> (MatchRecord, u64) {
     let local = local.filter(|m| {
         active.load(Ordering::Acquire)
-            && at.elapsed() < Duration::from_secs(3)
+            && at.elapsed() < PICK_TTL
             && state
                 .owner
                 .as_ref()
@@ -1372,6 +1411,7 @@ fn checked_pick(phase: &str, game: &Value, me: &Value, region: &str) -> Option<(
     });
     Some((hero, complete && count == 1))
 }
+mod events;
 mod pick;
 #[cfg(test)]
 fn pick_hero(phase: &str, game: &Value, id: &str, region: &str) -> Option<i64> {
@@ -1535,7 +1575,15 @@ fn local_pick_without_session() {
     }
     let (_, n) = emit(pick(&g));
     let m = worker.local_pick_key("me").unwrap();
+    let last = worker.pick_lease("me", &m, n).unwrap();
+    worker.commands.picks.lock().unwrap().as_mut().unwrap().at -= PICK_TTL;
+    assert!(!last.current());
+    assert!(worker.local_pick_key("me").is_none());
+    assert_eq!(worker.pick_status(), "对局同步超时，正在重试");
+    emit(pick(&g));
     let old = worker.pick_lease("me", &m, n).unwrap();
+    assert_eq!(old.hero(), last.hero());
+    assert!(!last.current());
     g["gameData"]["gameId"] = 13.into();
     let (_, k) = emit(pick(&g));
     let next = worker.local_pick_key("me").unwrap();
@@ -1582,6 +1630,26 @@ fn own_pick_only() {
     g["gameData"]["teamTwo"][0]["puuid"] = "me".into();
     assert_eq!(pick_hero("InProgress", &g, "me", "HN1"), None);
 }
+// Publish the new phase and its client together. A lookup poll treats a missing
+// binding as a disconnect and discards the visible page.
+fn bind_phase(
+    shared: &history::Shared,
+    last: &str,
+    phase: &str,
+    id: &str,
+    region: &str,
+    client: &LcuClient,
+) -> bool {
+    let mut state = shared.lock().unwrap();
+    let reset = !state.handoff(last, phase, id, region);
+    if reset {
+        state.reset();
+    }
+    state.owner = Some((id.to_owned(), region.to_owned()));
+    state.privacy.bind(client);
+    reset
+}
+
 impl BridgeWorker {
     // Only the assist adapter uses this participant-free lookup key.
     pub fn local_pick_key(&self, account: &str) -> Option<MatchRecord> {
@@ -1594,22 +1662,21 @@ impl BridgeWorker {
             && matches_pick_frame(&state, 0)
             && (state.connection, state.generation) == (f.key.0, f.key.1)
             && f.active.load(Ordering::Acquire)
-            && f.at.elapsed() < Duration::from_secs(3))
-        .then(|| MatchRecord {
-            platform_id: region.clone(),
-            game_id: f.key.2,
-            queue_id: 2400,
-            ..Default::default()
-        })
+            && f.at.elapsed() < PICK_TTL)
+            .then(|| MatchRecord {
+                platform_id: region.clone(),
+                game_id: f.key.2,
+                queue_id: 2400,
+                ..Default::default()
+            })
     }
     pub fn in_progress(&self) -> bool {
         self.commands.in_progress.load(Ordering::Acquire)
     }
     pub fn pick_status(&self) -> &'static str {
-        if pick_guard(&self.commands.picks).is_some_and(|feed| {
-            feed.as_ref()
-                .is_some_and(|f| f.at.elapsed() >= Duration::from_secs(3))
-        }) {
+        if pick_guard(&self.commands.picks)
+            .is_some_and(|feed| feed.as_ref().is_some_and(|f| f.at.elapsed() >= PICK_TTL))
+        {
             return "对局同步超时，正在重试";
         }
         match pick_guard(&self.commands.pick_status).as_deref().copied() {
@@ -1905,6 +1972,7 @@ impl BridgeWorker {
         state.lock().unwrap().profile_tx = Arc::downgrade(&commands.tx);
         privacy::start(&state);
         let shared = state.clone();
+        let event_tx = Arc::downgrade(&commands.tx);
         let draft = commands.draft.clone();
         let bench_at = commands.bench_at.clone();
         let picks = commands.picks.clone();
@@ -1932,6 +2000,7 @@ impl BridgeWorker {
             let mut context = CommandContext::default();
             let mut platform = String::new();
             let mut replay_job = None;
+            let mut events = None;
             let mut reconnect = Reconnect::default();
             loop {
                 for (g, uid) in retries.try_iter() {
@@ -1950,6 +2019,7 @@ impl BridgeWorker {
                         if let Some(cb) = draft.lock().unwrap().as_ref() {
                             cb(None);
                         }
+                        events = None;
                         discovery::reset_pending();
                         active = current.active.clone();
                         reconnect = Reconnect::default();
@@ -1991,7 +2061,7 @@ impl BridgeWorker {
                     };
                     (pool, stage)
                 };
-                let pick_at = std::time::Instant::now();
+                let poll_at = std::time::Instant::now();
                 let (ready, stage, _incomplete) = discovery::probe(pool, initial, |c| {
                     c.active = active.clone();
                     let phase = c
@@ -2059,6 +2129,9 @@ impl BridgeWorker {
                             }
                         }
                     };
+                if ready.is_none() {
+                    events = None;
+                }
                 let mut online = false;
                 let mut draft_live = false;
                 let listener = draft.lock().unwrap().clone();
@@ -2077,6 +2150,9 @@ impl BridgeWorker {
                         *pick_status.lock().unwrap() = "正在同步本局英雄";
                     }
                     discovery::clear_ready();
+                    if !cfg!(test) {
+                        events::Feed::refresh(&mut events, &connected.c, event_tx.clone());
+                    }
                     client = Some(connected);
                     let c = client.as_mut().unwrap();
                     let id = string(&me["puuid"]);
@@ -2098,9 +2174,9 @@ impl BridgeWorker {
                     }
                     // Both reads are local. Consume the game only after binding the
                     // current account, resolved platform and matching SGP session.
-                    let resolve = || {
+                    let resolve = |client: &LcuClient| {
                         connection_platform(&launch_platform, |path| {
-                            c.request(path, false).ok()?.json().ok()
+                            client.request(path, false).ok()?.json().ok()
                         })
                     };
                     let (region, prefetched) = if phase == "InProgress"
@@ -2108,12 +2184,12 @@ impl BridgeWorker {
                             || launch_platform.trim().eq_ignore_ascii_case("TENCENT"))
                     {
                         thread::scope(|scope| {
-                            let platform = scope.spawn(resolve);
+                            let platform = scope.spawn(|| resolve(c));
                             let game = c.read("/lol-gameflow/v1/session").ok();
                             (platform.join().unwrap(), Some(game))
                         })
                     } else {
-                        (resolve(), None)
+                        (resolve(c), None)
                     };
                     if !active.load(Ordering::Acquire) {
                         continue;
@@ -2158,20 +2234,16 @@ impl BridgeWorker {
                             refresh = 0;
                         }
                         flow.enter(&phase, now());
-                        {
-                            let mut state = shared.lock().unwrap();
-                            if !state.handoff(&last, &phase, &id, &region) {
-                                state.reset();
-                                retry_at.clear();
-                                seen.clear();
-                            }
-                            state.owner = Some((id.clone(), region.clone()));
+                        if bind_phase(&shared, &last, &phase, &id, &region, c) {
+                            retry_at.clear();
+                            seen.clear();
                         }
                         emit(BridgeEvent::Live(Default::default()));
                         last = phase.clone();
+                    } else {
+                        shared.lock().unwrap().privacy.bind(c);
                     }
 
-                    shared.lock().unwrap().privacy.bind(c);
                     let bench_read = std::time::Instant::now();
                     flow.watch_draft = listener.is_some() || cfg.borderless;
                     flow.draft_session = None;
@@ -2231,7 +2303,6 @@ impl BridgeWorker {
                     if select && let Some(cb) = &listener {
                         let valid = || {
                             active.load(Ordering::Acquire)
-                                && bench_read.elapsed() < Duration::from_millis(450)
                                 && draft
                                     .lock()
                                     .unwrap()
@@ -2298,9 +2369,28 @@ impl BridgeWorker {
                         emit(BridgeEvent::Bench(vec![]));
                     }
                     let reread = select && session.is_some();
-                    let (session, game) = poll_live(&phase, session, |path| {
+                    let (mut session, mut game) = poll_live(&phase, session, |path| {
                         prefetched.unwrap_or_else(|| c.read(path).ok())
                     });
+                    // A slow cold login can outlive the prefetched game. Renew the
+                    // whole proof, never the timestamp of a cached response.
+                    let mut pick_at = poll_at;
+                    let mut me = me;
+                    if phase == "InProgress" && game.is_some() && poll_at.elapsed() >= PICK_TTL {
+                        pick_at = std::time::Instant::now();
+                        let fresh = c
+                            .gameflow_phase()
+                            .ok()
+                            .filter(|p| p == &phase)
+                            .and_then(|_| c.current_summoner().ok())
+                            .filter(|m| m["puuid"] == id && resolve(c) == region);
+                        if let Some(identity) = fresh {
+                            me = identity;
+                            (session, game) = poll_live(&phase, session, |path| c.read(path).ok());
+                        } else {
+                            game = None;
+                        }
+                    }
                     let binding = game
                         .as_ref()
                         .and_then(|g| local_pick(&phase, g, &me, &region));
@@ -2447,7 +2537,7 @@ impl BridgeWorker {
                 }
                 let start = std::time::Instant::now();
                 let wait = if online && last == "InProgress" {
-                    Duration::from_millis(750).saturating_sub(pick_at.elapsed())
+                    Duration::from_millis(750).saturating_sub(poll_at.elapsed())
                 } else {
                     Duration::from_millis(if online && cfg.grab && last == "ChampSelect" {
                         100
@@ -2472,6 +2562,12 @@ impl BridgeWorker {
                     match rx.recv_timeout(left.min(Duration::from_millis(150))) {
                         // Recheck leases against this poll's roster without advancing
                         // gameflow, automation or the original poll deadline.
+                        Ok((_, Command::RefreshLcu)) => {
+                            if let Some(feed) = &events {
+                                feed.acknowledge();
+                            }
+                            break Err(mpsc::RecvTimeoutError::Timeout);
+                        }
                         Ok((generation, Command::ProfileReady)) => {
                             let mut st = shared.lock().unwrap();
                             if st.generation != generation {
@@ -2588,6 +2684,31 @@ impl BridgeWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phase_reset_preserves_manual_lease_and_rotates_profile_client() {
+        let shared = history::Shared::default();
+        let client = LcuClient::new(LcuConfig {
+            platform_id: "HN1".into(),
+            port: 4567,
+            password: "fixture".into(),
+        })
+        .unwrap();
+        assert!(bind_phase(&shared, "", "Lobby", "me", "HN1", &client));
+        let old = shared.lock().unwrap().privacy.current().unwrap().clone();
+        let since = std::time::Instant::now();
+        assert!(bind_phase(
+            &shared,
+            "Lobby",
+            "ChampSelect",
+            "me",
+            "HN1",
+            &client
+        ));
+        let state = shared.lock().unwrap();
+        assert!(state.privacy.manual_current(since, &old));
+        assert!(!Arc::ptr_eq(&old, state.privacy.current().unwrap()));
+    }
+
     #[test]
     fn lockfile() {
         let c = parse_lockfile("LeagueClient:13:4567:foo:https\r\n").unwrap();
@@ -3029,4 +3150,44 @@ fn draft_preserves_team_slots_across_swaps() {
     assert_eq!(read(&s).unwrap().team[2], (12, true));
     s["myTeam"][1] = json!({"cellId":7});
     assert!(read(&s).is_none());
+}
+
+#[test]
+fn final_draft_local_cell_zero_and_current_champion() {
+    use serde_json::json;
+    let mut s = json!({"queueId":2400, "gameId":0, "localPlayerCellId":0,
+        "timer":{"phase":"FINALIZATION"}, "myTeam":[{"cellId":0,"championId":0}]});
+    let get = |path: &str| match path {
+        "/lol-gameflow/v1/session" => Some(json!({"phase":"ChampSelect","gameData":{"gameId":91}})),
+        "/lol-champ-select/v1/current-champion" => Some(json!(777)),
+        _ => panic!("unexpected {path}"),
+    };
+    let d = verified_draft(&s, "me", get).unwrap();
+    assert_eq!((d.current, d.team), (777, vec![(777, true)]));
+    s["myTeam"][0]["puuid"] = json!("other");
+    assert!(verified_draft(&s, "me", get).is_none());
+}
+
+#[test]
+fn draft_side_tracks_local_slot_and_late_fields() {
+    use serde_json::json;
+    let mut s = json!({"gameId":91,"localPlayerCellId":0,"allowSubsetChampionPicks":false,
+        "myTeam":[{"cellId":5,"team":2},{"cellId":0,"puuid":"me","championId":777,"teamId":200}]});
+    for (bench, mode, team, expected) in [
+        (true, "KIWI", 0, None),
+        (true, "KIWI", 1, Some(DraftSide::Blue)),
+        (true, "ARAM", 2, Some(DraftSide::Red)),
+        (false, "KIWI", 2, None),
+        (true, "CLASSIC", 1, None),
+        (true, "KIWI", 100, None),
+    ] {
+        s["benchEnabled"] = json!(bench);
+        s["myTeam"][1]["team"] = json!(team);
+        let d = verified_draft(&s, "me", |path| {
+            assert_eq!(path, "/lol-gameflow/v1/session");
+            Some(json!({"phase":"ChampSelect","map":{"gameMode":mode},"queueId":2400}))
+        })
+        .unwrap();
+        assert_eq!(d.side, expected);
+    }
 }

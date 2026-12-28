@@ -78,6 +78,7 @@ impl Dashboard {
     pub(super) fn hero_form(&self, ui: &mut Ui, hero: i64) {
         let games = self.form_games(hero);
         if games.is_empty() {
+            ui.text("暂无该英雄的近期战绩").muted();
             return;
         }
         let mut open = ui.local("hero-form", || None::<(String, String, i64, i64)>);
@@ -269,6 +270,7 @@ mod tests {
             let name = a.names("champion", &[a.band_rows()[1].id]);
             for (stage, target) in [
                 ("list", name.as_str()),
+                ("overview", "我的战绩"),
                 ("form", "回看最近一局"),
                 ("open", "收起"),
                 ("trial", "试算大法师"),
@@ -312,11 +314,12 @@ mod tests {
             for _ in 0..3 {
                 ctx.frame(&mut buf, &mut a);
             }
-            assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
-                n.label()
-                    .or(n.value())
-                    .is_some_and(|s| s == name)
-            }));
+            assert!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| { n.label().or(n.value()).is_some_and(|s| s == name) })
+            );
         }
         Ok(())
     }

@@ -1,4 +1,5 @@
 use super::*;
+mod board;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(super) struct Preferences {
@@ -73,6 +74,7 @@ impl Dashboard {
             ui.text("统计已满 7 天，可到英雄数据页同步").muted();
         }
     }
+    #[cfg(test)]
     pub(super) fn suggestions(&self, ui: &mut Ui, h: &ChampionMeta) {
         ui.card().w_fill().p(12).gap(6).children(|ui| {
             ui.heading(format!("{} · 常见海克斯", BAND_NAMES[self.band]));
@@ -96,8 +98,9 @@ impl Dashboard {
         self.paging.page = 0;
         self.paging.filter = None;
     }
+    #[cfg(test)]
     fn augment_row(&self, ui: &mut Ui, h: &ChampionMeta, a: &AugmentMeta) {
-        Comparison::default().row(self, ui, h, a, true);
+        Comparison::row(self, ui, h, a);
     }
 }
 fn kit<'a>(s: &'a MetaSnapshot, band: &str, hero: i64) -> Option<&'a core_model::KitChampion> {
@@ -118,7 +121,11 @@ pub(super) fn equipment_rows<'a>(
     use std::borrow::Cow;
     let all = band.is_empty() || band == "all";
     let data = kit(s, band, hero);
-    let general = if all { s.equipment.get(&hero)? } else { &data?.equipment };
+    let general = if all {
+        s.equipment.get(&hero)?
+    } else {
+        &data?.equipment
+    };
     let Some(data) = data.filter(|d| d.special_items.is_some()) else {
         return Some(Cow::Borrowed(general));
     };
@@ -161,8 +168,11 @@ fn detail_rows<'a>(
     app: &'a Dashboard,
     hero: i64,
 ) -> &'a [Recommendation] {
-    cache.get_or_init(|| equipment_rows(&app.meta, BANDS[app.band], hero)
-        .unwrap_or_default().into_owned())
+    cache.get_or_init(|| {
+        equipment_rows(&app.meta, BANDS[app.band], hero)
+            .unwrap_or_default()
+            .into_owned()
+    })
 }
 
 fn kit_line(a: &core_model::KitAugment) -> String {
@@ -180,6 +190,7 @@ fn combo_line(r: &Recommendation) -> String {
     format!("胜率 {:.2}%{pick} · {}场", r.win_rate, r.games)
 }
 
+pub(super) const SIMULATION: usize = 4;
 const GROUPS: [&str; 7] = [
     "核心三件套",
     "出门装",
@@ -191,6 +202,11 @@ const GROUPS: [&str; 7] = [
 ];
 #[derive(Default)]
 pub(super) struct Comparison {
+    pub(super) section: usize,
+    pub(super) board: board::Board,
+    balance: bool,
+    spells: bool,
+    pub(super) by_win: bool,
     pub(super) history: pairs::History,
     scope: Option<(i64, usize)>,
     ids: Vec<i64>,
@@ -199,6 +215,9 @@ pub(super) struct Comparison {
     equipment_page: usize,
     rows: std::cell::OnceCell<Vec<Recommendation>>,
     picks: String,
+    paste: String,
+    importing: bool,
+    expanded: bool,
     slot: Option<usize>,
     error: Option<&'static str>,
 }
@@ -273,7 +292,10 @@ fn wrapped_name(ui: &mut Ui, label: &str, width: usize) {
 
 // Kit's card assets belong to the loaded statistics batch. Never relabel
 // the CDragon snapshot or use its stale entries for a different patch.
-pub(super) fn card_dictionary<'a>(stats: &'a MetaSnapshot, dict: &'a MetaSnapshot) -> &'a MetaSnapshot {
+pub(super) fn card_dictionary<'a>(
+    stats: &'a MetaSnapshot,
+    dict: &'a MetaSnapshot,
+) -> &'a MetaSnapshot {
     if stats.source == "aramkit"
         && !stats.kit.resource_path.is_empty()
         && !pairs::version(&dict.patch_version, &stats.patch_version)
@@ -380,6 +402,9 @@ impl Comparison {
 
     fn cancel(&mut self) {
         self.slot = None;
+        self.importing = false;
+        self.expanded = false;
+        self.paste.clear();
         self.error = None;
         self.picks.clear();
     }
@@ -422,126 +447,23 @@ impl Comparison {
         self.cancel();
         Ok(())
     }
-    fn quick(&mut self, app: &Dashboard, ui: &mut Ui, h: &ChampionMeta) {
-        if let Some(i) = self.slot {
-            ui.row().gap(8).children(|ui| {
-                ui.text(format!("替换第 {} 项 · 点选新候选", i + 1));
-                if ui.button("取消替换").clicked() {
-                    self.cancel()
-                }
-            });
-        } else {
-            ui.text("按原序点选，或粘贴 3–4 个全名或 ID").muted();
-            ui.text("逗号或换行分隔 · 载入整轮会覆盖当前候选").muted();
-        }
-        ui.row().gap(6).items_center().children(|ui| {
-            let old = self.picks.clone();
-            ui.text_input(&mut self.picks)
-                .multiline(2)
-                .placeholder("搜名称片段或 ID")
-                .clearable()
-                .w(202)
-                .response();
-            if old != self.picks {
-                self.error = None
-            }
-            if self.slot.is_none() && ui.button("载入整轮").clicked() {
-                self.error = parse_round(h, app.cards(), &self.picks)
-                    .and_then(|ids| self.set_round(h, app.band, &ids))
-                    .err();
-            }
-        });
-        if let Some(e) = self.error {
-            ui.text(e).muted();
-        }
-        let key = self.picks.trim();
-        if key.is_empty() {
-            return;
-        }
-        if key.contains(SEP) {
-            if self.slot.is_some() {
-                ui.text("替换时请只查一项");
-            }
-            return;
-        }
-        let mut hits = by_pick_rate(&app.meta, app.band, h)
-            .into_iter()
-            .filter(|a| {
-                a.id.to_string().contains(key)
-                    || title(app.cards(), a.id).is_some_and(|n| n.contains(key))
-            })
-            .collect::<Vec<_>>();
-        hits.sort_by_key(|a| a.id.to_string() != key && title(app.cards(), a.id) != Some(key));
-        if hits.is_empty() {
-            ui.text("无匹配，请核对名称或 ID").muted();
-        }
-        if hits.len() > 1 {
-            ui.text(format!(
-                "匹配 {} 项，按 ID 核对 · 最多显示 5 项",
-                hits.len()
-            ))
-            .muted();
-        }
-        for a in hits.into_iter().take(5) {
-            let mut clicked = false;
-            ui.row().gap(6).items_center().children(|ui| {
-                ui.column().children(|ui| {
-                    wrapped_name(ui, title(app.cards(), a.id).unwrap_or("缺少词条"), 12);
-                    ui.text(format!("ID {}", a.id)).muted();
-                });
-                if self.ids.contains(&a.id) {
-                    ui.text("已选");
-                } else if self.slot.is_some() || self.ids.len() < 4 {
-                    clicked = ui
-                        .button(if self.slot.is_some() {
-                            "换入"
-                        } else {
-                            "加入"
-                        })
-                        .clicked();
-                } else {
-                    ui.text("已选满");
-                }
-            });
-            if clicked {
-                self.add(a.id);
-                break;
-            }
-        }
-    }
     pub(super) fn has_mage_candidate(&self, dict: &MetaSnapshot) -> bool {
         self.ids.iter().any(|&id| title(dict, id) == Some("大法师"))
     }
 
     pub(super) fn summary(&mut self, app: &Dashboard, ui: &mut Ui, h: &ChampionMeta) {
-        ui.row().items_center().gap(10).children(|ui| {
-            if self.ids.is_empty() {
-                ui.heading("本轮候选");
-            } else {
-                ui.heading(format!("本轮候选 · {}/4", self.ids.len()));
-            }
-            if !self.ids.is_empty() && ui.button("清空本轮").clicked() {
-                self.ids.clear();
-                self.cancel();
-            }
-        });
-        self.quick(app, ui, h);
         if !self.ids.is_empty() {
-            if self.ids.len() == 4 {
-                ui.text("已选满 · 点替换可换入新候选").muted();
-            }
             let scores = app.choice_advice(h, &self.ids, true).picks;
             for (i, (id, score)) in self.ids.clone().into_iter().zip(scores).enumerate() {
                 if let Some(a) = h.augments.iter().find(|a| a.id == id) {
-                    ui.row().items_center().gap(6).children(|ui| {
+                    ui.row().w_fill().items_center().gap(6).children(|ui| {
                         ui.text(format!("{} · {}", i + 1, score.caption()))
                             .font_bold();
-                        app.scoped_icon(app.band, ui, "augment", id, 24, Some(h.id));
+
                         let label = title(app.cards(), id)
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("ID {id}"));
-                        ui.column().children(|ui| wrapped_name(ui, &label, 9));
-                        ui.spacer();
+                        board::card(ui, app, h, id, &label, ui.theme().foreground, 24);
                         if self.slot == Some(i) {
                             ui.text("待替换");
                         } else if ui.button("替换").clicked() {
@@ -553,6 +475,12 @@ impl Comparison {
                             self.ids.remove(i);
                         }
                     });
+                    if self.ids.get(i) != Some(&id) {
+                        break;
+                    }
+                    if !self.expanded {
+                        continue;
+                    }
                     if !score.reason.is_empty() {
                         wrapped_name(ui, &score.reason, 18);
                     }
@@ -570,9 +498,7 @@ impl Comparison {
                     if a.low_sample {
                         ui.text("低样本").muted();
                     }
-                    if self.ids.len() <= i || self.ids[i] != id {
-                        break;
-                    }
+
                     if let Some(r) = detail_rows(&self.rows, app, h.id)
                         .iter()
                         .filter(|r| {
@@ -596,18 +522,12 @@ impl Comparison {
                 }
             }
         }
-        self.history.show(app, ui, h.id, &self.ids);
-        ui.heading("本页海克斯");
+        if self.expanded {
+            self.history.show(app, ui, h.id, &self.ids);
+        }
     }
-    pub(super) fn row(
-        &mut self,
-        app: &Dashboard,
-        ui: &mut Ui,
-        h: &ChampionMeta,
-        a: &AugmentMeta,
-        summary: bool,
-    ) {
-        let selected = self.ids.contains(&a.id);
+    #[cfg(test)]
+    fn row(app: &Dashboard, ui: &mut Ui, h: &ChampionMeta, a: &AugmentMeta) {
         let label = title(app.cards(), a.id)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("ID {}", a.id));
@@ -628,33 +548,6 @@ impl Comparison {
             ui.column().children(|ui| {
                 wrapped_name(ui, &label, 12);
             });
-            ui.spacer();
-            if selected {
-                if ui
-                    .button(if summary {
-                        "移除"
-                    } else {
-                        "已选 · 取消"
-                    })
-                    .clicked()
-                {
-                    self.cancel();
-                    self.ids.retain(|id| *id != a.id);
-                }
-            } else if !summary {
-                if self.ids.len() == 4 && self.slot.is_none() {
-                    ui.text("已选满").muted();
-                } else if ui
-                    .button(if self.slot.is_some() {
-                        "换入"
-                    } else {
-                        "加入本轮"
-                    })
-                    .clicked()
-                {
-                    self.add(a.id);
-                }
-            }
         });
 
         if let Some(data) = kit(&app.meta, BANDS[app.band], h.id) {
@@ -665,11 +558,6 @@ impl Comparison {
                 ));
             }
         }
-        ui.row().gap(8).items_center().children(|ui| {
-            if !summary && a.games > 0 && a.games <= h.games && (0.0..=100.).contains(&a.win_rate) {
-                ui.text(format!("胜率 {:.2}%", a.win_rate)).font_semibold();
-            }
-        });
         ui.row().gap(8).children(|ui| {
             ui.text(rarity).muted();
             if a.games == 0 || a.games > h.games {
@@ -683,64 +571,38 @@ impl Comparison {
         });
     }
     pub(super) fn equipment(&mut self, app: &Dashboard, ui: &mut Ui, h: &ChampionMeta) {
-        if let Some(data) = kit(&app.meta, BANDS[app.band], h.id) {
-            let mut combos = data
-                .combos
-                .iter()
-                .filter(|r| r.games > 0 && r.ids.len() == 2 && (0.0..=100.).contains(&r.win_rate))
-                .peekable();
-            if combos.peek().is_some() {
-                ui.heading(format!("双卡组合 · {}", BAND_NAMES[app.band]));
-                for r in combos {
-                    name(ui, &app.names("augment", &r.ids));
-                    ui.text(combo_line(r)).muted();
-                }
-            }
-        }
-        ui.heading("装备推荐");
         let rows = detail_rows(&self.rows, app, h.id);
         if rows.is_empty() {
             ui.text("暂无装备推荐数据").muted();
             return;
         };
-        ui.text(BAND_NAMES[app.band]).muted();
         if self.group == Some(GROUPS[5]) && !rows.iter().any(|r| r.group == GROUPS[5]) {
             self.group = None;
             self.equipment_page = 0;
         }
         let prior = (self.group, self.query.clone());
-        ui.row().gap(6).items_center().children(|ui| {
+        let mut groups = vec![(None, "全部装备")];
+        for g in GROUPS {
+            if g != GROUPS[5] || rows.iter().any(|r| r.group == g) {
+                groups.push((Some(g), g));
+            }
+        }
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.text_input(&mut self.query)
                 .placeholder("装备、海克斯或 ID")
                 .clearable()
-                .w(202)
+                .w_fill()
                 .response();
+            ui.select(&mut self.group, &groups).w(145);
             if ui.button("清除筛选").clicked() {
                 self.query.clear();
                 self.group = None;
             }
         });
-        for groups in GROUPS.chunks(3) {
-            ui.row().gap(4).children(|ui| {
-                if groups[0] == GROUPS[0] && ui.button("全部").clicked() {
-                    self.group = None;
-                }
-                for &g in groups {
-                    if g == GROUPS[5] && !rows.iter().any(|r| r.group == g) {
-                        continue;
-                    }
-                    if ui.button(g).clicked() {
-                        self.group = Some(g);
-                    }
-                }
-            });
-        }
         if (self.group, &self.query) != (prior.0, &prior.1) {
             self.equipment_page = 0;
         }
-        if self.group.is_none() {
-            ui.text("每组前 3 条").muted();
-        }
+
         let key = self.query.trim();
         let mut item_hits = std::collections::HashMap::new();
         let mut card_hits = std::collections::HashMap::new();
@@ -782,16 +644,26 @@ impl Comparison {
             let mut group_rows = list.into_iter().skip(page * count).peekable();
             if group_rows.peek().is_some() {
                 found = true;
-                ui.card().w_fill().p(12).gap(6).children(|ui| {
-                    ui.heading(group);
-                    if group == "核心三件套" {
-                        if let Some(r) = group_rows.peek() {
-                            ui.text(metaui::route(r)).muted();
+                ui.card().w_fill().p(6).gap(4).children(|ui| {
+                    ui.row().items_center().w_fill().gap(8).children(|ui| {
+                        if self.group.is_none() {
+                            ui.text(group).font_bold();
                         }
-                    }
-                    if group == GROUPS[5] {
-                        ui.text("按搭配场次").muted();
-                    }
+                        if group == GROUPS[0] {
+                            let r = group_rows.peek().unwrap();
+                            ui.text(route(r, app.band)).muted();
+                        }
+                        if self.group.is_none() && group_rows.len() > count {
+                            ui.spacer();
+                            if ui
+                                .button(format!("查看全部 {}", group_rows.len()))
+                                .clicked()
+                            {
+                                self.group = Some(group);
+                                self.equipment_page = 0;
+                            }
+                        }
+                    });
                     if self.group.is_some() && pages > 1 {
                         ui.row().gap(6).items_center().children(|ui| {
                             if ui.button("上一组装备").clicked() {
@@ -814,7 +686,7 @@ impl Comparison {
         }
     }
 }
-pub(super) fn route(r: &Recommendation) -> String {
+fn route(r: &Recommendation, selected: usize) -> String {
     let band = match r.core_band.as_deref() {
         Some("high") => "高分段",
         Some("all") => "全分段",
@@ -825,7 +697,11 @@ pub(super) fn route(r: &Recommendation) -> String {
         Some(false) => "无序组合",
         None => "顺序未知",
     };
-    format!("{band} · {order}")
+    if band == BAND_NAMES[selected] {
+        order.into()
+    } else {
+        format!("{band} · {order}")
+    }
 }
 
 #[cfg(test)]
@@ -870,6 +746,8 @@ mod tests {
         app.comparison.bind(68, 0);
         app.comparison.add(1038);
         app.comparison.add(12317);
+        app.comparison.expanded = true;
+        app.comparison.section = SIMULATION;
         let text = render(&mut app, None)?;
         if let Some(dir) = std::env::var_os("JOINT_PREVIEW") {
             std::fs::write(std::path::Path::new(&dir).join("cards.txt"), &text)?;
@@ -892,17 +770,33 @@ mod tests {
         app.hero = 0;
         app.hero_detail = true;
         app.comparison.bind(68, 0);
+        assert!(
+            kit(&app.meta, "", 68)
+                .unwrap()
+                .combos
+                .iter()
+                .any(|r| { r.games == 23086 && r.win_rate == 64.36 && r.pick_rate == Some(0.72) })
+        );
         app.comparison.group = Some(GROUPS[5]);
         app.comparison.query = "术士果汁盒".into();
         app.comparison.add(1388);
         app.comparison.equipment_page = 1;
-        let text = render(&mut app, None)?;
+        let mut text = String::new();
+        app.comparison.section = 1;
+        app.comparison.spells = true;
+        text.push_str(&render(&mut app, None)?);
+        app.comparison.spells = false;
+        app.comparison.expanded = true;
+        for section in [1, 2, SIMULATION] {
+            app.comparison.section = section;
+            text.push_str(&render(&mut app, None)?);
+        }
         if let Some(dir) = std::env::var_os("JOINT_PREVIEW") {
             std::fs::write(std::path::Path::new(&dir).join("kit-detail.txt"), &text)?;
         }
         for expected in [
             "双卡组合 · 全分段",
-            "胜率 64.36% · 选取 0.72% · 23086场",
+            "64.36%\n0.72%\n2.3万场",
             "胜率 53.94%",
             "7.7万场",
             "选取率 89.52%",
@@ -914,14 +808,20 @@ mod tests {
         app.comparison.bind(68, app.band);
         app.comparison.group = Some(GROUPS[5]);
         app.comparison.query = "术士果汁盒".into();
-        let text = render(&mut app, None)?;
-        assert!(text.contains("高胜组合 · ARAMKit · 高分段"));
+        app.comparison.section = 2;
+        let mut text = render(&mut app, None)?;
+        assert!(text.contains("海克斯配装 · ARAMKit · 高分段"));
+        app.comparison.section = 1;
+        text.push_str(&render(&mut app, None)?);
         assert!(text.contains("胜率 52.87%") && text.contains("2.3万场"));
         assert!(!text.contains("ARAMKit · 全分段"));
         app.comparison.equipment_page = 1;
         let text = render(&mut app, None)?;
         if let Some(dir) = std::env::var_os("JOINT_PREVIEW") {
-            std::fs::write(std::path::Path::new(&dir).join("kit-detail-high.txt"), &text)?;
+            std::fs::write(
+                std::path::Path::new(&dir).join("kit-detail-high.txt"),
+                &text,
+            )?;
         }
         assert!(text.contains("胜率 56.12%") && text.contains("6743场"));
         Ok(())
@@ -956,7 +856,13 @@ mod tests {
         }
         let h = &s.champions[0];
         let rows = ordered(h);
-        let data = s.kit.bands.entry("all".into()).or_default().entry(h.id).or_default();
+        let data = s
+            .kit
+            .bands
+            .entry("all".into())
+            .or_default()
+            .entry(h.id)
+            .or_default();
         for (a, rate) in [(rows[1], 0.), (rows[2], 4.06)] {
             data.augments.push(core_model::KitAugment {
                 id: a.id,
@@ -1000,10 +906,15 @@ mod tests {
             }],
         );
         let text = render(&mut app, None)?;
+        assert!(text.contains("低样本") && text.contains("100.00%") && text.contains("50.00%"));
+        app.comparison.section = 1;
+        let text = render(&mut app, None)?;
         assert!(text.contains("分段未知，请手动同步最新数据"));
         assert!(!text.contains("结算持有"));
+        app.comparison.section = SIMULATION;
+        let text = render(&mut app, None)?;
         assert!(text.contains("低样本"));
-        assert!(text.contains("胜率 100.00%") && text.contains("胜率 50.00%"));
+        assert!(text.contains("胜率") && text.contains("100.00%") && text.contains("50.00%"));
         Ok(())
     }
 }
@@ -1127,21 +1038,36 @@ mod comparison_tests {
         app.band = 0;
         let mut next = app.meta.clone();
         for (s, games) in [(&mut app.meta, 19), (&mut next, 20)] {
-            let h = s.kit.bands.entry("all".into()).or_default().entry(id).or_default();
+            let h = s
+                .kit
+                .bands
+                .entry("all".into())
+                .or_default()
+                .entry(id)
+                .or_default();
             h.special_items = Some(vec![core_model::KitItem {
-                augment: 123, item: 456, games, win_rate: 50.25,
+                augment: 123,
+                item: 456,
+                games,
+                win_rate: 50.25,
             }]);
         }
         app.comparison.bind(id, 0);
         let rows = detail_rows(&app.comparison.rows, &app, id);
         assert!(rows.last().unwrap().low_sample);
-        assert_eq!(rows.as_ptr(), detail_rows(&app.comparison.rows, &app, id).as_ptr());
+        assert_eq!(
+            rows.as_ptr(),
+            detail_rows(&app.comparison.rows, &app, id).as_ptr()
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         app.sync_rx = Some(rx);
         tx.send(sync::Event::Finished(None, Ok(Some(next))))?;
         app.poll_sync();
         let row = detail_rows(&app.comparison.rows, &app, id).last().unwrap();
-        assert_eq!((row.games, row.win_rate, row.low_sample), (20, 50.25, false));
+        assert_eq!(
+            (row.games, row.win_rate, row.low_sample),
+            (20, 50.25, false)
+        );
         Ok(())
     }
 
@@ -1233,6 +1159,7 @@ mod comparison_tests {
         let mut c = Comparison::default();
         c.bind(h.id, 0);
         c.set_round(h, 0, &[900003, 900004, 900001, 900002])?;
+        c.expanded = true;
         let mut panel = Preview(app, c);
         let mut ctx = cpui::Context::new(palette(false));
         let mut buf = cpui::Offscreen::new(1080., 640., 1.)?;
@@ -1286,11 +1213,19 @@ mod comparison_tests {
     fn comparison_clicks() -> Result<()> {
         let mut app = fixture()?;
         let mut ctx = cpui::Context::new(palette(false));
+        let mut now = std::time::Instant::now();
         let mut buf = cpui::Offscreen::new(720., 3400., 1.)?;
+        macro_rules! frame {
+            () => {{
+                now += std::time::Duration::from_millis(60);
+                ctx.input.time = Some(now);
+                ctx.frame(&mut buf, &mut app);
+            }};
+        }
         macro_rules! draw {
             () => {{
-                for _ in 0..3 {
-                    ctx.frame(&mut buf, &mut app);
+                for _ in 0..5 {
+                    frame!();
                 }
             }};
         }
@@ -1314,10 +1249,10 @@ mod comparison_tests {
                     ((r.x0 + r.x1) / 2.) as f32 + $dx,
                     ((r.y0 + r.y1) / 2.) as f32,
                 ));
-                ctx.frame(&mut buf, &mut app);
+                frame!();
                 ctx.input.down = true;
                 ctx.input.pressed = true;
-                ctx.frame(&mut buf, &mut app);
+                frame!();
                 ctx.input.down = false;
                 ctx.input.released = true;
                 draw!();
@@ -1335,9 +1270,12 @@ mod comparison_tests {
         }
         draw!();
         assert!(labels!().contains("低样本") && !labels!().contains("NaN"));
+        assert!(!labels!().contains("载入整轮"));
+        click!("出装");
+        click!("全部装备");
         click!("核心三件套");
         assert_eq!(app.comparison.group, Some(GROUPS[0]));
-        click!("清除筛选", -140.);
+        click!("清除筛选", -250.);
         ctx.input.text = "腰带".into();
         draw!();
         assert_eq!(app.comparison.query, "腰带");
@@ -1351,21 +1289,24 @@ mod comparison_tests {
         assert!(labels!().contains("没有匹配"));
         click!("清除筛选");
         assert!(app.comparison.group.is_none() && app.comparison.query.is_empty());
-        click!("载入整轮", -130.);
+        click!("模拟选卡");
+        click!("粘贴整轮", -320.);
         ctx.input.text = "试甲".into();
         draw!();
         assert_eq!(app.comparison.picks, "试甲");
-        click!("加入");
+        click!("加入本轮");
         assert_eq!(app.comparison.ids, [900001]);
-        click!("载入整轮", -130.);
+        click!("粘贴整轮");
+        click!("覆盖本轮", -130.);
         ctx.input.text = "测试乙,900002,测试甲".into();
         draw!();
-        click!("载入整轮");
+        click!("覆盖本轮");
         assert_eq!(app.comparison.ids, [900003, 900002, 900001]);
         assert!(labels!().contains("3 · 可选"));
-        app.comparison.picks = "900003，900002，测试甲，900004".into();
+        click!("粘贴整轮");
+        app.comparison.paste = "900003，900002，测试甲，900004".into();
         draw!();
-        click!("载入整轮");
+        click!("覆盖本轮");
         click!("替换");
         click!("取消替换");
         assert_eq!(app.comparison.ids, [900003, 900002, 900001, 900004]);
@@ -1379,7 +1320,8 @@ mod comparison_tests {
             click!("加入本轮");
         }
         assert_eq!(app.comparison.ids, [900001, 900003, 900004]);
-        click!("下一页");
+        app.comparison.picks = "900002".into();
+        draw!();
         click!("加入本轮");
         assert_eq!(app.comparison.ids, [900001, 900003, 900004, 900002]);
         assert!(labels!().contains("已选满"));
@@ -1410,10 +1352,13 @@ mod comparison_tests {
             draw!();
         }
 
+        click!("全部品质");
         click!("黄金");
         assert_eq!(app.rarity, 2);
-        click!("20");
-        assert_eq!(app.paging.size_index, 1);
+        click!("按选取率");
+        click!("按胜率");
+        assert!(app.comparison.by_win);
+        assert!(!labels!().contains("下一页"));
         click!("移除");
         assert_eq!(app.comparison.ids, [900003, 900004, 900002]);
         click!("已选 · 取消");
@@ -1425,10 +1370,12 @@ mod comparison_tests {
         let other = app.names("champion", &[app.meta.champions[1].id]);
         click!(&other);
         assert!(app.comparison.ids.is_empty() && app.hero == 1);
+        click!("出装");
         assert!(labels!().contains("暂无装备推荐数据"));
         click!("返回英雄列表");
         let first = app.names("champion", &[app.meta.champions[0].id]);
         click!(&first);
+        click!("模拟选卡");
         click!("加入本轮");
         click!("高分段");
         assert!(app.comparison.ids.is_empty() && app.rarity == 0 && BANDS[app.band] == "high");
@@ -1445,8 +1392,17 @@ fn local_kit_cards_survive_missing_or_stale_dictionary() {
     stats.assets = meta_data::dictionary().assets;
     let mut dict = meta_data::dictionary();
     let hero = &stats.champions[0];
-    let ids = hero.augments.iter().take(3).map(|a| a.id).collect::<Vec<_>>();
-    let input = ids.iter().map(|&id| title(&stats, id).unwrap()).collect::<Vec<_>>().join(",");
+    let ids = hero
+        .augments
+        .iter()
+        .take(3)
+        .map(|a| a.id)
+        .collect::<Vec<_>>();
+    let input = ids
+        .iter()
+        .map(|&id| title(&stats, id).unwrap())
+        .collect::<Vec<_>>()
+        .join(",");
     for patch in ["", "演示", "16.2", "16.23", "16.240"] {
         dict.patch_version = patch.into();
         let cards = card_dictionary(&stats, &dict);

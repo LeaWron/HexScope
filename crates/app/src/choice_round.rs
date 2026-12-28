@@ -14,8 +14,15 @@ pub(super) struct Rounds {
 impl Rounds {
     pub(super) fn focus(&mut self, win: Option<Window>) {
         if let Some(w) = win {
-            if self.bound.replace(w).is_some_and(|old| old != w) {
-                self.invalidate();
+            if let Some(old) = self.bound.replace(w)
+                && old != w
+            {
+                if old.0 != w.0 {
+                    self.invalidate();
+                } else {
+                    self.interrupted = true;
+                    self.seen.clear();
+                }
             }
         } else {
             self.interrupted = true;
@@ -24,6 +31,9 @@ impl Rounds {
     }
     pub(super) fn invalidate(&mut self) {
         self.blocked = true;
+        self.discard_offer();
+    }
+    pub(super) fn discard_offer(&mut self) {
         self.active = None;
         self.seen.clear();
     }
@@ -77,6 +87,7 @@ impl Session {
                     .is_some_and(|id| matches!(id, 1237 | 1238 | 1243 | 12317))
             || a.blocked
             || a.consumed >= 4
+            || ids.contains(&0)
             || !matches!(ids.len(), 3 | 4)
             || ids
                 .iter()

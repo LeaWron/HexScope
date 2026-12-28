@@ -4,7 +4,10 @@ use std::cell::{Cell, RefCell};
 #[derive(Default)]
 struct Mock {
     lobby: Value,
+    ballot: Value,
+    submitted: Cell<usize>,
     session: Value,
+    first_session: RefCell<Option<Value>>,
     queue: Value,
     returns: Cell<usize>,
     searches: Cell<usize>,
@@ -15,14 +18,24 @@ struct Mock {
 impl Actions for Mock {
     fn read(&self, path: &str) -> Result<Value> {
         match path {
+            "/lol-summoner/v1/current-summoner" => Ok(json!({"puuid":"me"})),
+            "/lol-champ-select/v1/pickable-champion-ids" => Ok(json!([2, 3, 67, 245])),
             "/lol-lobby/v2/lobby" => Ok(self.lobby.clone()),
-            "/lol-champ-select/v1/session" => Ok(self.session.clone()),
+            "/lol-champ-select/v1/session" => Ok(self
+                .first_session
+                .take()
+                .unwrap_or_else(|| self.session.clone())),
             "/lol-gameflow/v1/session" => Ok(self.queue.clone()),
+            "/lol-honor-v2/v1/ballot/" if !self.ballot.is_null() => Ok(self.ballot.clone()),
             "/lol-honor-v2/v1/ballot/" => Err("ballot unavailable".into()),
             _ => panic!(),
         }
     }
     fn post(&self, path: &str) -> Result<()> {
+        if path == "/lol-honor/v1/ballot" {
+            self.submitted.set(self.submitted.get() + 1);
+            return Ok(());
+        }
         assert!(path.ends_with("/search"));
         self.searches.set(self.searches.get() + 1);
         Ok(())
@@ -34,7 +47,13 @@ impl Actions for Mock {
         }
         Ok(())
     }
-    fn write(&self, _: &str, _: reqwest::Method, body: Value) -> Result<()> {
+    fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
+        if path == "/lol-honor/v1/honor" {
+            assert_eq!(method, reqwest::Method::POST);
+        } else {
+            assert_eq!(path, "/lol-champ-select/v1/session/my-selection");
+            assert_eq!(method, reqwest::Method::PATCH);
+        }
         self.patches.borrow_mut().push(body);
         Ok(())
     }
@@ -276,7 +295,7 @@ fn blocked_bench_rechecks_manual_and_auto() -> Result<()> {
                 &mut vec![],
                 &mut false,
             );
-            let blocked = !enabled || phase == "FINALIZATION";
+            let blocked = !enabled;
             assert_eq!(c.swaps.borrow().is_empty(), blocked);
             assert_eq!(result.is_err(), blocked && swap.is_some());
         }
@@ -301,7 +320,7 @@ fn delayed_swap_restarts_on_new_selection() -> Result<()> {
         (1000, 2, 200, 0),
         (1500, 2, 200, 1),
     ] {
-        c.session = json!({"gameId":game,"localPlayerCellId":0,"myTeam":[{"cellId":0,"team":team,"championId":1}],"benchChampions":[{"championId":2}]});
+        c.session = json!({"benchEnabled":true,"gameId":game,"localPlayerCellId":0,"myTeam":[{"cellId":0,"team":team,"championId":1}],"benchChampions":[{"championId":2}]});
         flow.tick(
             &c,
             t,
@@ -457,5 +476,250 @@ fn bench_preserves_slots_without_expanding_actions() -> Result<()> {
     )?;
     assert!(next.is_empty());
     assert!(bench_slots(&json!({"championIds":[1,2]})).is_empty());
+    Ok(())
+}
+
+#[test]
+fn subset_then_final_bench() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    for (phase, expected) in [("BAN_PICK", 245), ("FINALIZATION", 67)] {
+        let c = Mock {
+            session: json!({"benchEnabled":true,"timer":{"phase":phase},
+                "allowSubsetChampionPicks":true,"inventoryDraft":{"subsetChampionIds":[245]},
+                "benchChampions":[{"championId":99},{"championId":67}],
+                "localPlayerCellId":0,"myTeam":[{"cellId":0,"puuid":"me","championId":777}]}),
+            ..Default::default()
+        };
+        let cfg = AutomationConfig {
+            grab: true,
+            pool: vec![99, 67, 245],
+            ..Default::default()
+        };
+        let mut flow = Flow::default();
+        flow.tick(
+            &c,
+            0,
+            &cfg,
+            "ChampSelect",
+            "me",
+            &db,
+            None,
+            &mut vec![],
+            &mut false,
+        )?;
+        assert_eq!(*c.swaps.borrow(), [expected]);
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_local_selection_cancels_writes() -> Result<()> {
+    let before = json!({"gameId":9,"localPlayerCellId":0,"benchEnabled":true,
+        "myTeam":[{"cellId":0,"puuid":"me","championId":777,"spell1Id":4,"spell2Id":6}],
+        "benchChampions":[{"championId":67}]});
+    let mut c = Mock {
+        session: before.clone(),
+        ..Default::default()
+    };
+    assert!(c.selection_unchanged(&before, true)?);
+    c.session["benchChampions"] = json!([]);
+    assert!(!c.selection_unchanged(&before, true)?);
+    assert!(c.selection_unchanged(&before, false)?);
+    c.session["myTeam"][0]["spell2Id"] = json!(7);
+    assert!(!c.selection_unchanged(&before, false)?);
+    Ok(())
+}
+
+#[test]
+fn honor_once_unless_manual_or_empty() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let cfg = AutomationConfig {
+        honor: true,
+        ..Default::default()
+    };
+    for (votes, manual, expected) in [(1, false, 1), (0, false, 0), (2, true, 0)] {
+        let mut c = Mock::default();
+        c.ballot = json!({"gameId":91, "votePool":{"votes":votes},
+            "eligibleAllies":[{"puuid":"me"},{"puuid":"bot","botPlayer":true},
+                {"puuid":"ally"},{"puuid":"party"}],
+            "honoredPlayers":[]});
+        if manual {
+            c.ballot["honoredPlayers"] = json!([{"recipientPuuid":"ally","honorType":"COOL"}]);
+        }
+        let mut flow = Flow::default();
+        flow.party.push("party".into());
+        for phase in ["PreEndOfGame", "EndOfGame"] {
+            flow.enter(phase, 0);
+            flow.tick(&c, 1, &cfg, phase, "me", &db, None, &mut vec![], &mut false)?;
+        }
+        assert_eq!(c.submitted.get(), expected);
+        assert_eq!(c.patches.borrow().len(), expected);
+        if expected == 1 {
+            assert_eq!(
+                c.patches.borrow()[0],
+                json!({"recipientPuuid":"party","honorType":"HEART"})
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spell_queue_and_hero_changes() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let mut f = Flow::default();
+    let mut c = Mock::default();
+    for (enabled, queue, hero, writes) in [
+        (false, 2400, 777, 0),
+        (true, 2400, 777, 1),
+        (true, 2400, 777, 1),
+        (true, 420, 67, 1),
+        (true, 450, 67, 2),
+        (false, 450, 67, 2),
+        (true, 450, 67, 3),
+    ] {
+        let cfg = AutomationConfig {
+            spells: enabled,
+            spell_strategy: 1,
+            ..Default::default()
+        };
+        c.queue = json!({"phase":"ChampSelect","gameData":{"gameId":91,"queueId":queue}});
+        c.session = json!({"gameId":91,"localPlayerCellId":0,
+            "myTeam":[{"cellId":0,"puuid":"me","championId":hero,"spell1Id":4,"spell2Id":6}]});
+        f.tick(
+            &c,
+            0,
+            &cfg,
+            "ChampSelect",
+            "me",
+            &db,
+            None,
+            &mut vec![],
+            &mut false,
+        )?;
+        assert_eq!(c.patches.borrow().len(), writes);
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_round_trip_and_disabled_actions() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let mut cfg = AutomationConfig::load(&db)?;
+    assert!(!cfg.show_draft_side);
+    for enabled in [true, false] {
+        cfg.show_draft_side = enabled;
+        cfg.bench_quick_swap = enabled;
+        cfg.grab = enabled;
+        cfg.keep = enabled;
+        cfg.spells = enabled;
+        cfg.honor = enabled;
+        cfg.auto_play_again = enabled;
+        cfg.search = enabled;
+        cfg.borderless = enabled;
+        cfg.history = enabled;
+        cfg.archive = enabled;
+        cfg.hide_flash_tag = enabled;
+        cfg.ready.entry(2400).or_default().accept = enabled;
+        cfg.ready.entry(450).or_default().decline = enabled;
+        cfg.pool = vec![67];
+        cfg.save(&db)?;
+        assert!(AutomationConfig::load(&db)? == cfg);
+    }
+    let c = Mock {
+        session: json!({"benchEnabled":true,"localPlayerCellId":0,
+            "myTeam":[{"cellId":0,"puuid":"me","championId":777}],
+            "benchChampions":[{"championId":67}]}),
+        lobby: json!({"localMember":{"isLeader":true}}),
+        ..Default::default()
+    };
+    let mut f = Flow::default();
+    for phase in [
+        "ReadyCheck",
+        "ChampSelect",
+        "PreEndOfGame",
+        "EndOfGame",
+        "Lobby",
+    ] {
+        f.enter(phase, 0);
+        f.tick(
+            &c,
+            100,
+            &cfg,
+            phase,
+            "me",
+            &db,
+            Some(67),
+            &mut vec![],
+            &mut false,
+        )?;
+    }
+    assert!(c.swaps.borrow().is_empty() && c.patches.borrow().is_empty());
+    assert_eq!(
+        (c.returns.get(), c.searches.get(), c.submitted.get()),
+        (0, 0, 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_swap_requires_enabled_on_both_reads() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let cfg = AutomationConfig {
+        grab: true,
+        pool: vec![67, 245],
+        ..Default::default()
+    };
+    for (phase, target) in [("BAN_PICK", 245), ("FINALIZATION", 67)] {
+        let session = |flag: Option<bool>| {
+            let mut s = json!({"gameId":91,"timer":{"phase":phase},"localPlayerCellId":0,
+                "myTeam":[{"cellId":0,"puuid":"me","championId":777}],
+                "allowSubsetChampionPicks":true,"inventoryDraft":{"subsetChampionIds":[245]},
+                "benchChampions":[{"championId":67}]});
+            if let Some(enabled) = flag {
+                s["benchEnabled"] = json!(enabled);
+            }
+            s
+        };
+        for (first, second) in [
+            (None, None),
+            (Some(false), Some(false)),
+            (Some(true), None),
+            (Some(true), Some(false)),
+            (Some(true), Some(true)),
+        ] {
+            let c = Mock {
+                first_session: RefCell::new(Some(session(first))),
+                session: session(second),
+                ..Default::default()
+            };
+            let mut flow = Flow::default();
+            flow.watch_draft = true;
+            let mut slots = vec![];
+            for t in 0..2 {
+                flow.tick(
+                    &c,
+                    t,
+                    &cfg,
+                    "ChampSelect",
+                    "me",
+                    &db,
+                    None,
+                    &mut slots,
+                    &mut false,
+                )?;
+                if t == 0 && first.is_none() {
+                    assert_eq!(slots, [67]);
+                    assert_eq!(flow.draft_session.as_ref(), Some(&c.session));
+                }
+            }
+            let expected = if second == Some(true) {
+                vec![target]
+            } else {
+                vec![]
+            };
+            assert_eq!(*c.swaps.borrow(), expected, "{phase} {first:?} {second:?}");
+        }
+    }
     Ok(())
 }

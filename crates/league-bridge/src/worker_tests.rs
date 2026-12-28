@@ -9,6 +9,8 @@ use std::{
 const SEARCH: &str = "/lol-matchmaking/v1/search";
 const CHECK: &str = "/lol-matchmaking/v1/ready-check";
 const ACCEPT: &str = "/lol-matchmaking/v1/ready-check/accept";
+const SELECT: &str = "/lol-champ-select/v1/session";
+const SPELLS: &str = "/lol-champ-select/v1/session/my-selection";
 const FLOW: &str = "/lol-gameflow/v1/session";
 const PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
 const ME: &str = "/lol-summoner/v1/current-summoner";
@@ -22,9 +24,7 @@ const CONTROL_PROFILE: &str = "/lol-summoner/v2/summoners/puuid/q";
 static PROFILE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 thread_local! { static PORT: Cell<Option<u16>> = const { Cell::new(None) }; }
 
-pub(super) fn active() -> bool {
-    PORT.get().is_some()
-}
+static KIWI_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
 pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
     if [
@@ -46,11 +46,25 @@ pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
         assert_eq!(port, PROFILE_PORT.load(Ordering::Acquire));
         return format!("http://127.0.0.1:{port}{path}");
     }
+    if path == REGION && !post && port != 0 && port == KIWI_PORT.load(Ordering::Acquire) {
+        return format!("http://127.0.0.1:{port}{path}");
+    }
     let bound = PORT.get().expect("unbound test request");
     assert_eq!(port, bound);
     assert!(matches!(
         path,
-        PHASE | ME | REGION | TOKEN | CONFIG | SESSION | SEARCH | CHECK | ACCEPT | FLOW
+        PHASE
+            | ME
+            | REGION
+            | TOKEN
+            | CONFIG
+            | SESSION
+            | SEARCH
+            | CHECK
+            | ACCEPT
+            | FLOW
+            | SELECT
+            | SPELLS
     ));
     assert_eq!(post, path == ACCEPT);
     format!("http://127.0.0.1:{bound}{path}")
@@ -66,6 +80,10 @@ impl Driver {
         let mut allowed = AutomationConfig::default();
         if !cfg.ready.is_empty() {
             allowed.ready.entry(2400).or_default().accept = true;
+        }
+        if cfg.spells {
+            allowed.spells = true;
+            allowed.spell_strategy = 1;
         }
         assert!(*cfg == allowed);
         PORT.set(Some(self.port));
@@ -705,5 +723,218 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
     assert!(!worker.history_restricted("me", "HN1", "p", "Other"));
     client.active.store(false, Ordering::Release);
     assert!(!hidden() && !restricted());
+    Ok(())
+}
+
+// Shape from Akari's champ-select-handoff fixture + LCU schema. All identities synthetic.
+#[test]
+fn kiwi_loopback() -> Result<()> {
+    kiwi_polls(false)
+}
+
+#[test]
+fn slow_session_loopback() -> Result<()> {
+    kiwi_polls(true)
+}
+
+fn kiwi_polls(slow: bool) -> Result<()> {
+    // The platform resolver's test endpoint is registered process-wide.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    use serde_json::json;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let root = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("kiwi-{}-{port}", std::process::id()));
+    fs::create_dir(&root)?;
+    let (tx, next) = mpsc::channel();
+    let mut lab = Lab {
+        root,
+        listener,
+        next: Some(tx),
+        threads: vec![],
+    };
+    let db = lab.root.join("test.sqlite");
+    let mut cfg = AutomationConfig {
+        spells: true,
+        spell_strategy: 1,
+        ..Default::default()
+    };
+    cfg.ready.entry(2400).or_default().accept = true;
+    cfg.save(&Storage::open(&db)?)?;
+    fs::write(
+        lab.root.join("lockfile"),
+        format!("LeagueClient:1:{port}:synthetic:https"),
+    )?;
+    let (done, rx) = mpsc::channel();
+    let worker = BridgeWorker::start_inner(
+        db,
+        Some(lab.root.clone()),
+        Some((Driver { port, done, next }, &mut lab.threads)),
+    )?;
+    let (draft, drafts) = mpsc::channel();
+    worker.commands.listen_draft(Some(Arc::new(move |d| {
+        let _ = draft.send(d);
+    })));
+    let team =
+        |start: usize| {
+            (start..start+5).map(|i| json!({
+        "cellId":i,"team":if i<5 {1} else {2},"puuid":format!("demo{i}"),
+        "championId":([11,12,13,15,16,516,777,110,26,8][i]),"spell1Id":4,"spell2Id":6
+    })).collect::<Vec<_>>()
+        };
+    struct ResetPort;
+    impl Drop for ResetPort {
+        fn drop(&mut self) {
+            KIWI_PORT.store(0, Ordering::Release);
+        }
+    }
+    let _reset = ResetPort;
+    KIWI_PORT.store(port, Ordering::Release);
+    let mut observed = Vec::new();
+    let mut posts = 0;
+    let mut patches = 0;
+    for (index, phase) in [
+        "Matchmaking",
+        "ReadyCheck",
+        "ChampSelect",
+        "ChampSelect",
+        "",
+        "ChampSelect",
+        "GameStart",
+        "InProgress",
+        "",
+        "InProgress",
+        "Lobby",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            lab.next.as_ref().unwrap().send(())?;
+        }
+        let mut phases = 0;
+        let mut reads = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            assert!(std::time::Instant::now() < deadline);
+            let (mut stream, peer) = match lab.listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    match rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(_) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => panic!("worker stopped"),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            assert!(peer.ip().is_loopback());
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                stream.read_exact(&mut b)?;
+                header.push(b[0]);
+            }
+            let header = String::from_utf8(header)?;
+            assert!(header.lines().any(|line| {
+                line.split_once(": ").is_some_and(|(k, v)| {
+                    k.eq_ignore_ascii_case("Authorization") && v == "Basic cmlvdDpzeW50aGV0aWM="
+                })
+            }));
+            let mut parts = header.split_whitespace();
+            let method = parts.next().unwrap();
+            let path = parts.next().unwrap();
+            let check =
+                json!({"playerResponse":"None","state":"InProgress","timer":6,"suppressUx":false});
+            let mut status = "200 OK";
+            let body=match (method,path) {
+                ("GET",PHASE)=>{
+                    phases += 1;
+                    if slow && index == 7 && phases == 2 { json!("Lobby") } else { json!(phase) }
+                },
+                ("GET",ME)=>json!({"puuid":"demo6","gameName":"demo","tagLine":"00123"}),
+                ("GET",REGION)=>json!({"region":"GZ100"}),
+                ("GET",TOKEN)=>{
+                    if slow && index == 9 {
+                        thread::sleep(PICK_TTL);
+                    }
+                    json!("")
+                },
+                ("GET",SEARCH) if index==0=>json!({"queueId":2400,"searchState":"Searching"}),
+                ("GET",SEARCH)=>json!({"queueId":2400,"searchState":"Found","readyCheck":check}),
+                ("GET",CHECK)=>{status="404 Not Found";Value::Null},
+                ("POST",ACCEPT)=>{assert_eq!(index,1);posts+=1;Value::Null},
+                ("GET",SELECT)=>{
+                    let mut allies=team(5);
+                    if index==5 {
+                        allies[1]["spell2Id"]=json!(32);
+                        allies[1]["puuid"]=json!("");
+                    }
+                    json!({"gameId":0,"queueId":2400,"myTeam":allies,"theirTeam":vec![json!({"championId":0});5],
+                    "localPlayerCellId":6,"benchEnabled":true,"benchChampions":[{"championId":1},{"championId":14},{"championId":497},{"championId":950},{"championId":107},{"championId":201}],
+                    "timer":{"phase":"FINALIZATION"},"allowSubsetChampionPicks":false})},
+                ("GET",FLOW)=>{
+                    reads += 1;
+                    if slow && index == 7 && reads == 1 {
+                        thread::sleep(PICK_TTL);
+                    }
+                    json!({"phase":phase,"map":{"gameMode":"KIWI"},"queueId":2400,
+                    "gameData":{"gameId":91,"isCustomGame":false,"teamOne":team(0),"teamTwo":team(5),
+                    "playerChampionSelections":[{"championId":777,"puuid":"demo6"}]}})},
+                ("PATCH",SPELLS)=>{
+                    assert_eq!(index,2);
+                    let n=header.lines().find_map(|s|s.to_ascii_lowercase().strip_prefix("content-length: ").map(|v|v.parse::<usize>().unwrap())).unwrap();
+                    let mut buf=vec![0;n];
+                    stream.read_exact(&mut buf)?;
+                    assert_eq!(serde_json::from_slice::<Value>(&buf)?,json!({"spell1Id":4,"spell2Id":32}));
+                    patches+=1;
+                    Value::Null
+                },
+                _=>panic!("unexpected {method} {path}"),
+            }.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+        if phase == "InProgress" {
+            assert_eq!(phases, if slow { 2 } else { 1 });
+            assert_eq!(reads, if slow && index == 9 { 2 } else { 1 });
+            eprintln!("slow={slow} index={index} phases={phases} games={reads}");
+        }
+        let draft = drafts.try_iter().last().flatten();
+        let hero = worker
+            .local_pick_key("demo6")
+            .and_then(|m| worker.pick_lease("demo6", &m, 0))
+            .map(|l| l.hero());
+        eprintln!(
+            "{index} {phase:?} accepted={posts} patches={patches} draft={:?} hero={hero:?}",
+            draft.as_ref().map(|d| d.current)
+        );
+        observed.push((phase, draft, hero));
+    }
+    assert_eq!((posts, patches), (1, 1));
+    for (index, (phase, draft, hero)) in observed.into_iter().enumerate() {
+        if phase == "ChampSelect" {
+            let d = draft.expect("missing draft");
+            assert_eq!(d.side, Some(DraftSide::Red));
+            assert_eq!(
+                (d.game, d.team.len(), d.team[1], d.current, d.bench),
+                (91, 5, (777, true), 777, vec![1, 14, 497, 950, 107, 201])
+            );
+        } else {
+            assert!(draft.is_none());
+        }
+        assert_eq!(
+            hero,
+            (phase == "InProgress" && !(slow && index == 7)).then_some(777)
+        );
+    }
     Ok(())
 }

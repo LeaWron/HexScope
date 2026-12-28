@@ -237,7 +237,6 @@ struct AugmentPager {
     filter: Option<(i64, usize, usize, usize)>,
     page: usize,
     size_index: usize,
-    by_win: bool,
 }
 impl AugmentPager {
     fn update(&mut self, hero: i64, band: usize, rarity: usize, size: usize) {
@@ -279,6 +278,8 @@ struct Dashboard {
     login: Option<(String, String)>,
     cache: Option<(String, i64)>,
     bench: Vec<i64>,
+    statistics_failed: bool,
+    draft_sync_game: Option<i64>,
     sync_rx: Option<std::sync::mpsc::Receiver<sync::Event>>,
     #[cfg(any(windows, test))]
     tray: tray::State,
@@ -417,6 +418,8 @@ impl Dashboard {
             tray: tray::State::load(&db),
             client: client::Settings::load(&db),
             network: network::Settings::load(&db),
+            statistics_failed: false,
+            draft_sync_game: None,
             sync_rx: None,
             sync_status: String::new(),
             icons: Default::default(),
@@ -559,7 +562,10 @@ fn offline() -> Result<()> {
     assert_eq!(app.games.len(), 8);
     assert!(app.games[0].participants.iter().all(|p| p.spell1_casts > 0));
     assert_eq!(app.games[0].participants.len(), 10);
-    assert!(app.archive_groups.contains_key(&app.games[0].participants[0].puuid));
+    assert!(
+        app.archive_groups
+            .contains_key(&app.games[0].participants[0].puuid)
+    );
     assert_eq!(app.meta.champions.len(), 12);
     Ok(())
 }
@@ -749,16 +755,21 @@ impl Dashboard {
     // The existing assist callbacks accept their lookup key via live. Scope the
     // empty key to those calls only, never to navigation, events or roster rendering.
     fn with_pick_key(&mut self, run: impl FnOnce(&mut Self)) {
-        if self.live.is_some() || self.live_frame != 0 {
-            run(self);
-            return;
-        }
-        self.live = self
+        // A reconnect can publish a local binding before the old roster's
+        // removal reaches the UI. Only the bridge can certify frame zero.
+        let Some(key) = self
             .worker
             .as_ref()
-            .and_then(|w| w.local_pick_key(&self.account));
+            .and_then(|w| w.local_pick_key(&self.account))
+        else {
+            run(self);
+            return;
+        };
+        let live = self.live.replace(key);
+        let frame = std::mem::take(&mut self.live_frame);
         run(self);
-        self.live = None;
+        self.live = live;
+        self.live_frame = frame;
     }
     fn settings_saved(&self) -> bool {
         !self.client.pending()
@@ -960,7 +971,9 @@ impl Dashboard {
             if self.page == 4 {
                 self.settings_nav = settings::Navigation::default();
             }
-            if previous == 5 { self.leave_review(); }
+            if previous == 5 {
+                self.leave_review();
+            }
             if previous == 2 {
                 self.leave_players();
             }
@@ -970,7 +983,9 @@ impl Dashboard {
             self.previous_player = None;
             self.selected = None;
         }
-        if previous != 5 && self.page == 5 { self.resume_review(); }
+        if previous != 5 && self.page == 5 {
+            self.resume_review();
+        }
         if previous != 2 && self.page == 2 {
             self.resume_players();
         }
@@ -991,12 +1006,16 @@ impl Dashboard {
         if previous.2 != self.min {
             self.analyze()
         }
-        if let Some(w) = &self.worker
-            && let Some(event) = w.configure_history(&before, self.automation.clone())
-        {
-            self.live_focus = None;
-            self.roster_names = false;
-            self.apply_events([BridgeEvent::Live(event)]);
+        if let Some(w) = &self.worker {
+            match w.configure_history(&before, self.automation.clone()) {
+                Ok(Some(event)) => {
+                    self.live_focus = None;
+                    self.roster_names = false;
+                    self.apply_events([BridgeEvent::Live(event)]);
+                }
+                Ok(None) => {}
+                Err(e) => self.save_error = Some(e.to_string()),
+            }
         }
     }
     fn valid_cache(&self) -> Option<(&str, i64)> {
@@ -1027,8 +1046,20 @@ impl Dashboard {
                 ui.text(format!("胜率 {:.2}%", r.win_rate)).font_bold();
             }
         });
-        metaui::name(ui, &self.names(kind, &r.ids));
-        ui.row().gap(8).children(|ui| {
+        let names = self.names(kind, &r.ids);
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            let (_, label) = ui
+                .row()
+                .w_fill()
+                .items_center()
+                .children_with_response(|ui| {
+                    ui.text(&names)
+                        .w_fill()
+                        .truncate()
+                        .font_semibold()
+                        .text_size(13);
+                });
+            ui.tooltip(&label, &names);
             if r.games > 0 {
                 ui.text(games_label(r.games)).muted();
             } else {
@@ -1037,7 +1068,10 @@ impl Dashboard {
             if special && !joint::public_row(self, r) {
                 return;
             }
-            if let Some(p) = r.pick_rate.filter(|v| r.games > 0 && (0.0..=100.).contains(v)) {
+            if let Some(p) = r
+                .pick_rate
+                .filter(|v| r.games > 0 && (0.0..=100.).contains(v))
+            {
                 ui.text(format!("选取率 {p:.2}%")).muted();
             }
             if special {
@@ -1061,8 +1095,17 @@ impl Dashboard {
         ui.row().gap(8).children(|ui| {
             self.sync_button(ui);
             ui.text("海克斯大乱斗").font_semibold();
+            if let Some(i) = self.bound_hero() {
+                let name = self.champion_name(self.band_rows()[i].id);
+                if ui.button(format!("本局 · {name}")).clicked() {
+                    self.hero = i;
+                    self.hero_detail = true;
+                    self.queries[0].clear();
+                }
+            }
             if valid {
-                ui.text(format!("ARAMKit · {version} {}", self.meta.kit.date)).muted();
+                ui.text(format!("ARAMKit · {version} {}", self.meta.kit.date))
+                    .muted();
             }
         });
         self.sync_feedback(ui);
@@ -1074,19 +1117,29 @@ impl Dashboard {
         let selected = self.band_rows().get(self.hero).map(|h| h.id);
         if self.meta.bands.is_empty() {
             ui.text("同步最新数据后可切换分段").muted();
-        } else if ui
-            .tabs(
-                &mut self.band,
-                &[(0, "全分段"), (3, "高分段")],
-            )
-            .changed()
-        {
-            self.reset_comparison();
-            self.hero = self
-                .band_rows()
-                .iter()
-                .position(|h| Some(h.id) == selected)
-                .unwrap_or(0);
+        } else {
+            let previous = self.band;
+            ui.row().gap(4).children(|ui| {
+                for (band, label) in [(0, "全分段"), (3, "高分段")] {
+                    let button = ui.button(label).small();
+                    let button = if self.band == band {
+                        button.primary()
+                    } else {
+                        button
+                    };
+                    if button.clicked() {
+                        self.band = band;
+                    }
+                }
+            });
+            if previous != self.band {
+                self.reset_comparison();
+                self.hero = self
+                    .band_rows()
+                    .iter()
+                    .position(|h| Some(h.id) == selected)
+                    .unwrap_or(0);
+            }
         }
         let query = self.queries[0].trim();
         let champions = stats_rows(&self.meta, self.band);
@@ -1097,9 +1150,7 @@ impl Dashboard {
         let rows: Vec<_> = champions
             .iter()
             .enumerate()
-            .filter(|(_, h)| {
-                query.is_empty() || self.champion_matches(h.id, query)
-            })
+            .filter(|(_, h)| query.is_empty() || self.champion_matches(h.id, query))
             .map(|(i, _)| i)
             .collect();
         if !rows.contains(&self.hero) {
@@ -1222,125 +1273,37 @@ impl Dashboard {
             if compact && !detail {
                 return;
             }
-            ui.scroll().fill().gap(12).children(|ui| {
-                ui.card().w_fill().p(12).gap(8).children(|ui| {
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        self.icon(ui, "champion", h.id, 48);
-                        ui.column().children(|ui| {
-                            ui.heading(self.names("champion", &[h.id]));
-                            if let Some(name) = self.champion_personal_name(h.id) {
-                                ui.text(name).muted();
-                            }
-                        });
-                        ui.text(BAND_NAMES[self.band]).muted();
-                        ui.spacer();
-                        if ui.button("试算大法师").primary().clicked() {
-                            trial = Some(h.id);
-                        }
-                    });
-                    if h.games > 0 {
-                        ui.text(format!(
-                            "#{}   胜率 {:.2}%   选取 {:.2}%   {}",
-                            if h.rank > 0 { h.rank } else { hero + 1 },
-                            h.win_rate,
-                            h.pick_rate,
-                            games_label(h.games)
-                        ))
-                        .font_bold();
-                        let balance = meta_data::mayhem_balance(&self.meta, &self.dict, h.id);
-                        if !balance.is_empty() {
-                            ui.text("海克斯大乱斗 · 平衡调整").font_semibold();
-                            for line in balance.lines() {
-                                ui.text(line).w_fill().text_size(13);
-                            }
-                        }
-                    } else {
-                        ui.text(format!("胜率 {:.2}%", h.win_rate));
-                        ui.text(&h.balance).muted();
-                    }
-                });
-                if self.selected.as_ref().is_none_or(|id| id == &self.account) {
-                    self.hero_form(ui, h.id);
+            ui.column().fill().gap(8).children(|ui| {
+                if comparison.overview(self, ui, h, hero) {
+                    trial = Some(h.id);
                 }
-                self.joint_panel(ui, h.id);
-                if h.games > 0 {
-                    self.suggestions(ui, h);
+                let section = comparison.section;
+                if section == 0 {
+                    comparison.board.show(self, ui, h);
+                    return;
                 }
-                if !h.spells.is_empty() {
-                    ui.card().w_fill().gap(6).p(12).children(|ui| {
-                        ui.heading("召唤师技能搭配");
-                        for r in h.spells.iter().take(3) {
-                            self.recommendation(ui, h.id, r, "spell");
-                        }
-                    });
-                }
-                comparison.equipment(self, ui, h);
-                ui.card().w_fill().p(12).gap(8).children(|ui| {
-                    ui.heading(format!("海克斯胜率 · {}", BAND_NAMES[self.band]));
-                    let previous = paging.by_win;
-                    ui.tabs(&mut paging.by_win, &[(false, "按选取率"), (true, "按胜率")]);
-                    if previous != paging.by_win {
-                        paging.page = 0;
-                    }
-                    ui.tabs(
-                        &mut rarity,
-                        &[(0, "全部"), (1, "棱彩"), (2, "黄金"), (3, "白银")],
-                    );
-                    let mut filtered: Vec<_> = metaui::by_pick_rate(&self.meta, self.band, h)
-                        .into_iter()
-                        .filter(|a| {
-                            rarity == 0
-                                || self.meta.assets.iter().any(|x| {
-                                    x.id == a.id
-                                        && x.icon.starts_with("augment/")
-                                        && x.rarity.as_deref()
-                                            == Some(["", "prismatic", "gold", "silver"][rarity])
-                                })
-                        })
-                        .collect();
-                    if paging.by_win {
-                        metaui::sort_rates(h, &mut filtered);
-                    }
-                    let mut size = paging.size_index;
-                    ui.row().items_center().children(|ui| {
-                        ui.text("每页");
-                        ui.tabs(&mut size, &[(0, "10"), (1, "20"), (2, "30"), (3, "50")]);
-                    });
-                    paging.update(h.id, self.band, rarity, size);
-                    let count = [10, 20, 30, 50][size];
-                    let (page, pages) = page_bounds(filtered.len(), paging.page, count);
-                    paging.page = page;
-                    ui.row().items_center().children(|ui| {
-                        if ui.button("上一页").clicked() {
-                            paging.page = page.saturating_sub(1);
-                        }
-                        ui.text(format!("{} / {pages}", page + 1));
-                        if ui.button("下一页").clicked() {
-                            paging.page = (page + 1).min(pages - 1);
-                        }
-                    });
-                    if comparison.has_mage_candidate(self.cards())
-                        && ui.button("离线试算大法师").clicked()
-                    {
+                if section == metaui::SIMULATION {
+                    if comparison.simulation(self, ui, h, &mut rarity) {
                         trial = Some(h.id);
                     }
-                    comparison.summary(self, ui, h);
-                    if filtered.is_empty() {
-                        ui.text("当前条件下暂无海克斯数据").muted();
-                    }
-                    for a in filtered.into_iter().skip(paging.page * count).take(count) {
-                        comparison.row(self, ui, h, a, false);
-                    }
-                });
-                if !h.build.is_empty() {
-                    ui.heading("核心装备");
+                    return;
                 }
-                for id in &h.build {
-                    ui.row().gap(6).children(|ui| {
-                        self.icon(ui, "item", *id, 26);
-                        chip(ui, self.names("item", &[*id]), t.accent);
+                ui.key(("hero-section", h.id, self.band, section), |ui| {
+                    ui.scroll().fill().gap(8).children(|ui| match section {
+                        1 => comparison.builds(self, ui, h),
+                        2 => {
+                            self.joint_panel(ui, h.id);
+                            comparison.combos(self, ui, h);
+                        }
+                        3 => {
+                            if self.selected.as_ref().is_none_or(|id| id == &self.account) {
+                                self.hero_form(ui, h.id);
+                            }
+                            self.personal_panel(ui, h.id);
+                        }
+                        _ => (),
                     });
-                }
+                });
             });
         });
         if let Some(id) = trial {
@@ -1471,13 +1434,19 @@ fn region_sidebar() -> Result<()> {
     for _ in 0..3 {
         ctx.frame(&mut buf, &mut app);
     }
+    // The active history tab can repeat the account name outside the sidebar.
+    let sidebar_has = |ctx: &cpui::Context, label: &str| {
+        ctx.accessibility().nodes.iter().any(|(_, n)| {
+            n.label().or(n.value()) == Some(label) && n.bounds().is_some_and(|r| r.x0 < 174.)
+        })
+    };
     let tree = ctx.accessibility();
     let labels = tree
         .nodes
         .iter()
         .filter_map(|(_, n)| n.label().or(n.value()))
         .collect::<Vec<_>>();
-    assert!(labels.contains(&"#00123"));
+    assert!(sidebar_has(&ctx, "#00123"));
     let tag = tree
         .nodes
         .iter()
@@ -1488,7 +1457,7 @@ fn region_sidebar() -> Result<()> {
         .unwrap();
     assert!(tag.x1 <= 174. && tag.x1 - tag.x0 > 32., "{tag:?}");
     assert!(labels.contains(&"● 已连接"));
-    assert!(labels.contains(&"联盟二区"));
+    assert!(sidebar_has(&ctx, "联盟二区"));
     assert!(!labels.iter().any(|label| label.contains("不影响匹配")));
     assert!(labels.iter().any(|s| s.starts_with("长昵称")));
     let mut click = |label: &str| {
@@ -1520,12 +1489,8 @@ fn region_sidebar() -> Result<()> {
     assert_eq!(click("卡拉曼达"), (2, false));
     assert_eq!(click("设置"), (4, false));
     assert_eq!(click("对局"), (1, false));
-    assert!(
-        ctx.accessibility()
-            .nodes
-            .iter()
-            .any(|(_, n)| n.label().or(n.value()) == Some("卡拉曼达"))
-    );
+    assert!(sidebar_has(&ctx, "卡拉曼达"));
+    assert!(sidebar_has(&ctx, "#00123"));
     if let Some(path) = std::env::var_os("REGION_QA_PPM") {
         let mut bytes = b"P6\n900 680\n255\n".to_vec();
         bytes.extend(
@@ -1545,13 +1510,17 @@ fn region_sidebar() -> Result<()> {
     for _ in 0..3 {
         ctx.frame(&mut buf, &mut app);
     }
-    let has = |ctx: &cpui::Context, label: &str| {
-        ctx.accessibility()
-            .nodes
-            .iter()
-            .any(|(_, n)| n.label().or(n.value()) == Some(label))
-    };
-    assert!(has(&ctx, "联盟二区") && !has(&ctx, "卡拉曼达") && !has(&ctx, "#00123"));
+    assert!(sidebar_has(&ctx, "联盟二区"));
+    assert!(!sidebar_has(&ctx, "卡拉曼达"));
+    assert!(!sidebar_has(&ctx, "#00123"));
+    app.apply_events([BridgeEvent::Connected("GZ100".into(), "未知".into())]);
+    for _ in 0..3 {
+        ctx.frame(&mut buf, &mut app);
+    }
+    assert!(sidebar_has(&ctx, "未知"));
+    assert!(sidebar_has(&ctx, "联盟二区"));
+    assert!(!sidebar_has(&ctx, "卡拉曼达"));
+    assert!(!sidebar_has(&ctx, "#00123"));
     app.apply_events([
         BridgeEvent::Account("fixture-a".into()),
         connected(),
@@ -1561,7 +1530,9 @@ fn region_sidebar() -> Result<()> {
     for _ in 0..3 {
         ctx.frame(&mut buf, &mut app);
     }
-    assert!(has(&ctx, "卡拉曼达"));
+    assert!(sidebar_has(&ctx, "卡拉曼达"));
+    assert!(!sidebar_has(&ctx, "联盟二区"));
+    assert!(!sidebar_has(&ctx, "#00123"));
     Ok(())
 }
 

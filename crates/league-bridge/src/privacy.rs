@@ -19,6 +19,9 @@ pub(super) struct Cache {
     names: HashMap<String, (String, String)>,
     automatic: HashMap<String, Instant>,
     client: Option<(Arc<LcuClient>, Instant)>,
+    // A phase reset rotates profile callbacks, but need not end a manual page.
+    manual_since: Option<Instant>,
+    last_binding: Option<Instant>,
     live: Option<(HashMap<String, String>, Instant)>,
     visible_live: HashMap<String, (Instant, Instant)>,
     signal: Option<mpsc::SyncSender<()>>,
@@ -35,7 +38,7 @@ pub(super) struct Cache {
 
 impl Cache {
     pub(super) fn reset_history(st: &mut history::State) {
-        let client = st.privacy.client.take();
+        let client = st.privacy.client.clone();
         let mut restricted = std::mem::take(&mut st.privacy.results);
         restricted.retain(|_, (result, _)| *result == Outcome::Known(true));
         st.reset();
@@ -48,6 +51,8 @@ impl Cache {
     }
     pub fn invalidate(&mut self) {
         *self = Self {
+            manual_since: self.manual_since,
+            last_binding: self.client.as_ref().map(|(_, t)| *t).or(self.last_binding),
             signal: self.signal.take(),
             numbers: self.numbers.reset(),
             retry: self.retry,
@@ -78,7 +83,12 @@ impl Cache {
             *t = Instant::now();
             return;
         }
+        let replaced = self.client.is_some();
         self.invalidate();
+        let previous = self.last_binding.take();
+        if replaced || previous.is_none_or(|observed| observed.elapsed() >= LEASE) {
+            self.manual_since = Some(Instant::now());
+        }
         self.client = Some((
             Arc::new(LcuClient {
                 http: c.http.clone(),
@@ -200,6 +210,19 @@ impl Cache {
             })
         });
         self.live = Some((rows, Instant::now()));
+    }
+    #[cfg(test)]
+    pub(super) fn expire_client(&mut self) {
+        self.client.as_mut().unwrap().1 -= LEASE;
+    }
+    pub(super) fn manual_current(&self, since: Instant, old: &LcuClient) -> bool {
+        self.manual_since.is_some_and(|start| start <= since)
+            && self.current().is_some_and(|c| {
+                old.c.port == c.c.port
+                    && old.c.password == c.c.password
+                    && old.c.platform_id == c.c.platform_id
+                    && Arc::ptr_eq(&old.active, &c.active)
+            })
     }
     pub(super) fn current(&self) -> Option<&Arc<LcuClient>> {
         let (c, t) = self.client.as_ref()?;

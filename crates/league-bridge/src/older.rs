@@ -194,17 +194,20 @@ impl BridgeWorker {
         &self,
         before: &AutomationConfig,
         next: AutomationConfig,
-    ) -> Option<(MatchRecord, u64)> {
+    ) -> Result<Option<(MatchRecord, u64)>> {
         let mut state = self.state.lock().unwrap();
-        if !before.history && next.history {
+        let enabled = next.history;
+        self.commands
+            .send(Command::Configure(next))
+            .map_err(|_| "设置已保存，自动化服务已停止，请重启应用")?;
+        if !before.history && enabled {
             state.enabling = true;
         }
-        let event = (before.history && !next.history && state.scope.is_some()).then(|| {
+        let event = (before.history && !enabled && state.scope.is_some()).then(|| {
             state.history_paused = true;
             game_roster::toggle(&mut state, false)
         });
-        let _ = self.commands.send(Command::Configure(next));
-        event
+        Ok(event)
     }
     pub fn recent_ready(&self) -> bool {
         let state = self.state.lock().unwrap();
@@ -1265,6 +1268,20 @@ pub(crate) mod tests {
         assert!(!c.valid());
     }
     #[test]
+    fn stopped_worker_rejects_settings_without_leaving_history_pending() {
+        let (mut w, _) = fixture();
+        let (commands, rx) = CommandSender::channel();
+        w.commands = commands;
+        drop(rx);
+        let before = AutomationConfig::default();
+        let next = AutomationConfig {
+            history: true,
+            ..before.clone()
+        };
+        assert!(w.configure_history(&before, next).is_err());
+        assert!(w.recent_ready());
+    }
+    #[test]
     fn recent_enable_waits_for_reset_and_rebind() {
         let (mut w, _) = fixture();
         let (commands, rx) = CommandSender::channel();
@@ -1274,7 +1291,7 @@ pub(crate) mod tests {
         let mut next = cfg.clone();
         next.history = true;
         assert!(w.recent_ready());
-        w.configure_history(&cfg, next);
+        w.configure_history(&cfg, next).unwrap();
         assert!(!w.recent_ready());
         assert!(matches!(rx.try_recv(), Ok((_, Command::Configure(_)))));
         {

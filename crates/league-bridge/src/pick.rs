@@ -38,16 +38,15 @@ fn sid(r: &Value) -> Option<Option<i64>> {
 pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Option<i64> {
     let d = &game["gameData"];
     let gid = number(&d["gameId"])?;
-    if gid == 0 || queue(d) != Some(2400) || !roster::ordinary_id(id) {
+    if gid == 0
+        || automation::queue_id(&Value::Null, game) != Some(2400)
+        || !roster::ordinary_id(id)
+    {
         return None;
     }
     for obj in [game, d] {
         if obj.get("phase").is_some_and(|v| v != "InProgress")
             || obj.get("gameId").is_some_and(|v| number(v) != Some(gid))
-            || obj.get("queueId").is_some_and(|v| number(v) != Some(2400))
-            || obj["queue"]
-                .get("id")
-                .is_some_and(|v| number(v) != Some(2400))
         {
             return None;
         }
@@ -158,7 +157,7 @@ pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Optio
 pub(super) fn status(phase: &str, game: Option<&Value>, bound: bool) -> &'static str {
     match (phase, game) {
         ("InProgress", None) => "对局读取失败，正在重试",
-        ("InProgress", Some(g)) => match queue(&g["gameData"]) {
+        ("InProgress", Some(g)) => match automation::queue_id(&Value::Null, g) {
             Some(2400) if !bound => "已进入对局，等待确认本人英雄",
             Some(2400) => "正在同步本局英雄",
             Some(_) => "本局不是海克斯大乱斗",

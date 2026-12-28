@@ -27,10 +27,7 @@ fn current(v: &Value, game: i64) -> bool {
     let d = &v["gameData"];
     v["phase"] == "ChampSelect"
         && d["gameId"] == game
-        && d["queue"]["id"] == 2400
-        && d.get("queueId").is_none_or(|n| n == 2400)
-        && v.get("queueId").is_none_or(|n| n == 2400)
-        && v["queue"].get("id").is_none_or(|n| n == 2400)
+        && automation::queue_id(&Value::Null, v) == Some(2400)
         && v.get("gameId").is_none_or(|n| n == game)
 }
 fn mode(v: &Value) -> Result<u8> {

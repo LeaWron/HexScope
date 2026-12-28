@@ -24,6 +24,7 @@ pub(super) struct Assist {
     style: overlay_ocr::companion::GameStyle,
     // Cleared on either snapshot replacement. Ownership, round and cards
     // remain live inputs and are never cached.
+    catalog: std::cell::OnceCell<Arc<MetaSnapshot>>,
     preview: std::cell::RefCell<Option<(i64, usize, metaui::tactics::Context)>>,
     enabled: bool,
     controls: Controls,
@@ -109,6 +110,7 @@ impl Assist {
     }
 
     pub(super) fn reset(&mut self) {
+        self.catalog.take();
         self.preview.get_mut().take();
         self.clear_choices();
         self.rates.clear();
@@ -247,7 +249,9 @@ impl Reader {
                 let cards = result.ok();
                 if lines.is_empty() {
                     self.view.evidence = session::pick::Evidence::Empty
-                } else if let Some(row) = &cards {
+                } else if let Some(row) = &cards
+                    && row.iter().all(|c| c.id > 0)
+                {
                     self.view.evidence =
                         session::pick::Evidence::Candidate(row.iter().map(|c| c.id).collect())
                 }
@@ -298,10 +302,14 @@ impl Reader {
             }
         };
         let cards = self.tracker.update_scaled(now, frame, scale)?;
-        self.view.evidence = session::pick::Evidence::Stable(cards.to_vec());
         self.view.last_ids = cards.iter().map(|c| c.id).collect();
         self.view.last_issue = None;
-        self.view.status = "已识别";
+        self.view.status = if self.view.last_ids.contains(&0) {
+            "部分识别"
+        } else {
+            self.view.evidence = session::pick::Evidence::Stable(cards.to_vec());
+            "已识别"
+        };
         Some(cards)
     }
 }
@@ -314,10 +322,63 @@ impl Drop for Work {
     }
 }
 fn matches_patch(build: &str, patch: &str) -> bool {
-    build == patch
-        || build
-            .strip_prefix(patch)
-            .is_some_and(|suffix| suffix.starts_with('.'))
+    crate::pairs::version(build, patch)
+}
+
+// Keep the derived catalog local to this snapshot. Never copy Kit statistics
+// into the dictionary or persist a merged snapshot as a CDragon download.
+fn recognition_catalog(stats: &MetaSnapshot, dict: &MetaSnapshot) -> MetaSnapshot {
+    let valid = |a: &core_model::Asset| {
+        a.id > 0 && a.icon.starts_with("augment/") && !a.name.trim().is_empty()
+    };
+    let current =
+        dict.source == "cdragon" && matches_patch(&dict.patch_version, &stats.patch_version);
+    let base = if current && dict.assets.iter().any(valid) {
+        dict
+    } else {
+        stats
+    };
+    let mut out = MetaSnapshot {
+        patch_version: base.patch_version.clone(),
+        source: base.source.clone(),
+        ..Default::default()
+    };
+    if current {
+        out.assets.extend(
+            dict.assets
+                .iter()
+                .filter(|a| valid(a) || a.icon.starts_with("item/"))
+                .cloned(),
+        );
+    }
+    if stats.source == "aramkit" {
+        let present = out
+            .assets
+            .iter()
+            .filter(|a| valid(a))
+            .map(|a| a.id)
+            .collect::<std::collections::HashSet<_>>();
+        out.assets.extend(
+            stats
+                .assets
+                .iter()
+                .filter(|a| {
+                    (valid(a) && !present.contains(&a.id))
+                        || (!current && a.icon.starts_with("item/"))
+                })
+                .cloned(),
+        );
+    }
+    out
+}
+
+impl Dashboard {
+    fn recognition_cards(&self) -> Arc<MetaSnapshot> {
+        self.assist
+            .catalog
+            .get_or_init(|| Arc::new(recognition_catalog(&self.meta, &self.dict)))
+            .clone()
+    }
 }
 
 fn local_titles<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -516,7 +577,7 @@ impl Dashboard {
         ids: &[i64],
         live: bool,
     ) -> metaui::tactics::Advice {
-        let cards = metaui::card_dictionary(&self.meta, &self.dict);
+        let cards = &*self.recognition_cards();
         let band = self.band;
         let mut current = self.assist.preview.borrow_mut();
         if current
@@ -545,6 +606,21 @@ impl Dashboard {
         }
         ctx.advise(ids, &[], None, None)
     }
+    pub(super) fn bound_hero(&self) -> Option<usize> {
+        if !self.assist.enabled || !self.sidebar_verified || self.connected.is_none() {
+            return None;
+        }
+        // The verified champion is available even while the OCR dictionary loads.
+        let worker = self.worker.as_ref()?;
+        let local = worker.local_pick_key(&self.account);
+        let (game, frame) = match &local {
+            Some(key) => (key, 0),
+            None => (self.live.as_ref()?, self.live_frame),
+        };
+        let lease = worker.pick_lease(&self.account, game, frame)?;
+        self.assist_index(lease.hero())
+    }
+
     fn assist_index(&self, hero: i64) -> Option<usize> {
         let mut rows = self
             .band_rows()
@@ -576,13 +652,18 @@ impl Dashboard {
             };
             return;
         }
-        if self.assist.job.as_ref().is_some_and(|j| j.band != self.band) {
+        if self
+            .assist
+            .job
+            .as_ref()
+            .is_some_and(|j| j.band != self.band)
+        {
             self.assist.clear_choices();
         }
         if self.assist.retry.is_some_and(|t| Instant::now() < t) {
             return;
         }
-        let cards = metaui::card_dictionary(&self.meta, &self.dict);
+        let cards = &*self.recognition_cards();
         if self.assist.job.as_ref().is_some_and(|j| {
             self.connected.as_ref().is_some_and(|c| c.name == j.me)
                 && j.patch == cards.patch_version
@@ -624,7 +705,8 @@ impl Dashboard {
         }
         let h = &crate::stats_rows(&self.meta, self.band)[index];
         let context = metaui::tactics::Context::new(h, cards, &self.meta);
-        let items = context.item_ids()
+        let items = context
+            .item_ids()
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .map(|id| (id, self.item_name(id)))
@@ -656,6 +738,7 @@ impl Dashboard {
         self.page = 0;
         self.queries[0].clear();
         self.comparison.bind(h.id, self.band);
+        self.comparison.section = metaui::SIMULATION;
         if !ids.is_empty() && self.comparison.set_round(h, self.band, ids).is_err() {
             self.status = "候选数据不完整，请手动补录".into();
         }
@@ -720,8 +803,12 @@ impl Dashboard {
         });
     }
     fn assist_body(&mut self, ui: &mut Ui) {
-        let cards = metaui::card_dictionary(&self.meta, &self.dict);
-        let job = self.assist.job.as_ref().filter(|j| j.band == self.band && j.current());
+        let cards = &*self.recognition_cards();
+        let job = self
+            .assist
+            .job
+            .as_ref()
+            .filter(|j| j.band == self.band && j.current());
         let mut last = Vec::new();
         let view = job
             .map(|j| {
@@ -769,7 +856,12 @@ impl Dashboard {
             if edit
                 || (import
                     && self.assist.job.as_ref().is_some_and(|j| {
-                        j.current() && j.session.lock().unwrap().recalled(self.cards()) == last
+                        j.current()
+                            && j.session
+                                .lock()
+                                .unwrap()
+                                .recalled(&self.recognition_cards())
+                                == last
                     }))
             {
                 self.edit_choices(i, if import { &last } else { &[] })
@@ -790,7 +882,8 @@ impl Dashboard {
             if let Some(i) = index {
                 ui.text(format!(
                     "{} · {}",
-                    self.names("champion", &[self.band_rows()[i].id]), crate::BAND_NAMES[self.band]
+                    self.names("champion", &[self.band_rows()[i].id]),
+                    crate::BAND_NAMES[self.band]
                 ));
                 edit = ui.button("手动补录").clicked();
                 if !last.is_empty()
@@ -818,12 +911,16 @@ impl Dashboard {
                 let scores = self.choice_advice(h, &view.last_ids, true).picks;
                 ui.text("当前候选").muted();
                 for (n, (&id, s)) in view.last_ids.iter().zip(scores).enumerate() {
+                    if id == 0 {
+                        ui.text(format!("{}  未识别", n + 1));
+                        continue;
+                    }
                     let label = s.caption();
                     let effect = s.reason;
                     ui.text(format!(
                         "{}  {}  {label}  {effect}",
                         n + 1,
-                        self.names("augment", &[id])
+                        metaui::title(&self.recognition_cards(), id).unwrap_or("未识别")
                     ));
                 }
             }
@@ -951,6 +1048,44 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn recognition_catalog_uses_only_current_assets() {
+        let mut kit = meta_data::sample();
+        kit.source = "aramkit".into();
+        kit.patch_version = "16.24".into();
+        kit.kit.resource_path.clear();
+        let mut dict = meta_data::dictionary();
+        let mut entries = dict
+            .assets
+            .iter()
+            .filter(|a| a.icon.starts_with("augment/"));
+        let first = entries.next().unwrap().clone();
+        let second = entries.next().unwrap().clone();
+        kit.assets = vec![first.clone()];
+        dict.assets = vec![second.clone()];
+        for patch in ["演示", "16.23", "16.24.test", "16.240"] {
+            dict.patch_version = patch.into();
+            let out = recognition_catalog(&kit, &dict);
+            assert_eq!(out.source, "aramkit");
+            assert_eq!(out.assets.len(), 1);
+            assert_eq!(out.assets[0].id, first.id);
+        }
+        dict.patch_version = "16.24.1".into();
+        dict.assets.push(first.clone());
+        dict.assets[1].name.clear();
+        let out = recognition_catalog(&kit, &dict);
+        assert_eq!(out.assets.len(), 2);
+        for a in [&first, &second] {
+            assert_eq!(metaui::title(&out, a.id), Some(a.name.as_str()));
+        }
+        dict.assets.clear();
+        let out = recognition_catalog(&kit, &dict);
+        assert_eq!(out.source, "aramkit");
+        assert_eq!(out.assets.len(), 1);
+        kit.assets.clear();
+        assert!(recognition_catalog(&kit, &dict).assets.is_empty());
+    }
+
+    #[test]
     fn dictionary_build_matches_current_patch_only() {
         assert!(matches_patch("16.24.8469498", "16.24"));
         assert!(matches_patch("16.24", "16.24"));
@@ -991,6 +1126,7 @@ mod tests {
         app.meta.patch_version = "16.24".into();
         app.meta.champions[0] = h.clone();
         app.dict = d.clone();
+        app.dict.source = "cdragon".into();
         app.edit_choices(0, &[3, 2, 1]);
         app.dict.patch_version = app.meta.patch_version.clone();
         let mut panel = Panel(app, view.clone());
@@ -1263,6 +1399,32 @@ mod tests {
             assert!(r.read(tick(), lines()).is_none());
             assert!(r.read(tick(), lines()).is_some());
             assert!(r.view.last_issue.is_none());
+            for gap in 0..n {
+                let mut partial = lines().unwrap();
+                partial[n - 1 - gap].text.clear();
+                assert!(r.read(tick(), Ok(partial.clone())).is_none());
+                for _ in 0..2 {
+                    let row = r.read(tick(), Ok(partial.clone())).unwrap();
+                    assert_eq!(row.len(), n);
+                    for (i, card) in row.iter().enumerate() {
+                        assert_eq!(card.id, if i == gap { 0 } else { cards[i].id });
+                        assert_eq!(card.x, cards[i].x);
+                        assert!(hit(row, card.x + 0.02, card.y).is_none());
+                    }
+                    let bars = hints(&h, &d, row);
+                    assert_eq!(bars[gap].text, "未识别");
+                    assert!(bars.iter().all(|b| !b.preferred));
+                    assert!(matches!(r.view.evidence, session::pick::Evidence::Invalid));
+                }
+            }
+            assert!(r.read(tick(), Ok(vec![])).is_none());
+            assert!(r.view.last_ids.is_empty());
+            assert!(r.read(tick(), lines()).is_none());
+            assert!(r.read(tick(), lines()).is_some());
+            assert!(matches!(
+                r.view.evidence,
+                session::pick::Evidence::Stable(_)
+            ));
             let mut roll = lines().unwrap();
             roll.swap(0, 1);
             let x = roll[0].x;
@@ -1405,6 +1567,10 @@ fn kit_card_replay() -> crate::Result<()> {
     let lines = high.shop_lines(&app.dict, &[2132], &[]);
     assert!(lines.iter().any(|line| line.contains("56.12%·6743场")));
     assert!(lines.iter().all(|line| line.starts_with("ARAMKit·高分段")));
-    println!("single joints all={} high={}", stats.public.len(), high.public.len());
+    println!(
+        "single joints all={} high={}",
+        stats.public.len(),
+        high.public.len()
+    );
     Ok(())
 }

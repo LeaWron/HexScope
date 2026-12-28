@@ -33,7 +33,10 @@ pub(super) fn foreground(screen: &Screen) -> Option<Window> {
         let mut r = [0; 4];
         let valid = win != 0
             && overlay_ocr::game_active(screen, win as usize)
-            && GetClientRect(win, r.as_mut_ptr()) != 0;
+            && GetClientRect(win, r.as_mut_ptr()) != 0
+            && r[2] > 0
+            && r[3] > 0
+            && GetForegroundWindow() == win;
         SetThreadDpiAwarenessContext(old);
         valid.then_some((win as usize, r[2], r[3]))
     }
@@ -313,6 +316,10 @@ impl Session {
         let Some((at, win, ids)) = &self.live else {
             return;
         };
+        if ids.contains(&0) {
+            self.recall = None;
+            return;
+        }
         if self.window == Some(*win)
             && at.elapsed() < Duration::from_millis(640)
             && (3..=4).contains(&ids.len())
@@ -352,6 +359,11 @@ impl Session {
             return;
         };
         if t.elapsed() >= Duration::from_millis(640) {
+            return;
+        }
+        if ids.contains(&0) {
+            self.board.offer = None;
+            self.auto.discard_offer();
             return;
         }
         let round = self.estimate(*w, ids);
@@ -485,7 +497,9 @@ impl Work {
                 x: c.x + c.width / 2.,
                 y: bottom,
                 preferred: p.cue == metaui::tactics::Cue::First,
-                text: if p.games > 0
+                text: if c.id == 0 {
+                    "未识别".into()
+                } else if p.games > 0
                     && let Some(stats) = ctx.card_stats.get(&c.id)
                 {
                     let label = match p.cue {
@@ -572,7 +586,7 @@ impl Work {
                     && self.valid()
                     && foreground(&screen) == Some(win)
                 {
-                    hud.update(frame)
+                    hud.update_sized(frame, (win.1, win.2))
                 } else {
                     hud.clear();
                 }
@@ -768,6 +782,10 @@ impl Work {
                 }
             }
             for (i, p) in a.picks.iter().enumerate() {
+                if p.id == 0 {
+                    row(format!("{} 未识别", i + 1), Tone::Reference);
+                    continue;
+                }
                 row(
                     format!(
                         "{} {} {}",
@@ -1279,8 +1297,17 @@ impl Board {
             self.status = self.tracker.status().into();
             return false;
         }
-        if self.bound.is_some() && win != self.bound {
-            self.stop("窗口变化，请重新校准");
+        if let (Some(old), Some(next)) = (self.bound, win)
+            && old != next
+        {
+            if old.0 == next.0 && self.column.is_some() {
+                self.tracker.suspend();
+                self.baseline = None;
+                self.offer = None;
+                self.bound = Some(next);
+            } else {
+                self.stop("窗口变化，请重新校准");
+            }
         }
         if self.armed && win.is_some() {
             self.armed = false;
@@ -2090,6 +2117,45 @@ mod tests {
         work.session.lock().unwrap().lock_round(None);
         assert_eq!(work.frame(WIN, 1).title, "测试 · 出装");
     }
+    #[test]
+    fn partial_offer_never_records_or_reuses_a_click() {
+        let work = fixture();
+        let d = &work.dict;
+        pulse(&work, 1, 1., 3, false);
+        pulse(&work, 1, 3., 3, false);
+        let mut s = work.session.lock().unwrap();
+        let ids = [1047, 1068, 1388];
+        s.book = rates::Rates::default().bind("demo", "16.24", 2400, 777, 91);
+        pick_frame(&mut s, d, &ids);
+        s.snapshot(d);
+        assert!(s.recall.is_some());
+        s.input(Some((false, 0.3, 0.45)), Instant::now());
+        s.input(Some((true, 0.3, 0.45)), Instant::now());
+        for _ in 0..2 {
+            let at = Instant::now();
+            let rev = s.revision;
+            s.live = Some((at, WIN, vec![1047, 0, 1388]));
+            s.evidence(d, Some((at, WIN, rev)), &pick::Evidence::Invalid);
+            s.snapshot(d);
+            s.remember();
+            assert!(s.recall.is_none() && s.board.offer.is_none());
+            assert_eq!(s.estimate(WIN, &[1047, 0, 1388]), None);
+            s.input(Some((false, 0.5, 0.45)), Instant::now());
+            s.input(Some((true, 0.5, 0.45)), Instant::now());
+        }
+        pick_frame(&mut s, d, &[]);
+        pick_frame(&mut s, d, &[]);
+        assert!(s.current.held.is_empty() && s.history.is_empty());
+        assert!(
+            ids.iter()
+                .all(|id| s.book.as_ref().unwrap().label(*id).is_none())
+        );
+        pick_frame(&mut s, d, &ids);
+        assert_eq!(s.estimate(WIN, &ids), Some(1));
+        s.close();
+        assert!(s.live.is_none() && s.recall.is_none());
+    }
+
     #[test]
     fn round_queue_replay() {
         let mut work = fixture();

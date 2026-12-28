@@ -158,17 +158,20 @@ impl Dashboard {
             );
             action(ui, paused, &mut c.auto_play_again, "自动续局 · 返回房间");
             delay(ui, &mut c.again_delay, 10, "秒");
-            action(ui, paused, &mut c.search, "自动续局后重新匹配");
-            if c.search {
-                ui.text("回房后由房主发起匹配 · 30 秒内一次").muted();
+            if c.auto_play_again {
+                action(ui, paused, &mut c.search, "自动续局后重新匹配");
+                if c.search {
+                    ui.text("回房后由房主发起匹配 · 30 秒内一次").muted();
+                    delay(ui, &mut c.search_delay, 10, "秒");
+                }
             }
-            delay(ui, &mut c.search_delay, 10, "秒");
         });
         skin::section(
             ui,
             I::Users,
             "海克斯大乱斗 · 选人与备战席",
             |ui| {
+                ui.switch(&mut c.show_draft_side, "选人窗口显示己方阵营");
                 ui.switch(&mut c.bench_quick_swap, "备战席一键快速换人");
                 action(ui, paused, &mut c.grab, "自动抢选心仪英雄");
                 if c.grab {
@@ -183,10 +186,7 @@ impl Dashboard {
                 );
                 if c.spell_strategy == 0 {
                     ui.text("推荐分段");
-                    ui.tabs(
-                        &mut c.spell_band,
-                        &[(0, "全分段"), (3, "高分段")],
-                    );
+                    ui.tabs(&mut c.spell_band, &[(0, "全分段"), (3, "高分段")]);
                 }
                 self.hero_pool(ui, &mut c.pool);
             },

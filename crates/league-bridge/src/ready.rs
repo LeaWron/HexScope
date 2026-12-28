@@ -17,7 +17,7 @@ impl Rule {
 }
 
 // Riot queues.json and zh_CN game-data v1/queues.json. Never classify by map.
-fn mode(queue: u32) -> u32 {
+pub(super) fn mode(queue: u32) -> u32 {
     match queue {
         2401 | 2403 | 2405 => 2400,
         id => id,
@@ -86,7 +86,7 @@ pub(super) struct Pending {
 
 // Only explicit numeric queue IDs (including decimal JSON strings) identify
 // a rule. Zero means the client has not populated that copy yet.
-fn queue_id(search: &Value, session: &Value) -> Option<u32> {
+pub(crate) fn queue_id(search: &Value, session: &Value) -> Option<u32> {
     let data = &session["gameData"];
     let mut queue = None;
     for field in [
@@ -143,6 +143,7 @@ fn snapshot(
     }
     if (!search["searchState"].is_null()
         && !matches!(search["searchState"].as_str(), Some("Found" | "Searching")))
+        || search["readyCheck"]["suppressUx"] == true
         || matches!(
             search["readyCheck"]["playerResponse"].as_str(),
             Some("Accepted" | "Declined")
@@ -194,7 +195,19 @@ fn snapshot(
     }
     // This local action needs no SGP shard. The same connected client,
     // owner, queue and unanswered prompt must all survive the recheck.
-    if !unanswered(&c.read("/lol-matchmaking/v1/ready-check")?) {
+    let check = match c.read("/lol-matchmaking/v1/ready-check") {
+        Ok(check) => check,
+        Err(e)
+            if rule.accept
+                && search["searchState"] == "Found"
+                && e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+                    == Some(reqwest::StatusCode::NOT_FOUND) =>
+        {
+            search["readyCheck"].clone()
+        }
+        Err(e) => return Err(e),
+    };
+    if !unanswered(&check) {
         return Ok(None);
     }
     Ok(Some(Pending {

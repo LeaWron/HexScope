@@ -142,9 +142,9 @@ fn own_row<'a>(
     }
     let row = mine.ok_or(ID)?;
     if row["isBot"] != false
-        || !row["championName"]
-            .as_str()
-            .is_some_and(|n| !n.is_empty() && heroes.contains(&n))
+        || !row["championName"].as_str().is_some_and(|n| {
+            !n.is_empty() && heroes.iter().any(|name| name.eq_ignore_ascii_case(n))
+        })
     {
         return Err("本人英雄未核实");
     }

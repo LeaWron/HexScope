@@ -7,6 +7,7 @@ use std::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Choice {
+    // Zero reserves a located but unread slot, never a selectable ID.
     pub id: i64,
     pub x: f32,
     pub y: f32,
@@ -55,6 +56,9 @@ impl Matcher {
         let mut conflicts = HashSet::new();
         for (id, name) in entries {
             let k = key(name);
+            if k.is_empty() || id <= 0 {
+                continue;
+            }
             if ids.insert(id, k.clone()).is_some_and(|old| old != k) {
                 conflicts.insert(id);
             }
@@ -109,7 +113,6 @@ impl Matcher {
             if (0.25..=0.70).contains(&b.cy())
                 && (0.06..=0.94).contains(&b.cx())
                 && (0.012..=0.065).contains(&b.height)
-                && !l.text.trim().is_empty()
             {
                 parts.push((b, key(&l.text)));
             }
@@ -126,6 +129,7 @@ impl Matcher {
             let mut hits = Vec::new();
             let mut seen = HashSet::new();
             let mut invalid = false;
+            let mut gaps = 0;
             while let Some((mut b, mut s)) = iter.next() {
                 // Match only the maximal contiguous run, never a prefix of a description.
                 while let Some((next, _)) = iter.peek() {
@@ -144,17 +148,25 @@ impl Matcher {
                     b.y = b.y.min(r.y);
                     b.height = bottom - b.y;
                 }
-                if let Some(id) = self
+                // Empty boxes are explicit gaps from the title detector. Do not
+                // promote arbitrary nonmatching text to the same kind of evidence.
+                match self
                     .names
                     .get(&s)
                     .or_else(|| s.strip_suffix('!').and_then(|bare| self.names.get(bare)))
                 {
-                    b.id = id.ok_or(Layout)?;
-                    if !seen.insert(b.id) {
-                        return Err(Layout);
+                    Some(&Some(id)) => {
+                        if !seen.insert(id) {
+                            return Err(Layout);
+                        }
+                        b.id = id;
                     }
+                    Some(None) => gaps += 1,
+                    None if s.is_empty() => gaps += 1,
+                    None => {}
                 }
-                invalid |= s.chars().count() < 2 || !(0.009..=0.22).contains(&(b.width / scale));
+                invalid |= (!s.is_empty() && s.chars().count() < 2)
+                    || !(0.009..=0.22).contains(&(b.width / scale));
                 hits.push(b);
             }
             if seen.is_empty() {
@@ -164,7 +176,7 @@ impl Matcher {
             if invalid || candidate.is_some() || !valid_row(&mut hits, scale) {
                 return Err(Layout);
             }
-            candidate = Some(if hits.len() == seen.len() {
+            candidate = Some(if seen.len() >= 2 && hits.len() == seen.len() + gaps {
                 Ok(hits)
             } else {
                 Err(UnknownTitle)
@@ -403,11 +415,11 @@ mod tests {
     fn conflicts() {
         // Whitespace, width and commas still collapse onto one spelling.
         for extra in [(2, "红 叶"), (2, "红 叶，"), (9, "金光")] {
-            assert!(
-                Matcher::new(DATA.into_iter().chain([extra]))
-                    .detect(&row(3, 0.2))
-                    .is_none()
-            );
+            let cards = Matcher::new(DATA.into_iter().chain([extra]))
+                .detect(&row(3, 0.2))
+                .unwrap();
+            assert_eq!(cards.iter().map(|c| c.id).collect::<Vec<_>>(), [0, 3, 7]);
+            assert!(hit(&cards, cards[0].cx(), cards[0].cy()).is_none());
         }
         for s in ["红", "红夜", "获得红叶", "青云"] {
             let mut r = row(3, 0.2);
@@ -511,7 +523,7 @@ mod tests {
 // The row pitch scales with the client band even on ultrawide displays.
 // Stay inside the card body, away from the gutters and reroll controls.
 pub(crate) fn hit(cards: &[Choice], x: f32, y: f32) -> Option<i64> {
-    if !matches!(cards.len(), 3 | 4) {
+    if !matches!(cards.len(), 3 | 4) || cards.iter().any(|c| c.id == 0) {
         return None;
     }
     let pitch = cards

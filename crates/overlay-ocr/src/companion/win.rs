@@ -23,6 +23,7 @@ unsafe extern "system" {
 }
 #[derive(Default)]
 struct Mail {
+    draft_window: isize,
     size: Option<(i32, i32)>,
     latest: Option<(Instant, Arc<Frame>)>,
     epoch: u64,
@@ -52,6 +53,9 @@ impl Default for Worker {
     }
 }
 impl Worker {
+    pub fn set_draft_window(&self, hwnd: isize) {
+        self.mail.lock().unwrap().draft_window = hwnd;
+    }
     pub fn heartbeat(&self) {
         if let Some((stamp, _)) = &mut self.mail.lock().unwrap().latest {
             *stamp = Instant::now()
@@ -118,6 +122,79 @@ struct Target {
 fn target(mode: Mode) -> Option<Target> {
     unsafe {
         let win = GetForegroundWindow();
+        window_target(mode, win, win)
+    }
+}
+fn draft_target(bound: Option<Target>, draft: isize) -> Option<Target> {
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_null() {
+            return None;
+        }
+        // An owned popup can be foreground. Anchor to its verified RCLIENT owner,
+        // never to an unrelated client found by title elsewhere on the desktop.
+        // The assistant can take focus without changing the client binding.
+        // Re-read the browser bounds and DPI even while the client is behind it.
+        let bound = bound.filter(|t| {
+            let mut pid = 0;
+            GetWindowThreadProcessId(t.win, &mut pid) != 0 && pid == t.pid
+        });
+        let mut pid = 0;
+        GetWindowThreadProcessId(front, &mut pid);
+        if IsWindowVisible(front) == 0 || IsIconic(front) != 0 {
+            return None;
+        }
+        let root = draft_anchor(
+            bound.map(|t| t.win as isize),
+            front as isize,
+            GetAncestor(front, GA_ROOTOWNER) as isize,
+            draft,
+            pid == GetCurrentProcessId(),
+        )? as HWND;
+        let mut class = [0; 64];
+        let len = GetClassNameW(root, class.as_mut_ptr(), class.len() as i32);
+        if len > 0
+            && class[..len as usize]
+                .iter()
+                .copied()
+                .eq("RCLIENT".encode_utf16())
+        {
+            let mut client = window_target(Mode::Client, root, front)?;
+            if bound.is_some_and(|t| client.pid != t.pid) {
+                return None;
+            }
+            let browser = FindWindowExW(root, null_mut(), w!("CefBrowserWindow"), null_mut());
+            if !browser.is_null() && IsWindowVisible(browser) != 0 {
+                let mut r = zeroed();
+                let mut pt = zeroed();
+                if GetClientRect(browser, &mut r) == 0 || ClientToScreen(browser, &mut pt) == 0 {
+                    return None;
+                }
+                if (Rect {
+                    x: client.x,
+                    y: client.y,
+                    w: client.w,
+                    h: client.h,
+                })
+                .contains(Rect {
+                    x: pt.x,
+                    y: pt.y,
+                    w: r.right,
+                    h: r.bottom,
+                }) {
+                    client.x = pt.x;
+                    client.y = pt.y;
+                    client.w = r.right;
+                    client.h = r.bottom;
+                }
+            }
+            return Some(client);
+        }
+        None
+    }
+}
+fn window_target(mode: Mode, win: HWND, front: HWND) -> Option<Target> {
+    unsafe {
         if win.is_null() || IsIconic(win) != 0 || IsWindowVisible(win) == 0 {
             return None;
         }
@@ -147,7 +224,7 @@ fn target(mode: Mode) -> Option<Target> {
         if dpi == 0
             || GetClientRect(win, &mut r) == 0
             || ClientToScreen(win, &mut pt) == 0
-            || GetForegroundWindow() != win
+            || GetForegroundWindow() != front
         {
             return None;
         }
@@ -247,14 +324,27 @@ fn visible(t: Target, plan: &Plan, ws: &[Window], protected: &[Rect]) -> bool {
         }) {
             return false;
         }
+        unobstructed(t, ws, true, |b| {
+            !plan.tiles.iter().any(|a| a.rect.intersects(b))
+                && !protected.iter().any(|a| a.intersects(b))
+        }) && GetForegroundWindow() == t.win
+    }
+}
+fn unobstructed(
+    t: Target,
+    ws: &[Window],
+    skip_own: bool,
+    mut accept: impl FnMut(Rect) -> bool,
+) -> bool {
+    unsafe {
         let mut above = t.win;
         for _ in 0..256 {
             above = GetWindow(above, GW_HWNDPREV);
             if above.is_null() {
-                return GetForegroundWindow() == t.win;
+                return true;
             }
             if ws.iter().any(|w| w.0 == above)
-                || own_layer(above)
+                || (skip_own && own_layer(above))
                 || IsIconic(above) != 0
                 || IsWindowVisible(above) == 0
             {
@@ -270,13 +360,30 @@ fn visible(t: Target, plan: &Plan, ws: &[Window], protected: &[Rect]) -> bool {
                 w: r.right - r.left,
                 h: r.bottom - r.top,
             };
-            if plan.tiles.iter().any(|a| a.rect.intersects(b))
-                || protected.iter().any(|a| a.intersects(b))
-            {
+            if !accept(b) {
                 return false;
             }
         }
         false
+    }
+}
+fn draft_on_screen(t: Target, r: Rect) -> bool {
+    unsafe {
+        let rect = RECT {
+            left: t.x + r.x,
+            top: t.y + r.y,
+            right: t.x + r.x + r.w,
+            bottom: t.y + r.y + r.h,
+        };
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        !monitor.is_null()
+            && GetMonitorInfoW(monitor, &mut info) != 0
+            && rect.left >= info.rcMonitor.left
+            && rect.top >= info.rcMonitor.top
+            && rect.right <= info.rcMonitor.right
+            && rect.bottom <= info.rcMonitor.bottom
     }
 }
 fn sample(t: Target) -> Option<(bool, bool, bool)> {
@@ -298,9 +405,36 @@ fn sample(t: Target) -> Option<(bool, bool, bool)> {
         (GetForegroundWindow() == t.win).then_some(keys)
     }
 }
+// A passive STATIC can defer hit tests to its owner. Make the header
+// explicitly interactive without transferring activation away from the game.
+unsafe extern "system" fn header_proc(
+    h: HWND,
+    msg: u32,
+    w: usize,
+    l: isize,
+    id: usize,
+    _: usize,
+) -> isize {
+    unsafe {
+        match msg {
+            WM_NCHITTEST => return HTCLIENT as isize,
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                return 1;
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(h, header_proc, id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+}
+
 fn create_tile(head: bool) -> HWND {
     unsafe {
-        CreateWindowExW(
+        let h = CreateWindowExW(
             WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE
                 | WS_EX_LAYERED
@@ -321,9 +455,29 @@ fn create_tile(head: bool) -> HWND {
             null_mut(),
             null_mut(),
             null_mut(),
-        )
+        );
+        if head && !h.is_null() && SetWindowSubclass(h, header_proc, 1, 0) == 0 {
+            DestroyWindow(h);
+            return null_mut();
+        }
+        h
     }
 }
+// A foreground game with capture may own the initial mouse message.
+// Accept a fresh press only when the topmost hit really is our drag strip.
+fn header_anchor(h: HWND, plan: &Plan, point: POINT) -> Option<(i32, i32)> {
+    unsafe {
+        if WindowFromPoint(point) != h {
+            return None;
+        }
+        let mut local = point;
+        if ScreenToClient(h, &mut local) == 0 {
+            return None;
+        }
+        (plan.hit_at(local.x, local.y) == Some(Event::Moved)).then_some((local.x, local.y))
+    }
+}
+
 fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
     unsafe {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
@@ -332,7 +486,10 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
         let mut positions = [Position::default(), Position::default()];
         let mut ws: Vec<Window> = vec![];
         let mut prev: Option<(Target, Plan)> = None;
+        let mut bound = None;
         let mut drag = None;
+        let mut primary_down = false;
+        let mut drag_context = None;
         let mut last_style = Hud::game_style();
         let mut epoch = 0;
         let mut chord = Chord::default();
@@ -349,17 +506,33 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                 (m.latest.clone(), m.epoch, m.size, m.revision)
             };
             if e != epoch {
+                bound = None;
                 cached = None;
                 dock_plan = None;
                 epoch = e;
                 chord = Chord::default();
-                clear(&mut ws, &mut drag);
-                prev = None;
+                // A card refresh invalidates click actions, but must not
+                // destroy the captured title bar during the same drag.
+                let context = latest.as_ref().map(|(_, f)| (f.mode, f.context));
+                if drag.is_none() || context != drag_context {
+                    clear(&mut ws, &mut drag);
+                    prev = None;
+                }
+                drag_context = context;
                 for p in &mut positions {
                     p.page = 0;
                 }
             }
+            let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                2
+            } else {
+                1
+            };
+            let down = GetAsyncKeyState(primary) < 0;
+            let pressed = down && !primary_down;
+            primary_down = down;
             let mut released = false;
+            let mut handled = false;
             let mut msg: MSG = zeroed();
             for _ in 0..128 {
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
@@ -373,6 +546,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         let y = (msg.lParam >> 16) as i16 as i32;
                         match msg.message {
                             WM_LBUTTONDOWN => {
+                                handled = true;
                                 if let Some(mut event) = plan.hit_at(x, y) {
                                     match event {
                                         Event::Collapsed(c) => {
@@ -403,8 +577,10 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                 }
                 DispatchMessageW(&msg);
             }
-            let Some((stamp, f)) = latest.filter(|(s, _)| live(s.elapsed(), Some(*s) == rejected))
-            else {
+            let Some((stamp, f)) = latest.filter(|(s, frame)| {
+                // Draft lifetime is controlled by the bridge's explicit revocation.
+                !frame.draft.is_empty() || live(s.elapsed(), Some(*s) == rejected)
+            }) else {
                 clear(&mut ws, &mut drag);
                 prev = None;
                 cached = None;
@@ -434,6 +610,51 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
             };
             if f.mode == Mode::Client {
                 let shown = (|| {
+                    if !f.draft.is_empty() {
+                        if Hud::hidden(f.mode) {
+                            return None;
+                        }
+                        let resolve = |binding| {
+                            let hwnd = mail.lock().unwrap().draft_window;
+                            draft_target(binding, hwnd)
+                        };
+                        let t = resolve(bound)?;
+                        bound = Some(t);
+                        let mut plan = draft_plan(&f.draft, t.w, t.h)?;
+                        let mut above = Vec::new();
+                        if !unobstructed(t, &ws, false, |r| {
+                            above.push(r);
+                            true
+                        }) || resolve(bound) != Some(t)
+                        {
+                            return None;
+                        }
+                        trim_draft(&mut plan, |r| draft_on_screen(t, r), &above);
+                        if prev
+                            .as_ref()
+                            .is_some_and(|(old, p)| *old == t && p.tiles == plan.tiles)
+                        {
+                            return Some(!ws.is_empty());
+                        }
+                        clear(&mut ws, &mut drag);
+                        for tile in &plan.tiles {
+                            if resolve(bound) != Some(t)
+                                || mail.lock().unwrap().revision != revision
+                            {
+                                return None;
+                            }
+                            let hwnd = create_tile(false);
+                            if hwnd.is_null() {
+                                return None;
+                            }
+                            ws.push(Window(hwnd));
+                            if !paint(hwnd, (t.x, t.y), tile, &plan, false, None, None) {
+                                return None;
+                            }
+                        }
+                        prev = Some((t, plan));
+                        return Some(!ws.is_empty());
+                    }
                     let Some(t) = target(f.mode) else {
                         chord = Chord::default();
                         return None;
@@ -443,9 +664,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     }
                     let p = &mut positions[f.mode as usize];
                     p.folded = Hud::folded(f.mode);
-                    if f.draft.is_empty() {
-                        shortcut(t, p, &mut chord, drag.is_none());
-                    }
+                    shortcut(t, p, &mut chord, drag.is_none());
 
                     if Hud::hidden(f.mode) {
                         return None;
@@ -462,29 +681,6 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     dock_plan = None;
                     clear(&mut ws, &mut drag);
 
-                    if !f.draft.is_empty() {
-                        let plan = draft_plan(&f.draft, t.w, t.h)?;
-                        if !visible(t, &plan, &ws, &[]) {
-                            return None;
-                        }
-                        for tile in &plan.tiles {
-                            if target(Mode::Client) != Some(t)
-                                || !live(stamp.elapsed(), mail.lock().unwrap().revision != revision)
-                            {
-                                return None;
-                            }
-                            let hwnd = create_tile(false);
-                            if hwnd.is_null() {
-                                return None;
-                            }
-                            ws.push(Window(hwnd));
-                            if !paint(hwnd, (t.x, t.y), tile, &plan, false, None, None) {
-                                return None;
-                            }
-                        }
-                        dock_plan = Some(plan);
-                        return Some(true);
-                    }
                     let Some((mut rect, font)) = area.dock(fold) else {
                         return Some(false);
                     };
@@ -529,6 +725,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     Some(true)
                 })();
                 if shown.is_none() {
+                    prev = None;
                     dock_changed(&mut cached, None);
                     dock_plan = None;
                     clear(&mut ws, &mut drag);
@@ -547,6 +744,20 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                 }
                 let p = &mut positions[f.mode as usize];
                 let mut style = Hud::game_style();
+                if pressed
+                    && !handled
+                    && drag.is_none()
+                    && !Hud::hidden(f.mode)
+                    && let (Some(header), Some((_, old))) = (ws.first(), &prev)
+                {
+                    let mut cursor = zeroed();
+                    if GetCursorPos(&mut cursor) != 0
+                        && let Some(anchor) = header_anchor(header.0, old, cursor)
+                    {
+                        SetCapture(header.0);
+                        drag = Some(anchor);
+                    }
+                }
                 // WS_EX_NOACTIVATE leaves the game in the foreground.
                 // Background SetCapture does not guarantee mouse messages
                 // outside the header. Sample the screen pointer for this drag.
@@ -555,13 +766,8 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     if GetCursorPos(&mut cursor) == 0 || GetForegroundWindow() != t.win {
                         return None;
                     }
-                    let limits = prev.as_ref()?.1.limits;
+                    let limits = plan(&f, p, t.w, t.h, t.dpi)?.limits;
                     style = style.moved((cursor.x - t.x - ax, cursor.y - t.y - ay), limits);
-                    let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
-                        2
-                    } else {
-                        1
-                    };
                     if released || GetAsyncKeyState(primary) >= 0 {
                         drag = None;
                         ReleaseCapture();
@@ -884,7 +1090,7 @@ fn render(
                     // Leave room for both ranks, including three-digit denominators.
                     make_font(p.font * 5 / 6, 500)
                 } else if i == 1 && p.limits == (0, 0) && border.is_none() && !head {
-                    make_font(p.font * 4 / 5, 500)
+                    make_font((p.font * 4 / 5).max(9), 500)
                 } else {
                     null_mut()
                 };
@@ -894,11 +1100,18 @@ fn render(
                 // Fit each badge line to its actual GDI glyphs before DrawText
                 // can truncate a rate or the global rank on four-card rows.
                 let narrow_body = !head && p.limits != (0, 0) && r.w < 28 * p.font;
-                if border.is_some() || narrow_body || (head && !compact && p.tabs.is_empty()) {
+                let badge = !head && border.is_none() && p.limits == (0, 0);
+                if badge
+                    || border.is_some()
+                    || narrow_body
+                    || (head && !compact && p.tabs.is_empty())
+                {
                     let text: Vec<_> = line.text.encode_utf16().collect();
                     let mut size: SIZE = zeroed();
-                    let available = bounds.right - bounds.left - 6;
-                    let mut px = if head || narrow_body {
+                    let available = bounds.right - bounds.left - if badge { 2 } else { 6 };
+                    let mut px = if badge && i == 1 {
+                        (p.font * 4 / 5).max(9)
+                    } else if badge || head || narrow_body {
                         p.font
                     } else if i == 0 {
                         p.font * 6 / 5
@@ -917,7 +1130,7 @@ fn render(
                             px,
                             if head {
                                 650
-                            } else if i == 0 {
+                            } else if i == 0 && !badge {
                                 700
                             } else {
                                 500
@@ -985,6 +1198,117 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "run separately from other native window tests"]
+    fn synthetic_header_drag() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetCapture() -> HWND;
+            fn GetActiveWindow() -> HWND;
+        }
+        let frame = Frame {
+            mode: Mode::Game,
+            title: "封魔剑魂".into(),
+            rows: vec![Row {
+                text: "选卡".into(),
+                tone: Tone::Normal,
+            }],
+            ..Default::default()
+        };
+        unsafe {
+            let prior = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            assert!(!prior.is_null());
+            // Use our own hit target behind both layered windows. SS_NOTIFY
+            // prevents STATIC from forwarding hits through the backing window.
+            let back = Window(CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Synthetic game"),
+                WS_POPUP | 0x100,
+                40,
+                40,
+                720,
+                420,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            ));
+            assert!(!back.0.is_null());
+            ShowWindow(back.0, SW_SHOWNOACTIVATE);
+            let active = GetActiveWindow();
+            let foreground = GetForegroundWindow();
+            let ws = [Window(create_tile(true)), Window(create_tile(false))];
+            let head = ws[0].0;
+            for (dpi, transparency) in [(96, 0), (120, 50), (144, 100), (192, 0)] {
+                let mut style = GameStyle {
+                    transparency,
+                    ..Default::default()
+                };
+                let mut pos = Position {
+                    xy: Some((0., 0.)),
+                    ..Default::default()
+                };
+                let mut anchor = None;
+                for (x, y) in [(0, 0), (160, 140), (220, 180)] {
+                    let p = plan(&frame, &pos, 1280, 720, dpi).unwrap();
+                    assert_eq!(p.tiles.len(), 2);
+                    for (i, tile) in p.tiles.iter().enumerate() {
+                        let h = ws[i].0;
+                        assert!(paint(h, (40, 40), tile, &p, i == 0, Some(style), None));
+                        let mut r = zeroed();
+                        assert_ne!(GetWindowRect(h, &mut r), 0);
+                        assert_eq!(
+                            (r.left, r.top),
+                            (40 + x, 40 + y + i as i32 * p.tiles[0].rect.h)
+                        );
+                        assert_ne!(IsWindowVisible(h), 0);
+                        assert_eq!(
+                            GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0,
+                            i == 1
+                        );
+                    }
+                    let point = POINT {
+                        x: x + 46,
+                        y: y + 46,
+                    };
+                    let body = POINT {
+                        x: point.x,
+                        y: point.y + p.tiles[0].rect.h,
+                    };
+                    assert_eq!(WindowFromPoint(body), back.0);
+                    assert_eq!(header_anchor(head, &p, body), None);
+                    assert_eq!(header_anchor(head, &p, point), Some((6, 6)));
+                    assert_eq!(GetActiveWindow(), active);
+                    assert_eq!(GetForegroundWindow(), foreground);
+                    if x == 0 {
+                        assert!(GetCapture().is_null());
+                        anchor = header_anchor(head, &p, point);
+                        SetCapture(head);
+                    }
+                    assert_eq!(GetCapture(), head);
+                    if x == 220 {
+                        assert_ne!(ReleaseCapture(), 0);
+                        assert!(GetCapture().is_null());
+                        assert_eq!(WindowFromPoint(body), back.0);
+                        break;
+                    }
+                    let (ax, ay) = anchor.unwrap();
+                    let (cx, cy) = if x == 0 { (206, 186) } else { (266, 226) };
+                    if x == 0 {
+                        assert!(cy > 40 + p.tiles[0].rect.h);
+                        assert_eq!(header_anchor(head, &p, POINT { x: cx, y: cy }), None);
+                    }
+                    style = style.moved((cx - 40 - ax, cy - 40 - ay), p.limits);
+                    pos.xy = Some(style.xy());
+                }
+            }
+            drop(ws);
+            drop(back);
+            SetThreadDpiAwarenessContext(prior);
+        }
+    }
+
+    #[test]
     fn hidden_hud() {
         let frame = Frame {
             mode: Mode::Game,
@@ -1028,6 +1352,13 @@ mod tests {
                 for (i, tile) in p.tiles.iter().enumerate() {
                     let head = i == 0;
                     let hwnd = create_tile(head);
+                    if head {
+                        assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, 0, 0), HTCLIENT as isize);
+                        assert_eq!(
+                            SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0),
+                            MA_NOACTIVATE as isize
+                        );
+                    }
                     assert!(!hwnd.is_null());
                     windows.push(Window(hwnd));
                     let mut name = [0u16; 32];
@@ -1195,30 +1526,6 @@ unsafe extern "system" {
     fn DefSubclassProc(h: HWND, msg: u32, w: usize, l: isize) -> isize;
 }
 
-// SW_SHOWNOACTIVATE can still raise the window. Keep the hidden placement
-// through the first show only, leaving later clicks and summons unrestricted.
-unsafe extern "system" fn first_show(
-    h: HWND,
-    msg: u32,
-    w: usize,
-    l: isize,
-    id: usize,
-    _: usize,
-) -> isize {
-    unsafe {
-        if msg == WM_WINDOWPOSCHANGING && l != 0 {
-            let pos = &mut *(l as *mut WINDOWPOS);
-            if pos.flags & SWP_SHOWWINDOW != 0 {
-                pos.flags |= SWP_NOACTIVATE | SWP_NOZORDER;
-                RemoveWindowSubclass(h, first_show, id);
-            }
-        } else if msg == WM_NCDESTROY {
-            RemoveWindowSubclass(h, first_show, id);
-        }
-        DefSubclassProc(h, msg, w, l)
-    }
-}
-
 /// The caller supplies the helper's own HWND from the current UI frame.
 pub fn place_draft(
     hwnd: isize,
@@ -1238,11 +1545,10 @@ pub fn place_draft(
             return None;
         }
         let (w, b) = (r.right - r.left, r.bottom - r.top);
-        let client = automatic
-            .then(|| target(Mode::Client))
-            .flatten()
-            .and_then(|t| Some((t, space(t)?)));
-        let saved = remembered.filter(|&(x, y)| {
+        let client = target(Mode::Client).and_then(space);
+        let front = client.is_some();
+        let pinned = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+        let mut pos = remembered.filter(|&(x, y)| {
             let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
             let mut info: MONITORINFO = zeroed();
             info.cbSize = std::mem::size_of_val(&info) as u32;
@@ -1252,51 +1558,31 @@ pub fn place_draft(
                 && y >= info.rcWork.top
                 && x + w <= info.rcWork.right
                 && y + b <= info.rcWork.bottom
-                && client.as_ref().is_none_or(|(_, a)| {
-                    x + w <= a.outer.x
-                        || x >= a.outer.x + a.outer.w
-                        || y + b <= a.outer.y
-                        || y >= a.outer.y + a.outer.h
-                })
         });
-        let pos = saved.or_else(|| {
-            client.as_ref().and_then(|(_, a)| {
-                let dpi = GetDpiForWindow(h).max(1);
-                let scale = |v: i32| (v as f64 * a.dpi as f64 / dpi as f64).ceil() as i32;
-                side(a.work, a.outer, scale(w), scale(b))
-            })
-        });
-        if let Some((x, y)) = pos {
-            SetWindowPos(
-                h,
-                null_mut(),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-            return Some((x, y));
+        if automatic
+            && pos.is_none()
+            && let Some(a) = client
+        {
+            let dpi = GetDpiForWindow(h).max(1);
+            let scale = |v: i32| (v as f64 * a.dpi as f64 / dpi as f64).ceil() as i32;
+            pos = Some(draft_origin(a.work, a.outer, scale(w), scale(b)));
         }
-        if automatic && !place_behind(h, client.map_or(HWND_BOTTOM, |(t, _)| t.win)) {
-            return None;
+        // Move only on opening. A later repaint must not fight a native drag.
+        if automatic || pos.is_some() || front != pinned {
+            let z = if front {
+                HWND_TOPMOST
+            } else if pinned {
+                HWND_NOTOPMOST
+            } else {
+                HWND_TOP
+            };
+            let (x, y) = pos.unwrap_or((r.left, r.top));
+            let flags = SWP_NOSIZE | SWP_NOACTIVATE | if pos.is_some() { 0 } else { SWP_NOMOVE };
+            if SetWindowPos(h, z, x, y, 0, 0, flags) == 0 || GetWindowRect(h, &mut r) == 0 {
+                return None;
+            }
         }
         Some((r.left, r.top))
-    }
-}
-
-unsafe fn place_behind(h: HWND, after: HWND) -> bool {
-    unsafe {
-        SetWindowPos(
-            h,
-            after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        ) != 0
-            && (IsWindowVisible(h) != 0 || SetWindowSubclass(h, first_show, 1, 0) != 0)
     }
 }
 
@@ -1328,13 +1614,76 @@ fn draft_first_show_order() {
         let anchor = create();
         ShowWindow(anchor, SW_SHOW);
         let draft = create();
-        assert!(place_behind(draft, anchor));
+        assert!(place_draft(draft as isize, true, Some((40, 40))).is_some());
         assert_eq!(IsWindowVisible(draft), 0);
-        assert_eq!(GetWindow(draft, GW_HWNDPREV), anchor);
+        assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
         ShowWindow(draft, SW_SHOWNOACTIVATE);
         assert_ne!(IsWindowVisible(draft), 0);
         assert_eq!(GetActiveWindow(), anchor);
-        assert_eq!(GetWindow(draft, GW_HWNDPREV), anchor);
+        assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
+        // Feed the same origin calculation to the HWND placement path without
+        // requiring a foreground LeagueClientUx process.
+        let monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        assert_ne!(GetMonitorInfoW(monitor, &mut info), 0);
+        let r = info.rcWork;
+        let work = Rect {
+            x: r.left,
+            y: r.top,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+        };
+        for dpi in [96, 120, 144, 192] {
+            let w = (374 * dpi / 96).min((work.w - 12) / 2);
+            let h = (632 * dpi / 96).min(work.h);
+            let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            assert_ne!(
+                SetWindowPos(draft, null_mut(), 0, 0, w, h, flags | SWP_NOMOVE),
+                0
+            );
+            for client in [
+                Rect {
+                    w: work.w - w - 12,
+                    ..work
+                },
+                work,
+            ] {
+                assert_ne!(
+                    SetWindowPos(
+                        anchor,
+                        null_mut(),
+                        client.x,
+                        client.y,
+                        client.w,
+                        client.h,
+                        flags
+                    ),
+                    0
+                );
+                let origin = draft_origin(work, client, w, h);
+                let x = if client.w == work.w {
+                    r.right - w
+                } else {
+                    r.right - w - 6
+                };
+                assert_eq!(origin, (x, r.top));
+                assert_eq!(
+                    place_draft(draft as isize, true, Some(origin)),
+                    Some(origin)
+                );
+                let mut actual = zeroed();
+                assert_ne!(GetWindowRect(draft, &mut actual), 0);
+                assert_eq!(
+                    (actual.left, actual.top, actual.right, actual.bottom),
+                    (x, r.top, x + w, r.top + h)
+                );
+                assert_ne!(IsWindowVisible(draft), 0);
+                assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
+                assert_eq!(GetActiveWindow(), anchor);
+                assert_eq!(place_draft(draft as isize, false, None), Some(origin));
+            }
+        }
         summon_draft(draft as isize);
         assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
         DestroyWindow(draft);

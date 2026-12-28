@@ -20,8 +20,13 @@ struct Navigation {
 
 impl Dashboard {
     pub(super) fn has_remote_review(&self) -> bool {
-        self.players.nav.remote.is_some() || self.players.home.review_source.is_some()
-            || self.players.parked.iter().any(|v| v.home.review_source.is_some())
+        self.players.nav.remote.is_some()
+            || self.players.home.review_source.is_some()
+            || self
+                .players
+                .parked
+                .iter()
+                .any(|v| v.home.review_source.is_some())
     }
 
     fn remember_match(&mut self) {
@@ -169,18 +174,27 @@ impl Dashboard {
     }
 
     fn attach_records(&mut self, records: Vec<MatchRecord>) {
-        let mut indices: std::collections::HashMap<_, _> = self.games.iter().enumerate()
-            .map(|(i, m)| ((m.platform_id.clone(), m.game_id), i)).collect();
+        let mut indices: std::collections::HashMap<_, _> = self
+            .games
+            .iter()
+            .enumerate()
+            .map(|(i, m)| ((m.platform_id.clone(), m.game_id), i))
+            .collect();
         for m in records {
             let key = (m.platform_id.clone(), m.game_id);
             if let Some(&i) = indices.get(&key) {
                 // Keep the local summary intact for restoration on tab switch or revocation.
                 let local = &mut self.games[i];
-                if local.participants.len() == 1 && !m.participants.is_empty()
-                    && (m.participants.len() > 1 || local.participants[0].puuid != m.participants[0].puuid)
+                if local.participants.len() == 1
+                    && !m.participants.is_empty()
+                    && (m.participants.len() > 1
+                        || local.participants[0].puuid != m.participants[0].puuid)
                     && self.players.pages.temporary.insert(key)
                 {
-                    self.players.pages.displaced.push(std::mem::replace(local, m));
+                    self.players
+                        .pages
+                        .displaced
+                        .push(std::mem::replace(local, m));
                 }
             } else {
                 indices.insert(key.clone(), self.games.len());
@@ -273,8 +287,14 @@ impl Dashboard {
         let Some(key) = self.game_key(self.index) else {
             return false;
         };
-        let Some(lookup) = self.players.parked.iter_mut().find(|v| v.id == source)
-            .map(|v| &mut v.lookup).or_else(|| self.players.nav.detached.get_mut(&source)) else {
+        let Some(lookup) = self
+            .players
+            .parked
+            .iter_mut()
+            .find(|v| v.id == source)
+            .map(|v| &mut v.lookup)
+            .or_else(|| self.players.nav.detached.get_mut(&source))
+        else {
             return false;
         };
         if let Some(worker) = &self.worker {
@@ -291,7 +311,7 @@ impl Dashboard {
                     job.matches_live(worker, &self.account, live, &hit.id)
                 })
         {
-            lookup.expire();
+            lookup.history_error(lookup::Error::Stale);
             self.revoke_review_source(source);
             return false;
         }
@@ -303,11 +323,15 @@ impl Dashboard {
         // Pruning can remove a participant from any sidebar match, including a parked copy.
         if let Some(job) = &mut lookup.history {
             let temporary = &self.players.pages.temporary;
-            job.prune(self.games.iter_mut().filter(|game| {
-                temporary.contains(&(game.platform_id.clone(), game.game_id))
-            }));
+            job.prune(
+                self.games
+                    .iter_mut()
+                    .filter(|game| temporary.contains(&(game.platform_id.clone(), game.game_id))),
+            );
         }
-        if !self.players.pages.temporary.contains(&key) && self.games[self.index].participants.len() > 1 {
+        if !self.players.pages.temporary.contains(&key)
+            && self.games[self.index].participants.len() > 1
+        {
             return true;
         }
         let Some(m) = lookup
@@ -395,7 +419,8 @@ impl Dashboard {
                             if person.clicked() || portrait.clicked() {
                                 player = participant_hit(m, p);
                             }
-                            ui.text(format!("· {}", self.champion_name(p.champion_id))).font_bold();
+                            ui.text(format!("· {}", self.champion_name(p.champion_id)))
+                                .font_bold();
                         });
                         ui.text(match_identity(m)).text_size(12).muted();
                     });
@@ -502,7 +527,10 @@ fn review_remote_click_and_refresh() -> Result<()> {
     assert!(app.begin_player("HN1", &id));
     app.queries[1] = "测试队员1".into();
     app.players.lookup.chosen = participant_hit(&summary, &summary.participants[0]);
-    app.players.lookup.detail_errors.insert(11, lookup_error(lookup::Error::NotFound));
+    app.players
+        .lookup
+        .detail_errors
+        .insert(11, lookup_error(lookup::Error::NotFound));
     app.players.lookup.records = vec![summary];
     app.players.lookup.expanded = Some(0);
     let mut buf = cpui::Offscreen::new(1440., 980., 1.)?;
@@ -545,12 +573,10 @@ fn review_remote_click_and_refresh() -> Result<()> {
     assert_eq!(app.page, 5);
     assert_eq!(app.games[app.index].participants.len(), 1);
     assert!(!app.review_game(&app.games[app.index]));
-    assert!(
-        !ctx.accessibility()
-            .nodes
-            .iter()
-            .any(|(_, n)| matches!(n.label().or(n.value()), Some("事件" | "红队" | "蓝队" | "未找到该玩家或战绩")))
-    );
+    assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| matches!(
+        n.label().or(n.value()),
+        Some("事件" | "红队" | "蓝队" | "未找到该玩家或战绩")
+    )));
     let source = app.players.nav.remote.unwrap();
     let v = app
         .players
@@ -694,7 +720,10 @@ fn review_recent_player_and_match_targets() -> Result<()> {
                 r.x0 >= 0. && r.y0 >= 0. && r.x1 <= 1440. && r.y1 <= 980.,
                 "{r:?}"
             );
-            ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32 + $dx, ((r.y0 + r.y1) / 2.) as f32));
+            ctx.input.pointer = Some((
+                ((r.x0 + r.x1) / 2.) as f32 + $dx,
+                ((r.y0 + r.y1) / 2.) as f32,
+            ));
             ctx.frame(&mut buf, &mut app);
             ctx.input.down = true;
             ctx.input.pressed = true;
@@ -770,7 +799,12 @@ fn review_remote_collision_close_and_revoke() -> Result<()> {
         assert_eq!(app.games[app.index], full);
         assert_eq!(app.selected.as_deref(), Some("nav-1"));
         if revoke {
-            app.players.nav.detached.get_mut(&source).unwrap().history_error(lookup::Error::Forbidden);
+            app.players
+                .nav
+                .detached
+                .get_mut(&source)
+                .unwrap()
+                .history_error(lookup::Error::Forbidden);
             ctx.frame(&mut buf, &mut app);
             assert!(!app.players.home.detail);
             assert!(app.players.nav.detached.is_empty());

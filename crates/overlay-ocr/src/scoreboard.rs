@@ -311,7 +311,13 @@ impl Tracker {
             self.suspend();
             return empty;
         };
-        if k[5] <= 0 || self.key.is_some_and(|old| old[2..] != k[2..]) {
+        // Automatic portrait location recomputes every crop from the new
+        // client dimensions. Manual coordinates cannot survive a resize.
+        if k[5] <= 0
+            || self
+                .key
+                .is_some_and(|old| old[4] != k[4] || (self.auto.is_none() && old[2..] != k[2..]))
+        {
             self.reset();
             self.phase = Phase::Manual;
             self.message = "窗口或缩放变化，请重新校准";
@@ -755,6 +761,29 @@ mod tests {
         assert!(!t.active());
     }
 
+    #[test]
+    fn auto_resize_and_pid() {
+        let mut t = setup();
+        assert!(t.enable_auto((1, 2), 777, AlliedColumn::Left, 120, &icon(120, 1)));
+        let now = Instant::now();
+        for k in [
+            [0, 0, 1920, 1080, 7, 96],
+            [-2560, 0, 2560, 1440, 7, 144],
+            [0, 0, 1280, 720, 7, 96],
+        ] {
+            t.step(now, Some((k, true, None)), |_, _| None);
+            assert!(t.active());
+            assert_eq!(t.key, Some(k));
+            assert!(t.auto.as_ref().unwrap().row.is_none());
+            println!("auto hero=777 client={k:?} reacquiring");
+        }
+        t.step(
+            now,
+            Some(([0, 0, 1280, 720, 8, 96], true, None)),
+            |_, _| panic!(),
+        );
+        assert!(!t.active());
+    }
     #[test]
     fn auto_interrupted() {
         let mut t = setup();

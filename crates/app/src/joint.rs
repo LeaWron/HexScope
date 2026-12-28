@@ -34,12 +34,25 @@ impl Count {
 }
 #[derive(Default)]
 pub(crate) struct Stats {
+    records: Vec<Settlement>,
     pub band: usize,
     pub items: BTreeMap<i64, String>,
     pub gear: BTreeMap<(i64, i64), Count>,
     pub cards: BTreeMap<(i64, i64), Count>,
     pub public: BTreeMap<(i64, i64), (f64, u64, bool)>,
 }
+fn matching_title(app: &Dashboard, id: i64) -> bool {
+    metaui::title(&app.dict, id).is_some_and(|name| metaui::title(&app.meta, id) == Some(name))
+}
+
+fn valid_row(r: &Recommendation) -> bool {
+    r.group == "海克斯专属出装"
+        && !r.ids.is_empty()
+        && r.ids.iter().all(|id| *id > 0)
+        && r.games > 0
+        && (0.0..=100.).contains(&r.win_rate)
+}
+
 pub(crate) fn public_row(app: &Dashboard, r: &Recommendation) -> bool {
     let Some(id) = r.augment.filter(|id| *id > 0) else {
         return false;
@@ -47,13 +60,8 @@ pub(crate) fn public_row(app: &Dashboard, r: &Recommendation) -> bool {
     app.meta.source == "aramkit"
         && app.dict.source == "cdragon"
         && pairs::version(&app.dict.patch_version, &app.meta.patch_version)
-        && metaui::title(&app.dict, id)
-            .is_some_and(|name| metaui::title(&app.meta, id) == Some(name))
-        && r.group == "海克斯专属出装"
-        && !r.ids.is_empty()
-        && r.ids.iter().all(|id| *id > 0)
-        && r.games > 0
-        && (0.0..=100.).contains(&r.win_rate)
+        && matching_title(app, id)
+        && valid_row(r)
 }
 #[derive(PartialEq)]
 struct Key {
@@ -68,10 +76,56 @@ struct Key {
     games: Vec<(i64, i64)>,
 }
 #[derive(Default)]
-pub(super) struct Cache(
-    RefCell<Option<(Key, Arc<Stats>)>>,
-    std::cell::Cell<((i64, usize), usize)>,
-);
+pub(super) struct Cache(RefCell<Option<(Key, Arc<Stats>)>>, RefCell<Browser>);
+
+struct Settlement {
+    time: i64,
+    win: bool,
+    cards: Vec<i64>,
+    items: Vec<i64>,
+}
+
+#[derive(Default)]
+struct Browser {
+    source: std::sync::Weak<Stats>,
+    options: Vec<(i64, String)>,
+    query: String,
+    selected: Option<i64>,
+    expanded: bool,
+    personal: bool,
+}
+
+impl Browser {
+    fn bind(&mut self, app: &Dashboard, stats: &Arc<Stats>) {
+        if self.source.as_ptr() == Arc::as_ptr(stats) {
+            return;
+        }
+        // Item samples overlap. Rank cards by their most played pairing, never by a sum.
+        let mut best = BTreeMap::new();
+        for (&(card, _), &(_, games, low)) in &stats.public {
+            let score = (!low, games);
+            let top = best.entry(card).or_insert(score);
+            *top = (*top).max(score);
+        }
+        let mut ranked: Vec<_> = best.into_iter().collect();
+        ranked.sort_by_key(|r| std::cmp::Reverse(r.1));
+        *self = Self {
+            source: Arc::downgrade(stats),
+            options: ranked
+                .into_iter()
+                .filter_map(|(id, _)| Some((id, metaui::title(&app.dict, id)?.to_owned())))
+                .collect(),
+            ..Default::default()
+        };
+    }
+
+    fn matches(&self) -> impl Iterator<Item = &(i64, String)> {
+        let query = self.query.trim();
+        self.options.iter().filter(move |(id, name)| {
+            query.is_empty() || name.contains(query) || id.to_string() == query
+        })
+    }
+}
 
 impl Dashboard {
     fn joint_owner(&self) -> Option<&str> {
@@ -162,16 +216,27 @@ impl Dashboard {
         {
             return v.clone();
         }
-        let mut stats = Stats { band: self.band, ..Default::default() };
+        let mut stats = Stats {
+            band: self.band,
+            ..Default::default()
+        };
         let rows = metaui::equipment_rows(&self.meta, BANDS[self.band], hero);
-        for r in rows.as_deref().unwrap_or_default()
+        let mut titles = BTreeMap::new();
+        for r in rows
+            .as_deref()
+            .unwrap_or_default()
             .iter()
-            .filter(|r| r.ids.len() == 1 && public_row(self, r))
+            .filter(|r| r.ids.len() == 1 && valid_row(r))
         {
-            stats.public.insert(
-                (r.augment.unwrap(), r.ids[0]),
-                (r.win_rate, r.games, r.low_sample),
-            );
+            let Some(id) = r.augment.filter(|id| *id > 0) else {
+                continue;
+            };
+            if !*titles.entry(id).or_insert_with(|| matching_title(self, id)) {
+                continue;
+            }
+            stats
+                .public
+                .insert((id, r.ids[0]), (r.win_rate, r.games, r.low_sample));
         }
         for (m, p) in loaded.into_values().flatten() {
             if let Ok(Some(raw)) = self.db.raw(&m.platform_id, m.game_id) {
@@ -181,6 +246,7 @@ impl Dashboard {
         if !region.is_empty()
             && (self.joint_owner() != Some(region) || key.stamp != self.db.change_stamp().ok())
         {
+            stats.records.clear();
             stats.cards.clear();
             stats.gear.clear();
             *cache = None;
@@ -193,119 +259,150 @@ impl Dashboard {
                 .entry(item)
                 .or_insert_with(|| self.item_name(item));
         }
+        stats.records.sort_by_key(|r| std::cmp::Reverse(r.time));
         let stats = Arc::new(stats);
         *cache = Some((key, stats.clone()));
         stats
     }
     pub(super) fn joint_panel(&self, ui: &mut Ui, hero: i64) {
         let stats = self.joint_stats(hero);
-        let mut high: Vec<_> = stats
-            .public
-            .iter()
-            .filter(|(_, (rate, games, low))| {
-                !*low && *games >= 20 && *rate > 50. + 98. / (*games as f64).sqrt()
-            })
-            .collect();
-        high.sort_by(|(_, a), (_, b)| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-        if !high.is_empty() {
-            ui.card().w_fill().p(12).gap(6).children(|ui| {
-                ui.heading(format!("高胜组合 · ARAMKit · {}", BAND_NAMES[stats.band]));
-                let scope = (hero, self.band);
-                let (previous, page) = self.joint.1.get();
-                let (page, pages) =
-                    page_bounds(high.len(), if previous == scope { page } else { 0 }, 10);
-                self.joint.1.set((scope, page));
-                if pages > 1 {
-                    ui.row().items_center().gap(6).children(|ui| {
-                        if ui.button("上一组").clicked() {
-                            self.joint.1.set((scope, page.saturating_sub(1)));
-                        }
-                        ui.text(format!("{} / {pages}", page + 1));
-                        if ui.button("下一组").clicked() {
-                            self.joint.1.set((scope, (page + 1).min(pages - 1)));
-                        }
-                    });
-                }
-                for (&(augment, item), &(rate, games, _)) in
-                    high.into_iter().skip(page * 10).take(10)
-                {
-                    ui.text(format!(
-                        "{} × {}   {rate:.2}% · {games}场",
-                        metaui::title(&self.dict, augment).unwrap_or_default(),
-                        self.item_name(item)
-                    ))
-                    .w_fill();
-                }
-            });
-        }
-        let mut rows = Vec::new();
-        for (gear, map) in [(true, &stats.gear), (false, &stats.cards)] {
-            for (&(a, b), &n) in map {
-                let Some(first) = metaui::title(&self.dict, a) else {
-                    continue;
-                };
-                let second = if gear {
-                    self.item_name(b)
-                } else {
-                    metaui::title(&self.dict, b).unwrap_or_default().into()
-                };
-                rows.push((
-                    n,
-                    format!(
-                        "{} · {first} × {second}",
-                        if gear { "装备" } else { "双卡" }
-                    ),
-                ));
-            }
-        }
-        if rows.is_empty() {
+        let mut view = self.joint.1.borrow_mut();
+        view.bind(self, &stats);
+        if view.options.is_empty() {
+            ui.text("暂无海克斯配装数据").muted();
             return;
         }
-        rows.sort_by(|(a, _), (b, _)| {
-            b.strong()
-                .cmp(&a.strong())
-                .then_with(|| {
-                    if a.strong() {
-                        b.rate().total_cmp(&a.rate())
-                    } else {
-                        b.games.cmp(&a.games)
-                    }
-                })
-                .then(b.games.cmp(&a.games))
-        });
-        ui.card().w_fill().p(12).gap(6).children(|ui| {
-            ui.heading(format!(
-                "本人本地结算 · {}",
-                self.meta.patch_version
-            ));
-            let mut page = ui.local("joint-page", || 0usize);
-            let pages = rows.len().div_ceil(6);
-            page = page.min(pages - 1);
-            if pages > 1 {
-                ui.row().gap(8).children(|ui| {
-                    if ui.button("上一组").clicked() {
-                        page = page.saturating_sub(1)
-                    }
-                    ui.text(format!("{} / {pages}", page + 1));
-                    if ui.button("下一组").clicked() {
-                        page = (page + 1).min(pages - 1)
-                    }
-                });
-                ui.local_mut("joint-page", || 0usize, |v| *v = page);
+        ui.card().w_fill().p(12).gap(8).children(|ui| {
+            ui.heading(format!("海克斯配装 · ARAMKit · {}", BAND_NAMES[stats.band]));
+            if ui
+                .text_input(&mut view.query)
+                .placeholder("搜索海克斯名称或 ID")
+                .clearable()
+                .w_fill()
+                .changed()
+            {
+                view.selected = None;
+                view.expanded = false;
             }
-            let mut strong = None;
-            for (n, name) in rows.into_iter().skip(page * 6).take(6) {
-                if strong != Some(n.strong()) {
-                    strong = Some(n.strong());
-                    ui.text(if n.strong() {
-                        "高胜组合"
-                    } else {
-                        "搭配记录"
-                    })
-                    .font_semibold();
+            let Some((first, _)) = view
+                .matches()
+                .find(|(_, name)| name == view.query.trim())
+                .or_else(|| view.matches().next())
+            else {
+                ui.text("未找到对应配装").muted();
+                return;
+            };
+            let mut card = view.selected.unwrap_or(*first);
+            if !view.query.trim().is_empty() {
+                for (id, name) in view
+                    .matches()
+                    .filter(|(id, _)| *id != card)
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    if ui.button(name).clicked() {
+                        card = id;
+                        view.selected = Some(id);
+                        view.expanded = false;
+                    }
                 }
-                ui.text(format!("{name}   {}胜 · {}", n.wins, n.label()))
-                    .w_fill();
+            }
+            ui.row().items_center().w_fill().gap(6).children(|ui| {
+                self.scoped_icon(self.band, ui, "augment", card, 28, Some(hero));
+                ui.text(metaui::title(&self.dict, card).unwrap_or_default())
+                    .w_fill()
+                    .font_semibold();
+                ui.text("胜率").w(68).muted();
+                ui.text("场次").w(78).muted();
+            });
+            let mut rows: Vec<_> = stats
+                .public
+                .range((card, i64::MIN)..=(card, i64::MAX))
+                .collect();
+            rows.sort_by_key(|(_, (_, games, low))| (*low, std::cmp::Reverse(*games)));
+            let total = rows.len();
+            for (&(_, item), &(rate, games, low)) in
+                rows.into_iter().take(if view.expanded { total } else { 6 })
+            {
+                ui.row().items_center().w_fill().gap(6).children(|ui| {
+                    self.icon(ui, "item", item, 28);
+                    ui.text(&stats.items[&item]).w_fill();
+                    if low {
+                        ui.text("样本少").w(68).muted();
+                    } else {
+                        ui.text(format!("{rate:.2}%")).w(68).font_semibold();
+                    }
+                    ui.text(games_label(games)).w(78).muted();
+                });
+            }
+            if total > 6
+                && ui
+                    .button(if view.expanded {
+                        "收起装备".into()
+                    } else {
+                        format!("全部装备（{total}）")
+                    })
+                    .clicked()
+            {
+                view.expanded = !view.expanded;
+            }
+        });
+    }
+
+    pub(super) fn personal_panel(&self, ui: &mut Ui, hero: i64) {
+        let stats = self.joint_stats(hero);
+        if stats.records.is_empty() {
+            return;
+        }
+        let mut view = self.joint.1.borrow_mut();
+        view.bind(self, &stats);
+        ui.card().w_fill().p(12).gap(8).children(|ui| {
+            let wins = stats.records.iter().filter(|r| r.win).count();
+            let losses = stats.records.len() - wins;
+            ui.heading(format!("我的搭配 · {}", self.meta.patch_version));
+            ui.row().items_center().gap(8).children(|ui| {
+                if wins > 0 {
+                    ui.text(format!("{wins}胜"));
+                }
+                if losses > 0 {
+                    ui.text(format!("{losses}负"));
+                }
+                if ui
+                    .button(if view.personal {
+                        "收起"
+                    } else {
+                        "逐局查看"
+                    })
+                    .clicked()
+                {
+                    view.personal = !view.personal;
+                }
+            });
+            if view.personal {
+                for r in &stats.records {
+                    ui.row().items_center().gap(5).children(|ui| {
+                        if let Some(t) = chrono::DateTime::from_timestamp_millis(r.time) {
+                            ui.text(
+                                t.with_timezone(&chrono::Local)
+                                    .format("%m/%d %H:%M")
+                                    .to_string(),
+                            )
+                            .muted();
+                        }
+                        ui.text(if r.win { "胜" } else { "负" }).font_semibold();
+                    });
+                    for (kind, ids) in [("augment", &r.cards), ("item", &r.items)] {
+                        if !ids.is_empty() {
+                            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                for &id in ids {
+                                    self.scoped_icon(self.band, ui, kind, id, 24, Some(hero));
+                                }
+                                ui.text(self.names(kind, ids)).text_size(13).w_fill();
+                            });
+                        }
+                    }
+                }
             }
         });
     }
@@ -381,6 +478,26 @@ impl Stats {
                         .any(|x| x.id == id && x.icon.starts_with("item/"))
             })
             .collect();
+        if !cards.is_empty() && (cards.len() > 1 || !items.is_empty()) {
+            let mut seen = BTreeSet::new();
+            self.records.push(Settlement {
+                time: m.game_creation,
+                win: p.win,
+                cards: p
+                    .augments
+                    .iter()
+                    .copied()
+                    .filter(|id| cards.contains(id) && seen.insert(*id))
+                    .collect(),
+                items: p
+                    .items
+                    .iter()
+                    .copied()
+                    .take(6)
+                    .filter(|id| items.contains(id))
+                    .collect(),
+            });
+        }
         for &a in &cards {
             for &item in &items {
                 self.gear.entry((a, item)).or_default().add(p.win);
@@ -560,10 +677,19 @@ pub(crate) mod tests {
         assert_eq!(stats.shop_lines(&app.dict, &[3081], &[3153]).len(), 3);
         app.band = 3;
         assert!(app.joint_stats(145).public.is_empty());
-        app.meta.kit.bands.entry("high".into()).or_default().entry(145)
-            .or_default().special_items = Some(vec![core_model::KitItem {
-                augment: 3081, item: 3153, games: 17, win_rate: 58.82,
-            }]);
+        app.meta
+            .kit
+            .bands
+            .entry("high".into())
+            .or_default()
+            .entry(145)
+            .or_default()
+            .special_items = Some(vec![core_model::KitItem {
+            augment: 3081,
+            item: 3153,
+            games: 17,
+            win_rate: 58.82,
+        }]);
         app.meta.updated_at += 1;
         let lines = app.joint_stats(145).shop_lines(&app.dict, &[3081], &[]);
         assert_eq!(lines.len(), 1);
@@ -667,7 +793,7 @@ pub(crate) mod tests {
                 })
                 .collect(),
         );
-        app.paging.by_win = true;
+
         let mut detail = Detail(app, 480.);
         for width in [480., 1100.] {
             let mut ctx = cpui::Context::new(palette(false));
@@ -698,11 +824,36 @@ pub(crate) mod tests {
                     "{text}"
                 );
                 assert!(
-                    (text.contains("86.00% · 100场") == (band == 0))
+                    !text.contains("海克斯配装")
                         && !text.contains("本人本地结算")
                         && !text.contains("我的表现"),
                     "{text}"
                 );
+                detail.0.comparison.section = 1;
+                for _ in 0..4 {
+                    ctx.frame(&mut buf, &mut detail);
+                }
+                let builds = ctx
+                    .accessibility()
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().or(n.value()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(builds.contains("胜率 87.00%"), band == 0, "{builds}");
+                detail.0.comparison.section = 2;
+                for _ in 0..4 {
+                    ctx.frame(&mut buf, &mut detail);
+                }
+                let combinations = ctx
+                    .accessibility()
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().or(n.value()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(combinations.contains("86.00%"), band == 0, "{combinations}");
+                assert!(!combinations.contains("我的搭配"));
                 if let Some(dir) = std::env::var_os("JOINT_PREVIEW") {
                     std::fs::write(
                         std::path::Path::new(&dir).join(format!("detail-{width}-{band}.txt")),
@@ -713,6 +864,128 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+    struct Panels(Dashboard, i64);
+    impl cpui::App for Panels {
+        fn ui(&mut self, ui: &mut Ui) {
+            ui.column().w_fill().p(12).gap(8).children(|ui| {
+                if self.1 == 1 {
+                    self.0.personal_panel(ui, 1);
+                } else {
+                    self.0.joint_panel(ui, self.1);
+                    let h = self.0.band_rows().iter().find(|h| h.id == self.1).unwrap();
+                    self.0.comparison.combos(&self.0, ui, h);
+                }
+            });
+        }
+    }
+
+    fn capture(panel: &mut Panels, name: &str) -> Result<String> {
+        let mut ctx = cpui::Context::new(palette(false));
+        let mut buf = cpui::Offscreen::new(640., 960., 1.)?;
+        for _ in 0..4 {
+            ctx.frame(&mut buf, panel);
+        }
+        let text = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(dir) = std::env::var_os("JOINT_PREVIEW") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::write(dir.join(format!("{name}.txt")), &text)?;
+            let mut ppm = b"P6\n640 960\n255\n".to_vec();
+            ppm.extend(
+                buf.snapshot()
+                    .pixels
+                    .iter()
+                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+            );
+            std::fs::write(dir.join(format!("{name}.ppm")), ppm)?;
+        }
+        Ok(text)
+    }
+
+    #[test]
+    fn personal_small_sample() -> Result<()> {
+        let mut app = fixture()?;
+        for id in 1..=2 {
+            add(&mut app, id, Some(true))?;
+        }
+        app.games.push(app.games[0].clone());
+        let mut panel = Panels(app, 1);
+        let text = capture(&mut panel, "personal")?;
+        assert!(text.contains("2胜") && text.contains("逐局查看"), "{text}");
+        assert!(!text.contains('%') && !text.contains("样本少"));
+        panel.0.joint.1.borrow_mut().personal = true;
+        assert_eq!(
+            capture(&mut panel, "expanded")?
+                .lines()
+                .filter(|s| *s == "胜")
+                .count(),
+            2
+        );
+        panel.0.selected = Some("other".into());
+        assert!(!capture(&mut panel, "other")?.contains("我的搭配"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires PAIR_REPLAY pointing to a disposable 16.24 kit database"]
+    fn yasuo_replay() -> Result<()> {
+        let mut app = fixture()?;
+        let db = Storage::open(std::env::var("PAIR_REPLAY")?)?;
+        app.meta = db.load_latest_meta_snapshot("aramkit")?.unwrap();
+        app.dict.assets = app.meta.assets.clone();
+        let mut panel = Panels(app, 157);
+        for band in [0, 3] {
+            panel.0.band = band;
+            let text = capture(&mut panel, &format!("yasuo-{band}"))?;
+            assert!(
+                text.contains(BAND_NAMES[band]) && text.contains("双卡组合"),
+                "{text}"
+            );
+            assert!(!text.contains("下一组") && !text.contains("上一组"));
+            let stats = panel.0.joint_stats(157);
+            let (&(card, item), &(_, games, _)) = stats
+                .public
+                .iter()
+                .filter(|(_, (_, _, low))| !low)
+                .max_by_key(|(_, (_, games, _))| games)
+                .unwrap();
+            assert!(
+                text.contains(&games_label(games)) && text.contains(&stats.items[&item]),
+                "{text}"
+            );
+            let mut view = panel.0.joint.1.borrow_mut();
+            assert!(view.query.is_empty());
+            let next = view
+                .options
+                .iter()
+                .find(|(id, _)| *id != card)
+                .unwrap()
+                .clone();
+            println!(
+                "band={band} cards={} rows={} top={card}/{item} games={games}",
+                view.options.len(),
+                stats.public.len()
+            );
+            view.query = next.0.to_string();
+            drop(view);
+            let filtered = capture(&mut panel, &format!("filtered-{band}"))?;
+            assert!(filtered.contains(&next.1), "{filtered}");
+            assert!(Arc::ptr_eq(&stats, &panel.0.joint_stats(157)));
+            let best = stats
+                .public
+                .range((next.0, i64::MIN)..=(next.0, i64::MAX))
+                .max_by_key(|(_, (_, n, low))| (!*low, *n))
+                .unwrap();
+            assert!(filtered.contains(&games_label(best.1.1)), "{filtered}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn joint_preview() -> Result<()> {
         struct Preview(Dashboard);
@@ -756,8 +1029,9 @@ pub(crate) mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for part in [
-            "高胜组合 · ARAMKit",
-            "52.35% · 21657场",
+            "海克斯配装 · ARAMKit",
+            "52.35%",
+            "2.2万场",
             "本地·与利刃",
             "80.0%·20场",
             "ARAMKit",
@@ -778,7 +1052,7 @@ pub(crate) mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            other.contains("高胜组合 · ARAMKit")
+            other.contains("海克斯配装 · ARAMKit")
                 && !other.contains("本地")
                 && !other.contains("20场")
         );

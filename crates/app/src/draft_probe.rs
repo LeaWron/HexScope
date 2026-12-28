@@ -3,6 +3,8 @@ pub(crate) fn probe() -> crate::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn GetDpiForWindow(h: isize) -> u32;
+        fn GetCapture() -> isize;
         fn GetActiveWindow() -> isize;
         fn GetFocus() -> isize;
         fn SetFocus(h: isize) -> isize;
@@ -39,7 +41,34 @@ pub(crate) fn probe() -> crate::Result<()> {
     #[link(name = "comctl32")]
     unsafe extern "system" {
         fn SetWindowSubclass(h: isize, proc: Observer, id: usize, data: usize) -> i32;
+        fn RemoveWindowSubclass(h: isize, proc: Observer, id: usize) -> i32;
         fn DefSubclassProc(h: isize, msg: u32, w: usize, l: isize) -> isize;
+    }
+    // Observe the cpui -> winit handoff, stopping before DefWindowProc's
+    // modal move loop (which needs a physical mouse button).
+    static CAPTION: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn caption(
+        h: isize,
+        msg: u32,
+        w: usize,
+        l: isize,
+        _: usize,
+        _: usize,
+    ) -> isize {
+        if msg == 0xa1 && w == 2 {
+            // WM_NCLBUTTONDOWN, HTCAPTION
+            CAPTION.store(true, Relaxed);
+            return 0;
+        }
+        // TrackMouseEvent may report the desktop cursor outside this HWND.
+        if msg == 0x2a3 || (msg == 0x200 && l != point(h, 32, 22) && l != point(h, 80, 112)) {
+            return 0;
+        }
+        unsafe { DefSubclassProc(h, msg, w, l) }
+    }
+    fn point(h: isize, x: isize, y: isize) -> isize {
+        let dpi = unsafe { GetDpiForWindow(h) } as isize;
+        ((y * dpi / 96) << 16) | (x * dpi / 96)
     }
     unsafe extern "system" fn observe(
         h: isize,
@@ -132,11 +161,15 @@ pub(crate) fn probe() -> crate::Result<()> {
             } else {
                 assert_eq!(ui.window(), Window::named("draft"));
                 self.helper = h;
-                // Never discover an external client in the CI process.
-                if self.app.draft.place.is_some() {
-                    self.app.draft.place = Some(false);
-                }
                 self.app.draft_window(ui);
+                if self.step == 29 && unsafe { GetCapture() } == h {
+                    assert!(
+                        ui.pointer()
+                            .is_some_and(|(x, y)| (x - 32.).abs() < 2. && (y - 22.).abs() < 2.)
+                    );
+                    assert_ne!(unsafe { PostMessageW(h, 0x200, 1, point(h, 80, 112)) }, 0);
+                    self.step = 30;
+                }
                 if self.step == 26 {
                     check_selection(self.client);
                     self.refreshed |= self.app.draft.feed.read().is_some_and(|d| d.current == 3);
@@ -159,19 +192,19 @@ pub(crate) fn probe() -> crate::Result<()> {
                 check_selection(self.client);
                 assert!(!a.request);
             }
-            let phase = if self.step >= 20 { 5 } else { self.step };
-            *a.feed.data.lock().unwrap() = (3..=11).contains(&phase).then(|| {
-                (
-                    Instant::now(),
-                    Draft {
-                        team: vec![],
-                        game: if phase < 10 { 1 } else { 2 },
-                        current: if self.step == 26 { 3 } else { 2 },
-                        bench: (1..=12).collect(),
-                        cards: vec![],
-                    },
-                )
-            });
+            let phase = match self.step {
+                29..=31 => 2,
+                20..=28 => 5,
+                step => step,
+            };
+            a.feed.listener()((3..=11).contains(&phase).then(|| Draft {
+                side: None,
+                team: vec![],
+                game: if phase < 10 { 1 } else { 2 },
+                current: if matches!(self.step, 26 | 27) { 3 } else { 2 },
+                bench: (1..=12).collect(),
+                cards: vec![],
+            }));
             match self.step {
                 0 if self.main != 0 => {
                     assert!(!opened);
@@ -199,6 +232,25 @@ pub(crate) fn probe() -> crate::Result<()> {
                     assert_eq!(rect(h), self.moved);
                     assert_eq!(unsafe { GetActiveWindow() }, h);
                     assert_eq!(unsafe { GetFocus() }, h);
+                    unsafe {
+                        assert_ne!(SetWindowSubclass(h, caption, 8, 0), 0);
+                        let start = point(h, 32, 22);
+                        assert_ne!(PostMessageW(h, 0x200, 0, start), 0);
+                        assert_ne!(PostMessageW(h, 0x201, 1, start), 0);
+                    }
+                    self.step = 29;
+                }
+                30 if CAPTION.load(Relaxed) => {
+                    assert!(visible);
+                    unsafe {
+                        assert_eq!(GetCapture(), 0);
+                        assert_ne!(RemoveWindowSubclass(h, caption, 8), 0);
+                        assert_ne!(PostMessageW(h, 0x202, 0, point(h, 80, 112)), 0);
+                    }
+                    self.step = 31;
+                }
+                31 if visible => {
+                    assert_eq!(unsafe { GetCapture() }, 0);
                     // Queue only to our helper, through winit and cpui's real key path.
                     unsafe {
                         assert_ne!(PostMessageW(h, 0x100, 27, 0x10001), 0);
@@ -294,6 +346,19 @@ pub(crate) fn probe() -> crate::Result<()> {
                 24 if !opened && unsafe { IsWindow(h) == 0 } => {
                     self.helper = 0;
                     assert_eq!(unsafe { IsWindowVisible(self.main) }, 0);
+                    self.step = 27;
+                }
+                // Refresh the pick after dismissing game 1. Give the event loop
+                // a full update to expose a spurious reopen before game 2.
+                27 => {
+                    assert!(!opened && !a.visible && !a.request);
+                    assert_eq!(a.dismissed, Some(1));
+                    self.step = 28;
+                }
+                28 => {
+                    assert!(!opened && !a.visible && !a.request);
+                    assert_eq!(a.feed.hwnd.load(Relaxed), 0);
+                    assert_eq!(a.dismissed, Some(1));
                     self.client = selection();
                     self.step = 10;
                 }

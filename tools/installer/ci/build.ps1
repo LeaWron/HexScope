@@ -33,7 +33,7 @@ $run = [bigint]$env:GITHUB_RUN_NUMBER
 $attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
 if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
 $seq = [uint64]($run * 1000000 + $attempt)
-if ($seq -le 41000001) { throw "Sequence must exceed v0.3.0-rc.7 (41000001)" }
+if ($seq -le 42000001) { throw "Sequence must exceed v0.3.0-rc.8 (42000001)" }
 $env:LOLHELPER_GH_SEQUENCE = "$seq"
 $nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 if (!(Test-Path $nsis)) {
@@ -101,7 +101,7 @@ foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.i
 }
 $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.3.0-rc.8' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
+if ($app.version -ne '0.3.0-rc.9' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
 $version = $env:LOLHELPER_GH_VERSION = $app.version
 $common = @('--locked','--target',$target)
 $appTarget = @('--target-dir',"$base/build")
@@ -165,20 +165,20 @@ $messages = cargo test @common @appTarget --release -j3 -p overlay-ocr --lib --n
     Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq 'overlay_ocr' -and $_.profile.test -and $_.executable }
 if ($LASTEXITCODE -or @($messages).Count -ne 1) { throw 'Expected one OCR test executable' }
 $ocrHarness = $messages.executable
-$hudCase = 'companion::win::tests::hidden_hud'
-$hudLines = & $ocrHarness --exact $hudCase --format pretty --color never
-if ($LASTEXITCODE -or $hudLines -cnotcontains "test $hudCase ... ok" -or
-    !($hudLines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-    throw "HUD test failed ($hudCase) $hudLines"
+function Invoke-WindowTest([string]$hudCase, [switch]$Ignored) {
+    $extra = @()
+    if ($Ignored) { $extra = @('--ignored') }
+    $hudLines = & $ocrHarness --exact $hudCase --format pretty --color never @extra
+    if ($LASTEXITCODE -or $hudLines -cnotcontains "test $hudCase ... ok" -or
+        !($hudLines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+        throw "Window test failed ($hudCase) $hudLines"
+    }
+    "PASS $hudCase" | Tee-Object "$out/tests.txt" -Append
 }
-"PASS $hudCase" | Tee-Object "$out/tests.txt" -Append
-$orderCase = 'companion::win::draft_first_show_order'
-$orderLines = & $ocrHarness --exact $orderCase --format pretty --color never
-if ($LASTEXITCODE -or $orderLines -cnotcontains "test $orderCase ... ok" -or
-    !($orderLines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-    throw "Draft order test failed ($orderCase) $orderLines"
-}
-"PASS $orderCase" | Tee-Object "$out/tests.txt" -Append
+Invoke-WindowTest 'companion::win::tests::hidden_hud'
+Invoke-WindowTest 'companion::draft_edges'
+Invoke-WindowTest 'companion::win::draft_first_show_order'
+Invoke-WindowTest 'companion::win::tests::synthetic_header_drag' -Ignored
 # Reuse release dependencies. A successful cargo exit alone permits zero tests.
 function Invoke-TrayTest([string]$Case) {
     $filter = "tray::native::tests::$Case"

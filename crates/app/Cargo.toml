@@ -1,6 +1,6 @@
 [package]
 name="app"
-version="0.3.0-rc.8"
+version="0.3.0-rc.9"
 edition.workspace=true
 [dependencies]
 core-model={path="../core-model"}

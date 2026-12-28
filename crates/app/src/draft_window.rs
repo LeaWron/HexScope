@@ -6,7 +6,7 @@ use cpui::Window;
 
 #[derive(Default)]
 struct Feed {
-    data: Mutex<Option<(Instant, Draft)>>,
+    data: Mutex<Option<Draft>>,
     wake: Mutex<Option<cpui::Waker>>,
     #[cfg(windows)]
     hwnd: std::sync::atomic::AtomicIsize,
@@ -15,12 +15,16 @@ struct Feed {
 }
 impl Feed {
     fn read(&self) -> Option<Draft> {
-        self.data
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_millis(900))
-            .map(|(_, d)| d.clone())
+        self.data.lock().unwrap().clone()
+    }
+    fn listener(self: &Arc<Self>) -> DraftListener {
+        let weak = Arc::downgrade(self);
+        Arc::new(move |data| {
+            if let Some(feed) = weak.upgrade() {
+                *feed.data.lock().unwrap() = data;
+                feed.notify();
+            }
+        })
     }
     fn notify(&self) {
         if let Some(w) = self.wake.lock().unwrap().as_ref() {
@@ -125,7 +129,12 @@ impl Dashboard {
         if let Some(w) = &self.worker {
             w.commands.listen_draft(None)
         }
-        self.draft = Assist::default();
+        self.draft = Assist {
+            dismissed: self.draft.dismissed,
+            position: self.draft.position,
+            auto: self.tips.auto,
+            ..Default::default()
+        };
     }
     fn ensure_draft_book(&mut self) {
         let key = (
@@ -148,37 +157,34 @@ impl Dashboard {
             *a.feed.data.lock().unwrap() = None;
             return;
         };
-        if !(self.tips.auto || a.visible || a.request || a.dismissed.is_some()) {
-            if a.listener.take().is_some() {
-                worker.commands.listen_draft(None);
-                *a.feed.data.lock().unwrap() = None
-            }
-            return;
-        }
-        let listener = a.listener.get_or_insert_with(|| {
-            let weak = Arc::downgrade(&a.feed);
-            Arc::new(move |data| {
-                if let Some(feed) = weak.upgrade() {
-                    *feed.data.lock().unwrap() = data.map(|d| (Instant::now(), d));
-                    feed.notify();
-                }
-            })
-        });
+        // Tray and attached badges share the session even when the popup is disabled.
+        let listener = a.listener.get_or_insert_with(|| a.feed.listener());
         worker.commands.listen_draft(Some(listener.clone()));
+    }
+    #[cfg(any(windows, test))]
+    fn attached_frame(&mut self, draft: &Draft) -> overlay_ocr::companion::Frame {
+        self.ensure_draft_book();
+        self.draft.cache.as_ref().unwrap().1.attached(draft)
     }
     #[cfg(windows)]
     pub(crate) fn manage_draft(&mut self, app: &mut cpui::AppControl<'_>) {
         let started = self.worker.as_ref().is_some_and(|w| w.match_started());
         self.manage_draft_phase(app, started);
+        if let Some(game) = self.draft.game {
+            self.retry_draft_statistics(game, app.waker());
+        }
     }
     #[cfg(windows)]
     fn manage_draft_phase(&mut self, app: &mut cpui::AppControl<'_>, started: bool) {
         use std::sync::atomic::Ordering::Relaxed;
-        let data = self.draft.feed.read().filter(|_| !started);
+        if started {
+            *self.draft.feed.data.lock().unwrap() = None;
+        }
+        let data = self.draft.feed.read();
         if let Some(d) = &data {
-            self.ensure_draft_book();
-            let frame = self.draft.cache.as_ref().unwrap().1.attached(d);
+            let frame = self.attached_frame(d);
             let hud = self.draft.attached.get_or_insert_with(Hud::default);
+            hud.set_draft_window(self.draft.feed.hwnd.load(Relaxed));
             if frame.draft.is_empty() {
                 hud.clear()
             } else {
@@ -201,20 +207,8 @@ impl Dashboard {
             std::thread::spawn(move || {
                 let mut keys = overlay_ocr::companion::DraftKeys::default();
                 while let Some(feed) = weak.upgrade() {
-                    let active = {
-                        let mut data = feed.data.lock().unwrap();
-                        if data
-                            .as_ref()
-                            .is_some_and(|(at, _)| at.elapsed() >= Duration::from_millis(900))
-                        {
-                            *data = None;
-                            drop(data);
-                            feed.notify();
-                            false
-                        } else {
-                            data.is_some()
-                        }
-                    };
+                    // The bridge revokes the draft on phase/account changes.
+                    let active = feed.data.lock().unwrap().is_some();
                     if active && Hud::shortcuts() {
                         if let Some(key) = keys.poll(feed.hwnd.load(Relaxed)) {
                             *feed.shortcut.lock().unwrap() = Some(key);
@@ -245,6 +239,9 @@ impl Dashboard {
                 app.close_window(id)
             }
             a.feed.hwnd.store(0, Relaxed);
+            if let Some(hud) = &a.attached {
+                hud.set_draft_window(0);
+            }
         } else if !app.windows().contains(&id) {
             a.place = Some(!a.request);
             app.open_window(id, Assist::options().focused(a.request));
@@ -306,6 +303,9 @@ impl Dashboard {
                     .feed
                     .hwnd
                     .store(hwnd, std::sync::atomic::Ordering::Relaxed);
+                if let Some(hud) = &self.draft.attached {
+                    hud.set_draft_window(hwnd);
+                }
                 let place = self.draft.place;
                 let p = overlay_ocr::companion::place_draft(
                     hwnd,
@@ -319,6 +319,7 @@ impl Dashboard {
             }
         }
         if ui.key_pressed(cpui::Key::Escape) {
+            self.draft.dismiss();
             ui.request_close();
             return;
         }
@@ -359,6 +360,7 @@ impl Dashboard {
                 std::cmp::Reverse(((book.heroes[id].stat.unwrap().0 * 10.) as i64, *id))
             });
             preview = Draft {
+                side: None,
                 team: vec![],
                 game: 0,
                 current: 0,
@@ -382,41 +384,54 @@ impl Dashboard {
             .p(12)
             .gap(8)
             .children(|ui| {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.text(if live.is_some() {
-                        "海克斯大乱斗"
-                    } else {
-                        "英雄速查"
-                    })
-                    .font_bold()
-                    .text_size(17);
-                    if live.is_some() && !self.draft.folded && !d.bench.is_empty() {
-                        if ui
-                            .button(if self.draft.comparison {
-                                "返回"
+                ui.row()
+                    .w_fill()
+                    .drag_window()
+                    .items_center()
+                    .gap(8)
+                    .children(|ui| {
+                        use league_bridge::DraftSide;
+                        let side = live
+                            .filter(|_| self.automation.show_draft_side)
+                            .and_then(|d| d.side);
+                        match side {
+                            Some(DraftSide::Blue) => ui.text("蓝方 · 左下").text_color(t.accent),
+                            Some(DraftSide::Red) => ui.text("红方 · 右上").text_color(t.danger),
+                            None => ui.text(if live.is_some() {
+                                "海克斯大乱斗"
                             } else {
-                                "比较"
+                                "英雄速查"
+                            }),
+                        }
+                        .font_bold()
+                        .text_size(17);
+                        if live.is_some() && !self.draft.folded && !d.bench.is_empty() {
+                            if ui
+                                .button(if self.draft.comparison {
+                                    "返回"
+                                } else {
+                                    "比较"
+                                })
+                                .ghost()
+                                .clicked()
+                            {
+                                self.draft.comparison ^= true;
+                            }
+                        }
+                        ui.text(crate::BAND_NAMES[self.band]).muted().text_size(12);
+                        ui.spacer();
+                        if ui
+                            .button(if self.draft.folded {
+                                "展开"
+                            } else {
+                                "收起"
                             })
                             .ghost()
                             .clicked()
                         {
-                            self.draft.comparison ^= true;
+                            self.draft.folded = !self.draft.folded
                         }
-                    }
-                    ui.text(crate::BAND_NAMES[self.band]).muted().text_size(12);
-                    ui.spacer();
-                    if ui
-                        .button(if self.draft.folded {
-                            "展开"
-                        } else {
-                            "收起"
-                        })
-                        .ghost()
-                        .clicked()
-                    {
-                        self.draft.folded = !self.draft.folded
-                    }
-                });
+                    });
                 if self.draft.comparison
                     && !self.draft.folded
                     && live.is_some()
@@ -433,6 +448,7 @@ impl Dashboard {
                     });
                     return;
                 }
+                let current_name = self.champion_personal_name(d.current).map(str::to_owned);
                 let mut detail = |ui: &mut Ui, id, label: &str, current: bool| {
                     let h = book.heroes.get(&id);
                     ui.column()
@@ -532,7 +548,12 @@ impl Dashboard {
                         });
                 };
                 if live.is_some() {
-                    detail(ui, d.current, "当前英雄", true);
+                    detail(
+                        ui,
+                        d.current,
+                        current_name.as_deref().unwrap_or("当前英雄"),
+                        true,
+                    );
                 } else {
                     ui.text("进入海克斯大乱斗选人后同步备选席")
                         .muted()
@@ -673,6 +694,49 @@ impl Dashboard {
 }
 
 #[test]
+fn draft_attached_without_popup() -> crate::Result<()> {
+    use overlay_ocr::companion::Slot;
+    let mut app = Dashboard::load(crate::Storage::open(":memory:")?, String::new())?;
+    app.tips.auto = false;
+    app.meta = Default::default();
+    let cb = app.draft.feed.listener();
+    cb(Some(Draft {
+        side: None,
+        game: 7,
+        current: 777,
+        team: vec![(0, false), (777, true)],
+        bench: vec![0, 777],
+        cards: vec![],
+    }));
+    let data = app.draft.feed.read().unwrap();
+    assert!(app.attached_frame(&data).draft.is_empty());
+    let mut hero = meta_data::sample().champions.remove(0);
+    hero.id = data.current;
+    hero.games = 100;
+    hero.tier = "A".into();
+    hero.win_rate = 51.;
+    app.meta.patch_version = "16.24".into();
+    app.meta.champions.push(hero);
+    for (auto, visible) in [(false, false), (true, true), (true, false)] {
+        app.tips.auto = auto;
+        app.draft
+            .route(Some(data.game), auto, false, None, || panic!());
+        assert_eq!(app.draft.visible, visible);
+        let frame = app.attached_frame(&app.draft.feed.read().unwrap());
+        assert_eq!(frame.draft.len(), 2);
+        assert_eq!(frame.draft[0].slot, Slot::Bench(1));
+        assert_eq!(frame.draft[1].slot, Slot::Team(1));
+        assert!(frame.draft[1].me);
+        if visible {
+            app.draft.dismiss();
+        }
+    }
+    cb(None);
+    assert!(app.draft.feed.read().is_none());
+    Ok(())
+}
+
+#[test]
 fn draft_lifecycle() {
     let mut a = Assist::default();
     assert!(!Assist::options().focused);
@@ -715,6 +779,7 @@ fn draft_content_clicks() -> crate::Result<()> {
             Dashboard::load(crate::Storage::open(":memory:")?, String::new())?,
             fixture(),
             Draft {
+                side: None,
                 team: vec![],
                 game: 1,
                 current: 2,
@@ -793,4 +858,104 @@ fn draft_summon_routes() {
     a.request = true;
     a.route(None, false, false, None, || panic!());
     assert!(a.visible && a.game.is_none());
+}
+
+#[test]
+fn draft_feed_yone_offscreen() -> crate::Result<()> {
+    struct Preview(Dashboard);
+    impl cpui::App for Preview {
+        fn ui(&mut self, ui: &mut Ui) {
+            self.0.draft_window(ui);
+        }
+    }
+    let mut app = Preview(Dashboard::load(
+        crate::Storage::open(":memory:")?,
+        String::new(),
+    )?);
+    let cb = app.0.draft.feed.listener();
+    let mut ctx = cpui::Context::new(palette(false));
+    let mut buf = cpui::Offscreen::new(374., 632., 1.)?;
+    for (game, auto, started, expected) in [
+        (1, false, false, false),
+        (1, true, false, true),
+        (1, true, false, false),
+        (0, true, false, false),
+        (1, true, false, false),
+        (2, true, false, true),
+        (2, true, true, false),
+    ] {
+        cb((game != 0).then(|| Draft {
+            side: Some(if game == 1 {
+                league_bridge::DraftSide::Red
+            } else {
+                league_bridge::DraftSide::Blue
+            }),
+            game,
+            current: 777,
+            team: vec![
+                (54, false),
+                (777, true),
+                (110, false),
+                (26, false),
+                (236, false),
+            ],
+            bench: vec![1, 7, 22, 99, 157, 64],
+            cards: vec![],
+        }));
+        let a = &mut app.0.draft;
+        a.route(
+            a.feed.read().map(|d| d.game),
+            auto,
+            started,
+            None,
+            || panic!(),
+        );
+        println!(
+            "draft game={game} auto={auto} started={started} visible={}",
+            a.visible
+        );
+        assert_eq!(a.visible, expected);
+        if expected {
+            for enabled in [true, false, true] {
+                app.0.automation.show_draft_side = enabled;
+                for _ in 0..3 {
+                    ctx.frame(&mut buf, &mut app);
+                }
+                let tree = ctx.accessibility();
+                for (g, label) in [(1, "红方 · 右上"), (2, "蓝方 · 左下")] {
+                    let count = tree
+                        .nodes
+                        .iter()
+                        .filter(|(_, n)| n.label().or(n.value()) == Some(label))
+                        .count();
+                    assert_eq!(count, usize::from(enabled && game == g));
+                }
+            }
+            for _ in 0..3 {
+                ctx.frame(&mut buf, &mut app);
+            }
+            let tree = ctx.accessibility();
+            for label in ["永恩", "封魔剑魂"] {
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|(_, n)| n.label().or(n.value()) == Some(label))
+                );
+            }
+            if game == 1 {
+                if let Ok(dir) = std::env::var("DRAFT_PREVIEW") {
+                    let mut ppm = b"P6\n374 632\n255\n".to_vec();
+                    ppm.extend(
+                        buf.snapshot()
+                            .pixels
+                            .iter()
+                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+                    );
+                    std::fs::write(format!("{dir}/yone.ppm"), ppm)?;
+                }
+                app.0.draft.dismiss();
+            }
+        }
+    }
+    Ok(())
 }

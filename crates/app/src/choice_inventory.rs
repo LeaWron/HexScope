@@ -3,6 +3,17 @@ use league_bridge::inventory::{self, Snapshot};
 
 // championName can be localized as either the title or the personal name.
 include!("hero_index.rs");
+// The first search token is the canonical game alias. Nicknames and
+// initials are useful for search but cannot certify the current champion.
+fn live_names(id: i64, fallback: &str) -> Vec<&str> {
+    let Some(&(_, title, name, keys)) = INDEX.iter().find(|r| r.0 == id) else {
+        return vec![fallback];
+    };
+    let mut names = vec![title, name];
+    names.extend(keys.split_ascii_whitespace().next());
+    names
+}
+
 type Reply = Result<Snapshot, &'static str>;
 #[derive(Default)]
 pub(super) struct Inventory {
@@ -35,6 +46,8 @@ impl Inventory {
     pub(super) fn focus(&mut self, w: Option<Window>) {
         if w != self.window {
             self.window = w;
+            self.next = None;
+            self.failures = 0;
             self.epoch += 1;
             self.observed = None;
             self.error = None;
@@ -184,11 +197,7 @@ impl Poll {
                 {
                     return;
                 }
-                let names = INDEX
-                    .iter()
-                    .find(|r| r.0 == job.lease.hero())
-                    .map(|r| [r.1, r.2])
-                    .unwrap_or([&hero, &hero]);
+                let names = live_names(job.lease.hero(), &hero);
                 let result = reader.fetch(&job.me, &names);
                 if foreground(&Screen::new()) == Some(win) && job.current() {
                     let _ = tx.send(result);
@@ -233,4 +242,26 @@ fn inventory_lifecycle() {
     i.finish(6, now - Duration::from_secs(3), reply(7.));
     assert!(i.view(w).0.is_none());
     assert!(Inventory::default().view(w).0.is_none());
+}
+
+#[test]
+fn yone_inventory_binding() {
+    use serde_json::json;
+    let names = live_names(777, "永恩");
+    let rows = (0..10)
+        .map(|i| {
+            json!({
+                "riotId":format!("旅人#{i}"),"isBot":false,"championName":"永恩","items":[]
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut data =
+        json!({"activePlayer":{"riotId":"旅人#1"},"gameData":{"gameTime":812.0},"allPlayers":rows});
+    for label in ["永恩", "封魔剑魂", "Yone", "YONE", "亚索", "风哥", "ye"] {
+        data["allPlayers"][1]["championName"] = json!(label);
+        let ok = inventory::parse(&data, "旅人#1", &names).is_ok();
+        println!("gameTime=812 hero=777 label={label} accepted={ok}");
+        assert_eq!(ok, matches!(label, "永恩" | "封魔剑魂" | "Yone" | "YONE"));
+    }
+    assert!(inventory::parse(&data, "旅人#2", &names).is_err());
 }

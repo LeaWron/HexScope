@@ -24,12 +24,20 @@ impl Box2 {
         self.b - self.t
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Normal,
+    Extended,
+    Contrast,
+    Compact,
+}
+
 struct Hit {
     area: Box2,
     pixels: Vec<u8>,
     text: String,
     confirmed: bool,
-    extended: bool,
+    pass: Pass,
 }
 #[derive(Default)]
 pub(crate) struct Reader {
@@ -97,7 +105,8 @@ impl Band<'_> {
             if (a == 0 && start > 0) || (b == edges.len() && end < h) {
                 continue;
             }
-            if dy < 7.max(h / 22) || dy > h / 4 {
+            // A 360p title can occupy just six scanlines.
+            if dy < h.div_ceil(16).clamp(6, 7).max(h / 22) || dy > h / 4 {
                 continue;
             }
             let mut counts = vec![0usize; w];
@@ -146,13 +155,28 @@ impl Band<'_> {
         rows
     }
 
-    fn crop(&self, p: Box2, extended: bool) -> (Vec<u8>, usize, usize) {
+    fn crop(&self, p: Box2, pass: Pass) -> (Vec<u8>, usize, usize) {
         let pad = (p.h() / 5).max(4);
         let l = p.l.saturating_sub(pad);
         let r = (p.r - 1 + pad).min(self.w);
         // Scale the retry margin with the glyphs to keep their relative height
         // in the 48-row input similar across display resolutions.
-        let margin = pad + if extended { (p.h() + 3) / 6 } else { 0 };
+        let extended = pass == Pass::Extended;
+        let margin = if pass == Pass::Compact {
+            (p.h() + 1) / 3
+        } else if pass == Pass::Contrast {
+            4
+        } else if p.h() < 7 {
+            p.h() / 2 + if extended { pad } else { 0 }
+        } else if !extended {
+            pad
+        } else if pad * 2 >= p.h() {
+            // At small sizes the four-pixel border already occupies half
+            // the tensor. Retry with more pixels per stroke.
+            (p.h() + 3) / 6
+        } else {
+            pad + (p.h() + 3) / 6
+        };
         let t = p.t.saturating_sub(margin);
         let b = (p.b + margin).min(self.h);
         let mut data = Vec::with_capacity((r - l) * (b - t) * 4);
@@ -167,8 +191,12 @@ fn axis(i: usize, n: usize, m: usize) -> (usize, usize, f32) {
     let x = ((i as f32 + 0.5) * n as f32 / m as f32 - 0.5).clamp(0., (n - 1) as f32);
     (x as usize, (x as usize + 1).min(n - 1), x.fract())
 }
-fn tensor(data: &[u8], w: usize, h: usize, extended: bool) -> Option<(Vec<f32>, usize)> {
-    let scaled = (48 * w).div_ceil(h);
+fn tensor(data: &[u8], w: usize, h: usize, pass: Pass) -> Option<(Vec<f32>, usize)> {
+    let scaled = if pass == Pass::Compact {
+        (48 * w * 65).div_ceil(h * 100)
+    } else {
+        (48 * w).div_ceil(h)
+    };
     if scaled > 960 {
         return None;
     }
@@ -185,9 +213,16 @@ fn tensor(data: &[u8], w: usize, h: usize, extended: bool) -> Option<(Vec<f32>, 
     let enhance = (64..128).contains(&mean);
     // On dark panels, suppress interpolation halos around bright strokes
     // in the wider retry crop. Transform the neutral gray padding consistently.
-    let sharpen = extended && mean < 64;
+    let sharpen = pass == Pass::Extended && mean < 64;
     let width = scaled.max(320);
-    let mut out = vec![if sharpen { -0.75 } else { 0. }; 3 * 48 * width];
+    let mut out = vec![
+        match pass {
+            Pass::Compact => -0.5,
+            _ if sharpen => -0.75,
+            _ => 0.,
+        };
+        3 * 48 * width
+    ];
     for y in 0..48 {
         let (a, b, v) = axis(y, h, 48);
         for x in 0..scaled {
@@ -199,7 +234,11 @@ fn tensor(data: &[u8], w: usize, h: usize, extended: bool) -> Option<(Vec<f32>, 
                 };
                 let mix = |i| sample(i, l) * (1. - u) + sample(i, r) * u;
                 let value = (mix(a) * (1. - v) + mix(b) * v) / 127.5;
-                let value = if sharpen {
+                let value = if pass == Pass::Contrast {
+                    ((value - 1.) * 4.).clamp(-1., 1.) + 1.
+                } else if pass == Pass::Compact {
+                    value * value * 0.5
+                } else if sharpen {
                     value * value * value * 0.25
                 } else {
                     value
@@ -211,11 +250,23 @@ fn tensor(data: &[u8], w: usize, h: usize, extended: bool) -> Option<(Vec<f32>, 
     Some((out, width))
 }
 
+#[cfg(test)]
 fn decode(scores: &[f32], titles: &[String]) -> Result<Option<String>, String> {
+    decode_with_evidence(scores, titles, &mut None)
+}
+
+fn decode_with_evidence(
+    scores: &[f32],
+    titles: &[String],
+    evidence: &mut Option<String>,
+) -> Result<Option<String>, String> {
     if scores.is_empty() || scores.len() % N != 0 || scores.len() > N * 128 || KEYS.len() != N {
         return Err("invalid PP-OCRv5 output shape".into());
     }
     let (mut prev, mut text, mut sum, mut count) = (0, String::new(), 0., 0);
+    let mut options = Vec::new();
+    let mut ambiguous = 0;
+    let mut strict = true;
     for row in scores.chunks_exact(N) {
         let (mut id, mut best, mut runner, mut second, mut third) = (0, 0., 0, 0., 0.);
         for (i, &v) in row.iter().enumerate() {
@@ -253,10 +304,26 @@ fn decode(scores: &[f32], titles: &[String]) -> Result<Option<String>, String> {
                 {
                     best = (best + second).min(1.);
                     second = third;
+                    runner = 0;
                 }
             }
-            if best < 0.55 || best - second < 0.22 {
-                return Ok(None);
+            strict &= best >= 0.55 && best - second >= 0.22;
+            if !titles.is_empty() {
+                let alternate = if best >= 0.95 {
+                    id
+                } else if runner != 0 && second >= 0.1 && best + second >= 0.95 {
+                    ambiguous += 1;
+                    runner
+                } else {
+                    0
+                };
+                if let (Some(a), Some(b)) =
+                    (KEYS[id].chars().next(), KEYS[alternate].chars().next())
+                    && a.len_utf8() == KEYS[id].len()
+                    && b.len_utf8() == KEYS[alternate].len()
+                {
+                    options.push((a, b));
+                }
             }
             text.push_str(KEYS[id]);
             sum += best;
@@ -265,7 +332,20 @@ fn decode(scores: &[f32], titles: &[String]) -> Result<Option<String>, String> {
         prev = id;
     }
     let s = text.trim();
-    if count < 2 || sum < 0.86 * count as f32 || s.chars().count() < 2 {
+    // A weak reading never substitutes for an exact match. Keep only a
+    // unique dictionary path through well-separated top-two CTC emissions.
+    if count >= 4 && options.len() == count && (1..=2).contains(&ambiguous) {
+        let mut matches = titles.iter().filter(|t| {
+            t.chars().count() == count
+                && t.chars().zip(&options).all(|(c, &(a, b))| c == a || c == b)
+        });
+        if let Some(t) = matches.next()
+            && matches.next().is_none()
+        {
+            *evidence = Some(t.clone());
+        }
+    }
+    if !strict || count < 2 || sum < 0.86 * count as f32 || s.chars().count() < 2 {
         return Ok(None);
     }
     if titles.is_empty() {
@@ -299,7 +379,7 @@ fn decode(scores: &[f32], titles: &[String]) -> Result<Option<String>, String> {
             let mut diff = t.chars().zip(s.chars()).filter(|(a, b)| a != b);
             if near.next().is_none()
                 && diff.next().is_some_and(|(a, b)| {
-                    ["未末", "土士", "己已", "日目", "人入"]
+                    ["未末", "土士", "己已", "日目", "人入", "戳戮"]
                         .iter()
                         .any(|p| p.contains(a) && p.contains(b))
                 })
@@ -350,62 +430,124 @@ impl Reader {
         }
         self.missed_titles = !rows.is_empty();
         'row: for boxes in rows.into_iter().take(3) {
-            let mut read_title = |i: usize, extended: bool| -> Result<Option<Hit>, String> {
-                let p = boxes[i];
-                let (pixels, cw, ch) = band.crop(p, extended);
-                let prior = old.get(i).filter(|o| {
-                    reuse
-                        && old.len() == boxes.len()
-                        && o.area == p
-                        && o.extended == extended
-                        && o.pixels == pixels
-                });
-                let text = if let Some(o) = prior.filter(|o| o.confirmed) {
-                    o.text.clone()
-                } else {
-                    let Some((input, n)) = tensor(&pixels, cw, ch, extended) else {
-                        return Ok(None);
+            let mut read_title =
+                |i: usize, pass: Pass, weak: &mut Option<Hit>| -> Result<Option<Hit>, String> {
+                    let p = boxes[i];
+                    let (pixels, cw, ch) = band.crop(p, pass);
+                    let prior = old.get(i).filter(|o| {
+                        reuse
+                            && old.len() == boxes.len()
+                            && o.area == p
+                            && o.pass == pass
+                            && o.pixels == pixels
+                    });
+                    let text = if let Some(o) = prior.filter(|o| o.confirmed) {
+                        o.text.clone()
+                    } else {
+                        // Six-pixel strokes lose their antialiasing under gamma 3.
+                        let filter = if p.h() < 7 { Pass::Normal } else { pass };
+                        let Some((input, n)) = tensor(&pixels, cw, ch, filter) else {
+                            return Ok(None);
+                        };
+                        let scores = infer(&input, n)?;
+                        if scores.len() != N * ((n + 3) / 8) {
+                            return Err("unexpected PP-OCRv5 sequence length".into());
+                        }
+                        let mut evidence = None;
+                        let Some(s) = decode_with_evidence(&scores, &self.titles, &mut evidence)?
+                        else {
+                            *weak = evidence.map(|text| Hit {
+                                area: p,
+                                pixels,
+                                text,
+                                confirmed: false,
+                                pass,
+                            });
+                            return Ok(None);
+                        };
+                        s
                     };
-                    let scores = infer(&input, n)?;
-                    if scores.len() != N * ((n + 3) / 8) {
-                        return Err("unexpected PP-OCRv5 sequence length".into());
-                    }
-                    let Some(s) = decode(&scores, &self.titles)? else {
-                        return Ok(None);
-                    };
-                    s
+                    let confirmed = prior.is_some_and(|o| o.text == text);
+                    Ok(Some(Hit {
+                        area: p,
+                        pixels,
+                        text,
+                        confirmed,
+                        pass,
+                    }))
                 };
-                let confirmed = prior.is_some_and(|o| o.text == text);
-                Ok(Some(Hit {
-                    area: p,
-                    pixels,
-                    text,
-                    confirmed,
-                    extended,
-                }))
-            };
             let mut hits = Vec::with_capacity(boxes.len());
-            let mut missed = None;
+            let mut missed = Vec::new();
             for (i, p) in boxes.iter().enumerate() {
-                let extended =
-                    reuse && boxes.len() == old.len() && old[i].area == *p && old[i].extended;
-                if let Some(hit) = read_title(i, extended)? {
+                let pass = old
+                    .get(i)
+                    .filter(|o| reuse && boxes.len() == old.len() && o.area == *p)
+                    .map_or(Pass::Normal, |o| o.pass);
+                let mut weak = None;
+                if let Some(hit) = read_title(i, pass, &mut weak)? {
                     hits.push(hit);
-                } else if !self.titles.is_empty() && missed.is_none() {
-                    missed = Some((i, !extended));
+                } else if !self.titles.is_empty() {
+                    missed.push((i, pass, weak));
                 } else {
                     continue 'row;
                 }
             }
-            // Only retry a single gap surrounded by verified card titles.
-            // Reuse the same pixels and dictionary, never infer a missing ID.
-            if let Some((i, other)) = missed {
-                let Some(hit) = read_title(i, other)? else {
-                    // The other two/three names identify this as the title row.
-                    // An unrelated description row cannot fill in the gap.
-                    break 'row;
+            // Require a dictionary anchor before retrying gaps. Keep only boxes from this frame.
+            if hits.is_empty() {
+                continue;
+            }
+            let mut gaps = 0;
+            'gap: for (i, first, weak) in missed {
+                let mut support = Vec::from_iter(weak);
+                // Only spend a third inference on the last gap. Small glyphs
+                // benefit from a denser line, larger ones from stronger edges.
+                let extra = if boxes[i].h() <= 18 {
+                    Pass::Compact
+                } else {
+                    Pass::Contrast
                 };
-                hits.insert(i, hit);
+                for pass in [Pass::Normal, Pass::Extended, extra] {
+                    if pass == first
+                        || (pass == extra && (hits.len() + 1 != boxes.len() || boxes[i].h() < 7))
+                    {
+                        continue;
+                    }
+                    let mut weak = None;
+                    if let Some(hit) = read_title(i, pass, &mut weak)? {
+                        hits.insert(i, hit);
+                        continue 'gap;
+                    }
+                    support.extend(weak);
+                }
+                // Only the final missing title may use two independent crops.
+                // Recheck both on every frame, including after a reroll.
+                if gaps == 0
+                    && hits.len() + 1 == boxes.len()
+                    && support.len() >= 2
+                    && support.iter().all(|h| h.text == support[0].text)
+                {
+                    hits.insert(i, support.remove(0));
+                    continue 'gap;
+                }
+                // Preserve a located title's geometry without caching a guess.
+                gaps += 1;
+                hits.insert(
+                    i,
+                    Hit {
+                        area: boxes[i],
+                        text: String::new(),
+                        pixels: Vec::new(),
+                        confirmed: false,
+                        pass: Pass::Normal,
+                    },
+                );
+            }
+            if gaps > 0 {
+                let mut known = hits.iter().filter(|h| !h.text.is_empty());
+                let first = known.next().unwrap(); // At least one anchor above.
+                if !known.any(|h| h.text != first.text) {
+                    break 'row;
+                }
             }
             self.hits = hits;
             self.missed_titles = false;
@@ -444,6 +586,27 @@ mod tests {
         }
         v
     }
+    #[test]
+    fn weak_paths_require_unique_credible_glyphs() {
+        let mut scores = prediction("春夏秋冬");
+        let index = |key: &str| KEYS.iter().position(|k| *k == key).unwrap();
+        let weak = |scores: &[f32], names: &[&str]| {
+            let mut evidence = None;
+            let titles = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            decode_with_evidence(scores, &titles, &mut evidence).unwrap();
+            evidence
+        };
+        let title = "春夏秋东";
+        assert_eq!(weak(&scores, &[title]), None);
+        scores[9 * N + index("冬")] = 0.6;
+        scores[9 * N + index("东")] = 0.4;
+        assert_eq!(weak(&scores, &[title]), Some(title.into()));
+        assert_eq!(weak(&scores, &[title, title]), None);
+        assert_eq!(weak(&scores, &[title, "春夏秋冬"]), None);
+        scores[9 * N + index("东")] = 0.2;
+        assert_eq!(weak(&scores, &[title]), None);
+    }
+
     #[test]
     fn dictionary_and_ctc() {
         assert_eq!(KEYS.len(), N);
@@ -490,6 +653,11 @@ mod tests {
 
     #[test]
     fn cautious_repair() {
+        let names = vec!["杀戮时间到了".into()];
+        assert_eq!(
+            decode(&prediction("杀戳时间到了"), &names).unwrap(),
+            Some(names[0].clone())
+        );
         let a = prediction("末来的星辰");
         let mut names = vec!["未来的星辰".into()];
         assert_eq!(decode(&a, &names).unwrap(), Some(names[0].clone()));
@@ -500,7 +668,7 @@ mod tests {
     }
     #[test]
     fn bgr_padding() {
-        let (x, w) = tensor(&[255, 0, 0, 255], 1, 1, false).unwrap();
+        let (x, w) = tensor(&[255, 0, 0, 255], 1, 1, Pass::Normal).unwrap();
         assert_eq!(w, 320);
         assert_eq!((x[0], x[48 * w], x[96 * w], x[48]), (-1., -1., 1., 0.));
     }
@@ -518,16 +686,41 @@ mod tests {
                 t: 32,
                 b: 32 + height,
             };
-            let (_, w, h) = band.crop(area, false);
-            let (_, rw, rh) = band.crop(area, true);
+            let (_, w, h) = band.crop(area, Pass::Normal);
+            let (_, rw, rh) = band.crop(area, Pass::Extended);
             assert_eq!((rw, rh), (w, h + 2 * extra));
+        }
+    }
+    #[test]
+    fn tiny_titles_keep_six_scanlines_and_reject_shorter_noise() {
+        let (w, h) = (564, 93);
+        for height in [5, 6] {
+            let mut data = vec![0; w * h * 4];
+            for center in [164, 282, 400] {
+                for y in 37..37 + height {
+                    for x in (center - 10..center + 10).step_by(2) {
+                        let i = (y * w + x) * 4;
+                        data[i..i + 3].fill(255);
+                    }
+                }
+            }
+            let band = Band { data: &data, w, h };
+            let rows = band.locate(0, h);
+            if height == 5 {
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!(rows[0].len(), 3);
+                let area = rows[0][1];
+                assert_eq!(band.crop(area, Pass::Normal).2, 12);
+                assert_eq!(band.crop(area, Pass::Extended).2, 20);
+            }
         }
     }
     #[test]
     fn dark_retry_suppresses_interpolated_edges() {
         let pixels = [0, 0, 0, 255, 255, 0, 0, 255];
-        let (normal, w) = tensor(&pixels, 2, 1, false).unwrap();
-        let (retry, _) = tensor(&pixels, 2, 1, true).unwrap();
+        let (normal, w) = tensor(&pixels, 2, 1, Pass::Normal).unwrap();
+        let (retry, _) = tensor(&pixels, 2, 1, Pass::Extended).unwrap();
         let red = 96 * w;
         assert!(retry[red + 48] < normal[red + 48]);
         assert_eq!(
@@ -535,7 +728,10 @@ mod tests {
             (-1., 1., -0.75)
         );
         let light = [192; 4];
-        assert_eq!(tensor(&light, 1, 1, false), tensor(&light, 1, 1, true));
+        assert_eq!(
+            tensor(&light, 1, 1, Pass::Normal),
+            tensor(&light, 1, 1, Pass::Extended)
+        );
     }
     #[test]
     fn bordered_titles_survive_both_geometry_passes() {
@@ -611,6 +807,49 @@ mod tests {
                 assert_eq!(count, 2 * n + 1);
             }
             reader.reset();
+            // The first two names both need a different crop. Keep the
+            // original slot order even though the last title decoded first.
+            let mut calls = 0;
+            let recovered = reader
+                .read(&pixels, w as u32, h as u32, |_, width| {
+                    let mut reply = match calls {
+                        0 | 1 => vec![],
+                        i if i == n => prediction("升级:耀光"),
+                        _ => prediction("利刃华尔兹"),
+                    };
+                    calls += 1;
+                    reply.resize(N * ((width + 3) / 8), 0.);
+                    Ok(reply)
+                })
+                .unwrap();
+            assert_eq!(calls, n + 2);
+            assert_eq!(recovered.len(), n);
+            assert_eq!(recovered[0].text, "升级耀光");
+            assert_eq!(recovered[1].text, "利刃华尔兹");
+            // A difficult middle slot retries twice, then confirms using only
+            // the successful pass. Stable pixels require no more inference.
+            reader.reset();
+            let mut count = 0;
+            for expected in [n + 2, 2 * n + 2, 2 * n + 2] {
+                let row = reader
+                    .read(&pixels, w as u32, h as u32, |_, width| {
+                        let mut reply = match count {
+                            1 => vec![],
+                            i if i == n => vec![],
+                            i if i == n + 1 || i == n + 3 => prediction("升级:耀光"),
+                            _ => prediction("利刃华尔兹"),
+                        };
+                        count += 1;
+                        reply.resize(N * ((width + 3) / 8), 0.);
+                        Ok(reply)
+                    })
+                    .unwrap();
+                assert_eq!(row.len(), n);
+                assert_eq!(row[1].text, "升级耀光");
+                assert_eq!(count, expected);
+            }
+            // A changed frame cannot borrow the previous titles.
+            pixels.iter_mut().for_each(|p| *p ^= 1);
             let mut unmatched = 0;
             let partial = reader
                 .read(&pixels, w as u32, h as u32, |_, width| {
@@ -619,7 +858,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(partial.is_empty() && reader.missed_titles);
-            assert_eq!(unmatched, 2);
+            assert_eq!(unmatched, n);
             // A second aligned row of descriptions must not become a choice.
             for y in 120..132 {
                 pixels.copy_within(4 * w * 66..4 * w * 67, 4 * w * y);
@@ -629,7 +868,7 @@ mod tests {
             let incomplete = reader
                 .read(&pixels, w as u32, h as u32, |_, width| {
                     reads += 1;
-                    let mut reply = if reads == n || reads == n + 1 {
+                    let mut reply = if reads >= n {
                         vec![]
                     } else {
                         prediction("利刃华尔兹")
@@ -639,7 +878,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(incomplete.is_empty() && reader.missed_titles);
-            assert_eq!(reads, n + 1);
+            assert_eq!(reads, n + 2);
             pixels.fill(0);
             let empty = reader
                 .read(&pixels, w as u32, h as u32, |_, _| panic!())

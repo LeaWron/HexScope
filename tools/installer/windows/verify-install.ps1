@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$InputDir,
-    [string]$Version = '0.3.0-rc.8',
+    [string]$Version = '0.3.0-rc.9',
     [string]$UpgradeSetup = $Setup,
     [string]$UpgradeInputDir = $InputDir,
     [string]$UpgradeVersion = $Version,
@@ -443,7 +443,7 @@ function Invoke-CheckedUninstall {
 Invoke-CheckedUninstall
 Write-Output 'PASS install, same-build repair, locked upgrade rollback, upgrade and uninstall'
 
-if ($ManualSetup -and $UpgradeVersion -ceq '0.3.0-rc.8') {
+if ($ManualSetup -and $UpgradeVersion -ceq '0.3.0-rc.9') {
     $result = 'SKIP original #29 RC.1 upgrade (expired or outside release/0.3)'
     if ($env:VERIFY_ORIGINAL_RC1 -ceq '1') {
         $original = "$env:RUNNER_TEMP/rc1.exe"
@@ -1973,6 +1973,35 @@ if ([uint64]$UpgradeSequence -gt 41000001) {
     Assert-Clean
     Assert-Absent $new
     Write-Output 'PASS official v0.3.0-rc.7 locked Update.exe in-place upgrade, OCR, repair and uninstall'
+}
+if ([uint64]$UpgradeSequence -gt 42000001) {
+    Install-PinnedRelease '0.3.0-rc.8' v030rc8 30329630 '9846be5591e5fe5570305e95babc4d3af6d9db81a391e833302ba7fe290e32a1'
+    Set-FixtureRoot $new
+    $entry030rc8 = Get-ItemProperty -LiteralPath $key
+    Assert-Condition ($entry030rc8.Owner -ceq 'LolHelper.Archive.1' -and $entry030rc8.InstallLocation -ceq $new -and
+        $entry030rc8.DisplayVersion -ceq '0.3.0-rc.8' -and $entry030rc8.BuildSeq -ceq '42000001' -and
+        $entry030rc8.UpdateSeq -ceq '42000001' -and $entry030rc8.FixedUpdateSeq -ceq '42000001' -and
+        !$entry030rc8.PendingUpdateSeq -and !$entry030rc8.PendingFixedSeq) 'Unexpected original v0.3.0-rc.8 registration'
+    $fixedHelper = Join-Path $root 'Update-42000001\Update.exe'
+    $originalHash = (Get-FileHash -LiteralPath $launcher).Hash
+    Assert-Condition ((Get-FileHash -LiteralPath $fixedHelper).Hash -eq $originalHash) 'Invalid v0.3.0-rc.8 helper'
+    $sentinel = Join-Path $root 'history.db'
+    Assert-Absent $sentinel
+    [IO.File]::WriteAllText($sentinel,'keep')
+    $lock = [IO.File]::Open($fixedHelper,'Open','Read','Read')
+    try {
+        Invoke-Setup $UpgradeSetup '/S' 0 locked-v030rc8-upgrade
+        Assert-Condition ((Get-ItemProperty $key).PendingFixedSeq -ceq '42000001') 'Lost locked v0.3.0-rc.8 helper'
+        Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence '42000001' $originalHash
+    } finally { $lock.Dispose() }
+    Invoke-InstalledOcr v030rc8-upgrade
+    Invoke-Setup $UpgradeSetup '/S' 0 v030rc8-repair
+    Test-ReleaseLayout
+    Invoke-InstalledOcr v030rc8-repair
+    Invoke-CheckedUninstall
+    Assert-Clean
+    Assert-Absent $new
+    Write-Output 'PASS official v0.3.0-rc.8 locked Update.exe in-place upgrade, OCR, repair and uninstall'
 }
 
 [IO.Directory]::Delete($migrationParent,$false)

@@ -2,6 +2,7 @@ use super::*;
 #[path = "ready.rs"]
 mod ready;
 use ready::Rule;
+pub(super) use ready::queue_id;
 #[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AutomationConfig {
@@ -13,6 +14,7 @@ pub struct AutomationConfig {
     pub search: bool,
     pub leader: bool,
     pub search_delay: i32,
+    pub show_draft_side: bool,
     pub bench_quick_swap: bool,
     pub grab: bool,
     pub keep: bool,
@@ -58,6 +60,7 @@ impl AutomationConfig {
             self.honor,
             self.auto_play_again,
             self.search && self.auto_play_again,
+            self.show_draft_side,
             self.bench_quick_swap,
             self.grab,
             self.spells,
@@ -130,10 +133,12 @@ impl LcuClient {
     }
     fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
         #[cfg(all(test, not(windows)))]
-        assert!(!worker_tests::active());
+        let url = worker_tests::endpoint(self.c.port, false, path);
+        #[cfg(not(all(test, not(windows))))]
+        let url = format!("https://127.0.0.1:{}{path}", self.c.port);
         self.ensure_active()?;
         self.http
-            .request(method, format!("https://127.0.0.1:{}{path}", self.c.port))
+            .request(method, url)
             .basic_auth("riot", Some(&self.c.password))
             .json(&body)
             .send()?
@@ -148,6 +153,31 @@ pub(super) trait Actions {
     fn play_again(&self) -> Result<()>;
     fn accept_ready_check(&self) -> Result<()>;
     fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()>;
+    fn selection_unchanged(&self, previous: &Value, swap: bool) -> Result<bool> {
+        let current = self.read("/lol-champ-select/v1/session")?;
+        let local = |session: &Value| {
+            session["myTeam"]
+                .as_array()?
+                .iter()
+                .find(|row| row["cellId"] == session["localPlayerCellId"])
+                .map(|row| {
+                    (
+                        row["championId"].clone(),
+                        row["spell1Id"].clone(),
+                        row["spell2Id"].clone(),
+                    )
+                })
+        };
+        Ok(current["isSpectating"] != true
+            && Selection::from_session(&current) == Selection::from_session(previous)
+            && local(&current) == local(previous)
+            && (!swap
+                || (current["timer"]["phase"] == previous["timer"]["phase"]
+                    && current["benchEnabled"] == previous["benchEnabled"]
+                    && current["benchChampions"] == previous["benchChampions"]
+                    && current["inventoryDraft"]["subsetChampionIds"]
+                        == previous["inventoryDraft"]["subsetChampionIds"])))
+    }
     fn save_game_settings(&self) -> Result<()> {
         self.post("/lol-game-settings/v1/save")
     }
@@ -160,8 +190,19 @@ pub(super) trait Actions {
     fn ready_region(&self) -> String {
         resolve_platform(|path| self.read(path).ok())
     }
-    fn vote_ally(&self, strategy: usize, party: &[String], me: &str) -> Result<()> {
+    fn vote_ally(&self, strategy: usize, party: &[String], me: &str) -> Result<bool> {
         let b = self.read("/lol-honor-v2/v1/ballot/")?;
+        if pick::number(&b["gameId"]).unwrap_or_default() == 0 {
+            return Err("点赞尚未开始".into());
+        }
+        let votes = pick::number(&b["votePool"]["votes"]).or_else(|| pick::number(&b["numVotes"]));
+        if votes == Some(0)
+            || b["honoredPlayers"]
+                .as_array()
+                .is_some_and(|p| !p.is_empty())
+        {
+            return Ok(false);
+        }
         let mut allies: Vec<_> = b["eligibleAllies"]
             .as_array()
             .into_iter()
@@ -203,7 +244,7 @@ pub(super) trait Actions {
             serde_json::json!({"honorType":"HEART","recipientPuuid":allies[0]}),
         )?;
 
-        Ok(())
+        Ok(true)
     }
 }
 impl AutomationConfig {
@@ -296,7 +337,6 @@ pub(super) struct Flow {
     manual: bool,
     previous: Option<i64>,
     patched: Option<(i64, usize, usize)>,
-    aram: Option<bool>,
     grabbed: Option<i64>,
 }
 #[derive(Clone, PartialEq)]
@@ -316,6 +356,57 @@ pub(super) fn bench_slots(session: &Value) -> Vec<i64> {
         .flatten()
         .map(|p| p["championId"].as_i64().unwrap_or_default().max(0))
         .collect()
+}
+
+// During subset selection only the local cards are exchangeable. Once
+// FINALIZATION starts, LCU exposes the team's full bench instead.
+fn swappable(
+    c: &impl Actions,
+    session: &Value,
+    bench: &[i64],
+    manual: Option<i64>,
+    pool: &[i64],
+) -> Result<Vec<i64>> {
+    let mut ids =
+        if session["allowSubsetChampionPicks"] == true && session["timer"]["phase"] == "BAN_PICK" {
+            let inline = &session["inventoryDraft"]["subsetChampionIds"];
+            let cards = if inline.is_array() {
+                inline.clone()
+            } else {
+                c.read("/lol-lobby-team-builder/champ-select/v1/subset-champion-list")?
+            };
+            cards
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+                .collect()
+        } else {
+            bench.to_vec()
+        };
+    ids.retain(|id| *id > 0 && manual.map_or_else(|| pool.contains(id), |m| m == *id));
+    if !ids.is_empty() {
+        let pickable = c.read("/lol-champ-select/v1/pickable-champion-ids")?;
+        let list = pickable.as_array().ok_or("可选英雄列表不可用")?;
+        ids.retain(|id| list.iter().any(|n| n == *id));
+    }
+    Ok(ids)
+}
+
+pub(super) fn same_game(s: &Value, flow: &Value) -> bool {
+    let mut game = None;
+    for field in [&s["gameId"], &flow["gameData"]["gameId"], &flow["gameId"]] {
+        if field.is_null() {
+            continue;
+        }
+        let Some(id) = pick::number(field) else {
+            return false;
+        };
+        if id > 0 && game.replace(id).is_some_and(|old| old != id) {
+            return false;
+        }
+    }
+    true
 }
 
 impl Selection {
@@ -384,7 +475,6 @@ impl Flow {
         self.grabbed = None;
         self.manual = false;
         self.previous = None;
-        self.aram = None;
         if matches!(phase, "ChampSelect" | "InProgress" | "GameStart") {
             self.honored = false;
             self.voted = false;
@@ -439,8 +529,10 @@ impl Flow {
                 let mut honor = Ok(());
                 if cfg.honor && !self.honored && time - self.start < 12000 {
                     if !self.voted {
-                        honor = c.vote_ally(cfg.strategy, &self.party, me);
-                        self.voted = honor.is_ok();
+                        match c.vote_ally(cfg.strategy, &self.party, me) {
+                            Ok(voted) => self.voted = voted,
+                            Err(e) => honor = Err(e),
+                        }
                     }
                     if self.voted {
                         honor = c.post("/lol-honor/v1/ballot");
@@ -492,10 +584,15 @@ impl Flow {
                     self.blocked = true;
                 })?;
                 let selection = Selection::from_session(&session);
-                if selection
-                    .team
-                    .iter()
-                    .any(|(cell, _, uid)| selection.cell == *cell && !uid.is_empty() && uid != me)
+                if session["isSpectating"] == true
+                    || session["myTeam"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|p| p["puuid"] == me && p["cellId"] != selection.cell)
+                    || selection.team.iter().any(|(cell, _, uid)| {
+                        selection.cell == *cell && !uid.is_empty() && uid != me
+                    })
                 {
                     self.pending = None;
                     self.blocked = true;
@@ -512,8 +609,7 @@ impl Flow {
                     self.manual = true;
                     self.pending = None;
                 }
-                let disabled = session["benchEnabled"] == false;
-                let blocked = disabled || session["timer"]["phase"] == "FINALIZATION";
+                let blocked = session["benchEnabled"] == false;
                 self.blocked = blocked;
                 *next = bench_slots(&session);
                 let local = session["localPlayerCellId"].as_i64().filter(|id| *id >= 0);
@@ -526,17 +622,6 @@ impl Flow {
                     self.pending = None;
                     return Ok(());
                 };
-                if let Some(id) = swap.filter(|_| cfg.bench_quick_swap) {
-                    if blocked {
-                        return Err("当前阶段不可换入".into());
-                    }
-                    if !next.contains(&id) {
-                        return Err("目标已离席".into());
-                    }
-                    self.pending = None;
-                    self.draft_session = None;
-                    return c.manual_swap(id, me);
-                }
                 let Some(current) = player["championId"].as_i64().filter(|i| *i > 0) else {
                     self.pending = None;
                     return Ok(());
@@ -550,10 +635,36 @@ impl Flow {
                     self.manual = true;
                     self.pending = None;
                 }
-                if cfg.grab
-                    && !blocked
-                    && !self.manual
-                    && let Some(id) = cfg.target(current, next)
+                let manual = swap.filter(|_| cfg.bench_quick_swap);
+                let auto = session["benchEnabled"] == true && cfg.grab && !self.manual;
+                let candidates = if !blocked && (manual.is_some() || (auto && !cfg.pool.is_empty()))
+                {
+                    swappable(c, &session, next, manual, &cfg.pool)
+                } else {
+                    Ok(Vec::new())
+                };
+                let mut swap_error = None;
+                let candidates = candidates.unwrap_or_else(|error| {
+                    swap_error = Some(error);
+                    Vec::new()
+                });
+                if let Some(id) = manual {
+                    if blocked {
+                        return Err("当前阶段不可换入".into());
+                    }
+                    if !candidates.contains(&id) {
+                        return Err("目标当前不可换入".into());
+                    }
+                    self.pending = None;
+                    if !c.selection_unchanged(&session, true)? {
+                        return Err("选人已变化，请重新选择".into());
+                    }
+                    c.manual_swap(id, me)?;
+                    self.draft_session = None;
+                    return Ok(());
+                }
+                if auto
+                    && let Some(id) = cfg.target(current, &candidates)
                     && (self.grabbed != Some(current)
                         || cfg.pool.iter().position(|x| *x == id)
                             < cfg.pool.iter().position(|x| *x == current))
@@ -563,8 +674,11 @@ impl Flow {
                     }
                     if time - self.pending.unwrap().1 >= cfg.delay as i64 {
                         self.pending = None;
-                        self.draft_session = None;
+                        if !c.selection_unchanged(&session, true)? {
+                            return Ok(());
+                        }
                         c.swap_bench_champion(id, me)?;
+                        self.draft_session = None;
                         self.grabbed = Some(id);
                         self.previous = Some(id);
                         return Ok(());
@@ -577,14 +691,14 @@ impl Flow {
                     self.patched = None;
                 }
                 if cfg.spells && self.patched != Some(key) {
-                    if self.aram.is_none() {
-                        let q = c.read("/lol-gameflow/v1/session")?;
-                        self.aram = Some(matches!(
-                            q["gameData"]["queue"]["id"].as_i64().ok_or("队列未知")?,
-                            450 | 2400
-                        ));
+                    let q = c.read("/lol-gameflow/v1/session")?;
+                    if q.get("phase").is_some_and(|p| p != "ChampSelect")
+                        || !same_game(&session, &q)
+                    {
+                        return Ok(());
                     }
-                    if self.aram != Some(true) {
+                    let queue = queue_id(&session, &q).ok_or("队列未知")?;
+                    if !matches!(ready::mode(queue), 450 | 2400) {
                         return Ok(());
                     }
                     let ids = if cfg.spell_strategy == 1 {
@@ -598,6 +712,16 @@ impl Flow {
                         && *a > 0
                         && *b > 0
                     {
+                        if player["spell1Id"] == *a && player["spell2Id"] == *b {
+                            self.patched = Some(key);
+                            return Ok(());
+                        }
+                        if c.read("/lol-summoner/v1/current-summoner")?["puuid"] != me
+                            || !c.selection_unchanged(&session, false)?
+                        {
+                            self.patched = Some(key);
+                            return Ok(());
+                        }
                         c.write(
                             "/lol-champ-select/v1/session/my-selection",
                             reqwest::Method::PATCH,
@@ -608,12 +732,16 @@ impl Flow {
                         return Err("双召组合无效".into());
                     }
                 }
+                if let Some(error) = swap_error {
+                    return Err(error);
+                }
             }
             _ => {}
         }
         Ok(())
     }
 }
+
 #[cfg(test)]
 #[path = "flow_tests.rs"]
 mod flow_tests;

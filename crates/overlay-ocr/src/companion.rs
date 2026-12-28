@@ -1,4 +1,5 @@
-//! Refresh every 250 ms. Change context on session changes and clear on revocation.
+//! Refresh timed frames every 250 ms. Draft badges persist until replaced or cleared.
+//! Change context on session changes and clear on revocation.
 //! Coordinates are physical pixels relative to the foreground client origin.
 #[cfg(windows)]
 mod win;
@@ -92,6 +93,10 @@ use std::sync::atomic::AtomicUsize;
 static HIDDEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static FOLD: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 impl Hud {
+    #[cfg(windows)]
+    pub fn set_draft_window(&self, hwnd: isize) {
+        self.inner.set_draft_window(hwnd);
+    }
     pub fn shortcuts() -> bool {
         KEYS.load(Ordering::Relaxed)
     }
@@ -555,28 +560,30 @@ pub(crate) mod layout {
     fn row(text: String, tone: Tone) -> Row {
         Row { text, tone }
     }
-    // The cropped reference ends inside the client. Reconstruct its width
-    // from the centred countdown, then scale against the physical client.
+    // Physical client coordinates. The ten bench portraits are centred as a group.
+    // Leave the history line below each player's name unobstructed.
     pub fn draft_plan(badges: &[DraftBadge], w: i32, h: i32) -> Option<Plan> {
         if w <= 0 || h <= 0 {
             return None;
         }
-        let x = |v: i32| (v * w + 938) / 1876;
-        let y = |v: i32| (v * h + 528) / 1056;
+        let x = |v: i32| (v * w + 1000) / 2000;
+        let y = |v: i32| (v * h + 560) / 1121;
         let mut tiles = vec![];
         for b in badges {
             let rect = match b.slot {
-                Slot::Bench(i) if i <= (1876 - 511 - 82) / 86 => Rect {
-                    x: x(511 + 86 * i as i32),
-                    y: y(88),
-                    w: x(82),
-                    h: y(24),
+                Slot::Bench(i) if i < 10 => Rect {
+                    // Ten equal bench cells span 46.1% of the browser.
+                    // Clear the entire countdown below the portraits (bottom ~13.7%).
+                    x: (w * (2952 + 461 * i as i32) + 5000) / 10000 - x(86) / 2,
+                    y: y(164),
+                    w: x(86),
+                    h: y(25),
                 },
                 Slot::Team(i) if i < 5 => Rect {
-                    x: x(317),
-                    y: y(171 + 117 * i as i32),
-                    w: x(117),
-                    h: y(53),
+                    x: x(350),
+                    y: y(181 + (251 * i as i32 + 1) / 2),
+                    w: x(125).max(68),
+                    h: y(56),
                 },
                 _ => continue,
             };
@@ -608,11 +615,15 @@ pub(crate) mod layout {
         }
         (!tiles.is_empty()).then_some(Plan {
             tiles,
-            font: x(17).min(y(18)),
+            font: x(18).min(y(19)).max(10),
             pages: 1,
             tabs: vec![],
             limits: (0, 0),
         })
+    }
+    pub fn trim_draft(plan: &mut Plan, mut on_screen: impl FnMut(Rect) -> bool, above: &[Rect]) {
+        plan.tiles
+            .retain(|tile| on_screen(tile.rect) && !above.iter().any(|r| tile.rect.intersects(*r)));
     }
     #[test]
     fn draft_scale_replay() {
@@ -627,7 +638,7 @@ pub(crate) mod layout {
         for i in 0..5 {
             badges.push(DraftBadge {
                 slot: Slot::Team(i),
-                text: "B 50.4%\n第74/173".into(),
+                text: "B 50.4%\n英雄榜 #74".into(),
                 me: i == 2,
             });
         }
@@ -636,6 +647,7 @@ pub(crate) mod layout {
             (1280, 720),
             (1600, 900),
             (1920, 1080),
+            (2000, 1121),
             (2560, 1440),
         ] {
             let plan = draft_plan(&badges, w, h).unwrap();
@@ -643,11 +655,21 @@ pub(crate) mod layout {
             for (i, t) in plan.tiles.iter().enumerate() {
                 assert!(t.rect.x + t.rect.w <= w && t.rect.y + t.rect.h <= h);
                 assert!(!plan.tiles[..i].iter().any(|a| a.rect.intersects(t.rect)));
+                if matches!(badges[i].slot, Slot::Bench(_)) {
+                    assert!(t.rect.y * 100 > h * 14);
+                    assert_eq!(t.rect.y, plan.tiles[0].rect.y);
+                }
                 if w == 1920 {
                     println!("slot {:?} {:?}", badges[i].slot, t.rect)
                 }
             }
             assert!(plan.tiles[1].rect.x - plan.tiles[0].rect.x > plan.tiles[0].rect.w * 2);
+            let mut clipped = plan;
+            let covered = clipped.tiles[1].rect;
+            let edge = clipped.tiles[0].rect.x;
+            trim_draft(&mut clipped, |r| r.x >= edge, &[covered]);
+            assert_eq!(clipped.tiles.len(), 4);
+            assert!(clipped.tiles.iter().all(|t| !t.rect.intersects(covered)));
         }
         assert!(draft_plan(&badges, 0, 0).is_none());
     }
@@ -1144,6 +1166,39 @@ mod tests {
     }
 }
 
+// Keep a live client binding for the entire draft, including focus changes.
+// The caller supplies only a still-valid (HWND, PID) pair.
+#[cfg(any(windows, test))]
+fn draft_anchor(
+    bound: Option<isize>,
+    front: isize,
+    owner: isize,
+    assistant: isize,
+    own_process: bool,
+) -> Option<isize> {
+    if front == 0 {
+        return None;
+    }
+    if front == assistant {
+        return bound.filter(|_| own_process);
+    }
+    (!own_process && owner != 0 && bound.is_none_or(|client| client == owner)).then_some(owner)
+}
+
+#[test]
+fn draft_focus_binding() {
+    let bound = Some(10);
+    assert_eq!(draft_anchor(None, 10, 10, 20, false), bound);
+    assert_eq!(draft_anchor(bound, 11, 10, 20, false), bound);
+    assert_eq!(draft_anchor(bound, 20, 20, 20, true), bound);
+    assert_eq!(draft_anchor(bound, 20, 20, 20, false), None);
+    assert_eq!(draft_anchor(bound, 21, 21, 20, true), None);
+    assert_eq!(draft_anchor(bound, 30, 30, 20, false), None);
+    assert_eq!(draft_anchor(bound, 20, 20, 0, true), None);
+    assert_eq!(draft_anchor(None, 20, 20, 20, true), None);
+    assert_eq!(draft_anchor(None, 30, 30, 20, false), Some(30));
+}
+
 #[cfg(windows)]
 pub use win::{DraftKeys, draft_exposed, place_draft, summon_draft};
 
@@ -1158,6 +1213,20 @@ fn side(work: Rect, client: Rect, width: i32, height: i32) -> Option<(i32, i32)>
         .find(|x| *x >= work.x && x + width <= work.x + work.w)
         .map(|x| (x, y))
 }
+#[cfg(any(windows, test))]
+fn draft_origin(work: Rect, client: Rect, w: i32, h: i32) -> (i32, i32) {
+    side(work, client, w, h).unwrap_or_else(|| {
+        // No external strip fits. Use the edge that covers less of the client.
+        let right = work.x + (work.w - w).max(0);
+        let x = if client.x - work.x > work.x + work.w - client.x - client.w {
+            work.x
+        } else {
+            right
+        };
+        (x, client.y.clamp(work.y, work.y + (work.h - h).max(0)))
+    })
+}
+
 #[test]
 fn draft_edges() {
     let w = Rect {
@@ -1167,6 +1236,19 @@ fn draft_edges() {
         h: 1040,
     };
     assert_eq!(side(w, w, 360, 640), None);
+    assert_eq!(draft_origin(w, w, 360, 640), (-360, -200));
+    assert_eq!(draft_origin(w, w, 540, 1200), (-540, -200));
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: 2000,
+        h: 1121,
+    };
+    for scale in [100, 125, 150, 200] {
+        let (x, y) = draft_origin(full, full, 374 * scale / 100, 632 * scale / 100);
+        println!("2000x1121 dpi={scale}% draft=({x},{y})");
+        assert_eq!((x, y), (2000 - 374 * scale / 100, 0));
+    }
     assert_eq!(
         side(
             w,
