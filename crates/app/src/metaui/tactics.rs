@@ -4,8 +4,81 @@ mod priority;
 use core_model::{ChampionMeta, MetaSnapshot, Recommendation};
 pub(crate) use priority::Cue;
 
+// Outcome statistics stay outside the mechanics and ownership model.
+fn card_stats(
+    h: &ChampionMeta,
+    d: &MetaSnapshot,
+    s: &MetaSnapshot,
+    data: &core_model::KitChampion,
+) -> std::collections::HashMap<i64, String> {
+    let mut out = std::collections::HashMap::new();
+    if s.source != "aramkit" || h.games == 0 || !(0.0..=100.).contains(&h.win_rate) {
+        return out;
+    }
+    let mut rows = vec![];
+    for a in &h.augments {
+        if a.id <= 0
+            || a.low_sample
+            || !(1..=h.games).contains(&a.games)
+            || !(0.0..=100.).contains(&a.win_rate)
+            || h.augments.iter().filter(|x| x.id == a.id).count() != 1
+        {
+            continue;
+        }
+        let mut assets = s
+            .assets
+            .iter()
+            .filter(|x| x.id == a.id && x.icon.starts_with("augment/"));
+        let Some(asset) = assets.next() else { continue };
+        if assets.next().is_some() {
+            continue;
+        }
+        let quality = match asset.rarity.as_deref() {
+            Some("silver") => "银色",
+            Some("gold") => "金色",
+            Some("prismatic") => "棱彩",
+            _ => continue,
+        };
+        rows.push((a, asset, quality));
+    }
+    for &(a, asset, quality) in &rows {
+        if title(d, a.id) != Some(asset.name.as_str())
+            || asset.name.trim().is_empty()
+            || d.assets
+                .iter()
+                .filter(|x| x.id == a.id && x.icon.starts_with("augment/"))
+                .any(|x| x.rarity != asset.rarity)
+        {
+            continue;
+        }
+        let peers = rows.iter().filter(|x| x.2 == quality);
+        let total = peers.clone().count();
+        let rank = 1 + peers.filter(|x| x.0.win_rate > a.win_rate).count();
+        let Some(native) = super::native_card(data, a) else {
+            continue;
+        };
+        out.insert(
+            a.id,
+            format!(
+                "{} #{} · 选取率{:.2}%\n{:+.2}pp · 胜率{:.2}%\n{quality}胜率 {rank}/{total} · {}场",
+                native.tier,
+                native.rank,
+                native.pick_rate,
+                a.win_rate - h.win_rate,
+                a.win_rate,
+                a.games
+            ),
+        );
+    }
+    out
+}
+
 pub(crate) struct Context {
     hero: ChampionMeta,
+    pub(crate) card_stats: std::collections::HashMap<i64, String>,
+    pick_rates: std::collections::HashMap<i64, f64>,
+    stages: std::collections::BTreeMap<u8, Vec<core_model::KitAugment>>,
+    combos: Vec<Recommendation>,
     profile: priority::Profile,
     dict: MetaSnapshot,
     items: Vec<Recommendation>,
@@ -48,7 +121,8 @@ impl ShopPage {
         let section = match r.group.as_str() {
             "出门装" => Self::Starter,
             "鞋子" => Self::Boots,
-            "核心三件套" => Self::Core,
+            "核心三件套" | "出装顺序" => Self::Core,
+            "海克斯专属出装" if r.ids.len() > 1 => Self::Core,
             // Single core items, including augment-specific upgrades, belong with popular items.
             _ => Self::Popular,
         };
@@ -220,6 +294,23 @@ fn affinity(name: &str, item: &str, summary: &str) -> Option<&'static str> {
     }
 }
 impl Context {
+    /// Show a checkable figure when there is no distinct recommendation.
+    pub(crate) fn hud_caption(&self, p: &Pick) -> String {
+        if p.cue == Cue::None
+            && p.label == "可选"
+            && self.compatible
+            && self.source == "aramkit"
+            && p.games > 0
+            && let Some(rate) = self.pick_rates.get(&p.id)
+        {
+            return format!("总选取率 {rate:.2}%");
+        }
+        p.caption()
+    }
+    pub(crate) fn item_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.items.iter().flat_map(|r| r.ids.iter().copied())
+    }
+
     // Build once per snapshot/hero/band. Only retain this hero and relevant assets.
     pub fn new(h: &ChampionMeta, d: &MetaSnapshot, s: &MetaSnapshot) -> Self {
         let patch = &s.patch_version;
@@ -255,22 +346,19 @@ impl Context {
                 || d.patch_version
                     .strip_prefix(&format!("{patch}."))
                     .is_some_and(|rest| rest.split('.').all(|p| p.parse::<u32>().is_ok())));
-        let mut items = s.equipment.get(&h.id).cloned().unwrap_or_default();
-        for item in &mut items {
-            if item.augment.is_some() {
-                item.win_rate = 0.;
-            }
-        }
+        let data = band.and_then(|b| super::kit(s, b, h.id));
+        let items = band
+            .and_then(|b| super::equipment_rows(s, b, h.id))
+            .map(|rows| rows.into_owned())
+            .unwrap_or_default();
         let mut hero = h.clone();
-        for aug in &mut hero.augments {
-            aug.win_rate = 0.;
-        }
         hero.augments.sort_by_key(|a| a.id);
         let mut dict = MetaSnapshot {
             patch_version: d.patch_version.clone(),
             source: d.source.clone(),
             dictionary_revision: d.dictionary_revision,
             updated_at: d.updated_at,
+            kit: Default::default(),
             bands: Default::default(),
             champions: vec![],
             equipment: Default::default(),
@@ -287,7 +375,15 @@ impl Context {
         } else {
             Default::default()
         };
+        let data = data.filter(|_| compatible);
+        let card_stats = data.map(|x| card_stats(h, d, s, x)).unwrap_or_default();
         Self {
+            pick_rates: h.augments.iter().filter_map(|a| {
+                Some((a.id, super::native_card(data?, a)?.pick_rate))
+            }).collect(),
+            stages: data.map(|x| x.stages.clone()).unwrap_or_default(),
+            combos: data.map(|x| x.combos.clone()).unwrap_or_default(),
+            card_stats,
             hero,
             profile,
             dict,
@@ -297,6 +393,19 @@ impl Context {
             patch: patch.clone(),
             compatible,
         }
+    }
+    pub(crate) fn overall_rate(&self, id: i64) -> Option<f64> {
+        self.hero
+            .augments
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.win_rate)
+    }
+    pub(crate) fn stage(&self, round: u8, id: i64) -> Option<&core_model::KitAugment> {
+        self.stages
+            .get(&round)?
+            .iter()
+            .find(|row| row.id == id && row.games > 0)
     }
     pub fn advise(
         &self,
@@ -442,6 +551,20 @@ impl Context {
                     }
                     if score.label == "低样本" && p.label != "低样本" {
                         reasons.push("低样本".into());
+                    }
+                    if let Some(n) = round
+                        && let Some(row) = self.stage(n, id)
+                    {
+                        reasons.push(format!("第{n}轮 · {}", super::kit_line(row)));
+                    }
+                    for &(other, name) in &known {
+                        if let Some(row) = self.combos.iter().find(|r| {
+                            r.games > 0
+                                && (0.0..=100.).contains(&r.win_rate)
+                                && (r.ids == [id, other] || r.ids == [other, id])
+                        }) {
+                            reasons.push(format!("与{name}组合 · {}", super::combo_line(row)));
+                        }
                     }
                     p.reason = reasons.join(" · ");
                 }
@@ -716,6 +839,13 @@ mod tests {
                 c.items[0].clone(),
             ],
         );
+        s.kit
+            .bands
+            .entry("high".into())
+            .or_default()
+            .entry(c.hero.id)
+            .or_default()
+            .equipment = s.equipment.remove(&c.hero.id).unwrap();
         let ctx = Context::new(&s.bands["high"][0], &d, &s);
         assert_eq!(ctx.band, "high");
         assert_eq!(ctx.source, s.source);
@@ -853,4 +983,68 @@ mod tests {
         c.dict.assets.last_mut().unwrap().description = "参与击杀后获得移速".into();
         assert_eq!(get(&c, Some(1))[0].label, "可选");
     }
+}
+
+#[test]
+fn displayed_rates_rank_before_rounding() {
+    let mut s = meta_data::sample();
+    s.source = "aramkit".into();
+    s.patch_version = "16.24".into();
+    s.assets.clear();
+    let h = &mut s.champions[0];
+    h.games = 10000;
+    h.win_rate = 50.;
+    h.augments.clear();
+    for (i, rate) in [53., 53., 52.99, 60., 70.].into_iter().enumerate() {
+        let id = i as i64 + 1;
+        h.augments.push(core_model::AugmentMeta {
+            id,
+            games: 800,
+            low_sample: i == 4,
+            win_rate: rate,
+        });
+        s.assets.push(core_model::Asset {
+            id,
+            name: id.to_string(),
+            icon: "augment/test".into(),
+            rarity: Some(if i == 3 { "gold" } else { "silver" }.into()),
+            description: String::new(),
+            summary: String::new(),
+            price: None,
+        });
+    }
+    let data = s
+        .kit
+        .bands
+        .entry("all".into())
+        .or_default()
+        .entry(h.id)
+        .or_default();
+    data.augments = h
+        .augments
+        .iter()
+        .map(|a| core_model::KitAugment {
+            id: a.id,
+            tier: "A".into(),
+            rank: 7,
+            pick_rate: 3.25,
+            win_rate: a.win_rate,
+            games: a.games,
+        })
+        .collect();
+    let check = |s: &MetaSnapshot| Context::new(&s.champions[0], s, s).card_stats;
+    let m = check(&s);
+    assert_eq!(m.len(), 4);
+    assert_eq!(m[&1], m[&2]);
+    assert!(m[&1].starts_with("A #7 · 选取率3.25%"));
+    assert!(m[&1].ends_with("银色胜率 1/3 · 800场"));
+    assert!(m[&3].ends_with("52.99%\n银色胜率 3/3 · 800场"));
+    assert!(m[&4].ends_with("金色胜率 1/1 · 800场"));
+    let mut d = s.clone();
+    d.patch_version = "16.23".into();
+    assert!(Context::new(&s.champions[0], &d, &s).card_stats.is_empty());
+    s.assets.push(s.assets[0].clone());
+    assert!(!check(&s).contains_key(&1));
+    s.assets.retain(|x| x.id != 3);
+    assert!(!check(&s).contains_key(&3));
 }

@@ -364,6 +364,7 @@ pub(super) fn parse_live(
         } else {
             (i as i64 + 1) * 100
         };
+        let mut parties = std::collections::BTreeMap::<i64, Vec<usize>>::new();
         for p in side {
             let normalized = normalized_labels(p);
             let p = normalized.as_ref();
@@ -475,6 +476,16 @@ pub(super) fn parse_live(
                             .as_str()
                             .filter(|id| ordinary_id(id) && *id != "0")
                             .map(str::to_owned);
+                        // Keep explicit groups authoritative and separate from numeric IDs.
+                        if seat.premade_group_id.is_none()
+                            && let Some(group) =
+                                pick::number(&p["teamParticipantId"]).filter(|n| *n > 0)
+                        {
+                            parties
+                                .entry(group)
+                                .or_default()
+                                .push(live.participants.len());
+                        }
                     }
                     seat.puuid = id;
                     seat.riot_name = bare.into();
@@ -486,6 +497,14 @@ pub(super) fn parse_live(
             }
             seats.push(view);
             live.participants.push(seat);
+        }
+        for (group, members) in parties {
+            if members.len() > 1 {
+                for index in members {
+                    live.participants[index].premade_group_id =
+                        Some(format!("team:{team}:{group}"));
+                }
+            }
         }
     }
     (live, seats)
@@ -612,6 +631,11 @@ mod live_tests {
             (start..start+5).map(|i|json!({"puuid":format!("uid{i}"),"championId":i,"obfuscatedPuuid":"","platformId":"TENCENT"})).collect::<Vec<_>>()
         };
         let mut game = json!({"phase":"InProgress","gameData":{"gameId":12,"teamOne":team(1),"teamTwo":team(6)}});
+        for key in ["teamOne", "teamTwo"] {
+            for i in 0..2 {
+                game["gameData"][key][i]["teamParticipantId"] = json!(11);
+            }
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "http://{}/lol-gameflow/v1/session",
@@ -653,6 +677,7 @@ mod live_tests {
         let (m, seats) = parse_live("HN1", &first, false, None);
         assert_eq!(roster_counts(&m).map(|s| (s.seats, s.visible)), [(5, 0); 2]);
         assert!(seats.iter().all(|s| s.identity == Pending));
+        assert!(m.participants.iter().all(|p| p.premade_group_id.is_none()));
         assert!(m.participants.iter().all(|p| p.puuid.is_empty()));
         let me = json!({"platformId":"HN1","puuid":"uid7","gameName":"Test7","tagLine":"ABC"});
         let (m, seats) = parse_live("HN1", &first, false, Some(&me));
@@ -661,6 +686,10 @@ mod live_tests {
         assert_eq!(roster_counts(&m).map(|s| s.visible), [0, 1]);
         let (m, _) = parse_live("HN1", &read(), false, Some(&me));
         assert_eq!(roster_counts(&m).map(|s| s.visible), [5, 5]);
+        let party = |i: usize| m.participants[i].premade_group_id.as_deref();
+        assert!(party(0).is_some() && party(0) == party(1));
+        assert!(party(5).is_some() && party(5) == party(6));
+        assert_ne!(party(0), party(5));
         server.join().unwrap();
     }
 
@@ -977,4 +1006,42 @@ fn public_group_only() {
             .iter()
             .all(|p| p.premade_group_id.is_none())
     );
+}
+
+#[test]
+fn gameflow_team_participant_groups() {
+    use serde_json::json;
+    let mut game = json!({"phase":"InProgress","gameData":{"gameId":42,"teamOne":[
+        {"puuid":"a","gameName":"Alpha","teamParticipantId":7},
+        {"puuid":"b","gameName":"Bravo","teamParticipantId":"7"},
+        {"puuid":"c","gameName":"Charlie","teamParticipantId":9},
+        {"puuid":"d","gameName":"Delta","teamParticipantId":9,"isHidden":true},
+        {"puuid":"e","gameName":"Echo","teamParticipantId":7,"premadeGroupId":"prior"}
+    ],"teamTwo":[
+        {"puuid":"f","gameName":"Foxtrot","teamParticipantId":7},
+        {"puuid":"g","gameName":"Golf","teamParticipantId":7},
+        {"puuid":"h","gameName":"Hotel","teamParticipantId":0},
+        {"puuid":"i","gameName":"India","teamParticipantId":"0"}
+    ]}});
+    let groups = |game: &Value| {
+        parse_live("HN1", game, false, None)
+            .0
+            .participants
+            .into_iter()
+            .map(|p| p.premade_group_id)
+            .collect::<Vec<_>>()
+    };
+    let ids = groups(&game);
+    assert!(ids[0].is_some() && ids[0] == ids[1]);
+    assert!(ids[5].is_some() && ids[5] == ids[6] && ids[5] != ids[0]);
+    assert_eq!(ids[4].as_deref(), Some("prior"));
+    for i in [2, 3, 7, 8] {
+        assert!(ids[i].is_none());
+    }
+    game["gameData"]["teamOne"][1]["puuid"] = json!("a");
+    game["gameData"]["teamTwo"][1]["teamParticipantId"] = json!("07");
+    let ids = groups(&game);
+    for i in [0, 1, 5, 6] {
+        assert!(ids[i].is_none());
+    }
 }

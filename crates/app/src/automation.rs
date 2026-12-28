@@ -86,37 +86,6 @@ impl Dashboard {
                 }
             }
         });
-        ui.card().w_fill().p(16).gap(8).children(|ui| {
-            ui.row().items_center().gap(16).children(|ui| {
-                ui.heading("选人");
-                self.tips_switch(ui);
-                #[cfg(windows)]
-                {
-                    use overlay_ocr::companion::Hud;
-                    let mut keys = Hud::shortcuts();
-                    if ui.switch(&mut keys, "浮窗快捷键").changed() {
-                        Hud::set_shortcuts(keys);
-                    }
-                }
-            });
-            #[cfg(windows)]
-            ui.text("Ctrl + Shift + F9  显隐浮窗    Ctrl + Shift + F10  收折或展开")
-                .text_sm()
-                .muted();
-        });
-        skin::section(ui, I::Users, "海克斯大乱斗 · 局内浮窗", |ui| {
-            ui.flow().w_fill().items_center().gap(18).children(|ui| {
-                self.idle_assist_switch(ui);
-                self.health_switch(ui);
-            });
-            action(
-                ui,
-                paused,
-                &mut c.borderless,
-                "选人时将全屏改为无边框并保存",
-            );
-            self.shop_settings(ui);
-        });
         skin::section(ui, I::Clock, "对局流程", |ui| {
             if let Some(msg) = self.worker.as_ref().and_then(|w| w.automation_warning()) {
                 ui.text(format!("最近 30 秒 · {msg}"));
@@ -145,6 +114,40 @@ impl Dashboard {
             delay(ui, &mut rule.delay, 9, "秒");
             if rule != c.ready.get(mode).copied().unwrap_or_default() {
                 c.ready.insert(*mode, rule);
+            }
+        });
+        ui.card().w_fill().p(16).gap(8).children(|ui| {
+            ui.flow().w_fill().items_center().gap(8).children(|ui| {
+                ui.heading("选人");
+                self.tips_switch(ui);
+                self.draft_launcher(ui);
+                #[cfg(windows)]
+                {
+                    use overlay_ocr::companion::Hud;
+                    let mut keys = Hud::shortcuts();
+                    if ui.switch(&mut keys, "浮窗快捷键").changed() {
+                        Hud::set_shortcuts(keys);
+                    }
+                }
+            });
+            #[cfg(windows)]
+            ui.text("Ctrl + Shift + F9  显隐浮窗    Ctrl + Shift + F10  收折或展开")
+                .text_sm()
+                .muted();
+        });
+        skin::section(ui, I::Users, "海克斯大乱斗 · 局内浮窗", |ui| {
+            self.idle_assist_switch(ui);
+            action(
+                ui,
+                paused,
+                &mut c.borderless,
+                "选人时将全屏改为无边框并保存",
+            );
+            self.game_window_settings(ui);
+            self.shop_settings(ui);
+            self.with_pick_key(|app| app.assist_panel(ui));
+            if self.in_progress() {
+                self.game_window_controls(ui);
             }
         });
         skin::section(ui, I::Award, "赛后 · 所有模式", |ui| {
@@ -182,7 +185,7 @@ impl Dashboard {
                     ui.text("推荐分段");
                     ui.tabs(
                         &mut c.spell_band,
-                        &[(0, "全分段"), (1, "娱乐段"), (2, "中分段"), (3, "高分段")],
+                        &[(0, "全分段"), (3, "高分段")],
                     );
                 }
                 self.hero_pool(ui, &mut c.pool);
@@ -192,8 +195,16 @@ impl Dashboard {
             ui.switch(&mut c.history, "自动加载双方战绩");
             ui.tabs(
                 &mut c.count,
-                &[(10, "近 10 场"), (20, "近 20 场"), (30, "近 30 场")],
+                &[
+                    (10, "近 10 场"),
+                    (20, "近 20 场"),
+                    (30, "近 30 场"),
+                    (50, "近 50 场"),
+                ],
             );
+            let mut show_flash = !c.hide_flash_tag;
+            ui.switch(&mut show_flash, "显示闪现异位标签");
+            c.hide_flash_tag = !show_flash;
             ui.text("判定开黑所需同队场次");
             ui.tabs(
                 &mut self.min,

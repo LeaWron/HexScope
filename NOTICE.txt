@@ -4,7 +4,7 @@ HexScope isn't endorsed by Riot Games and doesn't reflect the views or opinions 
 
 《英雄联盟》游戏文本版权归 Riot Games, Inc. 所有。
 游戏数据与本地化文本来源：CommunityDragon（https://raw.communitydragon.org/）
-强化、装备与英雄统计数据来源：AramHex（https://github.com/czgreat/aramhex-data）
+强化、装备与英雄统计数据来源：ARAMKit（https://aramkit.cn/zh-CN）
 海克斯大乱斗 16.24 英雄调整表根据 League of Legends Wiki 贡献者的 ARAM 和 ARAM: Mayhem 表整理并译写，按模式合并修正，另核对 Riot 版本公告。该数据表沿用 CC BY-SA 3.0（https://creativecommons.org/licenses/by-sa/3.0/）。
 https://wiki.leagueoflegends.com/en-us/ARAM
 https://wiki.leagueoflegends.com/en-us/ARAM%3A_Mayhem
@@ -102,7 +102,7 @@ is furnished to do so, subject to the following conditions:
 
 LeagueAkari v1.5.1
 https://github.com/LeagueAkari/LeagueAkari/tree/v1.5.1
-下列 MIT 许可仅适用于本产品参考的 LeagueAkari 评分组件、战绩详情表格分组和中文翻译，不授予对 HexScope 整个项目的许可。
+下列 MIT 许可仅适用于本产品参考的 LeagueAkari 评分组件、战绩详情表格分组、个人战绩表现标签（14557723）和中文翻译，不授予对 HexScope 整个项目的许可。
 
 MIT License
 

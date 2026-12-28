@@ -9,18 +9,12 @@ pub trait SyncClient {
     fn sync(&self, patch: &str) -> Result<MetaSnapshot, &'static str>;
 }
 pub struct CDragon;
-pub struct AramHex;
+mod kit_cache;
 impl SyncClient for CDragon {
     fn sync(&self, _: &str) -> Result<MetaSnapshot, &'static str> {
         sync_cdragon_dictionary().map_err(|_| "字典同步失败")
     }
 }
-impl SyncClient for AramHex {
-    fn sync(&self, _: &str) -> Result<MetaSnapshot, &'static str> {
-        sync_aramhex_meta().map_err(|_| "统计同步失败")
-    }
-}
-
 pub const SPELLS: &[(i64, &str, &str)] = &[
     (4, "SummonerFlash", "闪现"),
     (32, "SummonerSnowball", "标记 / 雪球"),
@@ -213,7 +207,7 @@ pub fn sample() -> MetaSnapshot {
         })
         .collect();
     MetaSnapshot {
-        source: "aramhex".into(),
+        source: "aramkit".into(),
         patch_version: "演示".into(),
         champions,
         ..Default::default()

@@ -1,3 +1,38 @@
+// Only orthographic variants observed in the zh_CN recognition vocabulary.
+// Similar-looking but different words (e.g. 鸣/呜) must stay distinct.
+pub(crate) fn title_glyph(c: char) -> char {
+    match c {
+        '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+        '茲' => '兹',
+        '豬' => '猪',
+        '疊' => '叠',
+        '強' => '强',
+        '別' => '别',
+        '奧' => '奥',
+        '黃' => '黄',
+        '麵' => '面',
+        '弾' | '彈' => '弹',
+        '瀕' => '濒',
+        '脈' => '脉',
+        '呑' => '吞',
+        '惡' => '恶',
+        '嗚' => '呜',
+        _ => c,
+    }
+}
+
+/// Match the same localized title in the OCR vocabulary and the game dictionary.
+/// The mode has both 罪恶快感 and 罪恶快感！ with different IDs.
+pub fn title_key(s: &str) -> String {
+    s.chars()
+        .map(title_glyph)
+        .filter(|c| {
+            !c.is_whitespace() && !"，。、「」『』【】《》…·—–‘’“”?.,:;()[]-'\"".contains(*c)
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct OcrLine {
     pub text: String,
@@ -18,7 +53,7 @@ pub struct Hint {
 #[path = "native.rs"]
 mod native;
 #[cfg(windows)]
-pub use native::{Screen, recognize_rgba};
+pub use native::{Screen, choice_button, recognize_rgba};
 
 #[cfg(not(windows))]
 mod unavailable {
@@ -61,13 +96,40 @@ fn game(path: &[u16]) -> bool {
     String::from_utf16_lossy(name).eq_ignore_ascii_case("League of Legends.exe")
 }
 #[cfg(any(windows, test))]
+pub(crate) fn rgba_len(w: i32, h: i32) -> Option<usize> {
+    usize::try_from(w)
+        .ok()?
+        .checked_mul(usize::try_from(h).ok()?)?
+        .checked_mul(4)
+}
+#[cfg(any(windows, test))]
 fn crop(w: i32, h: i32) -> Option<[i32; 4]> {
-    if !(640..=16384).contains(&w) || !(360..=8640).contains(&h) {
+    if w < 640 || h < 360 {
         return None;
     }
     // Center the four-card band even on ultrawide clients.
-    let width = (w * 88 / 100).min(h * 16 / 10);
-    Some([(w - width) / 2, h * 29 / 100, width, h * 26 / 100])
+    // Preserve both outer titles when four card pitches exceed 88% of a narrow client.
+    let cards = (i64::from(h) * 4 * 368 / 1080).min(i64::from(w)) as i32;
+    let width = (w.checked_mul(88)? / 100)
+        .max(cards)
+        .min(h.checked_mul(16)? / 10);
+    Some([
+        (w - width) / 2,
+        h.checked_mul(29)? / 100,
+        width,
+        h.checked_mul(26)? / 100,
+    ])
+}
+#[cfg(any(windows, test))]
+fn horizontal_scale(w: i32, h: i32) -> Option<f32> {
+    let width = crop(w, h)?[2];
+    // Narrow clients keep the height-relative card pitch even if the band
+    // reaches the window edges. Ultrawide clients use the centred band.
+    Some(if i64::from(w) * 9 < i64::from(h) * 16 {
+        h as f32 * 16. / (w as f32 * 9.)
+    } else {
+        width as f32 / (w * 88 / 100) as f32
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -86,8 +148,17 @@ mod tests {
     fn bounded() {
         for (w, h) in [(1280, 720), (3440, 1440), (1024, 768)] {
             let [x, y, a, b] = crop(w, h).unwrap();
-            assert!(x > 0 && x + a < w && y > 0 && y + b < h * 6 / 10 && (2 * x + a - w).abs() <= 1)
+            assert!(
+                x >= 0 && x + a <= w && y > 0 && y + b < h * 6 / 10 && (2 * x + a - w).abs() <= 1
+            )
         }
+        assert_eq!(crop(1280, 1024).unwrap()[2], 1280);
+        assert_eq!(crop(1920, 1440).unwrap()[2], 1920);
+        assert_eq!(horizontal_scale(1280, 1024), Some(64. / 45.));
+        assert_eq!(horizontal_scale(1920, 1440), Some(4. / 3.));
+        assert_eq!(horizontal_scale(1920, 1080), Some(1.));
+        assert_eq!(horizontal_scale(5120, 1440), Some(2304. / 4505.));
+        assert!(horizontal_scale(0, 0).is_none());
         assert!(crop(0, 0).is_none())
     }
     #[cfg(not(windows))]
@@ -121,25 +192,265 @@ fn layout(w: i32, h: i32, hints: &[Hint], i: usize) -> Option<(i32, i32)> {
 }
 
 #[cfg(any(windows, test))]
-fn bar_top(w: i32, h: i32, y: f32, height: i32) -> Option<i32> {
-    let [_, top, _, span] = crop(w, h)?;
-    let bottom = top + span + 4;
-    if height > h - bottom {
+fn bar_top(h: i32, y: f32, height: i32) -> Option<i32> {
+    let bottom = (y * h as f32).round() as i32;
+    (bottom >= height && bottom <= h).then_some(bottom - height)
+}
+
+#[cfg(any(windows, test))]
+struct BadgeRow {
+    left: Vec<i32>,
+    width: i32,
+    font: i32,
+}
+
+#[cfg(any(windows, test))]
+fn badge_row(
+    w: i32,
+    h: i32,
+    hints: &[Hint],
+    dpi: u32,
+    style: crate::companion::GameStyle,
+) -> Option<BadgeRow> {
+    let gap = (h / 120).max(4);
+    let mut width = (0..hints.len())
+        .map(|i| layout(w, h, hints, i).map(|p| p.1))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min()?;
+    let mut font = (h / 39).min(width / 12);
+    let bottom = hints
+        .iter()
+        .map(|b| (b.y * h as f32).round() as i32)
+        .min()?;
+    let lines = hints.iter().map(|b| b.text.lines().count() as i32).max()?;
+    // Keep the whole row above the cards, including optional personal statistics.
+    let margin = if lines > 5 { 1 } else { gap / 2 };
+    while font > 0 && badge_height(font, lines) > bottom - margin {
+        font -= 1;
+    }
+    if font == 0 || lines == 0 {
         return None;
     }
-    let requested = ((y * h as f32) as i32).min(h - height);
-    Some(if requested + height <= top - 4 {
-        requested
+    let (_, line, panel) = crate::companion::choice_metrics(w, h, dpi, hints.len());
+    let hud_x = ((w - panel) as f32 * (style.x as f32 / 10000.)).round() as i32;
+    let hud_y = ((h - 8 * line) as f32 * (style.y as f32 / 10000.)).round() as i32;
+    let (start, end) = if hud_y >= bottom {
+        (0, w)
+    } else if hud_x <= w - hud_x - panel {
+        (hud_x + panel + gap, w)
     } else {
-        requested.max(bottom)
-    })
+        (0, hud_x - gap)
+    };
+    let centers: Vec<_> = hints
+        .iter()
+        .map(|b| (b.x * w as f32).round() as i32)
+        .collect();
+    let n = centers.len() as i32;
+    // Preserve OCR centers unless that would squeeze a line below twelve em.
+    let centered = 2 * (centers[0] - start).min(end - centers.last()?);
+    // On narrow clients keep three cards centred if the HUD's minimum
+    // 12 px type still fits. Otherwise shift only as far as necessary.
+    let min_font = if n == 3 { 12.min(font) } else { font - 1 };
+    let preferred = if centered >= 12 * min_font {
+        centered
+    } else {
+        12 * font
+    };
+    width = width.min(preferred).min((end - start + gap) / n - gap);
+    // Keep the outer badge on its own side of the midpoint between cards.
+    if centers.len() >= 2 {
+        let last = centers.len() - 1;
+        let left = centers[0] - start + (centers[1] - centers[0]) / 2;
+        let right = end - centers[last] + (centers[last] - centers[last - 1]) / 2;
+        if left.min(right) > gap {
+            width = width.min(2 * (left.min(right) - gap));
+        }
+    }
+    if width < 12 {
+        return None;
+    }
+    font = font.min((width / 12).max(6));
+    let mut next = start;
+    let left = centers
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let last = end + gap - (n - i as i32) * (width + gap);
+            let x = (x - width / 2).clamp(next, last);
+            next = x + width + gap;
+            x
+        })
+        .collect();
+    Some(BadgeRow { left, width, font })
+}
+
+#[cfg(any(windows, test))]
+fn badge_height(font: i32, lines: i32) -> i32 {
+    // Denser combination rows still accommodate the 1.2 em heading.
+    let line = if lines > 5 {
+        font * 4 / 3
+    } else {
+        font * 3 / 2
+    };
+    line * lines + font / 2
 }
 
 #[cfg(test)]
 mod placement {
     use super::*;
+    const SIZES: &[(i32, i32)] = &[
+        (1280, 720),
+        (1280, 800),
+        (1280, 1024),
+        (1920, 1440),
+        (1600, 1200),
+        (2560, 2048),
+        (1920, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (2560, 1600),
+        (3840, 2160),
+        (3440, 1440),
+        (5120, 1440),
+        (3840, 1600),
+        (5120, 2880),
+        (6016, 3384),
+        (7680, 4320),
+        (7680, 4800),
+        (15360, 8640),
+        (17280, 9720),
+    ];
+
     #[test]
-    fn clear_of_neighbors_and_capture() {
+    fn hires_geometry() {
+        use crate::companion::{
+            Frame, Mode, Row,
+            layout::{Position, plan},
+        };
+        use std::fmt::Write;
+        let mut out = "w h scale_pct dpi cards lines slot cx card_top x y width height font panel_x panel_y panel_w panel_h panel_font crop_x crop_y crop_w crop_h".replace(' ',"\t");
+        out.push('\n');
+        for &(w, h) in SIZES {
+            let [ax, ay, aw, ah] = crop(w, h).unwrap();
+            let pitch = 368. * h as f32 / (1080. * w as f32);
+            assert!((0.115..=0.26).contains(&(pitch / horizontal_scale(w, h).unwrap())));
+            assert_eq!(rgba_len(aw, ah), Some(aw as usize * ah as usize * 4));
+            assert!(ax >= 0 && ay >= 0 && ax + aw <= w && ay + ah <= h);
+            assert!(
+                crate::observe::Layout::default()
+                    .header
+                    .pixels(w, h)
+                    .is_some()
+            );
+            for pct in [100, 125, 150, 175, 200, 250, 300] {
+                let dpi = pct * 96 / 100;
+                for n in [3, 4] {
+                    let f = Frame {
+                        mode: Mode::Game,
+                        title: "选卡 · 第1轮".into(),
+                        choice_ids: vec![1; n],
+                        rows: vec![Row::default(); 8],
+                        ..Default::default()
+                    };
+                    let p = plan(&f, &Position::default(), w, h, dpi).unwrap();
+                    let r = p.tiles[0].rect;
+                    let ph = h - p.limits.1;
+                    assert!(r.x >= 0 && r.y == 0 && r.x + r.w <= w && ph <= h);
+                    assert!(p.tiles[0].lines[0].text.contains("第1轮"));
+                    let bottom = if n == 3 { 182 } else { 170 };
+                    let card_top = ((bottom + 10) * h + 540) / 1080;
+                    // Ultrawide HUDs can extend below the card tops in the side gutter.
+                    let card_left = w / 2 - (n as i32 * 184 - 6) * h / 1080;
+                    assert!(ph < card_top || r.x + r.w < card_left);
+                    for lines in [5, 6, 7, 8, 9] {
+                        let hints: Vec<_> = (0..n)
+                            .map(|i| Hint {
+                                x: 0.5
+                                    + (6. + (i as f32 - (n - 1) as f32 / 2.) * 368.) * h as f32
+                                        / (1080. * w as f32),
+                                y: bottom as f32 / 1080.,
+                                text: "首选\n本轮选取2.42%\n本轮胜率45.71%\n159760场\n总胜率46.08%"
+                                    .to_owned()
+                                    + &"\n组合胜率50%".repeat(lines - 5),
+                                preferred: i == 1,
+                            })
+                            .collect();
+                        let row = badge_row(w, h, &hints, dpi, Default::default()).unwrap();
+                        let height = badge_height(row.font, lines as i32);
+                        let y = bar_top(h, hints[0].y, height).unwrap();
+                        assert!(y >= 0 && y + height < card_top && row.width >= 12 * row.font);
+                        assert!(row.font >= 9);
+                        let mut end = r.x + r.w;
+                        for (i, &x) in row.left.iter().enumerate() {
+                            let cx = (hints[i].x * w as f32).round() as i32;
+                            assert!(x >= end + h / 120 && x + row.width <= w);
+                            assert!(
+                                (x + row.width / 2 - cx).abs() < 184 * h / 1080,
+                                "{w} {h} {n} {lines} {x} {} {cx}",
+                                row.width
+                            );
+                            if n == 3 {
+                                assert_eq!(x + row.width / 2, cx, "{w} {h} {pct} {lines}");
+                            }
+                            end = x + row.width;
+                            writeln!(out,"{w}\t{h}\t{pct}\t{dpi}\t{n}\t{lines}\t{}\t{cx}\t{card_top}\t{x}\t{y}\t{}\t{height}\t{}\t{}\t{}\t{}\t{ph}\t{}\t{ax}\t{ay}\t{aw}\t{ah}",i+1,row.width,row.font,r.x,r.y,r.w,p.font).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(path) = std::env::var_os("HEXSCOPE_LAYOUT_TSV") {
+            std::fs::write(path, out).unwrap();
+        }
+    }
+    #[test]
+    fn above_cards() {
+        for (w, h) in [
+            (640, 480),
+            (960, 540),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3440, 1440),
+            (3840, 2160),
+        ] {
+            for n in [3, 4] {
+                for dpi in [96, 144, 192] {
+                    for lines in [5, 7] {
+                        let hints: Vec<_> = (0..n)
+                            .map(|i| Hint {
+                                x: 0.5
+                                    + (6. + (i as f32 - (n - 1) as f32 / 2.) * 368.) * h as f32
+                                        / (1080. * w as f32),
+                                y: 182. / 1080.,
+                                text: "本轮胜率100.00%\n".repeat(lines),
+                                preferred: i == 1,
+                            })
+                            .collect();
+                        let row = badge_row(w, h, &hints, dpi, Default::default()).unwrap();
+                        let gap = (h / 120).max(4);
+                        let panel = crate::companion::choice_metrics(w, h, dpi, hints.len()).2;
+                        let mut end = panel + ((w - panel) as f32 * 0.02).round() as i32;
+                        let height = badge_height(row.font, lines as i32);
+                        let top = bar_top(h, hints[0].y, height).unwrap();
+                        assert!(top >= 0 && top + height < 192 * h / 1080);
+                        for &x in &row.left {
+                            assert!(x >= end + gap && x + row.width <= w);
+                            end = x + row.width;
+                        }
+                        if (w, h, dpi, n, lines) == (1920, 1080, 96, 3, 5) {
+                            assert_eq!(row.left, [459, 827, 1195]);
+                            assert_eq!((row.width, row.font, top, height), (278, 22, 6, 176));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clear_of_neighbors_and_titles() {
         for (w, h) in [
             (640, 360),
             (800, 600),
@@ -160,12 +471,16 @@ mod placement {
                 for i in 0..4 {
                     let (x, width) = layout(w, h, &hints, i).unwrap();
                     assert!(x >= end + 4 && x + width <= w);
+                    let font = (h / 39).min(width / 13).max(6);
+                    for lines in [4, 5] {
+                        let height = (font * 3 / 2) * lines + font / 2;
+                        assert!(bar_top(h, 0.29, height).is_some());
+                    }
                     end = x + width;
                 }
-                let [_, top, _, span] = crop(w, h).unwrap();
-                for y in [0., 0.29, 0.44, 0.55, 1.] {
-                    let pos = bar_top(w, h, y, h / 4).unwrap();
-                    assert!(pos + h / 4 <= h && (pos + h / 4 < top || pos > top + span));
+                for y in [0.29, 0.44, 0.55, 0.62] {
+                    let pos = bar_top(h, y, h / 6).unwrap();
+                    assert_eq!(pos + h / 6, (y * h as f32).round() as i32);
                 }
             }
         }
@@ -193,11 +508,19 @@ struct Pipeline {
 }
 #[cfg(any(windows, test))]
 impl Pipeline {
+    fn set_titles(&mut self, titles: &[String]) {
+        self.reader.set_titles(titles);
+        // This is the bound hero's worker, before the first frame timestamp.
+        // Move library verification and model loading out of the frame budget.
+        if !titles.is_empty() {
+            self.engine.get_or_init(crate::inference::Engine::new);
+        }
+    }
     fn read(&mut self, w: u32, h: u32, pixels: &[u8]) -> Result<Vec<OcrLine>, String> {
         let engine = &mut self.engine;
         self.reader
             .read(pixels, w, h, |input, width| {
-                // Only load on a candidate row. Cache failures for this worker too.
+                // Generic callers without a game vocabulary still load lazily.
                 engine.get_or_init(crate::inference::Engine::new);
                 engine
                     .get_mut()
@@ -231,10 +554,93 @@ fn original_color_and_order() {
     assert!(rgba(&mut p));
     assert_eq!(p, [160, 20, 10, 255, 3, 2, 1, 255]);
     let mut pipe = Pipeline::default();
-    pipe.reader.set_titles(&[]);
+    pipe.set_titles(&[]);
     assert!(pipe.read(128, 48, &[0; 128 * 48 * 4]).unwrap().is_empty());
     assert!(pipe.engine.get().is_none());
+    pipe.set_titles(&["台风".into()]);
+    assert!(pipe.engine.get().is_some());
+    pipe.reader.reset();
+    assert!(pipe.engine.get().is_some());
 }
 
 #[cfg(windows)]
 pub(crate) use native::{board_input, board_tile};
+
+// A title miss alone does not prove a pick. Compare sparse RGB samples
+// above and below each title with the last visible card faces. Never retain
+// the screen image, and discard the samples with the capture target.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct CardFace {
+    patches: Vec<Vec<(usize, [u8; 3])>>,
+    retained: bool,
+}
+#[cfg(any(windows, test))]
+impl CardFace {
+    fn update(&mut self, w: usize, h: usize, pixels: &[u8], lines: &[OcrLine]) {
+        self.retained = false;
+        if lines.is_empty() {
+            self.retained = self.patches.iter().any(|patch| {
+                let matching = patch
+                    .iter()
+                    .filter(|(at, rgb)| {
+                        pixels
+                            .get(*at..*at + 3)
+                            .is_some_and(|p| p.iter().zip(rgb).all(|(a, b)| a.abs_diff(*b) <= 16))
+                    })
+                    .count();
+                matching * 2 >= patch.len()
+            });
+            return;
+        }
+        self.patches.clear();
+        if !matches!(lines.len(), 3 | 4) {
+            return;
+        }
+        let center = |l: &OcrLine| l.x + l.width * 0.5;
+        let pitch = lines
+            .windows(2)
+            .map(|p| (center(&p[1]) - center(&p[0])).abs())
+            .reduce(f32::min)
+            .unwrap();
+        for l in lines {
+            let mut patch = vec![];
+            for y in 1..16 {
+                let v = y as f32 / 16.;
+                if v >= l.y - 0.06 && v <= l.y + l.height + 0.06 {
+                    continue;
+                }
+                for x in -5..=5 {
+                    let u = center(l) + pitch * x as f32 * 0.055;
+                    if !(0.0..1.0).contains(&u) {
+                        continue;
+                    }
+                    let at = 4 * ((v * h as f32) as usize * w + (u * w as f32) as usize);
+                    patch.push((at, [pixels[at], pixels[at + 1], pixels[at + 2]]));
+                }
+            }
+            self.patches.push(patch);
+        }
+    }
+}
+#[test]
+fn missing_titles_require_face_change() {
+    let mut face = CardFace::default();
+    let row = [0.3, 0.5, 0.7].map(|x| OcrLine {
+        text: "甲乙".into(),
+        x: x - 0.06,
+        y: 0.5,
+        width: 0.12,
+        height: 0.12,
+    });
+    let mut pixels = vec![30u8; 400 * 100 * 4];
+    face.update(400, 100, &pixels, &row);
+    pixels[49 * 1600..63 * 1600].fill(230);
+    for _ in 0..2 {
+        face.update(400, 100, &pixels, &[]);
+        assert!(face.retained);
+    }
+    pixels.fill(140);
+    face.update(400, 100, &pixels, &[]);
+    assert!(!face.retained);
+}

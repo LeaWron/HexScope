@@ -25,7 +25,7 @@ impl Default for Layout {
 impl Rect {
     pub(crate) fn pixels(self, w: i32, h: i32) -> Option<[i32; 4]> {
         let Rect(x, y, a, b) = self;
-        if !(720..=4320).contains(&h)
+        if h < 720
             || !(-570..=540).contains(&x)
             || !(72..=650).contains(&y)
             || !(48..=340).contains(&a)
@@ -34,7 +34,7 @@ impl Rect {
         {
             return None;
         }
-        let scale = |n: i32| n * h / 1080;
+        let scale = |n: i32| (i64::from(n) * i64::from(h) / 1080) as i32;
         let x = w / 2 + scale(x);
         (x >= 0 && x + scale(a) <= w).then_some([x, scale(y), scale(a), scale(b)])
     }

@@ -28,7 +28,7 @@ struct Pairs {
     total: usize,
     counts: HashMap<(i64, i64), usize>,
 }
-fn version(v: &str, patch: &str) -> bool {
+pub(super) fn version(v: &str, patch: &str) -> bool {
     let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     patch.split('.').count() == 2
         && patch.split('.').all(|p| valid(p) && !p.starts_with('0'))
@@ -133,7 +133,7 @@ impl Scope {
             && league_bridge::public_identity(owner, &card.name)
             && app.selected.as_ref().is_none_or(|id| id == owner)
             && concrete_platform(&card.region).as_ref() == Some(region)
-            && app.meta.source == "aramhex"
+            && app.meta.source == "aramkit"
             && app.dict.source == "cdragon"
             && version(&app.dict.patch_version, &app.meta.patch_version)
             && app.worker.as_ref()?.recent_ready())

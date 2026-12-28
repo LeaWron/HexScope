@@ -3,6 +3,7 @@ use league_bridge::player_search as lookup;
 #[derive(Default)]
 struct Lookup {
     open: bool,
+    live_origin: Option<(String, i64)>,
     name: String,
     tag: String,
     rows: Vec<Hit>,
@@ -47,6 +48,26 @@ fn lookup_error(e: lookup::Error) -> &'static str {
     }
 }
 impl Lookup {
+    fn append_page(&mut self, mut games: Vec<MatchRecord>) {
+        let key = |m: &MatchRecord| (m.game_creation, m.game_id);
+        if games.is_empty() { return; }
+        if self.live_origin.is_some() {
+            games.sort_by_key(|m| std::cmp::Reverse(key(m)));
+        }
+        let newest = key(&games[0]);
+        let mut first = self.records.len();
+        if self.live_origin.is_some() && self.records.last().is_some_and(|m| key(m) < newest) {
+            let expanded = self.expanded.and_then(|i| self.records.get(i)).map(|m| m.game_id);
+            self.records.extend(games);
+            self.records.sort_by_key(|m| std::cmp::Reverse(key(m)));
+            first = self.records.partition_point(|m| key(m) > newest);
+            self.expanded = expanded.and_then(|id| self.records.iter().position(|m| m.game_id == id));
+        } else {
+            self.records.extend(games);
+        }
+        self.offset = first / 5 * 5;
+    }
+
     fn cancel_queue(&mut self) {
         if self.retry_after.take().is_some() {
             self.message = "";
@@ -115,15 +136,26 @@ impl Lookup {
                     } else {
                         ""
                     };
-                    if !games.is_empty() {
-                        self.offset = first / 5 * 5;
-                    }
-                    self.records.extend(games);
+                    self.append_page(games);
                 }
             }
         }
+        if let Some(job) = &mut self.history {
+            while let Some(reply) = job.poll_detail(&mut self.records) {
+                match reply {
+                    Ok(()) => (),
+                    Err(e @ (lookup::Error::IdentityUnavailable | lookup::Error::Stale |
+                        lookup::Error::Unauthorized | lookup::Error::Forbidden | lookup::Error::Hidden)) => {
+                        self.history_error(e);
+                        return;
+                    }
+                    Err(e) => self.message = lookup_error(e),
+                }
+            }
+            job.prune(&mut self.records);
+        }
         // The worker can register a denial just before delivering the exact HTTP error.
-        // Pending requests have no records. Only re-check cached successes here.
+        // A pending later page may already have visible records.
         if !self.records.is_empty()
             && let Some(h) = &self.history
         {
@@ -136,6 +168,7 @@ impl Lookup {
         }
     }
     fn expire(&mut self) {
+        self.live_origin = None;
         self.cancel_queue();
         self.retryable = false;
         self.message = "";
@@ -309,8 +342,16 @@ impl Dashboard {
         let Some(w) = self.worker.as_ref() else {
             return;
         };
+        if self.from_live && self.players.lookup.live_origin.is_some()
+            && let Some(h) = &self.players.lookup.chosen
+        {
+            self.players.live_lookups.insert(h.id.clone(), std::mem::take(&mut self.players.lookup));
+        }
+        self.players.live_lookups.retain(|id, l| l.history.as_ref()
+            .is_some_and(|job| job.matches_live(w, &self.account, game, id)));
         let label = name(p);
-        let mut lookup = Lookup {
+        let mut lookup = self.players.live_lookups.remove(&p.puuid).unwrap_or_else(|| Lookup {
+            live_origin: Some((self.account.clone(), game.game_id)),
             chosen: Some(Hit {
                 label: label.clone(),
                 region: game.platform_id.clone(),
@@ -321,14 +362,24 @@ impl Dashboard {
             name: p.riot_name.clone(),
             tag: p.riot_tag.clone(),
             ..Default::default()
-        };
-        match w.live_history(&self.account, game, &p.puuid) {
-            Ok(job) => {
-                lookup.history = Some(job);
-                lookup.message = "正在加载战绩…";
+        });
+        if let Some(job) = &mut lookup.history {
+            job.refresh_live();
+        } else {
+            let archive = if self.automation.history && self.automation.archive && self.mine(game, p) {
+                self.games.as_slice()
+            } else {
+                &[]
+            };
+            match w.live_history_with_archive(&self.account, game, &p.puuid, archive) {
+                Ok(job) => {
+                    lookup.history = Some(job);
+                    lookup.message = "正在加载战绩…";
+                }
+                Err(e) => lookup.history_error(e),
             }
-            Err(e) => lookup.history_error(e),
         }
+        lookup.poll();
         self.clear_view();
         self.page = 2;
         self.from_live = true;
@@ -413,7 +464,23 @@ impl Dashboard {
             let wake = ui.waker();
             worker.on_history_ready(move || wake.wake());
         }
+        if let Some((account, game)) = &l.live_origin
+            && (account != &self.account || !self.live.as_ref().is_some_and(|m| {
+                m.game_id == *game && l.chosen.as_ref().is_some_and(|h| {
+                    m.platform_id == h.region && m.participants.iter().any(|p|
+                        p.puuid == h.id && p.riot_name == l.name && p.riot_tag == l.tag)
+                })
+            }))
+        {
+            l.expire();
+        }
         l.poll();
+        if l.live_origin.is_some() && let (Some(job), Some(hit)) = (&l.history, &l.chosen)
+            && !self.worker.as_ref().zip(self.live.as_ref()).is_some_and(|(w, m)|
+                job.matches_live(w, &self.account, m, &hit.id))
+        {
+            l.expire();
+        }
         let secs = self.worker.as_ref().map_or(0, |w| w.search_cooldown_secs());
         if let Some(h) = l.chosen.clone() {
             let mut back = false;
@@ -422,7 +489,11 @@ impl Dashboard {
                     if ui.button("返回对局").clicked() {
                         self.page = 1;
                         self.from_live = false;
-                        *l = Lookup::default();
+                        if l.live_origin.is_some() && l.history.is_some() {
+                            self.players.live_lookups.insert(h.id.clone(), std::mem::take(l));
+                        } else {
+                            *l = Lookup::default();
+                        }
                         self.queries[1].clear();
                         return;
                     }
@@ -479,6 +550,7 @@ impl Dashboard {
                             Ok(()) => {
                                 l.retryable = false;
                                 l.message = "正在加载战绩…";
+                                l.poll();
                             }
                             Err(e) => l.history_error(e),
                         }
@@ -518,71 +590,8 @@ impl Dashboard {
                 return true;
             }
             if !l.records.is_empty() {
-                let total = l.records.len();
-                ui.row().gap(8).items_center().children(|ui| {
-                    ui.text(format!("战绩 · {} 场", total));
-                    if l.offset > 0 && ui.button("上一组").clicked() {
-                        l.offset -= 5
-                    }
-                    if l.offset + 5 < total && ui.button("下一组").clicked() {
-                        l.offset += 5
-                    }
-                });
-                let offset = l.offset;
-                let mut expanded = l.expanded;
-                for (i, m) in self
-                    .players
-                    .lookup
-                    .records
-                    .iter()
-                    .enumerate()
-                    .skip(offset)
-                    .take(5)
-                {
-                    if let Some(p) = m.participants.iter().find(|p| p.puuid == h.id) {
-                        let date = start_label(m.game_creation, true);
-                        let hero = self.names("champion", &[p.champion_id]);
-                        let hero = if hero == p.champion_id.to_string() {
-                            "未知英雄"
-                        } else {
-                            &hero
-                        };
-                        if ui
-                            .button(format!(
-                                "{}    {}    {}    {}/{}/{}    {}",
-                                date,
-                                match (m.winning_team_id, p.team_id) {
-                                    (100 | 200, 100 | 200) if m.winning_team_id == p.team_id => "胜利",
-                                    (100 | 200, 100 | 200) => "失败",
-                                    _ => "未知",
-                                },
-                                hero,
-                                p.kills,
-                                p.deaths,
-                                p.assists,
-                                duration(m)
-                            ))
-                            .clicked()
-                        {
-                            expanded = (expanded != Some(i)).then_some(i);
-                        }
-                        if expanded == Some(i) {
-                            let start = start_label(m.game_creation, false);
-                            if !start.is_empty() {
-                                ui.text(start).muted();
-                            }
-                            let value = |n: i64| if n > 0 { n.to_string() } else { "—".into() };
-                            ui.text(format!(
-                                "等级 {}    金币 {}    英雄伤害 {}",
-                                value(p.champion_level),
-                                value(p.gold_earned),
-                                value(p.total_damage_dealt_to_champions)
-                            ))
-                            .muted();
-                        }
-                    }
-                }
-                self.players.lookup.expanded = expanded;
+                let header = l.history.as_mut().and_then(lookup::History::header).cloned();
+                self.remote_history_panel(ui, &h, header);
             }
             return self.selected.is_none();
         }
@@ -629,13 +638,18 @@ impl Dashboard {
 
 #[test]
 fn player_lookup_remote_view() -> Result<()> {
-    struct View(Dashboard);
+    struct View(Dashboard, Option<lookup::Header>);
     impl App for View {
         fn ui(&mut self, ui: &mut Ui) {
-            self.0.review(ui)
+            if let Some(header) = &self.1 {
+                let hit = self.0.players.lookup.chosen.clone().unwrap();
+                self.0.remote_history_panel(ui, &hit, Some(header.clone()));
+            } else {
+                self.0.review(ui)
+            }
         }
     }
-    let mut v = View(Dashboard::load(Storage::open(":memory:")?, String::new())?);
+    let mut v = View(Dashboard::load(Storage::open(":memory:")?, String::new())?, None);
     v.0.games.clear();
     v.0.apply_events([
         BridgeEvent::Account("owner".into()),
@@ -744,6 +758,8 @@ fn player_lookup_remote_view() -> Result<()> {
                 kills: 6,
                 champion_level: 13,
                 gold_earned: 10200,
+                double_kills: 1,
+                items: vec![1001, 1004, 1006, 1011, 1018, 1026, 3340],
                 total_damage_dealt_to_champions: 16580,
                 deaths: 2,
                 assists: 9,
@@ -770,19 +786,98 @@ fn player_lookup_remote_view() -> Result<()> {
     click!("下一组");
     assert_eq!(v.0.players.lookup.offset, 5);
     click!("上一组");
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("双杀")));
+    assert!(!ctx.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("★ 金币")));
+    macro_rules! capture {
+        ($name:literal) => {
+            if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
+                let shot = buf.snapshot();
+                let mut bytes = format!("P6\n{} {}\n255\n", shot.width, shot.height).into_bytes();
+                bytes.extend(
+                    shot.pixels
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+                );
+                std::fs::write(std::path::Path::new(&dir).join($name), bytes)?;
+            }
+        };
+    }
+    draw!();
+    capture!("remote-summary.ppm");
     click!("6/2/9");
     assert_eq!(v.0.players.lookup.expanded, Some(0));
     draw!();
-    if let Some(dir) = std::env::var_os("MATCH_STATS_QA") {
-        let shot = buf.snapshot();
-        let mut bytes = format!("P6\n{} {}\n255\n", shot.width, shot.height).into_bytes();
-        bytes.extend(
-            shot.pixels
-                .iter()
-                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
-        );
-        std::fs::write(std::path::Path::new(&dir).join("dark.ppm"), bytes)?;
+    let labels: Vec<_> = ctx.accessibility().nodes.iter()
+        .filter_map(|(_, n)| n.label().or(n.value())).map(str::to_owned).collect();
+    assert!(labels.iter().any(|s| s.contains("16580")));
+    assert!(!labels.iter().any(|s| s.contains("队均对比") || s.starts_with("参团 ")));
+    capture!("dark.ppm");
+    buf = cpui::Offscreen::new(1500., 920., 1.)?;
+    ctx = cpui::Context::new(Theme::light());
+    let m = &mut v.0.players.lookup.records[0];
+    m.game_id = 101;
+    m.winning_team_id = 100;
+    let focus = &mut m.participants[0];
+    focus.game_id = 101;
+    focus.team_id = 100;
+    focus.riot_name = "远方".into();
+    for i in 1..10 {
+        m.participants.push(P {
+            game_id: 101, team_id: if i < 5 { 100 } else { 200 },
+            puuid: format!("peer-{i}"), riot_name: format!("同局{i}"),
+            champion_id: i + 1, kills: i, deaths: 2, assists: 5,
+            total_damage_dealt_to_champions: 9000 + 1200 * i,
+            total_damage_taken: 11000 + 1000 * i, gold_earned: 8000 + 900 * i,
+            ..Default::default()
+        });
     }
+    draw!();
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("队均对比")));
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("伤害")));
+    click!("1/2/5");
+    assert_eq!(v.0.players.home.remote.compare, Some(1));
+    if let Some(path) = std::env::var_os("HISTORY_ICON_QA") {
+        v.0.icons.seed_profile_icon(29, &std::fs::read(path)?);
+    }
+    let rank = |tier: &str, division: &str, lp| league_bridge::SoloRank::Ranked {
+        tier: tier.into(), division: Some(division.into()), lp,
+    };
+    v.1 = Some(lookup::Header {
+        icon: Some(29), solo: rank("GOLD", "II", 15), flex: rank("DIAMOND", "III", 39),
+    });
+    draw!();
+    for text in ["荣耀黄金 II · 15 胜点", "璀璨钻石 III · 39 胜点"] {
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)|
+            n.label().or(n.value()).is_some_and(|x| x.contains(text))));
+    }
+    capture!("remote-roster.ppm");
+    v.1 = None;
+    click!("6/2/9");
+    assert_eq!(v.0.players.lookup.expanded, None);
+    assert_eq!(v.0.players.home.remote.compare, None);
+    draw!();
+    assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("★ 伤转率")));
+    capture!("remote-collapsed.ppm");
+    let game = &mut v.0.players.lookup.records[0];
+    game.winning_team_id = 200;
+    game.game_duration = 835;
+    for (i, q) in game.participants.iter_mut().enumerate() {
+        q.kills = [6, 15, 8, 5, 5, 15, 8, 7, 6, 5][i];
+        q.assists = [22, 20, 5, 5, 5, 20, 5, 5, 5, 5][i];
+        q.total_damage_dealt_to_champions = [18687, 40000, 12000][i.min(2)];
+        q.gold_earned = if i == 0 { 13960 } else if i == 5 { 16000 } else { 13000 };
+        q.time_ccing_others = if i == 0 { 20 } else if i == 5 { 30 } else { 12 };
+    }
+    game.participants[0].items = vec![3006, 3031, 3032, 3033, 3036, 3020, 2051];
+    game.participants[0].deaths = 15;
+    game.participants[0].win = false;
+    draw!();
+    let tree = ctx.accessibility();
+    let pills: Vec<_> = tree.nodes.iter()
+        .filter_map(|(_, n)| n.label().or(n.value()))
+        .filter(|s| matches!(*s, "控制" | "金币" | "双杀")).take(3).collect();
+    assert_eq!(pills, ["控制", "金币", "双杀"]);
+    capture!("performance.ppm");
     v.0.leave_players();
     v.0.resume_players();
     assert_eq!(v.0.players.lookup.records.len(), 20);
@@ -828,4 +923,16 @@ fn edge_duplicate_lookup_keeps_pending_request() -> Result<()> {
     assert!(!app.players.lookup.pending);
     assert_eq!(app.queries[1], "旅人#002");
     Ok(())
+}
+
+#[test]
+fn live_page_fills_gap_before_expanded_match() {
+    let mut lookup = Lookup { live_origin: Some(("owner".into(), 51)), ..Default::default() };
+    let row = |game_id| MatchRecord { game_id, game_creation: game_id * 1000, ..Default::default() };
+    lookup.append_page((33..=50).rev().chain([1]).map(row).collect());
+    lookup.expanded = Some(18);
+    lookup.append_page((2..=32).rev().map(row).collect());
+    assert!(lookup.records.iter().map(|m| m.game_id).eq((1..=50).rev()));
+    assert_eq!(lookup.expanded, Some(49));
+    assert_eq!(lookup.offset, 15);
 }

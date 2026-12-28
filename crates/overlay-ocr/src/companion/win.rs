@@ -62,9 +62,19 @@ impl Worker {
     }
     pub fn post(&self, f: Option<Frame>, size: Option<(i32, i32)>) {
         let mut m = self.mail.lock().unwrap();
+        if let (Some(next), Some((stamp, old))) = (&f, &mut m.latest)
+            && !next.draft.is_empty()
+            && next == old.as_ref()
+        {
+            *stamp = Instant::now();
+            return;
+        }
         if f.is_none()
-            || m.latest.as_ref().map(|(_, a)| (a.mode, a.context, &a.tabs))
-                != f.as_ref().map(|a| (a.mode, a.context, &a.tabs))
+            || m.latest
+                .as_ref()
+                .map(|(_, a)| (a.mode, a.context, &a.tabs, &a.choice_ids))
+                != f.as_ref()
+                    .map(|a| (a.mode, a.context, &a.tabs, &a.choice_ids))
         {
             m.epoch += 1;
         }
@@ -208,6 +218,16 @@ fn clear(ws: &mut Vec<Window>, drag: &mut Option<(i32, i32)>) {
     }
     ws.clear();
 }
+// The game capture uses SRCCOPY without CAPTUREBLT. Our own layered
+// non-activating tools are not in its bitmap, even after a drag across the band.
+pub(crate) fn own_layer(hwnd: HWND) -> bool {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let flags = WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+        pid == GetCurrentProcessId() && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & flags == flags
+    }
+}
 fn visible(t: Target, plan: &Plan, ws: &[Window], protected: &[Rect]) -> bool {
     unsafe {
         // Keep every tile on the target monitor when crossing DPI boundaries.
@@ -234,6 +254,7 @@ fn visible(t: Target, plan: &Plan, ws: &[Window], protected: &[Rect]) -> bool {
                 return GetForegroundWindow() == t.win;
             }
             if ws.iter().any(|w| w.0 == above)
+                || own_layer(above)
                 || IsIconic(above) != 0
                 || IsWindowVisible(above) == 0
             {
@@ -312,6 +333,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
         let mut ws: Vec<Window> = vec![];
         let mut prev: Option<(Target, Plan)> = None;
         let mut drag = None;
+        let mut last_style = Hud::game_style();
         let mut epoch = 0;
         let mut chord = Chord::default();
         let mut rejected = None;
@@ -337,6 +359,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     p.page = 0;
                 }
             }
+            let mut released = false;
             let mut msg: MSG = zeroed();
             for _ in 0..128 {
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
@@ -370,20 +393,9 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                                     let _ = tx.try_send((epoch, event));
                                 }
                             }
-                            WM_MOUSEMOVE if msg.wParam & 1 != 0 => {
-                                if let Some((a, b)) = drag {
-                                    let r = plan.tiles[0].rect;
-                                    p.xy = Some((
-                                        (r.x + x - a) as f32 / plan.limits.0.max(1) as f32,
-                                        (r.y + y - b) as f32 / plan.limits.1.max(1) as f32,
-                                    ));
-                                }
-                            }
-                            WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                                if drag.take().is_some() {
-                                    ReleaseCapture();
-                                    let _ = tx.try_send((epoch, Event::Moved));
-                                }
+                            WM_LBUTTONUP if drag.is_some() => {
+                                released = true;
+                                continue;
                             }
                             _ => {}
                         }
@@ -431,7 +443,9 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     }
                     let p = &mut positions[f.mode as usize];
                     p.folded = Hud::folded(f.mode);
-                    shortcut(t, p, &mut chord, drag.is_none());
+                    if f.draft.is_empty() {
+                        shortcut(t, p, &mut chord, drag.is_none());
+                    }
 
                     if Hud::hidden(f.mode) {
                         return None;
@@ -448,6 +462,29 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     dock_plan = None;
                     clear(&mut ws, &mut drag);
 
+                    if !f.draft.is_empty() {
+                        let plan = draft_plan(&f.draft, t.w, t.h)?;
+                        if !visible(t, &plan, &ws, &[]) {
+                            return None;
+                        }
+                        for tile in &plan.tiles {
+                            if target(Mode::Client) != Some(t)
+                                || !live(stamp.elapsed(), mail.lock().unwrap().revision != revision)
+                            {
+                                return None;
+                            }
+                            let hwnd = create_tile(false);
+                            if hwnd.is_null() {
+                                return None;
+                            }
+                            ws.push(Window(hwnd));
+                            if !paint(hwnd, (t.x, t.y), tile, &plan, false, None, None) {
+                                return None;
+                            }
+                        }
+                        dock_plan = Some(plan);
+                        return Some(true);
+                    }
                     let Some((mut rect, font)) = area.dock(fold) else {
                         return Some(false);
                     };
@@ -482,7 +519,10 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                             && space(t) == Some(area)
                             && live(stamp.elapsed(), mail.lock().unwrap().revision != revision)
                     };
-                    if !valid() || !paint(hwnd, t, &plan.tiles[0], &plan, false) || !valid() {
+                    if !valid()
+                        || !paint(hwnd, (t.x, t.y), &plan.tiles[0], &plan, false, None, None)
+                        || !valid()
+                    {
                         return None;
                     }
                     dock_plan = Some(plan);
@@ -506,6 +546,30 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     return None;
                 }
                 let p = &mut positions[f.mode as usize];
+                let mut style = Hud::game_style();
+                // WS_EX_NOACTIVATE leaves the game in the foreground.
+                // Background SetCapture does not guarantee mouse messages
+                // outside the header. Sample the screen pointer for this drag.
+                if let Some((ax, ay)) = drag {
+                    let mut cursor: POINT = zeroed();
+                    if GetCursorPos(&mut cursor) == 0 || GetForegroundWindow() != t.win {
+                        return None;
+                    }
+                    let limits = prev.as_ref()?.1.limits;
+                    style = style.moved((cursor.x - t.x - ax, cursor.y - t.y - ay), limits);
+                    let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                        2
+                    } else {
+                        1
+                    };
+                    if released || GetAsyncKeyState(primary) >= 0 {
+                        drag = None;
+                        ReleaseCapture();
+                        Hud::set_game_style(style);
+                        let _ = tx.try_send((epoch, Event::Moved));
+                    }
+                }
+                p.xy = Some(style.xy());
                 p.folded = Hud::folded(f.mode);
                 let plan = plan(&f, p, t.w, t.h, t.dpi)?;
                 if !visible(t, &plan, &ws, &f.reserved) {
@@ -517,6 +581,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     return Some((t, plan));
                 }
                 if ws.is_empty()
+                    || style.transparency != last_style.transparency
                     || prev.as_ref().is_none_or(|(o, p)| {
                         *o != t || p.tiles != plan.tiles || p.pages != plan.pages
                     })
@@ -535,12 +600,13 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         }
                         if GetForegroundWindow() != t.win
                             || !live(stamp.elapsed(), mail.lock().unwrap().epoch != epoch)
-                            || !paint(ws[i].0, t, tile, &plan, i == 0)
+                            || !paint(ws[i].0, (t.x, t.y), tile, &plan, i == 0, Some(style), None)
                         {
                             return None;
                         }
                     }
                 }
+                last_style = style;
                 Some((t, plan))
             });
             if next.is_none() {
@@ -553,37 +619,112 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
         clear(&mut ws, &mut drag);
     }
 }
-fn paint(hwnd: HWND, t: Target, tile: &Tile, p: &Plan, head: bool) -> bool {
+pub(crate) fn badge(
+    hwnd: HWND,
+    origin: (i32, i32),
+    rect: Rect,
+    font: i32,
+    text: String,
+    preferred: bool,
+) -> bool {
+    let tile = Tile {
+        rect,
+        lines: text
+            .lines()
+            .enumerate()
+            .map(|(i, line)| Row {
+                text: line.into(),
+                tone: if i > 0 {
+                    Tone::Normal
+                } else if preferred {
+                    Tone::Preferred
+                } else {
+                    Tone::Reference
+                },
+            })
+            .collect(),
+    };
+    let p = Plan {
+        tiles: vec![tile],
+        pages: 1,
+        tabs: vec![],
+        font,
+        limits: (0, 0),
+    };
+    paint(
+        hwnd,
+        origin,
+        &p.tiles[0],
+        &p,
+        false,
+        Some(Hud::game_style()),
+        Some(if preferred { 0x97f756 } else { 0xffac77 }),
+    )
+}
+
+fn paint(
+    hwnd: HWND,
+    origin: (i32, i32),
+    tile: &Tile,
+    p: &Plan,
+    head: bool,
+    style: Option<GameStyle>,
+    border: Option<u32>,
+) -> bool {
     unsafe {
         let r = tile.rect;
-        let screen = GetDC(null_mut());
-        if screen.is_null() {
+        let Some(len) = crate::screen::rgba_len(r.w, r.h).filter(|&n| n <= isize::MAX as usize)
+        else {
+            return false;
+        };
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
             return false;
         }
-        let dc = CreateCompatibleDC(screen);
-        let bmp = CreateCompatibleBitmap(screen, r.w, r.h);
-        ReleaseDC(null_mut(), screen);
-        let ok = render(dc, bmp, tile, p, head, || {
-            UpdateLayeredWindow(
-                hwnd,
-                null_mut(),
-                &POINT {
-                    x: t.x + r.x,
-                    y: t.y + r.y,
-                },
-                &SIZE { cx: r.w, cy: r.h },
-                dc,
-                &POINT { x: 0, y: 0 },
-                0,
-                &BLENDFUNCTION {
-                    BlendOp: 0,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 242,
-                    AlphaFormat: 0,
-                },
-                ULW_ALPHA,
-            ) != 0
-        });
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = r.w;
+        info.bmiHeader.biHeight = -r.h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let ok = !bits.is_null()
+            && render(dc, bmp, tile, p, head, border, || {
+                if let Some(style) = style {
+                    if GdiFlush() == 0 {
+                        return false;
+                    }
+                    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), len);
+                    style.layer(pixels, head);
+                    if let Some(color) = border {
+                        round_badge(pixels, r.w, r.h, p.font, color);
+                    }
+                }
+                UpdateLayeredWindow(
+                    hwnd,
+                    null_mut(),
+                    &POINT {
+                        x: origin.0 + r.x,
+                        y: origin.1 + r.y,
+                    },
+                    &SIZE { cx: r.w, cy: r.h },
+                    dc,
+                    &POINT { x: 0, y: 0 },
+                    0,
+                    &BLENDFUNCTION {
+                        BlendOp: 0,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: if style.is_some() { 255 } else { 242 },
+                        AlphaFormat: if style.is_some() {
+                            AC_SRC_ALPHA as u8
+                        } else {
+                            0
+                        },
+                    },
+                    ULW_ALPHA,
+                ) != 0
+            });
         DeleteDC(dc);
         DeleteObject(bmp);
         ok && SetWindowPos(
@@ -598,32 +739,52 @@ fn paint(hwnd: HWND, t: Target, tile: &Tile, p: &Plan, head: bool) -> bool {
     }
 }
 
+fn round_badge(pixels: &mut [u8], w: i32, h: i32, font: i32, color: u32) {
+    let radius = (font / 2).max(2);
+    let stroke = (font / 10).max(1);
+    for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+        let x = i as i32 % w;
+        let y = i as i32 / w;
+        let dx = (radius - x.min(w - 1 - x)).max(0);
+        let dy = (radius - y.min(h - 1 - y)).max(0);
+        let dist = dx * dx + dy * dy;
+        if dist > radius * radius {
+            px.fill(0)
+        } else if dist > (radius - stroke).pow(2) {
+            px.copy_from_slice(&[(color >> 16) as u8, (color >> 8) as u8, color as u8, 255]);
+        }
+    }
+}
 fn render(
     dc: HDC,
     bmp: HBITMAP,
     tile: &Tile,
     p: &Plan,
     head: bool,
+    border: Option<u32>,
     present: impl FnOnce() -> bool,
 ) -> bool {
     unsafe {
         let r = tile.rect;
-        let font = CreateFontW(
-            -p.font,
-            0,
-            0,
-            0,
-            if head { 650 } else { 500 },
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            4,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
+        let make_font = |size: i32, weight| {
+            CreateFontW(
+                -size,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                4,
+                0,
+                w!("Microsoft YaHei UI"),
+            )
+        };
+        let font = make_font(p.font, if head { 650 } else { 500 });
         let brush = CreateSolidBrush(if head { 0x54311b } else { 0x271a11 });
         let ok = !dc.is_null() && !bmp.is_null() && !font.is_null() && !brush.is_null() && {
             let old = SelectObject(dc, bmp);
@@ -673,6 +834,27 @@ fn render(
                     );
                 }
             }
+            if head {
+                // Six visible grip dots, including on the collapsed tile.
+                let unit = (p.font / 7).max(2);
+                let mid = bounds.bottom / 2;
+                SetDCBrushColor(dc, 0xdac8a0);
+                for x in [unit * 2, unit * 4] {
+                    for y in [mid - 3 * unit, mid, mid + 3 * unit] {
+                        FillRect(
+                            dc,
+                            &RECT {
+                                left: x,
+                                top: y,
+                                right: x + unit,
+                                bottom: y + unit,
+                            },
+                            GetStockObject(DC_BRUSH) as HBRUSH,
+                        );
+                    }
+                }
+                bounds.left = p.font + 3;
+            }
             if head && !compact {
                 for (i, c) in ["−", "›", "‹"]
                     .iter()
@@ -696,26 +878,96 @@ fn render(
             let h = bounds.bottom / tile.lines.len() as i32;
             for (i, line) in tile.lines.iter().enumerate() {
                 let y = i as i32 * h;
+                let mut accent = if i == 0 && border.is_some() {
+                    make_font(p.font * 6 / 5, 700)
+                } else if i + 1 == tile.lines.len() && border.is_some() {
+                    // Leave room for both ranks, including three-digit denominators.
+                    make_font(p.font * 5 / 6, 500)
+                } else if i == 1 && p.limits == (0, 0) && border.is_none() && !head {
+                    make_font(p.font * 4 / 5, 500)
+                } else {
+                    null_mut()
+                };
+                if !accent.is_null() {
+                    SelectObject(dc, accent);
+                }
+                // Fit each badge line to its actual GDI glyphs before DrawText
+                // can truncate a rate or the global rank on four-card rows.
+                let narrow_body = !head && p.limits != (0, 0) && r.w < 28 * p.font;
+                if border.is_some() || narrow_body || (head && !compact && p.tabs.is_empty()) {
+                    let text: Vec<_> = line.text.encode_utf16().collect();
+                    let mut size: SIZE = zeroed();
+                    let available = bounds.right - bounds.left - 6;
+                    let mut px = if head || narrow_body {
+                        p.font
+                    } else if i == 0 {
+                        p.font * 6 / 5
+                    } else if i + 1 == tile.lines.len() {
+                        p.font * 5 / 6
+                    } else {
+                        p.font
+                    };
+                    while px > 1
+                        && GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size)
+                            != 0
+                        && size.cx > available
+                    {
+                        px = (px * available / size.cx).max(1);
+                        let smaller = make_font(
+                            px,
+                            if head {
+                                650
+                            } else if i == 0 {
+                                700
+                            } else {
+                                500
+                            },
+                        );
+                        if smaller.is_null() {
+                            break;
+                        }
+                        SelectObject(dc, smaller);
+                        if !accent.is_null() {
+                            DeleteObject(accent);
+                        }
+                        accent = smaller;
+                    }
+                }
                 draw(
                     &line.text,
                     RECT {
-                        left: 3,
+                        left: bounds.left + 3,
                         right: bounds.right - 3,
                         top: y,
                         bottom: y + h,
                     },
-                    match line.tone {
-                        Tone::Normal => 0xfff6ed,
-                        Tone::Preferred => 0x97f756,
-                        Tone::LowSample => 0x70beff,
-                        Tone::Reference => 0xdab8a0,
+                    if i == 0
+                        && let Some(color) = border
+                    {
+                        color
+                    } else {
+                        match line.tone {
+                            Tone::Blue => 0xffac77,
+                            Tone::Normal => 0xfff6ed,
+                            Tone::Preferred => 0x97f756,
+                            Tone::LowSample => 0x70beff,
+                            Tone::Reference => 0xdab8a0,
+                        }
                     },
-                    if compact || r.w != p.tiles[0].rect.w {
+                    if compact
+                        || (!head && p.limits == (0, 0))
+                        || r.w != p.tiles[0].rect.w
+                        || (!head && p.tiles.len() == 1)
+                    {
                         DT_CENTER
                     } else {
                         DT_LEFT
                     },
                 );
+                if !accent.is_null() {
+                    SelectObject(dc, font);
+                    DeleteObject(accent);
+                }
             }
             success &= present();
             SelectObject(dc, prev);
@@ -736,7 +988,6 @@ mod tests {
     fn hidden_hud() {
         let frame = Frame {
             mode: Mode::Game,
-            meter: Some("估算 · 承伤 300  回血 100".into()),
             tabs: ["出门装", "热门装备", "鞋子", "核心组合"]
                 .into_iter()
                 .enumerate()
@@ -761,7 +1012,7 @@ mod tests {
                 ..Default::default()
             };
             let p = plan(&frame, &pos, 1280, 720, 96).unwrap();
-            assert_eq!(p.tiles.len(), 3);
+            assert_eq!(p.tiles.len(), 2);
             let r = p.tiles[0].rect;
             assert_eq!(p.hit_at(r.w * 3 / 8, r.h - 1), Some(Event::Tab(1)));
             assert_eq!((r.x, r.y), if edge < 0. { (0, 0) } else { p.limits });
@@ -786,12 +1037,13 @@ mod tests {
                         "STATIC"
                     );
                     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                    assert!(own_layer(hwnd));
                     let required = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
                     assert_eq!(ex & required, required);
                     assert_eq!(ex & WS_EX_TRANSPARENT != 0, !head);
                     assert_eq!(GetWindowLongW(hwnd, GWL_STYLE) & 0x100 != 0, head);
                     let r = tile.rect;
-                    assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= 1280 && r.y + r.h <= 100);
+                    assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= 1280 && r.y + r.h <= 720);
                     assert_ne!(
                         SetWindowPos(
                             hwnd,
@@ -822,7 +1074,7 @@ mod tests {
                     assert!(!bmp.is_null());
                     assert!(!bits.is_null());
                     let mut sampled = None;
-                    assert!(render(dc, bmp, tile, &p, head, || {
+                    assert!(render(dc, bmp, tile, &p, head, None, || {
                         sampled = Some(GetPixel(dc, 0, 0));
                         true
                     }));
@@ -832,7 +1084,16 @@ mod tests {
                     let pixels =
                         std::slice::from_raw_parts(bits.cast::<u32>(), (r.w * r.h) as usize);
                     assert!(pixels.iter().any(|v| (v ^ pixels[0]) & 0xffffff != 0));
-                    assert!(!render(dc, bmp, tile, &p, head, || false));
+                    let bgra =
+                        std::slice::from_raw_parts_mut(bits.cast::<u8>(), (r.w * r.h * 4) as usize);
+                    GameStyle::default().layer(bgra, head);
+                    assert_eq!(bgra[3], 115);
+                    assert!(bgra.chunks_exact(4).any(|v| v[3] > 115));
+                    assert!(
+                        bgra.chunks_exact(4)
+                            .all(|v| v[..3].iter().all(|c| *c <= v[3]))
+                    );
+                    assert!(!render(dc, bmp, tile, &p, head, None, || false));
                     assert_ne!(DeleteObject(bmp), 0);
                     assert_ne!(DeleteDC(dc), 0);
                 }

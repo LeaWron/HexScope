@@ -6,7 +6,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct Lookup {
     source: roster::Numbers,
-    started: HashSet<i64>,
+    started: HashMap<i64, Arc<()>>,
     retryable: HashSet<i64>,
     pub(super) withheld: HashSet<i64>,
 }
@@ -37,11 +37,42 @@ impl Cache {
         numbers: roster::Numbers,
     ) {
         if !self.same_sources(&direct, &numbers) {
-            self.candidates = direct;
-            self.numbers.source = numbers;
+            // Carry verified identities by unique summoner number, never by seat.
+            let old = std::mem::replace(&mut self.candidates, direct);
+            let lookup = &mut self.numbers;
+            lookup.started.retain(|n, _| {
+                let Some(&(slot, team, _)) = numbers.slots.iter().find(|v| v.2 == *n) else {
+                    return false;
+                };
+                let Some(previous) = lookup.source.slots.iter().find(|v| v.2 == *n) else {
+                    return false;
+                };
+                if let Some((_, _, uid)) = old.iter().find(|v| v.0 == previous.0) {
+                    if numbers.occupied.contains(uid) || lookup.withheld.contains(n) {
+                        return false;
+                    }
+                    self.candidates.push((slot, team, uid.clone()));
+                    return true;
+                }
+                *previous == (slot, team, *n)
+            });
+            lookup.retryable.retain(|n| lookup.started.contains_key(n));
+            lookup.source = numbers;
+            // A badge fetched for a previously named row does not supply a name.
+            // Let demand fetch that missing disclosure once on source transition.
+            self.names
+                .retain(|id, _| self.candidates.iter().any(|v| v.2 == *id));
+            for (_, _, id) in &self.candidates {
+                if !old.iter().any(|v| v.2 == *id)
+                    && !self.names.contains_key(id)
+                    && matches!(self.results.get(id), Some((Outcome::Known(false), _)))
+                {
+                    self.results.remove(id);
+                }
+            }
         }
         if self.numbers.source.slots.iter().any(|(_, _, n)| {
-            !self.numbers.started.contains(n) && !self.numbers.withheld.contains(n)
+            !self.numbers.started.contains_key(n) && !self.numbers.withheld.contains(n)
         }) && let Some(signal) = &self.signal
         {
             let _ = signal.try_send(());
@@ -64,6 +95,7 @@ impl Cache {
 }
 
 pub(super) struct Request {
+    token: Arc<()>,
     client: Arc<LcuClient>,
     owner: (String, String),
     generation: u64,
@@ -86,8 +118,12 @@ pub(super) fn take(st: &mut history::State) -> Vec<Request> {
     let numbers = &mut st.privacy.numbers;
     let mut out = Vec::new();
     for &(slot, team, number) in &numbers.source.slots {
-        if !numbers.withheld.contains(&number) && numbers.started.insert(number) {
+        if !numbers.withheld.contains(&number)
+            && let std::collections::hash_map::Entry::Vacant(entry) = numbers.started.entry(number)
+        {
+            let token = entry.insert(Arc::new(())).clone();
             out.push(Request {
+                token,
                 client: client.clone(),
                 owner: owner.clone(),
                 generation: st.generation,
@@ -153,8 +189,17 @@ pub(super) fn status(st: &history::State, index: usize) -> NameResolution {
 }
 
 impl Request {
+    fn issued(&self, st: &history::State) -> bool {
+        st.privacy
+            .numbers
+            .started
+            .get(&self.number)
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+    }
+
     fn current(&self, st: &history::State) -> bool {
         st.generation == self.generation
+            && self.issued(st)
             && st.connection == self.connection
             && st.session_revision == self.revision
             && st.owner.as_ref() == Some(&self.owner)
@@ -198,6 +243,7 @@ impl Request {
     }
     fn release(&self, st: &mut history::State) {
         if st.generation == self.generation
+            && self.issued(st)
             && st
                 .privacy
                 .current()
@@ -473,6 +519,45 @@ mod tests {
         assert!(st.privacy.withheld_number(0) && st.privacy.withheld_number(1));
         assert!(m.participants[..2].iter().all(|p| p.puuid.is_empty()));
         assert!(st.privacy.history_lease("one").is_none());
+    }
+
+    #[test]
+    fn numeric_move_keeps_verified_player_and_rejects_late_slot() {
+        let (w, session, mut live, _, jobs) = setup();
+        let mut st = w.state.lock().unwrap();
+        jobs[0].finish(&mut st, Ok(profile("one")));
+        publish_names(&mut st, &session, &mut live, &w.commands.picks).unwrap();
+        let lease = st.privacy.history_lease("one").unwrap();
+        let client = st.privacy.current().unwrap().clone();
+        drop(st);
+        let (mut game, me) = local();
+        game["gameData"]["teamOne"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+        let (next, _, _, _, reset) = live_tick(
+            &w.state,
+            &client,
+            &session,
+            &game,
+            &me,
+            "InProgress",
+            true,
+            &w.commands.picks,
+            &Arc::new(true.into()),
+            Instant::now(),
+            None,
+        );
+        assert!(!reset);
+        assert_eq!(next.participants[1].puuid, "one");
+        let mut st = w.state.lock().unwrap();
+        assert_eq!(st.privacy.history_lease("one"), Some(lease));
+        let replacement = take(&mut st);
+        assert_eq!(replacement.len(), 1);
+        assert_eq!(replacement[0].number, 14);
+        jobs[1].finish(&mut st, Ok(profile("stale")));
+        assert!(replacement[0].current(&st));
+        assert!(!st.privacy.names.contains_key("stale"));
     }
 
     #[test]

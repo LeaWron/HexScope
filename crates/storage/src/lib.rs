@@ -3,6 +3,51 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Storage(Connection);
+fn kit_complete(m: &MetaSnapshot) -> bool {
+    let Some(high) = m.bands.get("high") else {
+        return false;
+    };
+    !m.patch_version.trim().is_empty()
+        && m.patch_version != "演示"
+        && !m.kit.date.trim().is_empty()
+        && !m.kit.data_path.trim().is_empty()
+        && !m.kit.resource_path.trim().is_empty()
+        && [("all", &m.champions), ("high", high)]
+            .iter()
+            .all(|&(key, rows)| {
+                !rows.is_empty()
+                    && m.kit.bands.get(key).is_some_and(|details| {
+                        rows.len() == details.len()
+                            && rows.iter().all(|h| details.contains_key(&h.id))
+                    })
+            })
+}
+
+type SpellPairs = [std::collections::BTreeMap<i64, Vec<i64>>; 2];
+
+fn spell_pairs(m: &MetaSnapshot) -> SpellPairs {
+    [&m.champions, &m.bands["high"]].map(|rows| {
+        rows.iter()
+            .filter_map(|h| {
+                let best = h.spells.iter().max_by_key(|r| r.games)?;
+                Some((h.id, best.ids.clone()))
+            })
+            .collect()
+    })
+}
+
+fn cache_checksum(bytes: &[u8]) -> i64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(bytes);
+    hash.finish() as i64
+}
+
+fn decode_snapshot(blob: &[u8]) -> Option<MetaSnapshot> {
+    let decoder = zstd::Decoder::new(blob).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(decoder)).ok()
+}
+
 impl Storage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let c = Connection::open(path)?;
@@ -25,6 +70,7 @@ impl Storage {
                 )
             })?;
         Ok(ParticipantRecord {
+            excluded_from_analysis: deep["excluded_from_analysis"].as_bool().unwrap_or_default(),
             solo_kills: deep["solo_kills"].as_i64().unwrap_or_default(),
             double_kills: deep["double_kills"].as_i64().unwrap_or_default(),
             triple_kills: deep["triple_kills"].as_i64().unwrap_or_default(),
@@ -120,7 +166,7 @@ impl Storage {
             params![v.platform_id, v.game_id],
         )?;
         for p in &v.participants {
-            tx.execute("insert or replace into match_participants(platform_id,game_id,puuid,riot_name,riot_tag,team_id,win,champion_id,champion_level,kills,deaths,assists,largest_multi_kill,largest_killing_spree,gold_earned,total_time_spent_dead,time_ccing_others,damage_dealt_to_turrets,total_damage_dealt_to_champions,physical_damage_dealt_to_champions,magic_damage_dealt_to_champions,true_damage_dealt_to_champions,total_damage_taken,physical_damage_taken,magic_damage_taken,true_damage_taken,damage_self_mitigated,total_heal,total_heals_on_teammates,total_damage_shielded_on_teammates,total_units_healed,items_json,augments_json,spells_json,premade_group_id,deep_json) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![v.platform_id,v.game_id,p.puuid,p.riot_name,p.riot_tag,p.team_id,p.win,p.champion_id,p.champion_level,p.kills,p.deaths,p.assists,p.largest_multi_kill,p.largest_killing_spree,p.gold_earned,p.total_time_spent_dead,p.time_ccing_others,p.damage_dealt_to_turrets,p.total_damage_dealt_to_champions,p.physical_damage_dealt_to_champions,p.magic_damage_dealt_to_champions,p.true_damage_dealt_to_champions,p.total_damage_taken,p.physical_damage_taken,p.magic_damage_taken,p.true_damage_taken,p.damage_self_mitigated,p.total_heal,p.total_heals_on_teammates,p.total_damage_shielded_on_teammates,p.total_units_healed,serde_json::to_string(&p.items)?,serde_json::to_string(&p.augments)?,serde_json::to_string(&p.spells)?,p.premade_group_id,serde_json::json!({"solo_kills":p.solo_kills,"double_kills":p.double_kills,"triple_kills":p.triple_kills,"quadra_kills":p.quadra_kills,"penta_kills":p.penta_kills,"largest_critical_strike":p.largest_critical_strike,"snowballs_hit":p.snowballs_hit,"turret_kills":p.turret_kills,"kills_near_enemy_turret":p.kills_near_enemy_turret,"kills_under_own_turret":p.kills_under_own_turret,"spell1_casts":p.spell1_casts,"spell2_casts":p.spell2_casts,"spell3_casts":p.spell3_casts,"spell4_casts":p.spell4_casts,"effective_heal_and_shielding":p.effective_heal_and_shielding}).to_string()])?;
+            tx.execute("insert or replace into match_participants(platform_id,game_id,puuid,riot_name,riot_tag,team_id,win,champion_id,champion_level,kills,deaths,assists,largest_multi_kill,largest_killing_spree,gold_earned,total_time_spent_dead,time_ccing_others,damage_dealt_to_turrets,total_damage_dealt_to_champions,physical_damage_dealt_to_champions,magic_damage_dealt_to_champions,true_damage_dealt_to_champions,total_damage_taken,physical_damage_taken,magic_damage_taken,true_damage_taken,damage_self_mitigated,total_heal,total_heals_on_teammates,total_damage_shielded_on_teammates,total_units_healed,items_json,augments_json,spells_json,premade_group_id,deep_json) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![v.platform_id,v.game_id,p.puuid,p.riot_name,p.riot_tag,p.team_id,p.win,p.champion_id,p.champion_level,p.kills,p.deaths,p.assists,p.largest_multi_kill,p.largest_killing_spree,p.gold_earned,p.total_time_spent_dead,p.time_ccing_others,p.damage_dealt_to_turrets,p.total_damage_dealt_to_champions,p.physical_damage_dealt_to_champions,p.magic_damage_dealt_to_champions,p.true_damage_dealt_to_champions,p.total_damage_taken,p.physical_damage_taken,p.magic_damage_taken,p.true_damage_taken,p.damage_self_mitigated,p.total_heal,p.total_heals_on_teammates,p.total_damage_shielded_on_teammates,p.total_units_healed,serde_json::to_string(&p.items)?,serde_json::to_string(&p.augments)?,serde_json::to_string(&p.spells)?,p.premade_group_id,serde_json::json!({"excluded_from_analysis":p.excluded_from_analysis,"solo_kills":p.solo_kills,"double_kills":p.double_kills,"triple_kills":p.triple_kills,"quadra_kills":p.quadra_kills,"penta_kills":p.penta_kills,"largest_critical_strike":p.largest_critical_strike,"snowballs_hit":p.snowballs_hit,"turret_kills":p.turret_kills,"kills_near_enemy_turret":p.kills_near_enemy_turret,"kills_under_own_turret":p.kills_under_own_turret,"spell1_casts":p.spell1_casts,"spell2_casts":p.spell2_casts,"spell3_casts":p.spell3_casts,"spell4_casts":p.spell4_casts,"effective_heal_and_shielding":p.effective_heal_and_shielding}).to_string()])?;
         }
         tx.commit()?;
         Ok(())
@@ -175,6 +221,11 @@ impl Storage {
         }
         Ok(m)
     }
+    /// SQLite data_version tracks other connections, total_changes tracks this one.
+    pub fn change_stamp(&self) -> Result<(u64, i64)> {
+        let version = self.0.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((self.0.total_changes(), version))
+    }
     pub fn raw(&self, platform: &str, id: i64) -> Result<Option<Vec<u8>>> {
         let b: Option<Vec<u8>> = self
             .0
@@ -202,18 +253,129 @@ impl Storage {
     }
     pub fn save_meta_pair(&self, dict: &MetaSnapshot, stats: &MetaSnapshot) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        self.save_meta_snapshot(dict)?;
-        self.save_meta_snapshot(stats)?;
+        self.write_snapshot(dict)?;
+        self.write_snapshot(stats)?;
         tx.commit()?;
         Ok(())
     }
     pub fn save_meta_snapshot(&self, m: &MetaSnapshot) -> Result<()> {
-        let b = zstd::encode_all(&serde_json::to_vec(m)?[..], 3)?;
+        let tx = self.0.unchecked_transaction()?;
+        self.write_snapshot(m)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_snapshot(&self, m: &MetaSnapshot) -> Result<()> {
+        if m.source == "aramkit" && !kit_complete(m) {
+            return Err("ARAMKit 统计不完整".into());
+        }
+        let mut encoder = zstd::Encoder::new(Vec::new(), 3)?;
+        {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::new(&mut encoder);
+            serde_json::to_writer(&mut writer, m)?;
+            writer.flush()?;
+        }
+        let b = encoder.finish()?;
+        if m.source == "aramkit" {
+            self.rotate_kit(&m.patch_version, &b)?;
+        }
         self.0.execute(
             "insert or replace into meta_snapshots values(?,?,?,?)",
             params![m.patch_version, m.source, b, m.updated_at],
         )?;
+        if m.source == "aramkit" {
+            self.store_spells(&spell_pairs(m))?;
+        }
         Ok(())
+    }
+
+    fn rotate_kit(&self, patch: &str, incoming: &[u8]) -> Result<()> {
+        // Only the current writer records a checksum. Validate legacy rows once,
+        // skipping broken imports without displacing a known usable backup.
+        let mut stmt = self.0.prepare(
+            "SELECT m.patch_version, m.payload_zstd, c.checksum
+             FROM meta_snapshots m LEFT JOIN kit_current c ON c.patch_version=m.patch_version
+             WHERE m.source='aramkit' ORDER BY m.rowid DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (Ok(version), Ok(blob)) = (row.get::<_, String>(0), row.get_ref(1)?.as_blob())
+            else {
+                continue;
+            };
+            if version == patch && blob == incoming {
+                break;
+            }
+            if row.get::<_, i64>(2).ok() == Some(cache_checksum(blob))
+                || decode_snapshot(blob).is_some_and(|m| {
+                    m.source == "aramkit" && m.patch_version == version && kit_complete(&m)
+                })
+            {
+                self.0.execute(
+                    "INSERT OR REPLACE INTO kit_previous VALUES(1, ?, ?)",
+                    params![version, blob],
+                )?;
+                break;
+            }
+        }
+        drop(rows);
+        self.0
+            .execute("DELETE FROM meta_snapshots WHERE source='aramkit'", [])?;
+        self.0.execute(
+            "INSERT OR REPLACE INTO kit_current VALUES(1, ?, ?)",
+            params![patch, cache_checksum(incoming)],
+        )?;
+        Ok(())
+    }
+
+    fn store_spells(&self, pairs: &SpellPairs) -> Result<()> {
+        let bytes = serde_json::to_vec(pairs)?;
+        self.0.execute(
+            "INSERT OR REPLACE INTO kit_spells VALUES(1, ?, ?)",
+            params![bytes, cache_checksum(&bytes)],
+        )?;
+        Ok(())
+    }
+
+    pub fn kit_spell_ids(&self, hero: i64, band: usize) -> Result<Option<Vec<i64>>> {
+        let index = match band {
+            0..=2 => 0,
+            3 => 1,
+            _ => return Ok(None),
+        };
+        let cached = self
+            .0
+            .query_row(
+                "SELECT pairs, checksum FROM kit_spells WHERE singleton=1",
+                [],
+                |row| {
+                    let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+                        return Ok(None);
+                    };
+                    if row.get::<_, i64>(1).ok() != Some(cache_checksum(bytes)) {
+                        return Ok(None);
+                    }
+                    Ok(serde_json::from_slice::<SpellPairs>(bytes).ok())
+                },
+            )
+            .optional()?
+            .flatten();
+        let mut pairs = if let Some(pairs) = cached {
+            pairs
+        } else {
+            // A concurrent refresh must never be overwritten by a legacy backfill.
+            let tx = self.0.unchecked_transaction()?;
+            let pairs = self
+                .load_latest_meta_snapshot("aramkit")?
+                .as_ref()
+                .map(spell_pairs)
+                .unwrap_or_default();
+            self.store_spells(&pairs)?;
+            tx.commit()?;
+            pairs
+        };
+        Ok(pairs[index].remove(&hero))
     }
     pub fn load_latest_meta_snapshot(&self, source: &str) -> Result<Option<MetaSnapshot>> {
         self.read_snapshot(source, None)
@@ -221,11 +383,19 @@ impl Storage {
 
     pub fn read_snapshot(&self, source: &str, patch: Option<&str>) -> Result<Option<MetaSnapshot>> {
         // A broken newer payload must not hide an older usable release.
-        let mut stmt = self.0.prepare(
+        let sql = if source == "aramkit" {
+            "SELECT * FROM (
+                 SELECT patch_version, payload_zstd FROM meta_snapshots
+                 WHERE source=?1 AND (?2 IS NULL OR patch_version=?2) ORDER BY rowid DESC
+             ) UNION ALL
+             SELECT patch_version, payload_zstd FROM kit_previous
+             WHERE ?2 IS NULL OR patch_version=?2"
+        } else {
             "SELECT patch_version, payload_zstd FROM meta_snapshots
              WHERE source=?1 AND (?2 IS NULL OR patch_version=?2)
-             ORDER BY patch_version='演示', trim(patch_version)='', updated_at DESC, rowid DESC",
-        )?;
+             ORDER BY patch_version='演示', trim(patch_version)='', updated_at DESC, rowid DESC"
+        };
+        let mut stmt = self.0.prepare(sql)?;
         let mut rows = stmt.query(params![source, patch])?;
         let mut fallback = None;
         while let Some(row) = rows.next()? {
@@ -233,17 +403,13 @@ impl Storage {
             else {
                 continue;
             };
-            let Ok(decoder) = zstd::Decoder::new(blob) else {
-                continue;
-            };
-            let Ok(m) =
-                serde_json::from_reader::<_, MetaSnapshot>(std::io::BufReader::new(decoder))
-            else {
+            let Some(m) = decode_snapshot(blob) else {
                 continue;
             };
             if m.source == source
                 && m.patch_version == version
                 && match source {
+                    "aramkit" => kit_complete(&m),
                     "aramhex" => !m.champions.is_empty(),
                     "cdragon" => !m.assets.is_empty(),
                     _ => true,
@@ -424,6 +590,132 @@ fn ten_player_details() -> Result<()> {
         assert_eq!(row["kills"], i as f64);
         assert_eq!(row["snowballsHit"], (i + 1) as f64);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn kit_fixture() -> Result<MetaSnapshot> {
+    let mut m = MetaSnapshot {
+        source: "aramkit".into(),
+        patch_version: "16.24".into(),
+        ..Default::default()
+    };
+    m.kit.date = "2026-12-25".into();
+    m.kit.data_path = "batch-a".into();
+    m.kit.resource_path = "resources".into();
+    let hero: ChampionMeta = serde_json::from_value(serde_json::json!({
+        "id":68,"tier":"A","win_rate":51.5,"balance":"","augments":[],"combos":[],"build":[]
+    }))?;
+    m.champions.push(hero.clone());
+    m.bands.insert("high".into(), vec![hero]);
+    for key in ["all", "high"] {
+        m.kit
+            .bands
+            .entry(key.into())
+            .or_default()
+            .insert(68, Default::default());
+    }
+    let spell: Recommendation = serde_json::from_value(serde_json::json!({
+        "group":"","ids":[4,7],"games":50,"win_rate":0.5,"low_sample":false
+    }))?;
+    m.champions[0].spells.push(spell.clone());
+    let mut high = spell;
+    high.ids = vec![4, 32];
+    m.bands.get_mut("high").unwrap()[0].spells.push(high);
+    Ok(m)
+}
+
+#[test]
+fn kit_rotation_preserves_one_valid_batch_and_unrelated_rows() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let mut m = kit_fixture()?;
+    db.save_setting("personal", "kept")?;
+    let other = MetaSnapshot {
+        source: "fixture".into(),
+        patch_version: m.patch_version.clone(),
+        ..Default::default()
+    };
+    db.save_meta_snapshot(&other)?;
+    db.save_meta_snapshot(&m)?;
+    // Simulate a legacy database with a newer unreadable batch.
+    db.0.execute_batch(
+        "DELETE FROM kit_current;
+         INSERT INTO meta_snapshots VALUES ('16.25','aramkit',X'00',99)",
+    )?;
+    let old = m.clone();
+    m.patch_version = "16.26".into();
+    db.save_meta_snapshot(&m)?;
+    assert_eq!(db.read_snapshot("aramkit", Some("16.24"))?, Some(old));
+    for patch in ["16.27", "16.28", "16.29"] {
+        m.patch_version = patch.into();
+        db.save_meta_snapshot(&m)?;
+    }
+    assert!(db.read_snapshot("aramkit", Some("16.24"))?.is_none());
+    let prior = m.clone();
+    m.kit.data_path = "batch-b".into();
+    m.champions[0].spells.clear();
+    db.save_meta_snapshot(&m)?;
+    db.save_meta_snapshot(&m)?;
+    assert_eq!(db.kit_spell_ids(68, 0)?, None);
+    assert_eq!(
+        db.0.query_row(
+            "SELECT count(*) FROM meta_snapshots WHERE source='aramkit'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    db.0.execute_batch("UPDATE meta_snapshots SET payload_zstd=X'00' WHERE source='aramkit'")?;
+    assert_eq!(db.load_latest_meta_snapshot("aramkit")?, Some(prior));
+    assert_eq!(db.kit_spell_ids(68, 0)?, Some(vec![4, 7]));
+    assert_eq!(db.load_latest_meta_snapshot("fixture")?, Some(other));
+    assert_eq!(db.setting("personal")?.as_deref(), Some("kept"));
+    Ok(())
+}
+
+#[test]
+fn kit_failed_replace_and_corrupt_newer_release() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let m = kit_fixture()?;
+    db.save_meta_snapshot(&m)?;
+    db.0.execute_batch(
+        "CREATE TRIGGER fail_kit AFTER INSERT ON meta_snapshots
+         BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+    )?;
+    let mut next = m.clone();
+    next.kit.data_path = "batch-b".into();
+    assert!(db.save_meta_snapshot(&next).is_err());
+    assert_eq!(db.load_latest_meta_snapshot("aramkit")?, Some(m));
+    db.0.execute_batch("DROP TRIGGER fail_kit")?;
+    db.save_meta_snapshot(&next)?;
+    db.0.execute_batch("INSERT INTO meta_snapshots VALUES ('16.25','aramkit',X'00',99)")?;
+    assert_eq!(db.load_latest_meta_snapshot("aramkit")?, Some(next.clone()));
+    for band in 0..=2 {
+        assert_eq!(db.kit_spell_ids(68, band)?, Some(vec![4, 7]));
+    }
+    assert_eq!(db.kit_spell_ids(68, 3)?, Some(vec![4, 32]));
+    assert_eq!(db.kit_spell_ids(68, 4)?, None);
+    db.0.execute_batch("UPDATE kit_spells SET pairs=X'00'")?;
+    assert_eq!(db.kit_spell_ids(68, 3)?, Some(vec![4, 32]));
+    db.0.execute_batch(
+        "CREATE TRIGGER fail_pairs BEFORE INSERT ON kit_spells
+         BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+    )?;
+    let mut replacement = next.clone();
+    replacement.champions[0].spells.clear();
+    assert!(db.save_meta_snapshot(&replacement).is_err());
+    assert_eq!(db.load_latest_meta_snapshot("aramkit")?, Some(next));
+    assert_eq!(db.kit_spell_ids(68, 0)?, Some(vec![4, 7]));
+    db.0.execute_batch("DROP TRIGGER fail_pairs")?;
+    db.save_meta_pair(&MetaSnapshot::default(), &replacement)?;
+    assert_eq!(db.kit_spell_ids(68, 0)?, None);
+    db.0.execute_batch("DELETE FROM kit_spells")?;
+    assert_eq!(db.kit_spell_ids(68, 3)?, Some(vec![4, 32]));
+    db.0.execute_batch("UPDATE meta_snapshots SET payload_zstd=X'00' WHERE source='aramkit'")?;
+    assert_eq!(db.kit_spell_ids(68, 0)?, Some(vec![4, 7]));
+    assert_eq!(db.kit_spell_ids(68, 3)?, Some(vec![4, 32]));
+    db.0.execute_batch("DELETE FROM kit_previous; DELETE FROM kit_spells")?;
+    assert_eq!(db.kit_spell_ids(68, 3)?, None);
     Ok(())
 }
 

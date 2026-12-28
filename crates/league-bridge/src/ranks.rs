@@ -35,7 +35,9 @@ fn fetch(uid: &str, read: impl FnOnce(&str) -> Result<Value>) -> (SoloRank, bool
 }
 
 fn parse(v: &Value) -> SoloRank {
-    let key = "RANKED_SOLO_5x5";
+    queue_rank(v, "RANKED_SOLO_5x5")
+}
+pub(super) fn queue_rank(v: &Value, key: &str) -> SoloRank {
     let q = v["queueMap"]
         .get(key)
         .or_else(|| {

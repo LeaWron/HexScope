@@ -1,7 +1,7 @@
 use super::{Dashboard, I, Ui, skin};
 
 impl Dashboard {
-    pub(super) fn match_page(&mut self, ui: &mut Ui, width: f32) -> bool {
+    pub(super) fn match_page(&mut self, ui: &mut Ui) -> bool {
         use league_bridge::MatchStage;
         let phase = self
             .worker
@@ -10,16 +10,26 @@ impl Dashboard {
             .unwrap_or_default();
         let playing = self.in_progress() || phase == MatchStage::Playing;
         let roster = self.live.is_some() || !self.bench.is_empty();
-        if roster || self.tips.active || playing || phase == MatchStage::Draft {
-            self.review_key = None;
-            self.idle_settings = false;
-            let enable = self.live_toolbar(ui, width, playing);
-            if roster {
-                self.live_view(ui);
+        if roster || playing || phase == MatchStage::Draft {
+            if self.live.is_none() {
+                return self.match_status(
+                    ui,
+                    if playing {
+                        "对局进行中 · 等待阵容"
+                    } else {
+                        "选人中"
+                    },
+                    None,
+                );
             }
+            let mut enable = false;
+            ui.flow().w_fill().items_center().gap(14).children(|ui| {
+                ui.heading(if playing { "实时阵容" } else { "选人中" });
+                enable = self.match_history_switch(ui);
+            });
+            self.live_view(ui);
             return enable;
         }
-        self.live_tools = 0;
         let stage = if self.connected.is_none() {
             "客户端未连接"
         } else if !self.sidebar_verified {
@@ -28,11 +38,24 @@ impl Dashboard {
             match phase {
                 MatchStage::Queue => "匹配中",
                 MatchStage::Ready => "等待确认对局",
+                MatchStage::Accepted => "已自动接受，等待其他玩家",
                 MatchStage::Ended => "对局已结束",
                 _ => "等待对局开始",
             }
         };
         self.idle_page(ui, stage)
+    }
+
+    fn match_history_switch(&mut self, ui: &mut Ui) -> bool {
+        if !self.sidebar_verified || self.connected.is_none() {
+            return false;
+        }
+        let mut history = self.automation.history;
+        ui.switch(&mut history, "自动加载双方战绩");
+        // Enabling takes effect once the current frame has saved the setting.
+        let enable = history && !self.automation.history;
+        self.automation.history &= history;
+        enable
     }
 
     fn idle_page(&mut self, ui: &mut Ui, stage: &str) -> bool {
@@ -52,13 +75,16 @@ impl Dashboard {
             }
             return false;
         }
+        self.match_status(ui, stage, latest)
+    }
+    fn match_status(&mut self, ui: &mut Ui, stage: &str, latest: Option<usize>) -> bool {
         let mut enable = false;
         let inset = ((ui.available_width() - 720.) / 2.).max(0.);
         ui.column().fill().px(inset).gap(16).children(|ui| {
             ui.spacer();
             skin::section(ui, I::Users, stage, |ui| {
                 ui.row().w_fill().items_center().gap(12).children(|ui| {
-                    self.draft_launcher(ui);
+                    enable = self.match_history_switch(ui);
                     ui.spacer();
                     if let Some(i) = latest
                         && ui.button("查看上局").ghost().clicked()
@@ -66,44 +92,6 @@ impl Dashboard {
                         self.open_review(i);
                     }
                 });
-            });
-            skin::section(ui, I::Zap, "推荐", |ui| {
-                ui.row().w_fill().items_center().gap(12).children(|ui| {
-                    self.idle_assist_switch(ui);
-                    ui.spacer();
-                    if ui
-                        .button(if self.idle_settings {
-                            "收起设置"
-                        } else {
-                            "快捷设置"
-                        })
-                        .clicked()
-                    {
-                        self.idle_settings = !self.idle_settings;
-                    }
-                });
-                if self.idle_settings {
-                    self.health_switch(ui);
-                    self.tips_switch(ui);
-                    if self.sidebar_verified && self.connected.is_some() {
-                        let mut history = self.automation.history;
-                        ui.switch(&mut history, "自动加载双方战绩");
-                        enable = history && !self.automation.history;
-                        self.automation.history &= history;
-                    }
-                    #[cfg(windows)]
-                    {
-                        use overlay_ocr::companion::Hud;
-                        let mut keys = Hud::shortcuts();
-                        if ui
-                            .switch(&mut keys, "快捷键")
-                            .tooltip("Ctrl + Shift + F9 显隐 · F10 折叠")
-                            .changed()
-                        {
-                            Hud::set_shortcuts(keys)
-                        }
-                    }
-                }
             });
             ui.spacer();
         });
@@ -162,6 +150,7 @@ fn idle_review_clicks() -> crate::Result<()> {
         p.puuid = format!("test-{i}");
         p.riot_name = format!("合成队员{i}");
         p.riot_tag.clear();
+        p.premade_group_id = (i < 2).then(|| "explicit-party".into());
     }
     app.games = vec![game.clone()];
     app.apply_events([
@@ -192,24 +181,31 @@ fn idle_review_clicks() -> crate::Result<()> {
         "未能加载",
         "重置识别",
         "补录",
-        "自动加载双方战绩",
+        "快捷设置",
+        "局内海克斯推荐",
+        "选人时自动打开独立窗口",
+        "打开选人窗口",
     ] {
         assert!(!idle.contains(token), "{token}");
     }
     let before = app.automation.history;
-    assert!(click!("快捷设置").contains("选人时自动提示"));
+    assert!(idle.contains("自动加载双方战绩"));
     click!("自动加载双方战绩");
     assert_ne!(before, app.automation.history);
     assert_eq!(
         crate::AutomationConfig::load(&app.db)?.history,
         app.automation.history
     );
-    click!("收起设置");
     let review = click!("查看上局");
     assert!(
         review.contains("历史对局") && review.contains("#421"),
         "{review}"
     );
+    assert!(review.contains("小队") && !review.contains("explicit-party"));
+    assert_eq!(app.games[app.index].participants[0].premade_group_id.as_deref(), Some("explicit-party"));
+    click!("设置");
+    assert_eq!(app.page, 4);
+    assert!(click!("对局").contains("#421"));
     let profile = click!("合成队员1");
     assert!(profile.contains("返回对局"));
     assert!(click!("返回对局").contains("历史对局"));
@@ -221,13 +217,18 @@ fn idle_review_clicks() -> crate::Result<()> {
     }
     app.apply_events([BridgeEvent::Archived(newer)]);
     assert!(draw!().contains("#421"));
+    click!("战绩");
+    assert_eq!(app.page, 2);
+    app.index = 0;
+    assert!(click!("对局").contains("#421"));
     assert!(!click!("返回对局").contains("#421"));
+    click!("设置");
+    assert!(!click!("对局").contains("历史对局"));
     assert!(click!("查看上局").contains("#422"));
     app.apply_events([BridgeEvent::Live((game, 1))]);
     assert!(!draw!().contains("历史对局"));
     app.apply_events([BridgeEvent::Live(Default::default())]);
-    assert!(!draw!().contains("#422"));
-    click!("查看上局");
+    assert!(draw!().contains("#422"));
     app.apply_events([BridgeEvent::Connected("NJ100".into(), "合成队员0".into())]);
     app.page = 1;
     let changed = draw!();

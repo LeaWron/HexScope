@@ -164,6 +164,7 @@ pub(crate) fn probe() -> crate::Result<()> {
                 (
                     Instant::now(),
                     Draft {
+                        team: vec![],
                         game: if phase < 10 { 1 } else { 2 },
                         current: if self.step == 26 { 3 } else { 2 },
                         bench: (1..=12).collect(),
@@ -361,7 +362,8 @@ pub(crate) fn probe() -> crate::Result<()> {
     let db = crate::Storage::open(":memory:")?;
     db.save_setting("main_close_policy", "tray")?;
     let mut app = Dashboard::load(db, String::new())?;
-    assert!(!app.tips.auto);
+    assert!(app.tips.auto);
+    app.tips.auto = false; // The manual-open path is exercised before switching back to auto.
     app.draft.polling = true;
     let shell = std::env::args().any(|x| x == "--shell");
     std::thread::spawn(|| {

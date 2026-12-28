@@ -412,21 +412,34 @@ fn num(v: &Value, k: &str) -> i64 {
     v[k].as_i64().unwrap_or_default()
 }
 pub fn parse_sgp_match_json(platform_id: &str, raw: &[u8]) -> Result<MatchRecord> {
-    let root: Value = serde_json::from_slice(raw)?;
+    parse_sgp_match(platform_id, &serde_json::from_slice(raw)?, None)
+}
+fn parse_sgp_match(platform_id: &str, root: &Value, only: Option<&str>) -> Result<MatchRecord> {
     let v = root
         .get("json")
         .or_else(|| root.get("info"))
-        .unwrap_or(&root);
+        .unwrap_or(root);
     let game_id = v["gameId"]
         .as_i64()
         .filter(|i| *i > 0)
         .ok_or("missing gameId")?;
     let mut participants = vec![];
+    let mut winner = None;
     for p in v["participants"]
         .as_array()
         .filter(|v| !v.is_empty())
         .ok_or("missing participants")?
     {
+        let uid = p["puuid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing puuid")?;
+        if winner.is_none() && p["win"] == true {
+            winner = Some(num(p, "teamId"));
+        }
+        if only.is_some_and(|id| id != uid) {
+            continue;
+        }
         let (name, tag) = if roster::name_visible(p)
             && p["unnamed"] != true
             && roster::consistent_ids(p, p["puuid"].as_str().unwrap_or_default())
@@ -437,13 +450,10 @@ pub fn parse_sgp_match_json(platform_id: &str, raw: &[u8]) -> Result<MatchRecord
             ("", "")
         };
         participants.push(ParticipantRecord {
+            excluded_from_analysis: core_model::excluded_from_analysis(v, p),
             game_id,
             platform_id: platform_id.into(),
-            puuid: p["puuid"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("missing puuid")?
-                .into(),
+            puuid: uid.into(),
             riot_name: name.into(),
             riot_tag: tag.into(),
             win: p["win"].as_bool().unwrap_or_default(),
@@ -522,7 +532,7 @@ pub fn parse_sgp_match_json(platform_id: &str, raw: &[u8]) -> Result<MatchRecord
             .filter(|n| *n > 0.)
             .unwrap_or_default() as i64,
         game_version: string(&v["gameVersion"]),
-        winning_team_id: participants.iter().find(|p| p.win).map_or(0, |p| p.team_id),
+        winning_team_id: winner.unwrap_or_default(),
         source: "sgp".into(),
         archived_at: now(),
         participants,
@@ -536,13 +546,21 @@ pub struct SgpClient {
 }
 impl SgpClient {
     pub fn new(session: SessionCache) -> Result<Self> {
-        Ok(Self {
-            session,
-            http: Client::builder()
-                .timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-        })
+        // Share only transport. Each SUMMARY request supplies its own bearer token.
+        static HTTP: std::sync::Mutex<Option<Client>> = std::sync::Mutex::new(None);
+        let mut pool = HTTP.lock().unwrap();
+        let http = match pool.as_ref() {
+            Some(client) => client.clone(),
+            None => {
+                let client = Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?;
+                *pool = Some(client.clone());
+                client
+            }
+        };
+        Ok(Self { session, http })
     }
     pub fn fetch_match_history(
         &self,
@@ -751,7 +769,7 @@ fn live_jobs(
                 active: active.clone(),
                 session: session.clone(),
                 player: uid.clone(),
-                count: cfg.count.clamp(1, if own { 30 } else { 20 }),
+                count: cfg.count.clamp(1, older::RECENT_SIZE),
                 connection,
                 live: Some(generation),
                 persist: cfg.archive && own,
@@ -776,6 +794,8 @@ use std::sync::{
 };
 #[derive(Debug, PartialEq, Clone)]
 pub struct Draft {
+    /// Ordered myTeam slots. No player identifiers leave the bridge.
+    pub team: Vec<(i64, bool)>,
     pub game: i64,
     pub current: i64,
     pub bench: Vec<i64>,
@@ -789,12 +809,12 @@ fn verified_draft(
     me: &str,
     mut get: impl FnMut(&str) -> Option<Value>,
 ) -> Option<Draft> {
-    let game = s["gameId"].as_i64().filter(|v| *v > 0)?;
-    let cell = s["localPlayerCellId"].as_i64().filter(|v| *v >= 0)?;
+    let game = pick::number(&s["gameId"]).filter(|v| *v > 0)?;
+    let cell = pick::number(&s["localPlayerCellId"]).filter(|v| *v >= 0)?;
     let mut players = s["myTeam"]
         .as_array()?
         .iter()
-        .filter(|p| p["cellId"] == cell);
+        .filter(|p| pick::number(&p["cellId"]) == Some(cell));
     let local = players.next()?;
     if me.is_empty()
         || players.next().is_some()
@@ -805,8 +825,8 @@ fn verified_draft(
     }
     let flow = get("/lol-gameflow/v1/session")?;
     if flow["phase"] != "ChampSelect"
-        || flow["gameData"]["gameId"] != game
-        || flow["gameData"]["queue"]["id"] != 2400
+        || pick::number(&flow["gameData"]["gameId"]) != Some(game)
+        || pick::queue(&flow["gameData"]) != Some(2400)
     {
         return None;
     }
@@ -822,12 +842,32 @@ fn verified_draft(
         .as_array()
         .into_iter()
         .flatten()
-        .map(|id| id.as_i64().unwrap_or_default().max(0))
+        .map(|id| pick::number(id).unwrap_or_default())
+        .collect();
+    let team = s["myTeam"]
+        .as_array()?
+        .iter()
+        .map(|row| {
+            (
+                pick::number(&row["championId"]).unwrap_or_default(),
+                std::ptr::eq(row, local),
+            )
+        })
         .collect();
     Some(Draft {
+        team,
         game,
-        current: local["championId"].as_i64().unwrap_or_default(),
-        bench: automation::bench_slots(s),
+        current: pick::number(&local["championId"]).unwrap_or_default(),
+        bench: if s["benchEnabled"] == false {
+            vec![]
+        } else {
+            s["benchChampions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| pick::number(&p["championId"]).unwrap_or_default())
+                .collect()
+        },
         cards,
     })
 }
@@ -944,6 +984,7 @@ pub enum MatchStage {
     Idle,
     Queue,
     Ready,
+    Accepted,
     Draft,
     Playing,
     Ended,
@@ -1137,13 +1178,21 @@ fn live_tick(
             .collect::<Vec<_>>();
         if !state.scope.as_ref().is_some_and(|(owner, platform, g, _)| {
             owner == id && platform == region && *g == live.game_id
-        }) || state.privacy.raw_slots != slots
-            || !state.privacy.same_sources(&candidates, &numbers)
+        }) || state.privacy.history_enabled != history_enabled
+            || (live.game_id <= 0 && state.privacy.raw_slots != slots)
+            || (state.scope.as_ref().is_some_and(|v| v.3.contains(id))
+                && !slots.iter().any(|(_, uid, _)| uid == id))
         {
             state.reset();
             reset = true;
+        } else if state.privacy.raw_slots != slots
+            || !state.privacy.same_sources(&candidates, &numbers)
+        {
+            // A pending seat can change identity without changing its displayed row.
+            state.roster_view = None;
         }
         state.privacy.bind(c);
+        state.privacy.history_enabled = history_enabled;
         state.privacy.raw_slots = slots;
         state.privacy.set_sources(candidates, numbers);
         state.privacy.expires_at = s.expires_at;
@@ -1802,13 +1851,14 @@ impl BridgeWorker {
                 let updates = updates.clone();
                 let path = path.clone();
                 thread::spawn(move || {
-                    let (records, archived) = mpsc::channel();
-                    let result = Storage::open(path)
-                        .map_err(|_| "无法打开战绩库")
-                        .and_then(|mut db| job.run(&mut db, &cache, &records));
-                    for event in archived.try_iter() {
-                        let _ = updates.send((job.active.clone(), event));
-                    }
+                    let result =
+                        Storage::open(path)
+                            .map_err(|_| "无法打开战绩库")
+                            .and_then(|mut db| {
+                                job.run_streaming(&mut db, &cache, |event| {
+                                    let _ = updates.send((job.active.clone(), event));
+                                })
+                            });
                     if job.live.is_some() {
                         notify_live(&cache);
                     }
@@ -1818,6 +1868,8 @@ impl BridgeWorker {
                         let mut state = cache.lock().unwrap();
                         if state.connection != job.connection
                             || job.live.is_some_and(|g| g != state.generation)
+                            || job.lease.is_some()
+                                && state.privacy.history_lease(&job.player) != job.lease
                         {
                             return;
                         }
@@ -2074,11 +2126,13 @@ impl BridgeWorker {
                         flow.enter(&phase, now());
                         {
                             let mut state = shared.lock().unwrap();
-                            state.reset();
+                            if !state.handoff(&last, &phase, &id, &region) {
+                                state.reset();
+                                retry_at.clear();
+                                seen.clear();
+                            }
                             state.owner = Some((id.clone(), region.clone()));
                         }
-                        retry_at.clear();
-                        seen.clear();
                         emit(BridgeEvent::Live(Default::default()));
                         last = phase.clone();
                     }
@@ -2096,25 +2150,37 @@ impl BridgeWorker {
                     } else {
                         &cfg
                     };
-                    if flow
-                        .tick(
-                            &actions,
-                            now(),
-                            effective,
-                            &phase,
-                            &id,
-                            &db,
-                            swap.take(),
-                            &mut next,
-                            &mut acted,
-                        )
-                        .is_err()
-                        && !actions.paused()
-                    {
-                        shared
-                            .lock()
-                            .unwrap()
-                            .warn("自动化请求失败或推荐数据不可用");
+                    let result = flow.tick(
+                        &actions,
+                        now(),
+                        effective,
+                        &phase,
+                        &id,
+                        &db,
+                        swap.take(),
+                        &mut next,
+                        &mut acted,
+                    );
+                    const READY_ERROR: &str = "确认请求失败，请在客户端手动确认";
+                    if result.is_err() && !actions.paused() {
+                        let reason = if matches!(phase.as_str(), "ReadyCheck" | "Matchmaking") {
+                            READY_ERROR
+                        } else {
+                            "自动化请求失败或推荐数据不可用"
+                        };
+                        shared.lock().unwrap().warn(reason);
+                    }
+                    if flow.ready_sent {
+                        {
+                            let mut state = shared.lock().unwrap();
+                            if matches!(state.error, Some((READY_ERROR, _))) {
+                                state.error = None;
+                            }
+                        }
+                        let mut control = settings.lock().unwrap();
+                        if active.load(Ordering::Acquire) {
+                            control.match_stage = MatchStage::Accepted;
+                        }
                     }
                     let select = phase == "ChampSelect";
                     if select && effective.borderless && !actions.paused() {
@@ -2310,7 +2376,7 @@ impl BridgeWorker {
                                 active: active.clone(),
                                 session: s.clone(),
                                 player: s.puuid.clone(),
-                                count: 20,
+                                count: older::RECENT_SIZE,
                                 connection: shared.lock().unwrap().connection,
                                 lease: None,
                                 live: None,
@@ -2410,9 +2476,12 @@ impl BridgeWorker {
                             }
                         }
                         Some(Command::Configure(v)) => {
-                            if (cfg.history, cfg.count, cfg.archive)
-                                != (v.history, v.count, v.archive)
-                            {
+                            if (cfg.history, cfg.archive) == (v.history, v.archive) {
+                                // Resizing the sample does not revoke the roster or the loaded rows.
+                                if v.history && v.count > cfg.count {
+                                    seen.clear();
+                                }
+                            } else {
                                 let mut state = shared.lock().unwrap();
                                 let event = if cfg.history && !v.history && state.history_paused {
                                     state
@@ -2836,6 +2905,20 @@ fn history_respects_name_visibility() {
 }
 
 #[test]
+fn draft_decimal_fields_are_display_only() {
+    use serde_json::json;
+    let s = json!({"localPlayerCellId":"0","gameId":"91","myTeam":[{"cellId":"0","puuid":"me","championId":"67"}],"benchChampions":[{"championId":"3"},null],"inventoryDraft":{"subsetChampionIds":["7","9"]}});
+    let game = json!({"phase":"ChampSelect","gameData":{"gameId":"91","queueId":"2400"}});
+    let d = verified_draft(&s, "me", |_| Some(game.clone())).unwrap();
+    assert_eq!(
+        (d.game, d.current, d.bench, d.cards),
+        (91, 67, vec![3, 0], vec![7, 9])
+    );
+    assert_eq!(automation::bench_slots(&s), [0, 0]);
+    assert!(verified_draft(&s, "other", |_| Some(game.clone())).is_none());
+}
+
+#[test]
 fn draft_sources_and_revocation() {
     use serde_json::json;
     let mut s = json!({"localPlayerCellId":0,"gameId":91,"myTeam":[{"cellId":0,"puuid":"me","championId":11}],"benchChampions":[{"championId":3},null,{"championId":3}]});
@@ -2871,4 +2954,26 @@ fn draft_sources_and_revocation() {
         assert!(verified_draft(&s, "me", |_| Some(invalid.clone())).is_none());
     }
     assert!(verified_draft(&s, "me", |_| None).is_none());
+}
+
+#[test]
+fn draft_preserves_team_slots_across_swaps() {
+    use serde_json::json;
+    let mut s = json!({"localPlayerCellId":7,"gameId":19,"myTeam":[{"cellId":5,"championId":9},null,{"cellId":7,"puuid":"me","championId":9},{"cellId":8,"championId":12},{"cellId":9}],"benchChampions":[null,{"championId":14}]});
+    let read = |s: &Value| {
+        verified_draft(s, "me", |_| {
+            Some(json!({"phase":"ChampSelect","gameData":{"gameId":19,"queueId":2400}}))
+        })
+    };
+    let d = read(&s).unwrap();
+    assert_eq!(
+        d.team,
+        [(9, false), (0, false), (9, true), (12, false), (0, false)]
+    );
+    assert_eq!(d.bench, [0, 14]);
+    s["myTeam"][2]["championId"] = json!(12);
+    s["myTeam"][3]["championId"] = json!(9);
+    assert_eq!(read(&s).unwrap().team[2], (12, true));
+    s["myTeam"][1] = json!({"cellId":7});
+    assert!(read(&s).is_none());
 }

@@ -18,7 +18,7 @@ pub(super) struct Auto {
 
 // Average small patches inside the portrait, excluding the lower badges.
 fn descriptor(n: usize, rgba: &[u8], zoom: f32) -> Option<Face> {
-    if !(20..=512).contains(&n) || rgba.len() != 4 * n * n {
+    if n < 20 || n.checked_mul(n)?.checked_mul(4)? != rgba.len() {
         return None;
     }
     let mut face = [0.; 100];
@@ -119,7 +119,7 @@ impl Auto {
         let [_, _, w, h, _, _] = k;
         let [mx, my] = mouse?;
         let s = (w as f32 / 1600.).min(h as f32 / 1200.);
-        if !(0.55..=2.3).contains(&s) {
+        if s < 0.55 {
             return None;
         }
         let rect = |x: f32, y: f32, side: f32| {

@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Default)]
 struct Hero {
+    tier: String,
     rank: Option<usize>,
     name: String,
     stat: Option<(f64, u64)>,
@@ -17,6 +18,7 @@ struct Hero {
     augment: Option<String>,
 }
 struct Book {
+    total: usize,
     heroes: HashMap<i64, Hero>,
 }
 #[path = "draft_window.rs"]
@@ -58,6 +60,7 @@ impl Book {
             heroes.insert(
                 h.id,
                 Hero {
+                    tier: h.tier.clone(),
                     name: app.champion_name(h.id),
                     rank: stat.and_then(|_| (h.rank > 0).then_some(h.rank)),
                     stat,
@@ -74,7 +77,58 @@ impl Book {
                 });
             }
         }
-        Self { heroes }
+        Self {
+            heroes,
+            total: app.band_rows().len(),
+        }
+    }
+    #[cfg(any(windows, test))]
+    fn attached(&self, d: &Draft) -> overlay_ocr::companion::Frame {
+        use overlay_ocr::companion::{DraftBadge, Frame, Slot};
+        let mut frame = Frame {
+            context: d.game as u64,
+            ..Default::default()
+        };
+        let bench = d
+            .bench
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (Slot::Bench(i), id, false));
+        let team = d
+            .team
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, me))| (Slot::Team(i), id, me));
+        for (slot, id, me) in bench.chain(team) {
+            if id <= 0 {
+                continue;
+            }
+            let Some(h) = self.heroes.get(&id) else {
+                continue;
+            };
+            let Some((rate, _)) = h.stat else { continue };
+            if !matches!(h.tier.as_str(), "S" | "A" | "B" | "C" | "D") {
+                continue;
+            }
+            let mut text = format!("{} {rate:.1}%", h.tier);
+            if matches!(slot, Slot::Team(_)) {
+                let rank = h.rank.filter(|&r| r <= self.total);
+                if me || rank.is_some() {
+                    text.push('\n')
+                }
+                if me {
+                    text.push('我')
+                }
+                if let Some(rank) = rank {
+                    if me {
+                        text.push('·')
+                    }
+                    text.push_str(&format!("第{rank}/{}", self.total));
+                }
+            }
+            frame.draft.push(DraftBadge { slot, text, me });
+        }
+        frame
     }
     fn preferred(&self, d: &Draft) -> Option<i64> {
         let mut best = None;
@@ -101,11 +155,13 @@ impl Book {
 #[cfg(test)]
 fn fixture() -> Book {
     Book {
+        total: 173,
         heroes: (1..=16)
             .map(|id| {
                 (
                     id,
                     Hero {
+                        tier: "B".into(),
                         name: [
                             "安妮",
                             "奥拉夫",
@@ -143,6 +199,7 @@ fn draft_positions() {
     for n in [10, 12, 42] {
         for cards in [vec![15, 16], vec![13, 15, 16]] {
             let mut d = Draft {
+                team: vec![],
                 game: 10,
                 current: 2,
                 bench: (1..=n).collect(),
@@ -163,14 +220,14 @@ fn draft_positions() {
 #[test]
 fn draft_switch_clicks() -> super::Result<()> {
     let mut app = Dashboard::load(super::Storage::open(":memory:")?, String::new())?;
-    app.page = 1;
+    app.page = 4;
     let mut buf = cpui::Offscreen::new(1160., 800., 1.)?;
     let mut ctx = cpui::Context::new(super::palette(false));
-    assert!(!app.tips.auto);
+    assert!(app.tips.auto);
+    assert!(app.db.setting("selection_tips_auto")?.is_none());
     for (label, on) in [
-        ("快捷设置", false),
-        ("选人时自动提示", true),
-        ("选人时自动提示", false),
+        ("选人时自动打开独立窗口", false),
+        ("选人时自动打开独立窗口", true),
     ] {
         for _ in 0..4 {
             ctx.frame(&mut buf, &mut app);
@@ -191,6 +248,7 @@ fn draft_switch_clicks() -> super::Result<()> {
         ctx.input.released = true;
         ctx.frame(&mut buf, &mut app);
         assert_eq!(app.tips.auto, on);
+        assert_eq!(crate::selection_tips::Tips::load(&app.db)?.auto, on);
     }
     Ok(())
 }
@@ -223,4 +281,29 @@ fn source_rank_follows_band() -> super::Result<()> {
     assert_eq!(book.heroes[&2].rank, Some(2));
     assert_eq!(book.heroes[&3].rank, None);
     Ok(())
+}
+
+#[test]
+fn attached_rows_keep_holes_and_identity() {
+    use overlay_ocr::companion::Slot;
+    let mut b = fixture();
+    let mut d = Draft {
+        game: 1,
+        team: vec![(1, false), (2, false), (1, true), (6, false), (7, false)],
+        current: 1,
+        bench: vec![0, 5, 0, 8],
+        cards: vec![],
+    };
+    let f = b.attached(&d);
+    assert_eq!(f.draft.len(), 7);
+    assert_eq!(f.draft[0].slot, Slot::Bench(1));
+    assert_eq!(f.draft[1].slot, Slot::Bench(3));
+    assert_eq!(f.draft.iter().filter(|t| t.me).count(), 1);
+    assert_eq!(f.draft[4].text, "B 46.0%\n我·第111/173");
+    d.team[2].0 = 6;
+    d.team[3].0 = 1;
+    d.current = 6;
+    assert_eq!(b.attached(&d).draft[4].text, "B 51.0%\n我·第106/173");
+    b.heroes.get_mut(&6).unwrap().stat = None;
+    assert!(!b.attached(&d).draft.iter().any(|t| t.me));
 }

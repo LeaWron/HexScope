@@ -208,6 +208,7 @@ mod client {
 }
 mod choice_assist;
 mod choice_vision;
+mod joint;
 mod metaui;
 mod network;
 mod pairs;
@@ -236,6 +237,7 @@ struct AugmentPager {
     filter: Option<(i64, usize, usize, usize)>,
     page: usize,
     size_index: usize,
+    by_win: bool,
 }
 impl AugmentPager {
     fn update(&mut self, hero: i64, band: usize, rarity: usize, size: usize) {
@@ -249,6 +251,7 @@ impl AugmentPager {
 }
 mod automation;
 struct Dashboard {
+    joint: joint::Cache,
     tips: selection_tips::Tips,
     settings_nav: settings::Navigation,
     release: release::Info,
@@ -258,8 +261,6 @@ struct Dashboard {
     idle_scans: usize,
     idle_latest: Option<(String, String, Option<usize>)>,
     review_key: Option<(String, i64)>,
-    idle_settings: bool,
-    live_tools: u8,
     roster_names: bool,
     live_focus: Option<(String, String, i64, String)>,
     from_live: bool,
@@ -320,6 +321,7 @@ struct Dashboard {
     dict: MetaSnapshot,
     path: String,
     bytes: i64,
+    archive_groups: std::collections::BTreeMap<String, usize>,
     cross: Vec<analysis::CrossTeamEncounter>,
 }
 fn is_sample(g: &MatchRecord) -> bool {
@@ -345,7 +347,14 @@ impl Dashboard {
 
     fn load(db: Storage, path: String) -> Result<Self> {
         let mut snapshots = vec![];
-        for fallback in [meta_data::dictionary(), meta_data::sample()] {
+        #[cfg(test)]
+        let empty = meta_data::sample();
+        #[cfg(not(test))]
+        let empty = MetaSnapshot {
+            source: "aramkit".into(),
+            ..Default::default()
+        };
+        for fallback in [meta_data::dictionary(), empty] {
             snapshots.push(
                 db.load_latest_meta_snapshot(&fallback.source)?
                     .filter(|m| !m.patch_version.is_empty() && m.patch_version != "演示")
@@ -365,8 +374,12 @@ impl Dashboard {
                 .sort_by(|a, b| b.win_rate.total_cmp(&a.win_rate));
         }
         let session = db.load_valid_session_cache(chrono::Utc::now().timestamp_millis())?;
-        let cfg = AutomationConfig::load(&db)?;
+        let mut cfg = AutomationConfig::load(&db)?;
+        if matches!(cfg.spell_band, 1 | 2) {
+            cfg.spell_band = 0;
+        }
         let mut app = Self {
+            joint: Default::default(),
             tips: selection_tips::Tips::load(&db)?,
             settings_nav: Default::default(),
             release: {
@@ -380,8 +393,6 @@ impl Dashboard {
             idle_scans: 0,
             idle_latest: None,
             review_key: None,
-            idle_settings: false,
-            live_tools: 0,
             roster_names: false,
             live_focus: None,
             from_live: false,
@@ -447,6 +458,7 @@ impl Dashboard {
             band: 0,
             rarity: 0,
             min: cfg.threshold.clamp(2, 5),
+            archive_groups: Default::default(),
             cross: vec![],
         };
         app.analyze();
@@ -487,7 +499,10 @@ impl Dashboard {
                 graph.add(m)
             }
         }
-        self.cross = graph.infer(&mut self.games[self.index], self.min)
+        // Inference rewrites group IDs. Keep the client record intact.
+        let mut roster = self.games[self.index].clone();
+        self.cross = graph.infer(&mut roster, self.min);
+        self.archive_groups = matches::roster_groups(&self.games[self.index], &roster);
     }
     fn names(&self, kind: &str, ids: &[i64]) -> String {
         ids.iter()
@@ -497,6 +512,11 @@ impl Dashboard {
                 }
                 if kind == "champion" {
                     return self.champion_name(*id);
+                }
+                if kind == "augment" {
+                    return metaui::title(self.cards(), *id)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| id.to_string());
                 }
                 self.dict
                     .assets
@@ -518,7 +538,7 @@ fn main() -> Result<()> {
     let path = dir.join("history.db");
     let mut app = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
     app.release.startup();
-    app.refresh_old_dictionary();
+    app.startup_sync();
     app.worker = Some(BridgeWorker::start_with_client_dir(
         path,
         app.client.saved.clone(),
@@ -539,7 +559,7 @@ fn offline() -> Result<()> {
     assert_eq!(app.games.len(), 8);
     assert!(app.games[0].participants.iter().all(|p| p.spell1_casts > 0));
     assert_eq!(app.games[0].participants.len(), 10);
-    assert!(app.games[0].participants[0].premade_group_id.is_some());
+    assert!(app.archive_groups.contains_key(&app.games[0].participants[0].puuid));
     assert_eq!(app.meta.champions.len(), 12);
     Ok(())
 }
@@ -570,6 +590,7 @@ fn metric(ui: &mut Ui, label: &str, value: impl std::fmt::Display) {
 }
 impl Dashboard {
     fn revoke_live(&mut self) {
+        self.joint = Default::default();
         self.review_key = None;
         self.live_frame = 0;
         self.roster_names = false;
@@ -783,7 +804,7 @@ impl App for Dashboard {
                 self.apply_events(events);
             }
             self.tick_draft();
-            self.with_pick_key(Self::tick_assist);
+            self.with_pick_key(Self::tick_joint_assist);
             if self.release.updates.poll_exit(self.settings_saved()) {
                 self.stop_draft();
                 self.assist.reset();
@@ -822,12 +843,11 @@ impl App for Dashboard {
             self.apply_events(events);
         }
         self.tick_draft();
-        self.with_pick_key(Self::tick_assist);
+        self.with_pick_key(Self::tick_joint_assist);
         self.poll_pages();
         if !self.hero_detail || self.page != 0 || !self.comparison.history.current(self) {
             self.comparison.history = Default::default();
         }
-        self.prepare_tips(ui);
         if !cfg!(test) {
             self.icons
                 .poll(ui, &self.dict.patch_version, self.network.saved.clone());
@@ -893,34 +913,16 @@ impl App for Dashboard {
                     if let Some(msg) = &self.save_error {
                         ui.text(msg).text_color(t.danger);
                     }
-                    if self.page != 1
-                        && !self.bench.is_empty()
-                        && !self.in_progress()
-                        && ui.button("查看备选席与英雄比较").clicked()
-                    {
-                        if self.page == 2 {
-                            self.leave_players();
-                        }
-                        self.page = 1;
-                        self.origin = None;
-                        self.from_live = false;
-                        self.selected = None;
-                        self.previous_player = None;
-                        self.profile = None;
-                    }
                     self.data_reminder(ui);
                     if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
                         self.release.banner(ui);
                     }
                     let mut enable = false;
-                    if self.page != 1 {
-                        self.live_tools = 0;
-                    }
                     match self.page {
                         0 => self.heroes(ui, content_width - 28.),
                         3 => self.mage.show(ui),
                         4 => self.settings(ui),
-                        1 => enable = self.match_page(ui, content_width - 28.),
+                        1 => enable = self.match_page(ui),
                         _ => self.review(ui),
                     }
                     self.automation.history |= enable;
@@ -945,7 +947,6 @@ impl App for Dashboard {
         }
         self.asset_dialog(ui);
         self.chart_dialog(ui);
-        self.tips_dialog(ui);
         let safe = self.settings_saved();
         #[cfg(any(windows, test))]
         self.tray.dialog(ui, safe);
@@ -955,8 +956,6 @@ impl App for Dashboard {
 impl Dashboard {
     fn on_page_change(&mut self, previous: usize) {
         if previous != self.page {
-            self.review_key = None;
-            self.idle_settings = false;
             if self.page == 4 {
                 self.settings_nav = settings::Navigation::default();
             }
@@ -1006,7 +1005,7 @@ impl Dashboard {
         let special = r.augment.is_some() || r.group == "海克斯专属出装" || kind == "augment";
         if let Some(id) = r.augment {
             ui.row().items_center().gap(6).children(|ui| {
-                self.scoped_icon(0, ui, "augment", id, 28, Some(hero));
+                self.scoped_icon(self.band, ui, "augment", id, 28, Some(hero));
                 metaui::name(ui, &self.names("augment", &[id]));
             });
         }
@@ -1015,10 +1014,10 @@ impl Dashboard {
                 self.icon(ui, kind, id, 28);
             }
             ui.spacer();
-            if r.low_sample {
+            if r.low_sample || (joint::public_row(self, r) && r.games < 20) {
                 ui.text("样本少").muted();
             }
-            if special {
+            if special && !joint::public_row(self, r) {
                 return;
             }
             if r.games > 0 && (0.0..=100.).contains(&r.win_rate) {
@@ -1032,16 +1031,14 @@ impl Dashboard {
             } else {
                 ui.text("暂无样本").muted();
             }
-            if special {
+            if special && !joint::public_row(self, r) {
                 return;
             }
-            if let Some(p) = r.pick_rate.filter(|v| r.games > 0 && v.is_finite()) {
-                let metric = match r.group.as_str() {
-                    "出门装" | "鞋子" => "结算持有率",
-                    "核心装备" | "热门装备" => "推荐样本持有率",
-                    _ => "选取率",
-                };
-                ui.text(format!("{metric} {p:.2}%")).muted();
+            if let Some(p) = r.pick_rate.filter(|v| r.games > 0 && (0.0..=100.).contains(v)) {
+                ui.text(format!("选取率 {p:.2}%")).muted();
+            }
+            if special {
+                ui.text("ARAMKit").muted();
             }
         });
     }
@@ -1062,7 +1059,7 @@ impl Dashboard {
             self.sync_button(ui);
             ui.text("海克斯大乱斗").font_semibold();
             if valid {
-                ui.text(format!("版本 {version}")).muted();
+                ui.text(format!("ARAMKit · {version} {}", self.meta.kit.date)).muted();
             }
         });
         self.sync_feedback(ui);
@@ -1077,7 +1074,7 @@ impl Dashboard {
         } else if ui
             .tabs(
                 &mut self.band,
-                &[(0, "全分段"), (1, "娱乐段"), (2, "中分段"), (3, "高分段")],
+                &[(0, "全分段"), (3, "高分段")],
             )
             .changed()
         {
@@ -1268,7 +1265,10 @@ impl Dashboard {
                         ui.text(&h.balance).muted();
                     }
                 });
-                self.hero_form(ui, h.id);
+                if self.selected.as_ref().is_none_or(|id| id == &self.account) {
+                    self.hero_form(ui, h.id);
+                }
+                self.joint_panel(ui, h.id);
                 if h.games > 0 {
                     self.suggestions(ui, h);
                 }
@@ -1282,16 +1282,21 @@ impl Dashboard {
                 }
                 comparison.equipment(self, ui, h);
                 ui.card().w_fill().p(12).gap(8).children(|ui| {
-                    ui.heading("海克斯 · 按结算持有场次");
+                    ui.heading(format!("海克斯胜率 · {}", BAND_NAMES[self.band]));
+                    let previous = paging.by_win;
+                    ui.tabs(&mut paging.by_win, &[(false, "按选取率"), (true, "按胜率")]);
+                    if previous != paging.by_win {
+                        paging.page = 0;
+                    }
                     ui.tabs(
                         &mut rarity,
                         &[(0, "全部"), (1, "棱彩"), (2, "黄金"), (3, "白银")],
                     );
-                    let filtered: Vec<_> = metaui::ordered(h)
+                    let mut filtered: Vec<_> = metaui::by_pick_rate(&self.meta, self.band, h)
                         .into_iter()
                         .filter(|a| {
                             rarity == 0
-                                || self.dict.assets.iter().any(|x| {
+                                || self.meta.assets.iter().any(|x| {
                                     x.id == a.id
                                         && x.icon.starts_with("augment/")
                                         && x.rarity.as_deref()
@@ -1299,6 +1304,9 @@ impl Dashboard {
                                 })
                         })
                         .collect();
+                    if paging.by_win {
+                        metaui::sort_rates(h, &mut filtered);
+                    }
                     let mut size = paging.size_index;
                     ui.row().items_center().children(|ui| {
                         ui.text("每页");
@@ -1317,7 +1325,7 @@ impl Dashboard {
                             paging.page = (page + 1).min(pages - 1);
                         }
                     });
-                    if comparison.has_mage_candidate(&self.dict)
+                    if comparison.has_mage_candidate(self.cards())
                         && ui.button("离线试算大法师").clicked()
                     {
                         trial = Some(h.id);
@@ -1599,12 +1607,11 @@ fn clean_first_frame() -> Result<()> {
     let db = Storage::open(":memory:")?;
     if let Some(path) = std::env::var_os("CLEAN_UI_META") {
         let public = Storage::open(path)?;
-        for source in ["aramhex", "cdragon"] {
+        for source in ["aramkit", "cdragon"] {
             db.save_meta_snapshot(&public.load_latest_meta_snapshot(source)?.unwrap())?;
         }
     } else {
-        let mut meta = meta_data::sample();
-        meta.patch_version = "16.24".into();
+        let meta = sync::fixture();
         db.save_meta_snapshot(&meta)?;
     }
     let mut app = Dashboard::load(db, String::new())?;

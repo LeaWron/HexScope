@@ -30,12 +30,15 @@ impl Feed {
 }
 #[derive(Default)]
 pub(crate) struct Assist {
+    #[cfg(windows)]
+    attached: Option<Hud>,
     feed: Arc<Feed>,
     listener: Option<DraftListener>,
     auto: bool,
     game: Option<i64>,
     dismissed: Option<i64>,
     visible: bool,
+    comparison: bool,
     request: bool,
     folded: bool,
     expanded: Option<(f32, f32)>,
@@ -50,9 +53,6 @@ pub(crate) struct Assist {
     cache: Option<((String, i64, usize, usize, usize), Book)>,
 }
 impl Assist {
-    pub(crate) fn presenting(&self) -> bool {
-        self.visible && self.game.is_some()
-    }
     pub(crate) fn changed(&self) {
         self.feed.notify()
     }
@@ -62,6 +62,7 @@ impl Assist {
         self.expanded = None;
         self.request = false;
         self.focus = None;
+        self.comparison = false;
         self.balance = None;
     }
     fn advance(&mut self, game: Option<i64>, auto: bool) {
@@ -69,6 +70,7 @@ impl Assist {
         if changed {
             self.balance = None;
             self.focus = None;
+            self.comparison = false;
             self.folded = false;
             self.visible = game.is_some()
                 && (auto || self.game.is_none() && self.visible)
@@ -125,6 +127,18 @@ impl Dashboard {
         }
         self.draft = Assist::default();
     }
+    fn ensure_draft_book(&mut self) {
+        let key = (
+            self.meta.patch_version.clone(),
+            self.meta.updated_at,
+            self.band,
+            self.band_rows().len(),
+            self.dict.assets.len(),
+        );
+        if self.draft.cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.draft.cache = Some((key, Book::new(self)));
+        }
+    }
     pub(crate) fn tick_draft(&mut self) {
         if !cfg!(windows) {
             return;
@@ -160,15 +174,24 @@ impl Dashboard {
     #[cfg(windows)]
     fn manage_draft_phase(&mut self, app: &mut cpui::AppControl<'_>, started: bool) {
         use std::sync::atomic::Ordering::Relaxed;
+        let data = self.draft.feed.read().filter(|_| !started);
+        if let Some(d) = &data {
+            self.ensure_draft_book();
+            let frame = self.draft.cache.as_ref().unwrap().1.attached(d);
+            let hud = self.draft.attached.get_or_insert_with(Hud::default);
+            if frame.draft.is_empty() {
+                hud.clear()
+            } else {
+                hud.update(frame)
+            }
+        } else {
+            self.draft.attached = None;
+        }
         let a = &mut self.draft;
         let id = Window::named("draft");
         crate::tray::allow_draft(!started);
         a.request |= std::mem::take(&mut self.tray.open_draft);
-        let game = if started {
-            None
-        } else {
-            a.feed.read().map(|d| d.game)
-        };
+        let game = data.map(|d| d.game);
         if a.feed.wake.lock().unwrap().is_none() {
             *a.feed.wake.lock().unwrap() = Some(app.waker());
         }
@@ -244,18 +267,9 @@ impl Dashboard {
             }
         });
     }
-    pub(crate) fn draft_panel(&mut self, ui: &mut Ui) {
+    pub(crate) fn game_window_controls(&mut self, ui: &mut Ui) {
         ui.row().items_center().gap(8).children(|ui| {
-            self.tips_switch(ui);
             if cfg!(windows) {
-                let mut keys = Hud::shortcuts();
-                if ui
-                    .switch(&mut keys, "快捷键")
-                    .tooltip("Ctrl + Shift + F9 显隐 · F10 折叠")
-                    .changed()
-                {
-                    Hud::set_shortcuts(keys)
-                }
                 use overlay_ocr::companion::Mode::Game;
                 if ui
                     .button(if Hud::hidden(Game) {
@@ -322,16 +336,7 @@ impl Dashboard {
                 .poll(ui, &self.dict.patch_version, self.network.saved.clone());
         }
         ui.request_repaint_after(Duration::from_millis(200));
-        let key = (
-            self.meta.patch_version.clone(),
-            self.meta.updated_at,
-            self.band,
-            self.band_rows().len(),
-            self.dict.assets.len(),
-        );
-        if self.draft.cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            self.draft.cache = Some((key, Book::new(self)));
-        }
+        self.ensure_draft_book();
         let cache = self.draft.cache.take().unwrap();
         let data = self.draft.feed.read();
         self.render_draft(ui, &cache.1, data.as_ref());
@@ -354,6 +359,7 @@ impl Dashboard {
                 std::cmp::Reverse(((book.heroes[id].stat.unwrap().0 * 10.) as i64, *id))
             });
             preview = Draft {
+                team: vec![],
                 game: 0,
                 current: 0,
                 bench,
@@ -384,6 +390,19 @@ impl Dashboard {
                     })
                     .font_bold()
                     .text_size(17);
+                    if live.is_some() && !self.draft.folded && !d.bench.is_empty() {
+                        if ui
+                            .button(if self.draft.comparison {
+                                "返回"
+                            } else {
+                                "比较"
+                            })
+                            .ghost()
+                            .clicked()
+                        {
+                            self.draft.comparison ^= true;
+                        }
+                    }
                     ui.text(crate::BAND_NAMES[self.band]).muted().text_size(12);
                     ui.spacer();
                     if ui
@@ -398,6 +417,22 @@ impl Dashboard {
                         self.draft.folded = !self.draft.folded
                     }
                 });
+                if self.draft.comparison
+                    && !self.draft.folded
+                    && live.is_some()
+                    && !d.bench.is_empty()
+                {
+                    ui.scroll().fill().pr(10).gap(8).children(|ui| {
+                        let width = ui.available_width() as i32;
+                        self.draft_comparison(
+                            ui,
+                            width,
+                            (d.current > 0).then_some(d.current),
+                            &d.bench,
+                        );
+                    });
+                    return;
+                }
                 let mut detail = |ui: &mut Ui, id, label: &str, current: bool| {
                     let h = book.heroes.get(&id);
                     ui.column()
@@ -598,6 +633,11 @@ impl Dashboard {
                 });
             });
         self.draft.focus = focus;
+        self.draft_tips(
+            ui,
+            live.map(|d| d.current).filter(|&v| v > 0),
+            live.map_or(&[], |d| d.bench.as_slice()),
+        );
         if let Some(id) = self.draft.balance {
             let balance = meta_data::mayhem_balance(&self.meta, &self.dict, id);
             if !self.draft.folded
@@ -675,6 +715,7 @@ fn draft_content_clicks() -> crate::Result<()> {
             Dashboard::load(crate::Storage::open(":memory:")?, String::new())?,
             fixture(),
             Draft {
+                team: vec![],
                 game: 1,
                 current: 2,
                 bench: (1..=n).collect(),
@@ -748,8 +789,8 @@ fn draft_summon_routes() {
     a.route(Some(1), true, false, None, || panic!());
     assert!(a.visible && a.dismissed.is_none());
     a.route(Some(1), true, true, Some(true), || panic!());
-    assert!(!a.visible && !a.request && !a.presenting());
+    assert!(!a.visible && !a.request && a.game.is_none());
     a.request = true;
     a.route(None, false, false, None, || panic!());
-    assert!(a.visible && !a.presenting());
+    assert!(a.visible && a.game.is_none());
 }

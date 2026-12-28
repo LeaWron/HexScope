@@ -109,7 +109,10 @@ impl Target {
                 if above.is_null() {
                     return self.check().is_ok();
                 }
-                if IsWindowVisible(above) == 0 || IsIconic(above) != 0 {
+                if IsWindowVisible(above) == 0
+                    || IsIconic(above) != 0
+                    || crate::companion::own_layer(above)
+                {
                     continue;
                 }
                 let mut r = zeroed();
@@ -141,6 +144,7 @@ impl Target {
         let pixels = self.region([x, y, w, h])?;
         let mut lines = screen.pipe.read(w as _, h as _, &pixels)?;
         self.uncovered()?;
+        screen.face.update(w as usize, h as usize, &pixels, &lines);
         for l in &mut lines {
             l.x = (x as f32 + l.x * w as f32) / self.w as f32;
             l.y = (y as f32 + l.y * h as f32) / self.h as f32;
@@ -153,7 +157,6 @@ impl Target {
 
 struct Bars {
     windows: Vec<HWND>,
-    font: HFONT,
 }
 impl Drop for Bars {
     fn drop(&mut self) {
@@ -161,43 +164,24 @@ impl Drop for Bars {
             for w in self.windows.drain(..) {
                 DestroyWindow(w);
             }
-            DeleteObject(self.font);
         }
     }
 }
 impl Bars {
     fn show(t: Target, hints: &[Hint], active: impl Fn() -> bool) -> R<Self> {
         unsafe {
-            let positions = (0..hints.len())
-                .map(|i| layout(t.w, t.h, hints, i))
-                .collect::<Option<Vec<_>>>()
-                .ok_or(DRAW)?;
-            let narrow = positions.iter().map(|p| p.1).min().ok_or(DRAW)?;
-            let size = (t.h / 60).clamp(12, 36).min((narrow / 8).max(11));
-            let font = CreateFontW(
-                -size,
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                windows_sys::core::w!("Microsoft YaHei UI"),
-            );
-            if font.is_null() {
-                return Err(DRAW.into());
-            }
-            let mut bars = Self {
-                windows: vec![],
-                font,
-            };
-            for (h, (x, width)) in hints.iter().zip(positions) {
+            let row = badge_row(
+                t.w,
+                t.h,
+                hints,
+                GetDpiForWindow(t.win as HWND),
+                Hud::game_style(),
+            )
+            .ok_or(DRAW)?;
+            let width = row.width;
+            let font = row.font;
+            let mut bars = Self { windows: vec![] };
+            for (h, x) in hints.iter().zip(row.left) {
                 if !(0.0..=1.0).contains(&h.x)
                     || !(0.0..=1.0).contains(&h.y)
                     || h.text.contains('\0')
@@ -205,30 +189,18 @@ impl Bars {
                 {
                     return Err(DRAW.into());
                 }
-                let mut text: Vec<u16> =
-                    format!("{}{}\0", if h.preferred { "★ " } else { "" }, h.text)
-                        .encode_utf16()
-                        .collect();
-
-                let mut rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: width - 8,
-                    bottom: 0,
-                };
+                let text = h.text.clone();
+                let height = badge_height(font, text.lines().count() as i32);
+                let y = bar_top(t.h, h.y, height).ok_or(DRAW)?;
                 let win = CreateWindowExW(
-                    WS_EX_TOPMOST
-                        | WS_EX_NOACTIVATE
-                        | WS_EX_TRANSPARENT
-                        | WS_EX_LAYERED
-                        | WS_EX_TOOLWINDOW,
+                    WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
                     windows_sys::core::w!("STATIC"),
-                    text.as_ptr(),
-                    WS_POPUP | 0x81, // SS_CENTER | SS_NOPREFIX
+                    null_mut(),
+                    WS_POPUP,
                     0,
                     0,
                     width,
-                    size,
+                    height,
                     null_mut(),
                     null_mut(),
                     null_mut(),
@@ -238,42 +210,15 @@ impl Bars {
                     return Err(DRAW.into());
                 }
                 bars.windows.push(win);
-                SendMessageW(win, WM_SETFONT, font as usize, 0);
-                let dc = GetDC(win);
-                if dc.is_null() {
-                    return Err(DRAW.into());
-                }
-                let old = SelectObject(dc, font);
-                let height = DrawTextW(
-                    dc,
-                    text.as_mut_ptr(),
-                    -1,
-                    &mut rect,
-                    DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX,
-                );
-                SelectObject(dc, old);
-                ReleaseDC(win, dc);
-                if height <= 0
-                    || height + 6 > t.h / 4
-                    || rect.right > width
-                    || SetLayeredWindowAttributes(win, 0, 232, LWA_ALPHA) == 0
-                {
-                    return Err(DRAW.into());
-                }
-                let y = bar_top(t.w, t.h, h.y, height + 6).ok_or(DRAW)?;
                 t.uncovered()?;
-                if !active() {
-                    return Err(DRAW.into());
-                }
-                if SetWindowPos(
-                    win,
-                    HWND_TOPMOST,
-                    t.x + x,
-                    t.y + y,
-                    width,
-                    height + 6,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                ) == 0
+                let rect = crate::companion::Rect {
+                    x,
+                    y,
+                    w: width,
+                    h: height,
+                };
+                if !active()
+                    || !crate::companion::badge(win, (t.x, t.y), rect, font, text, h.preferred)
                 {
                     return Err(DRAW.into());
                 }
@@ -306,6 +251,7 @@ impl Display {
     }
 }
 pub struct Screen {
+    face: CardFace,
     visibility: usize,
     pipe: Pipeline,
     target: Option<(Target, Instant)>,
@@ -316,17 +262,19 @@ impl Screen {
         Self {
             target: None,
             visibility: 0,
+            face: Default::default(),
             pipe: Pipeline::default(),
             display: Display::default(),
         }
     }
     pub fn set_titles(&mut self, titles: &[String]) {
         self.clear();
-        self.pipe.reader.set_titles(titles);
+        self.pipe.set_titles(titles);
     }
     pub fn clear(&mut self) {
         self.display.stop();
         self.pipe.reader.reset();
+        self.face = Default::default();
         self.target = None;
     }
     pub fn capture(&mut self) -> R<Vec<OcrLine>> {
@@ -366,11 +314,15 @@ impl Screen {
         }
         result
     }
+    /// Full-client fractions and the horizontal matching scale from the same
+    /// physical client. Pass the scale unchanged to both matcher and tracker.
     pub fn capture_band(&mut self) -> R<(Vec<OcrLine>, f32)> {
         let lines = self.capture()?;
+        if self.pipe.reader.missed_titles || (lines.is_empty() && self.face.retained) {
+            return Err("未读齐卡名".into());
+        }
         let (t, _) = self.target.ok_or(LOST)?;
-        let width = crop(t.w, t.h).ok_or(FAIL)?[2];
-        Ok((lines, width as f32 / (t.w * 88 / 100) as f32))
+        Ok((lines, horizontal_scale(t.w, t.h).ok_or(FAIL)?))
     }
     pub fn present(&mut self, hints: &[Hint]) -> R<()> {
         if !self.display.stop() {
@@ -464,9 +416,13 @@ impl Drop for Screen {
 impl Target {
     fn region(self, [x, y, w, h]: [i32; 4]) -> R<Vec<u8>> {
         let (a, b) = (w, h);
-        let mut pixels = vec![0u8; (a * b * 4) as usize];
+        let len = super::rgba_len(a, b).ok_or(FAIL)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).map_err(|_| FAIL)?;
+        pixels.resize(len, 0u8);
         unsafe {
             let win = self.win as HWND;
+            // Client DC + SRCCOPY deliberately excludes layered badge windows (no CAPTUREBLT).
             let dc = GetDC(win);
             if dc.is_null() {
                 return Err(FAIL.into());
@@ -613,7 +569,7 @@ pub(crate) fn board_tile(win: usize, key: [i32; 6], rect: [i32; 4]) -> Option<Ve
         ] != key
         || x < 0
         || y < 0
-        || !(12..=128).contains(&w)
+        || w < 12
         || h != w
         || x > t.w - w
         || y > t.h - h
@@ -627,4 +583,32 @@ pub(crate) fn board_tile(win: usize, key: [i32; 6], rect: [i32; 4]) -> Option<Ve
         Err(_) => return None,
     };
     (board_down() && t.check().is_ok()).then_some(bytes)
+}
+
+// Sample only while a stable offer is on screen. Never use the unreliable
+// low ("pressed since last query") bit or a later cursor position.
+pub fn choice_button((win, w, h): (usize, i32, i32)) -> Option<(bool, f32, f32)> {
+    let _dpi = Dpi::enter().ok()?;
+    unsafe {
+        let hwnd = win as HWND;
+        if GetForegroundWindow() != hwnd || GetAsyncKeyState(9) < 0 || GetAsyncKeyState(0x12) < 0 {
+            return None;
+        }
+        if GetAsyncKeyState(1) >= 0 {
+            return Some((false, 0., 0.));
+        }
+        let mut point = zeroed();
+        if GetCursorPos(&mut point) == 0 || WindowFromPoint(point) != hwnd {
+            return None;
+        }
+        let t = foreground()?;
+        if (t.win, t.w, t.h) != (win, w, h) || GetAsyncKeyState(1) >= 0 {
+            return None;
+        }
+        Some((
+            true,
+            (point.x - t.x) as f32 / w as f32,
+            (point.y - t.y) as f32 / h as f32,
+        ))
+    }
 }

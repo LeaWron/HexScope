@@ -17,118 +17,189 @@ impl Dashboard {
         }
     }
 
-    pub(super) fn bench_panel(&mut self, ui: &mut Ui, width: f32) {
-        if self.bench.is_empty() {
+    pub(super) fn draft_comparison(
+        &mut self,
+        ui: &mut Ui,
+        width: i32,
+        current: Option<i64>,
+        bench: &[i64],
+    ) {
+        let mut ids = bench.to_vec();
+        ids.extend(current);
+        ids.retain(|i| *i > 0);
+        ids.sort_unstable();
+        ids.dedup();
+        self.pinned = self.pinned.filter(|id| ids.contains(id));
+        if ids.is_empty() {
             return;
         }
-        let columns = ((width / 188.) as usize).max(1);
-        // Keep the comparison and lineup viewport below the bench usable.
-        let limit = (ui.window_size().1 - 510.).clamp(130., 320.);
-        let card_width = ((width - 10.) / columns as f32 - 6.).floor();
-        let mut focus = None;
-        ui.column().w_fill().gap(5).children(|ui| {
-            ui.row().items_center().gap(12).children(|ui| {
-                ui.heading("备选席");
-                ui.text(BAND_NAMES[self.band]).text_size(13).muted();
-                if let Some(id) = self.tips.current {
-                    let name = self.champion_name(id);
-                    let (short, full) = compact_name(&name);
-                    let mut label = format!("当前 · {short}");
-                    if let Some(h) = self.band_rows().iter().find(|h| {
-                        h.id == id
-                            && self.meta.patch_version != "演示"
-                            && h.games >= 100
-                            && (0.0..=100.).contains(&h.win_rate)
-                    }) {
-                        label.push_str(&format!("  {:.1}%", h.win_rate));
-                    }
-                    if ui
-                        .button(label)
-                        .when_some(full, |el, text| el.tooltip(text))
-                        .ghost()
-                        .clicked()
-                    {
-                        focus = Some(id);
-                    }
-                }
-            });
-            ui.scroll().w_fill().max_h(limit).gap(5).children(|ui| {
-                for (row, chunk) in self.bench.chunks(columns).enumerate() {
-                    ui.row().gap(6).items_start().children(|ui| {
-                        for (col, &id) in chunk.iter().enumerate() {
-                            let number = row * columns + col + 1;
-                            let t = ui.theme();
-                            ui.column()
-                                .bg(if self.pinned == Some(id) {
-                                    t.muted
-                                } else {
-                                    t.surface
-                                })
-                                .rounded(5)
-                                .w(card_width)
-                                .h(60)
-                                .p(4)
-                                .gap(0)
-                                .children(|ui| {
-                                    if id <= 0 {
-                                        ui.text(format!("{number:02}  空位")).muted();
-
-                                        return;
-                                    }
-                                    let name = self.champion_name(id);
-                                    let (label, full) = if name == id.to_string() {
-                                        (format!("未知英雄 {id}"), None)
-                                    } else {
-                                        compact_name(&name)
-                                    };
-                                    ui.row().items_center().gap(4).children(|ui| {
-                                        self.icon(ui, "champion", id, 32);
-                                        if ui
-                                            .button(format!("{number:02}  {label}"))
-                                            .when_some(full, |el, text| el.tooltip(text))
-                                            .ghost()
-                                            .clicked()
-                                        {
-                                            focus = Some(id);
-                                        }
-                                    });
-                                    let sample = self.band_rows().iter().find(|h| {
-                                        h.id == id
-                                            && self.meta.patch_version != "演示"
-                                            && h.games > 0
-                                            && (0.0..=100.).contains(&h.win_rate)
-                                    });
-                                    let detail = match sample {
-                                        Some(h) if h.games < 100 => {
-                                            format!("样本不足 · {} 场", h.games)
-                                        }
-                                        Some(h) => format!("{:.1}% · {} 场", h.win_rate, h.games),
-                                        None => "暂无样本".to_owned(),
-                                    };
-                                    let label = if sample.is_none() {
-                                        format!("#{id}  {detail}")
-                                    } else {
-                                        detail
-                                    };
-                                    ui.row().gap(0).children(|ui| {
-                                        ui.column().w(36).children(|_| {});
-                                        ui.text(&label)
-                                            .text_size(12)
-                                            .text_color(if self.pinned == Some(id) {
-                                                t.accent
-                                            } else {
-                                                t.muted_foreground
-                                            })
-                                            .truncate()
-                                            .tooltip(&label);
-                                    });
-                                });
-                        }
-                    });
-                }
-            });
+        ui.text(format!("英雄比较 · {}", BAND_NAMES[self.band]))
+            .font_semibold();
+        let mut requested_tip = None;
+        let mut pin = self.pinned;
+        let rows = self.band_rows();
+        let stat = |id: i64| {
+            rows.iter().find(|h| {
+                h.id == id
+                    && self.meta.patch_version != "演示"
+                    && h.games >= 100
+                    && h.win_rate.is_finite()
+                    && (0.0..=100.).contains(&h.win_rate)
+            })
+        };
+        ids.sort_by(|a, b| {
+            stat(*b)
+                .map(|h| h.win_rate)
+                .partial_cmp(&stat(*a).map(|h| h.win_rate))
+                .unwrap()
         });
-        if let Some(id) = focus {
+        let best = stat(ids[0]).map(|h| h.win_rate);
+        if best.is_none() {
+            ui.text("暂无可比样本 · 请在英雄数据页同步或切换分段");
+        } else {
+            ui.text(format!("数据版本 {}", self.meta.patch_version))
+                .muted();
+        }
+        let reference = pin.or(current).and_then(stat).map(|h| h.win_rate);
+        if let Some(id) = pin {
+            let accent = ui.theme().accent;
+            let name = self.names("champion", &[id]);
+            let (short, full) = compact_name(&name);
+            ui.text(format!("已固定 {short}"))
+                .when_some(full, |el, text| el.tooltip(text))
+                .text_color(accent);
+        }
+        if let Some(i) = ids
+            .iter()
+            .position(|&x| Some(x) == current && stat(x).is_some())
+        {
+            let id = ids.remove(i);
+            ids.insert(0, id);
+        }
+        let columns = ((width + 10) / 292).max(1);
+        let card_width = (width + 10) / columns - 10;
+        for chunk in ids.chunks(columns as usize) {
+            ui.row().items_start().gap(10).children(|ui| {
+                for &id in chunk {
+                    let t = ui.theme();
+                    ui.column()
+                        .bg(if Some(id) == current {
+                            t.muted
+                        } else {
+                            t.surface
+                        })
+                        .rounded(8)
+                        .w(card_width)
+                        .p(8)
+                        .gap(4)
+                        .children(|ui| {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                self.icon(ui, "champion", id, 36);
+                                let name = self.names("champion", &[id]);
+                                let (short, full) = compact_name(&name);
+                                ui.text(short)
+                                    .w_fill()
+                                    .truncate()
+                                    .font_bold()
+                                    .when_some(full, |el, text| el.tooltip(text));
+                                ui.text(if current == Some(id) {
+                                    "当前"
+                                } else {
+                                    "备选"
+                                });
+                                if best.is_some() && stat(id).map(|h| h.win_rate) == best {
+                                    ui.text("首选").text_color(t.accent);
+                                }
+                            });
+                            if let Some(h) = stat(id) {
+                                if let Some(rate) = reference
+                                    && pin.or(current) != Some(id)
+                                {
+                                    ui.text(format!(
+                                        "较{}英雄 {:+.2} 个百分点",
+                                        if pin.is_some() { "固定" } else { "当前" },
+                                        h.win_rate - rate
+                                    ))
+                                    .muted();
+                                }
+                                ui.text(format!(
+                                    "胜率 {:.2}% · 选率 {:.2}%",
+                                    h.win_rate, h.pick_rate
+                                ));
+                                let mut info = vec![format!("{} 场", h.games)];
+                                if h.rank > 0 {
+                                    info.push(format!("#{}", h.rank));
+                                }
+                                if !h.tier.is_empty() {
+                                    info.push(h.tier.clone());
+                                }
+                                ui.text(info.join(" · ")).text_size(12).muted();
+                                let balance =
+                                    meta_data::mayhem_balance(&self.meta, &self.dict, h.id);
+                                if let Some(summary) = balance.lines().next() {
+                                    ui.text(summary)
+                                        .w(card_width - 16)
+                                        .truncate()
+                                        .text_size(12)
+                                        .tooltip(balance);
+                                }
+                                if !h.build.is_empty() {
+                                    let build = h
+                                        .build
+                                        .iter()
+                                        .take(2)
+                                        .map(|&x| self.item_name(x))
+                                        .collect::<Vec<_>>()
+                                        .join(" → ");
+                                    ui.text(&build)
+                                        .w(card_width - 16)
+                                        .truncate()
+                                        .tooltip(&build);
+                                }
+                            } else {
+                                ui.text(
+                                    if rows.iter().any(|h| {
+                                        h.id == id
+                                            && h.games > 0
+                                            && self.meta.patch_version != "演示"
+                                    }) {
+                                        "样本不足"
+                                    } else {
+                                        "暂无样本"
+                                    },
+                                )
+                                .muted();
+                            }
+                            ui.flow().w_fill().gap(6).children(|ui| {
+                                if ui
+                                    .button(if self.pinned == Some(id) {
+                                        "取消固定"
+                                    } else {
+                                        "应用内固定"
+                                    })
+                                    .clicked()
+                                {
+                                    pin = (self.pinned != Some(id)).then_some(id)
+                                }
+                                if self.automation.bench_quick_swap
+                                    && bench.contains(&id)
+                                    && current != Some(id)
+                                    && self.bench.contains(&id)
+                                    && let Some(w) = &self.worker
+                                    && ui.button("换入游戏").clicked()
+                                {
+                                    let _ = w.commands.send(Command::Swap(id));
+                                }
+                                if ui.button("套路").ghost().clicked() {
+                                    requested_tip = Some(id);
+                                }
+                            });
+                        });
+                }
+            });
+        }
+        self.pinned = pin;
+        if let Some(id) = requested_tip {
             self.open_tip(ui, id);
         }
     }
@@ -138,147 +209,42 @@ impl Dashboard {
 fn bench_offscreen() -> Result<()> {
     for width in [720, 1160] {
         let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
-        app.apply_events([
-            BridgeEvent::Account("synthetic".into()),
-            BridgeEvent::Connected("HN1".into(), "合成选人".into()),
-        ]);
         app.page = 1;
+        app.apply_events([
+            BridgeEvent::Account("local".into()),
+            BridgeEvent::Connected("HN1".into(), "测试".into()),
+        ]);
         app.automation.history = false;
-        app.automation.bench_quick_swap = false;
-        app.meta.patch_version = "合成测试".into();
-        let template = app.meta.champions[0].clone();
-        let ids = vec![8, 2, 11, 4, 1, 12, 7, 3, 9, 6, 5, 10];
-        app.meta.champions = ids
-            .iter()
-            .enumerate()
-            .map(|(i, &id)| {
-                let mut h = template.clone();
-                h.id = id;
-                h.games = if i == 5 { 0 } else { 1200 + i as u64 };
-                h.win_rate = 48. + i as f64 * 0.6;
-                h
-            })
-            .collect();
-        let mut buf = cpui::Offscreen::new(width as f32, 800., 1.)?;
         let mut ctx = cpui::Context::new(palette(false));
-        for count in [10, 12] {
-            app.apply_events([BridgeEvent::Bench(ids[..count].to_vec())]);
+        let mut buf = cpui::Offscreen::new(width as f32, 800., 1.)?;
+        for ids in [(1..=12).collect(), vec![2, 0, 99999, 1, 2, 12]] {
+            app.apply_events([BridgeEvent::Bench(ids)]);
+            app.page = 1;
             for _ in 0..4 {
                 ctx.frame(&mut buf, &mut app);
             }
-            let nav = ctx
+            let labels = ctx
                 .accessibility()
                 .nodes
                 .iter()
-                .find(|(_, n)| n.label().or(n.value()) == Some("对局"))
-                .and_then(|(_, n)| n.bounds())
-                .expect("对局导航");
-            for (i, &id) in ids[..count].iter().enumerate() {
-                let label = format!("{:02}  {}", i + 1, app.champion_name(id));
-                let bounds = ctx
-                    .accessibility()
-                    .nodes
-                    .iter()
-                    .find(|(_, n)| n.label().or(n.value()) == Some(&label))
-                    .and_then(|(_, n)| n.bounds())
-                    .expect(&label);
-                assert!(
-                    bounds.x0 >= nav.x1
-                        && bounds.x1 <= width as f64
-                        && bounds.y0 >= 0.
-                        && bounds.y1 <= 800.,
-                    "{label} {bounds:?}"
-                );
+                .filter_map(|(_, n)| n.label().or(n.value()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(labels.contains("选人中"), "{labels}");
+            for token in [
+                "备选席",
+                "局内海克斯",
+                "胜率",
+                "换入游戏",
+                "关闭提示",
+                "套路",
+                "英雄比较",
+                "快捷设置",
+            ] {
+                assert!(!labels.contains(token), "{token}: {labels}");
             }
-            if let Ok(dir) = std::env::var("BENCH_PREVIEW") {
-                let mut ppm = format!("P6\n{width} 800\n255\n").into_bytes();
-                ppm.extend(
-                    buf.snapshot()
-                        .pixels
-                        .iter()
-                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
-                );
-                std::fs::write(format!("{dir}/bench-{count}-{width}.ppm"), ppm)?;
-            }
+            assert!(app.live.is_none());
         }
-        let long = "超长英雄名称".repeat(10);
-        app.dict.assets.insert(
-            0,
-            serde_json::from_value(serde_json::json!({
-                "id":8,"name":long,"icon":"champion/test","description":""
-            }))?,
-        );
-        for _ in 0..4 {
-            ctx.frame(&mut buf, &mut app);
-        }
-        let slot = |prefix: &str| {
-            ctx.accessibility()
-                .nodes
-                .iter()
-                .find(|(_, n)| {
-                    n.label()
-                        .or(n.value())
-                        .is_some_and(|s| s.starts_with(prefix))
-                })
-                .and_then(|(_, n)| n.bounds())
-                .expect(prefix)
-        };
-        assert!(slot("01  超长英雄名称…").x1 < slot("02  ").x0);
-        for id in [1, 2] {
-            let asset =
-                serde_json::json!({"id":id,"name":"同名","icon":"champion/test","description":""});
-            app.dict.assets.insert(0, serde_json::from_value(asset)?);
-        }
-        app.apply_events([BridgeEvent::Bench(vec![2, 0, 99999, 1, 2, 12])]);
-        for _ in 0..4 {
-            ctx.frame(&mut buf, &mut app);
-        }
-        let text = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .filter_map(|(_, n)| n.label().or(n.value()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        for token in [
-            "01  同名",
-            "02  空位",
-            "03  未知英雄 99999",
-            "04  同名",
-            "05  同名",
-            "06  阿利斯塔",
-            "#12  暂无样本",
-        ] {
-            assert!(text.contains(token), "{token} {text}");
-        }
-        assert!(app.live.is_none());
-        let last = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label().or(n.value()) == Some("06  阿利斯塔"))
-            .and_then(|(_, n)| n.bounds())
-            .unwrap();
-        ctx.input.pointer = Some((
-            ((last.x0 + last.x1) / 2.) as f32,
-            ((last.y0 + last.y1) / 2.) as f32,
-        ));
-        ctx.frame(&mut buf, &mut app);
-        ctx.input.down = true;
-        ctx.input.pressed = true;
-        ctx.frame(&mut buf, &mut app);
-        ctx.input.down = false;
-        ctx.input.released = true;
-        for _ in 0..4 {
-            ctx.frame(&mut buf, &mut app);
-        }
-        assert!(
-            ctx.accessibility()
-                .nodes
-                .iter()
-                .any(|(_, n)| n.label().or(n.value()) == Some("关闭提示"))
-        );
-        assert!(app.live.is_none());
         for event in [
             BridgeEvent::Bench(vec![]),
             BridgeEvent::Account("new".into()),
@@ -293,5 +259,6 @@ fn bench_offscreen() -> Result<()> {
             assert!(app.bench.is_empty());
         }
     }
+    assert_eq!(compact_name("一二三四五六七").0, "一二三四五六…");
     Ok(())
 }

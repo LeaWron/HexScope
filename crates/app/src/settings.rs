@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Navigation {
     pub(super) ready_mode: u32,
+    pub(super) ocr: bool,
     about: bool,
     details: bool,
     pub(super) group: usize,
@@ -13,7 +14,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         0,
         "工具箱",
-        "局内浮窗 全屏 无边框 视频设置 实时承伤 回血 估算 局内海克斯推荐 商店 出门装 热门装备 鞋子 核心组合 默认打开 出装页签 自动化 恢复 快捷键 F9 F10 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动提示 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 自动加载双方战绩 归档 同队 场次",
+        "局内浮窗 浮窗位置 背景透明度 拖动 识别详情 补录 全屏 无边框 视频设置 局内海克斯推荐 商店 出门装 热门装备 鞋子 核心组合 默认打开 出装页签 自动化 恢复 快捷键 F9 F10 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动打开独立窗口 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 自动加载双方战绩 显示闪现异位标签 归档 同队 场次",
     ),
     (
         1,
@@ -23,7 +24,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         2,
         "网络",
-        "资料连接 系统代理 直连 指定 http proxy 测试连接 图标 游戏资料同步 同步最新数据 数据更新 资料版本 cdragon aramhex 英雄 装备 海克斯 召唤师技能 胜率 出装 统计",
+        "资料连接 系统代理 直连 指定 http proxy 测试连接 图标 游戏资料同步 同步最新数据 数据更新 资料版本 cdragon aramkit 英雄 装备 海克斯 召唤师技能 胜率 出装 统计",
     ),
     (
         3,
@@ -136,16 +137,16 @@ impl Dashboard {
                                 ui.heading("游戏资料同步");
                                 self.sync_button(ui);
                                 self.sync_feedback(ui);
-                                for (name, version) in [
-                                    ("英雄资料", &self.dict.patch_version),
-                                    ("对局统计", &self.meta.patch_version),
+                                for (name, version, date) in [
+                                    ("英雄资料", &self.dict.patch_version, ""),
+                                    ("ARAMKit 统计", &self.meta.patch_version, self.meta.kit.date.as_str()),
                                 ] {
                                     let value = if matches!(version.trim(), "" | "演示") {
                                         "待同步"
                                     } else {
                                         version.as_str()
                                     };
-                                    ui.text(format!("{name}  {value}")).muted();
+                                    ui.text(format!("{name}  {value} {date}").trim_end().to_owned()).muted();
                                 }
                             }
                             3 => {
@@ -326,6 +327,33 @@ fn settings_navigation_offscreen() -> Result<()> {
                 locate!("检测服务未启动");
             }
             if group == "工具箱" {
+                locate!("背景透明度");
+                let slider = ctx
+                    .accessibility()
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.numeric_value() == Some(55.))
+                    .and_then(|(_, n)| n.bounds())
+                    .expect("透明度滑块");
+                ctx.input.pointer = Some((
+                    (slider.x0 * 0.2 + slider.x1 * 0.8) as f32,
+                    ((slider.y0 + slider.y1) / 2.) as f32,
+                ));
+                ctx.frame(&mut buf, &mut app);
+                ctx.input.down = true;
+                ctx.input.pressed = true;
+                ctx.frame(&mut buf, &mut app);
+                ctx.input.down = false;
+                ctx.input.released = true;
+                settle!();
+                click!("左上");
+                std::thread::sleep(std::time::Duration::from_millis(220));
+                settle!();
+                click!("右下");
+                let stored: [i32; 3] =
+                    serde_json::from_str(&app.db.setting("game_window_style")?.expect("浮窗设置"))?;
+                assert_eq!(&stored[0..2], &[9800, 9800]);
+                assert!(stored[2] > 70 && stored[2] < 90, "{stored:?}");
                 click!("自动接受对局");
                 assert!(AutomationConfig::load(&app.db)?.ready[&2400].accept);
                 let saved = app.db.setting("automation")?;
@@ -377,7 +405,10 @@ fn settings_navigation_offscreen() -> Result<()> {
                 let saved = AutomationConfig::load(&app.db)?;
                 assert!(saved.ready[&450].accept && !saved.ready[&450].pause);
                 assert!(saved.ready[&2400].decline && saved.ready[&2400].pause);
-                click!("选人时自动提示");
+                assert!(app.tips.auto);
+                click!("选人时自动打开独立窗口");
+                assert_eq!(app.db.setting("selection_tips_auto")?.as_deref(), Some("0"));
+                click!("选人时自动打开独立窗口");
                 assert_eq!(app.db.setting("selection_tips_auto")?.as_deref(), Some("1"));
             }
             if group == "网络" {

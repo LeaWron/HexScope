@@ -7,9 +7,11 @@ type GameKey = (String, i64);
 pub(super) struct PlayerTabs {
     reviews: std::cell::RefCell<Reviews>,
     recent: Recent,
+    recent_by_game: std::collections::HashMap<GameKey, Recent>,
     revealed: Option<(usize, usize, usize)>,
     home: HistoryHome,
     lookup: Lookup,
+    live_lookups: std::collections::HashMap<String, Lookup>,
     parked: Vec<PlayerView>,
     active: usize,
     resume: usize,
@@ -327,9 +329,20 @@ impl Dashboard {
         self.login.as_ref()?;
         if let Some(key) = &self.review_key {
             let region = self.review_region()?;
-            let game = self.games.get(self.index)?;
-            return (self.game_key(self.index).as_ref() == Some(key)
-                && self.owner_record(game, &region)).then_some(self.index);
+            // Player tabs share index with the comparison and may have moved it.
+            let index = if self.game_key(self.index).as_ref() == Some(key) {
+                self.index
+            } else {
+                self.locate_game(key)?
+            };
+            if !self.owner_record(&self.games[index], &region) {
+                return None;
+            }
+            if self.index != index {
+                self.index = index;
+                self.analyze();
+            }
+            return Some(index);
         }
         let region = self.review_region()?;
         if let Some((owner, platform, index)) = &self.idle_latest
@@ -1246,7 +1259,7 @@ fn close_last_history_tab() -> Result<()> {
     };
     draw!();
     home(&app, "player-0");
-    ctx.input.pointer = Some((360., 530.));
+    ctx.input.pointer = Some((620., 530.));
     ctx.input.scroll = 280.;
     draw!();
     let offset = app.players.home.offset;
@@ -1277,7 +1290,7 @@ fn close_last_history_tab() -> Result<()> {
     click!("＋ 查询玩家", 0);
     click!("×", 1);
     home(&app, "player-0");
-    ctx.input.pointer = Some((360., 530.));
+    ctx.input.pointer = Some((620., 530.));
     ctx.input.scroll = 280.;
     draw!();
     assert_eq!(app.players.home.offset, offset);

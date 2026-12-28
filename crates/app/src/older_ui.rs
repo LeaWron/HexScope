@@ -1,4 +1,4 @@
-use league_bridge::older::{Cursor, Error as PageError, Page as Batch};
+use league_bridge::older::{Cursor, Error as PageError, Page as Batch, RECENT_SIZE};
 
 #[derive(Default)]
 struct Paging {
@@ -244,8 +244,15 @@ impl Dashboard {
         ))
     }
     pub(super) fn poll_pages(&mut self) {
-        if self.page != 1 || !self.automation.history || self.live.is_some() {
+        // A player tab can change the selected match while the same comparison is parked.
+        if !self.automation.history
+            || self.players.recent.key.as_ref().is_some_and(|(owner, (region, _))| {
+                self.region_pending || !self.sidebar_verified || owner != &self.account
+                    || !self.login.as_ref().is_some_and(|l| l.0 == platform_code(region) && &l.1 == owner)
+            })
+        {
             self.players.recent = Default::default();
+            self.players.recent_by_game.clear();
         }
         let cfg = &self.automation;
         for v in &mut self.players.parked {
@@ -593,6 +600,50 @@ fn manual_selection_fixture() -> Result<Dashboard> {
     Ok(app)
 }
 #[test]
+fn recent_fifty_survive_tabs_and_reject_other_scopes() -> Result<()> {
+    let mut app = manual_selection_fixture()?;
+    app.back();
+    app.automation.history = true;
+    let m = &mut app.games[0];
+    m.source = "sgp".into();
+    m.game_id = 100;
+    m.game_creation = 100;
+    for p in &mut m.participants { p.game_id = 100; }
+    app.players.recent.key = Some((app.account.clone(), (m.platform_id.clone(), 100)));
+    let count = |app: &Dashboard| app.combined_recent(&app.games[0].participants[1]).len();
+    for id in (40..=101).rev() {
+        let mut g = app.games[0].clone();
+        g.participants.retain(|p| p.puuid == "test-1");
+        g.participants[0].game_id = id;
+        g.game_id = id;
+        g.game_creation = id;
+        app.players.recent.games.push(g);
+        if id == 82 {
+            assert_eq!(count(&app), 19);
+            let original = app.automation.count;
+            for (limit, missing) in [(10, 0), (20, 1), (30, 11), (50, 31), (10, 0)] {
+                app.automation.count = limit;
+                assert_eq!(app.recent_missing(&app.games[0].participants[1]), missing);
+            }
+            app.automation.count = original;
+        }
+    }
+    assert_eq!(count(&app), 50);
+    for page in [2, 4, 1] {
+        app.page = page;
+        app.poll_pages();
+    }
+    assert_eq!(count(&app), 50);
+    app.games[0].game_id = 200;
+    assert!(count(&app) <= 1);
+    app.games[0].game_id = 100;
+    app.account.push('x');
+    assert_eq!(count(&app), 1);
+    app.poll_pages();
+    assert!(app.players.recent.games.is_empty());
+    Ok(())
+}
+#[test]
 fn busy_page_resumes_once() -> Result<()> {
     let mut app = manual_selection_fixture()?;
     let mut buf = cpui::Offscreen::new(1080., 800., 1.)?;
@@ -824,7 +875,7 @@ fn member_page_navigation() -> Result<()> {
 #[derive(Default)]
 struct Recent {
     key: Option<(String, GameKey)>,
-
+    more: std::collections::HashSet<String>,
     jobs: std::collections::HashMap<String, Cursor>,
     games: Vec<MatchRecord>,
     errors: std::collections::HashMap<String, PageError>,
@@ -943,7 +994,6 @@ impl Dashboard {
             .get(self.index)
             .and_then(|m| Some((m, self.recent_owner(m)?.to_owned())))
         else {
-            self.players.recent = Default::default();
             return;
         };
         // A parked tab can own a delivered reply even after the worker released its flight.
@@ -961,13 +1011,16 @@ impl Dashboard {
             }
         }
         let cache = &mut self.players.recent;
-        let key = Some((owner.clone(), (m.platform_id.clone(), m.game_id)));
-        if cache.key != key {
-            *cache = Recent {
-                key,
-
+        let key = (owner.clone(), (m.platform_id.clone(), m.game_id));
+        if cache.key.as_ref() != Some(&key) {
+            let parked = &mut self.players.recent_by_game;
+            if let Some((_, game)) = &cache.key {
+                parked.insert(game.clone(), std::mem::take(cache));
+            }
+            *cache = parked.remove(&key.1).unwrap_or_else(|| Recent {
+                key: Some(key),
                 ..Default::default()
-            };
+            });
         }
         for id in cache.pending.clone() {
             let Some((_, result)) = cache.jobs.get_mut(&id).and_then(Cursor::poll) else {
@@ -976,9 +1029,13 @@ impl Dashboard {
             cache.pending.remove(&id);
             match result {
                 Ok(page) => {
+                    if !page.end {
+                        cache.more.insert(id.clone());
+                    }
                     for mut g in page.records {
                         if g.game_id <= 0
                             || g.game_id == m.game_id
+                            || g.game_creation >= m.game_creation
                             || g.platform_id != m.platform_id
                             || g.game_creation <= 0
                         {
@@ -991,7 +1048,13 @@ impl Dashboard {
                     }
                 }
                 Err(e) => {
+                    if cache.jobs[&id].valid() && Recent::transient(&e) {
+                        cache.more.insert(id.clone());
+                        cache.fail(id, e);
+                        continue;
+                    }
                     let job = cache.jobs.remove(&id).unwrap();
+                    cache.games.retain(|g| !g.participants.iter().any(|p| p.puuid == id));
                     if e == PageError::Stale
                         && job.can_requeue()
                         && !cache.retried.contains_key(&id)
@@ -1007,7 +1070,7 @@ impl Dashboard {
             if m.participants
                 .iter()
                 .any(|p| p.puuid == *id && recent_target(m, p, &owner))
-                && (job.valid() || cache.pending.contains(id) && job.can_requeue())
+                && (job.valid() || job.resume_recent() || cache.pending.contains(id) && job.can_requeue())
             {
                 return true;
             }
@@ -1016,6 +1079,7 @@ impl Dashboard {
                 .retain(|g| !g.participants.iter().any(|p| p.puuid == *id));
             cache.errors.insert(id.clone(), PageError::Stale);
             cache.pending.remove(id);
+            cache.more.remove(id);
             false
         });
         let Some(w) = &self.worker else { return };
@@ -1036,17 +1100,49 @@ impl Dashboard {
         {
             cache.errors.retain(|_, e| !Recent::transient(e));
         }
+        // Count the merged, deduplicated rows after applying the match cutoff.
+        let more = cache.more.clone();
+        for id in more {
+            let missing = m.participants.iter().find(|p| p.puuid == id)
+                .map_or(0, |p| self.recent_missing(p));
+            let cache = &mut self.players.recent;
+            if missing == 0 {
+                continue; // Keep the cursor available if the sample increases.
+            }
+            if !cache.jobs.contains_key(&id) {
+                cache.more.remove(&id);
+                continue;
+            }
+            if cache.errors.contains_key(&id) {
+                continue;
+            }
+            let wake = ui.waker();
+            match cache.jobs.get_mut(&id).unwrap().request_recent(missing, move || wake.wake()) {
+                Ok(()) => {
+                    cache.more.remove(&id);
+                    cache.pending.insert(id);
+                    ui.request_repaint();
+                }
+                Err(PageError::Busy) => ui.request_repaint_after(std::time::Duration::from_millis(150)),
+                Err(e) => cache.fail(id, e),
+            }
+        }
+        let cache = &self.players.recent;
         let mut targets: Vec<_> = m
             .participants
             .iter()
             .filter(|p| recent_target(m, p, &owner) && cache.queued(&p.puuid))
+            .filter_map(|p| {
+                let missing = self.recent_missing(p);
+                (missing > 0).then_some((p, missing))
+            })
             .collect();
-        targets.sort_by_key(|p| cache.retried.contains_key(&p.puuid));
-        for p in targets {
+        targets.sort_by_key(|(p, _)| cache.retried.contains_key(&p.puuid));
+        let cache = &mut self.players.recent;
+        for (p, missing) in targets {
             if !cache.queued(&p.puuid)
                 || self.players.parked.iter().any(|v| {
-                    v.lends(&owner, m, &p.puuid, self.automation.archive)
-                        || v.awaiting_first(&owner, m, &p.puuid, self.automation.archive)
+                    v.awaiting_first(&owner, m, &p.puuid, self.automation.archive)
                 })
             {
                 continue;
@@ -1061,7 +1157,7 @@ impl Dashboard {
                     return Err(PageError::Stale);
                 }
                 let wake = ui.waker();
-                c.request_with_wake(0, move || wake.wake())?;
+                c.request_recent(missing, move || wake.wake())?;
                 Ok(c)
             }) {
                 Ok(c) => {
@@ -1079,13 +1175,13 @@ impl Dashboard {
             }
         }
     }
-    fn recent_label(&self, m: &MatchRecord, p: &P, _n: usize) -> String {
+    fn recent_label(&self, m: &MatchRecord, p: &P, n: usize) -> String {
         let Some(owner) = self.recent_owner(m).filter(|o| recent_target(m, p, o)) else {
             return String::new();
         };
         let cache = &self.players.recent;
         let id = &p.puuid;
-        let status = if self
+        let status = if n >= self.automation.count.clamp(1, RECENT_SIZE) || self
             .players
             .parked
             .iter()
@@ -1116,6 +1212,10 @@ impl Dashboard {
         };
         status.into()
     }
+    fn recent_missing(&self, p: &P) -> usize {
+        self.automation.count.clamp(1, RECENT_SIZE)
+            .saturating_sub(self.combined_recent(p).len())
+    }
     fn combined_recent(&self, p: &P) -> Vec<(usize, &P, &MatchRecord)> {
         let Some(selected) = self.games.get(self.index) else {
             return Vec::new();
@@ -1126,6 +1226,12 @@ impl Dashboard {
             .map(|(i, q)| (i, q, &self.games[i]))
             .collect();
         let mut seen: std::collections::HashSet<_> = rows.iter().map(|r| r.2.game_id).collect();
+        let cache = &self.players.recent;
+        let same_match = cache.key.as_ref().is_none_or(|(owner, (region, id))| {
+            self.recent_owner(selected) == Some(owner.as_str())
+                && region == &selected.platform_id && *id == selected.game_id
+                && recent_target(selected, p, owner)
+        });
         // Borrow directly from the tab so closing it leaves no copied history.
         let borrowed =
             self.recent_owner(selected)
@@ -1137,7 +1243,8 @@ impl Dashboard {
                     })
                 })
                 .flat_map(|v| v.extra.iter());
-        for (i, g) in self.players.recent.games.iter().chain(borrowed).enumerate() {
+        let cached = cache.games.iter().take(if same_match { cache.games.len() } else { 0 });
+        for (i, g) in cached.chain(borrowed).enumerate() {
             if g.platform_id == selected.platform_id
                 && g.game_id > 0
                 && g.game_creation > 0
@@ -1150,6 +1257,7 @@ impl Dashboard {
             }
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.2.game_creation));
+        rows.truncate(RECENT_SIZE);
         rows
     }
 }

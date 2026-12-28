@@ -6,6 +6,10 @@ use std::{
     net::TcpListener,
 };
 
+const SEARCH: &str = "/lol-matchmaking/v1/search";
+const CHECK: &str = "/lol-matchmaking/v1/ready-check";
+const ACCEPT: &str = "/lol-matchmaking/v1/ready-check/accept";
+const FLOW: &str = "/lol-gameflow/v1/session";
 const PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
 const ME: &str = "/lol-summoner/v1/current-summoner";
 const REGION: &str = "/riotclient/region-locale";
@@ -44,7 +48,11 @@ pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
     }
     let bound = PORT.get().expect("unbound test request");
     assert_eq!(port, bound);
-    assert!(!post && matches!(path, PHASE | ME | REGION | TOKEN | CONFIG | SESSION));
+    assert!(matches!(
+        path,
+        PHASE | ME | REGION | TOKEN | CONFIG | SESSION | SEARCH | CHECK | ACCEPT | FLOW
+    ));
+    assert_eq!(post, path == ACCEPT);
     format!("http://127.0.0.1:{bound}{path}")
 }
 
@@ -55,8 +63,11 @@ pub(super) struct Driver {
 }
 impl Driver {
     pub(super) fn install(&self, cfg: &AutomationConfig) {
-        assert_eq!(cfg.enabled(), 0);
-        assert!(*cfg == AutomationConfig::default());
+        let mut allowed = AutomationConfig::default();
+        if !cfg.ready.is_empty() {
+            allowed.ready.entry(2400).or_default().accept = true;
+        }
+        assert!(*cfg == allowed);
         PORT.set(Some(self.port));
     }
     pub(super) fn advance(&self, wait: Duration) -> bool {
@@ -95,7 +106,7 @@ impl Drop for Lab {
     }
 }
 
-fn assert_get(stream: &mut std::net::TcpStream, path: &str, deadline: std::time::Instant) {
+fn assert_request(stream: &mut std::net::TcpStream, path: &str, deadline: std::time::Instant) {
     let mut header = Vec::new();
     let until = deadline.min(std::time::Instant::now() + Duration::from_secs(2));
     while !header.ends_with(b"\r\n\r\n") {
@@ -109,7 +120,8 @@ fn assert_get(stream: &mut std::net::TcpStream, path: &str, deadline: std::time:
         assert!(n > 0 && header.len() + n <= 8192);
         header.extend_from_slice(&chunk[..n]);
     }
-    assert!(header.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+    let method = if path == ACCEPT { "POST" } else { "GET" };
+    assert!(header.starts_with(format!("{method} {path} HTTP/1.1\r\n").as_bytes()));
 }
 
 impl Lab {
@@ -131,11 +143,13 @@ impl Lab {
                     assert!(peer.ip().is_loopback());
                     stream.set_nonblocking(false).unwrap();
                     let &(path, body) = expected.next().expect("unexpected request");
-                    assert_get(&mut stream, path, deadline);
+                    assert_request(&mut stream, path, deadline);
                     stream
                         .set_write_timeout(Some(Duration::from_secs(1)))
                         .unwrap();
-                    let status = if stage == Stage::Refused {
+                    let status = if path == ACCEPT && body == "503" {
+                        "503 Service Unavailable"
+                    } else if stage == Stage::Refused {
                         "403 Forbidden"
                     } else {
                         "200 OK"
@@ -186,6 +200,87 @@ impl Lab {
         assert!(events.next().is_none());
         wait
     }
+}
+
+#[test]
+fn ready_post_loopback() -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let root = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("ready-lab-{}-{port}", std::process::id()));
+    fs::create_dir(&root)?;
+    let (tx, next) = mpsc::channel();
+    let mut lab = Lab {
+        root,
+        listener,
+        next: Some(tx),
+        threads: vec![],
+    };
+    let db = lab.root.join("test.sqlite");
+    let mut cfg = AutomationConfig::default();
+    cfg.ready.entry(2400).or_default().accept = true;
+    cfg.save(&Storage::open(&db)?)?;
+    fs::write(
+        lab.root.join("lockfile"),
+        format!("LeagueClient:1:{port}:synthetic:https"),
+    )?;
+    let (done, rx) = mpsc::channel();
+    let worker = BridgeWorker::start_inner(
+        db,
+        Some(lab.root.clone()),
+        Some((Driver { port, done, next }, &mut lab.threads)),
+    )?;
+    let me = (
+        ME,
+        r#"{"puuid":"demo","gameName":"demo","tagLine":"00123"}"#,
+    );
+    let region = (REGION, r#"{"region":"GZ100"}"#);
+    let phase = (PHASE, r#""ReadyCheck""#);
+    let check = [
+        (SEARCH, r#"{"queueId":"2400","searchState":"Searching"}"#),
+        (
+            FLOW,
+            r#"{"phase":"ReadyCheck","gameData":{"queue":{"id":2400},"isCustomGame":false}}"#,
+        ),
+        me,
+        (
+            CHECK,
+            r#"{"state":"InProgress","playerResponse":"None","timer":6.0}"#,
+        ),
+    ];
+    let head = [phase, me, region];
+    let mut script = head.to_vec();
+    script.extend(check);
+    script.extend(check);
+    script.push((ACCEPT, "503"));
+    script.push((TOKEN, r#""""#));
+    lab.poll(
+        &rx,
+        &worker,
+        Stage::Ready,
+        &script,
+        Some(("demo", Concrete)),
+    );
+    assert_eq!(worker.match_stage(), MatchStage::Ready);
+    assert!(worker.automation_warning().is_some());
+    script.pop();
+    script.last_mut().unwrap().1 = "";
+    lab.next.as_ref().unwrap().send(())?;
+    lab.poll(
+        &rx,
+        &worker,
+        Stage::Ready,
+        &script,
+        Some(("demo", Unchanged)),
+    );
+    assert_eq!(worker.match_stage(), MatchStage::Accepted);
+    assert!(worker.automation_warning().is_none());
+    lab.next.as_ref().unwrap().send(())?;
+    lab.poll(&rx, &worker, Stage::Ready, &head, Some(("demo", Unchanged)));
+    assert_eq!(worker.match_stage(), MatchStage::Accepted);
+    Ok(())
 }
 
 #[test]
@@ -423,7 +518,7 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
         }
     };
     stream.set_nonblocking(false)?;
-    assert_get(&mut stream, path, deadline);
+    assert_request(&mut stream, path, deadline);
     assert!(!hidden());
     let page = || worker.visible_history("me", &game, "p");
     match case {
@@ -472,7 +567,7 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                     thread::sleep(Duration::from_millis(5));
                 };
                 retry.set_nonblocking(false)?;
-                assert_get(&mut retry, PROFILE, deadline);
+                assert_request(&mut retry, PROFILE, deadline);
                 let body = r#"{"puuid":"p","privacy":"PUBLIC","platformId":"TENCENT","profilePrivacy":null,"isPrivate":null}"#;
                 write!(
                     retry,
@@ -511,9 +606,9 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                         thread::sleep(Duration::from_millis(5));
                     };
                     socket.set_nonblocking(false).unwrap();
-                    assert_get(
+                    assert_request(
                         &mut socket,
-                        "/match-history-query/v1/products/lol/player/p/SUMMARY?startIndex=0&count=20",
+                        "/match-history-query/v1/products/lol/player/p/SUMMARY?startIndex=0&count=50",
                         deadline,
                     );
                     let games:Vec<_>=(1..=20).map(|i|serde_json::json!({"json":{"gameId":i,"platformId":"HN1","participants":[{"puuid":"p","riotIdGameName":"Player"}]}})).collect();

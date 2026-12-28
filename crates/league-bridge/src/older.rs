@@ -3,6 +3,7 @@ use super::*;
 use std::collections::HashSet;
 type Outcome<T> = std::result::Result<T, Error>;
 const SIZE: usize = 20;
+pub const RECENT_SIZE: usize = 50;
 #[derive(Clone)]
 pub(super) struct Recent {
     path: std::path::PathBuf,
@@ -207,7 +208,9 @@ impl BridgeWorker {
     }
     pub fn recent_ready(&self) -> bool {
         let state = self.state.lock().unwrap();
-        !state.enabling && state.paging == 0 && state.privacy.current().is_some()
+        !state.enabling
+            && (state.recent.is_some() || state.paging == 0)
+            && state.privacy.current().is_some()
     }
     pub fn history_cooling_down(&self) -> bool {
         self.state.lock().unwrap().cooling_down()
@@ -327,30 +330,70 @@ impl Cursor {
     pub fn retryable(&self) -> bool {
         self.pending.is_none() && self.offset == 0 && !self.end && !self.repeated
     }
+    // A phase change replaces the roster and privacy client. Revalidate only
+    // delivered automatic pages, never an outstanding request or manual tab.
+    pub fn resume_recent(&mut self) -> bool {
+        if self.pending.is_some()
+            || self.offset == 0
+            || !self.target.visible
+            || self.target.manual
+            || self.queue.strong_count() == 0
+        {
+            return false;
+        }
+        let state = self.state.lock().unwrap();
+        if self.target.connection != state.connection || self.target.generation == state.generation
+        {
+            return false;
+        }
+        let mut next = self.target.clone();
+        next.generation = state.generation;
+        next.client = state.privacy.current().map(Arc::downgrade);
+        if next.check(&state).is_err() {
+            return false;
+        }
+        self.target = next;
+        true
+    }
     pub fn valid(&self) -> bool {
         self.queue.strong_count() > 0 && self.target.check(&self.state.lock().unwrap()).is_ok()
     }
     pub fn request(&mut self, id: u64) -> Outcome<()> {
-        self.enqueue(id, None)
+        self.enqueue(id, RECENT_SIZE, None)
     }
     pub fn request_with_wake(
         &mut self,
         id: u64,
         wake: impl FnOnce() + Send + 'static,
     ) -> Outcome<()> {
-        self.enqueue(id, Some(Box::new(wake)))
+        self.enqueue(id, RECENT_SIZE, Some(Box::new(wake)))
     }
-    fn enqueue(&mut self, id: u64, wake: Option<Box<dyn FnOnce() + Send>>) -> Outcome<()> {
+    pub fn request_recent(
+        &mut self,
+        missing: usize,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Outcome<()> {
+        if missing == 0 || !self.target.visible || self.target.manual {
+            return Err(Error::Invalid);
+        }
+        self.enqueue(0, missing.min(RECENT_SIZE), Some(Box::new(wake)))
+    }
+    fn enqueue(
+        &mut self,
+        id: u64,
+        count: usize,
+        wake: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Outcome<()> {
         let mut state = self.state.lock().unwrap();
         self.target.check(&state)?;
         if state.cooling_down() {
             return Err(Error::RateLimited);
         }
         let auto = self.target.visible && !self.target.manual;
-        let recent = state.recent.as_ref().filter(|_| auto && self.offset == 0);
+        let recent = state.recent.as_ref().filter(|_| auto);
         let parallel = recent.is_some();
         if self.pending.is_some()
-            || (auto && (state.paging > 0 || state.enabling))
+            || (auto && ((!parallel && state.paging > 0) || state.enabling))
             || (parallel && state.loading.contains(&self.target.player))
         {
             return Err(Error::Busy);
@@ -364,6 +407,7 @@ impl Cursor {
         let (tx, rx) = mpsc::channel();
         let pages = self.queue.upgrade().ok_or(Error::Unavailable)?;
         let request = Request {
+            count: if auto { count } else { SIZE },
             target: self.target.clone(),
             offset: self.offset,
             parallel,
@@ -419,13 +463,21 @@ impl Cursor {
                     return Err(Error::Repeated);
                 }
                 self.offset = page.next_offset;
-                self.end = page.end || (self.target.visible && !self.target.manual);
+                self.end = page.end;
                 Ok(page)
             }),
         ))
     }
 }
 pub(super) fn checked_match(region: &str, player: &str, raw: &[u8]) -> Outcome<MatchRecord> {
+    checked_rows(region, player, raw, false)
+}
+pub(super) fn checked_rows(
+    region: &str,
+    player: &str,
+    raw: &[u8],
+    summary: bool,
+) -> Outcome<MatchRecord> {
     let v: Value = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
     for info in [&v, &v["json"], &v["info"], &v["metadata"]] {
         for field in [
@@ -444,7 +496,7 @@ pub(super) fn checked_match(region: &str, player: &str, raw: &[u8]) -> Outcome<M
             }
         }
     }
-    let m = parse_sgp_match_json(region, raw).map_err(|_| Error::Invalid)?;
+    let m = parse_sgp_match(region, &v, summary.then_some(player)).map_err(|_| Error::Invalid)?;
     if !m.participants.iter().any(|p| p.puuid == player) {
         return Err(Error::Invalid);
     }
@@ -475,6 +527,7 @@ impl Flight {
     }
 }
 pub(super) struct Request {
+    count: usize,
     parallel: bool,
     wake: Option<Box<dyn FnOnce() + Send>>,
     target: Target,
@@ -504,13 +557,18 @@ impl Request {
         Ok((s, cfg.archive && self.target.owner == self.target.player))
     }
     fn decode(&self, games: &[Raw], archived: bool, end: bool) -> Outcome<Page> {
-        if games.len() > SIZE {
+        if games.len() > self.count {
             return Err(Error::Invalid);
         }
         let mut records = Vec::new();
         for game in games {
             let raw = game.get().as_bytes();
-            let m = checked_match(&self.target.region, &self.target.player, raw)?;
+            let m = checked_rows(
+                &self.target.region,
+                &self.target.player,
+                raw,
+                self.target.visible && !self.target.manual,
+            )?;
             if self.target.visible {
                 let mut rows = m
                     .participants
@@ -523,10 +581,6 @@ impl Request {
                 {
                     return Err(Error::Invalid);
                 }
-            }
-            let mut m = m;
-            if self.target.visible && !self.target.manual {
-                m.participants.retain(|p| p.puuid == self.target.player);
             }
             records.push(m);
         }
@@ -547,7 +601,7 @@ impl Request {
             if st.cooling_down() {
                 return Err(Error::RateLimited);
             }
-            if self.parallel {
+            if self.parallel && self.offset == 0 {
                 let revision = st.session_revision;
                 st.flights.insert(
                     self.target.player.clone(),
@@ -561,7 +615,7 @@ impl Request {
             self.target.dispatched.store(true, Ordering::Release);
         }
         let response = client
-            .fetch_range(&self.target.player, self.offset, SIZE)
+            .fetch_range(&self.target.player, self.offset, self.count)
             .map_err(|e| match history::denial(e.as_ref()) {
                 Some(status) => {
                     self.target.deny(state, status, expires);
@@ -580,7 +634,7 @@ impl Request {
                 }
                 _ => Error::Failed,
             });
-        if self.parallel {
+        if self.parallel && self.offset == 0 {
             let flight = state.lock().unwrap().flights.remove(&self.target.player);
             if let Some(flight) = flight {
                 for detail in flight.details {
@@ -590,7 +644,8 @@ impl Request {
                             return Err(Error::Stale);
                         }
                         let (games, end) = response.as_ref().map_err(|e| *e)?;
-                        let page = detail.decode(games, false, *end)?;
+                        let n = games.len().min(SIZE);
+                        let page = detail.decode(&games[..n], false, *end && n == games.len())?;
                         if detail.session(db, state)?.0 != client.session {
                             return Err(Error::Stale);
                         }
@@ -661,6 +716,13 @@ impl Request {
 pub(crate) mod tests {
     #[test]
     fn selected_joins_recent_then_pages() -> Result<()> {
+        for count in [10, 20, 30, 50] {
+            check_shared_recent(count)?;
+        }
+        Ok(())
+    }
+
+    fn check_shared_recent(count: usize) -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         let (w, manual) = fixture();
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -692,7 +754,12 @@ pub(crate) mod tests {
             .unwrap();
         };
         let mut a = cursor("a");
-        submit(&mut a, 1);
+        assert_eq!(a.request_recent(0, || {}), Err(Error::Invalid));
+        let done = tx.clone();
+        a.request_recent(count, move || {
+            let _ = done.send(1);
+        })
+        .unwrap();
         let (send, streams) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming().take(2) {
@@ -711,7 +778,7 @@ pub(crate) mod tests {
             (line, stream)
         };
         let (line, mut first) = accept();
-        assert!(line.contains("/a/SUMMARY?startIndex=0&count=20 "));
+        assert!(line.contains(&format!("/a/SUMMARY?startIndex=0&count={count} ")));
         let mut cancelled = w.cursor("me", "HN1", "a", true, true).unwrap();
         submit(&mut cancelled, 4);
         drop(cancelled);
@@ -802,7 +869,7 @@ pub(crate) mod tests {
         w.state.lock().unwrap().paging -= 1;
         let (send, streams) = mpsc::channel();
         thread::spawn(move || {
-            for stream in listener.incoming().take(10) {
+            for stream in listener.incoming().take(11) {
                 let Ok(stream) = stream else { break };
                 if send.send(stream).is_err() {
                     break;
@@ -846,7 +913,17 @@ pub(crate) mod tests {
         drop(c);
         reply(open.remove(&'c').unwrap(), 200);
         let mut stream = open.remove(&'a').unwrap();
-        let body = r#"{"games":[{"json":{"gameId":7,"participants":[{"puuid":"a","riotIdGameName":"Player"},{"puuid":"other","riotIdGameName":"Other"}]}}]}"#;
+        let games: Vec<_> = (1..=50)
+            .map(|id| {
+                serde_json::json!({
+                    "gameId": id, "participants": [
+                        {"puuid":"a","riotIdGameName":"Player"},
+                        {"puuid":"other","riotIdGameName":"Other"}
+                    ]
+                })
+            })
+            .collect();
+        let body = serde_json::json!({"games":games,"hasMore":true}).to_string();
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -856,14 +933,32 @@ pub(crate) mod tests {
         let summary = a.poll().unwrap().1.unwrap();
         assert_eq!(summary.records[0].participants.len(), 1);
         assert_eq!(summary.records[0].participants[0].puuid, "a");
+        assert_eq!(summary.records.len(), 50);
+        let detail = full.poll().unwrap().1.unwrap();
+        assert_eq!(detail.records[0].participants.len(), 2);
         assert_eq!(
-            full.poll().unwrap().1.unwrap().records[0]
-                .participants
-                .len(),
-            2
+            (detail.records.len(), detail.next_offset, detail.end),
+            (20, 20, false)
         );
         assert!(!w.state.lock().unwrap().flights.contains_key("a"));
         w.state.lock().unwrap().summary_retry = Some(std::time::Instant::now());
+        let mut page = w.older_history("me", "HN1", "me").unwrap();
+        page.request(22).unwrap();
+        assert!(w.recent_ready());
+        let done = tx.clone();
+        a.request_recent(1, move || {
+            let _ = done.send(21);
+        })
+        .unwrap();
+        let next = streams.recv_timeout(wait)?;
+        let mut line = String::new();
+        BufReader::new(&next).read_line(&mut line)?;
+        assert!(line.contains("/a/SUMMARY?startIndex=50&count=1 "));
+        reply(next, 200);
+        assert_eq!(rx.recv_timeout(wait)?, 21);
+        assert!(a.poll().unwrap().1.unwrap().end);
+        assert!(matches!(manual.try_recv(), Ok(Work::Page(_))));
+        w.state.lock().unwrap().paging -= 1;
         submit(&mut d, 4);
         let (id, stream) = accept();
         assert_eq!(id, 'd');
@@ -1166,6 +1261,41 @@ pub(crate) mod tests {
         assert!(!w.recent_ready());
         bind_live(&mut w.state.lock().unwrap());
         assert!(w.recent_ready() && w.history_cooling_down());
+    }
+    #[test]
+    fn completed_recent_rechecks_access_on_phase_change() {
+        let (w, rx) = fixture();
+        let mut c = w.cursor("me", "HN1", "p", true, false).unwrap();
+        c.request(0).unwrap();
+        assert!(!c.resume_recent());
+        let Work::Page(req) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let row = serde_json::value::to_raw_value(&serde_json::json!({
+            "gameId": 3, "participants": [{"puuid": "p", "riotIdGameName": "Player"}]
+        }))
+        .unwrap();
+        req.tx.send(req.decode(&[row], false, true)).unwrap();
+        c.poll().unwrap().1.unwrap();
+        let reset = || {
+            let mut state = w.state.lock().unwrap();
+            state.reset();
+            bind_live(&mut state);
+        };
+        reset();
+        assert!(!c.valid());
+        assert!(c.resume_recent() && c.valid());
+        reset();
+        w.state.lock().unwrap().denied.insert("p".into());
+        assert!(!c.resume_recent());
+        {
+            let mut state = w.state.lock().unwrap();
+            state.owner = None;
+            state.reset();
+            state.owner = Some(("me".into(), "HN1".into()));
+            bind_live(&mut state);
+        }
+        assert!(!c.resume_recent());
     }
     #[test]
     fn recent_only_requeues_unsent_same_connection() {

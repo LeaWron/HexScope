@@ -7,16 +7,13 @@ const MIN: u64 = 100;
 #[derive(Default)]
 pub(super) struct Tips {
     pub(super) auto: bool,
-    pub(super) active: bool,
-    shown: bool,
-    pub(super) current: Option<i64>,
     focus: Option<i64>,
     close: bool,
 }
 impl Tips {
     pub(super) fn load(db: &Storage) -> Result<Self> {
         Ok(Self {
-            auto: db.setting(KEY)?.as_deref() == Some("1"),
+            auto: matches!(db.setting(KEY)?.as_deref(), None | Some("1")),
             ..Default::default()
         })
     }
@@ -47,7 +44,7 @@ impl Dashboard {
 
     pub(super) fn tips_switch(&mut self, ui: &mut Ui) {
         let mut on = self.tips.auto;
-        if ui.switch(&mut on, "选人时自动提示").changed() {
+        if ui.switch(&mut on, "选人时自动打开独立窗口").changed() {
             match self.db.save_setting(KEY, if on { "1" } else { "0" }) {
                 Ok(()) => {
                     self.tips.auto = on;
@@ -65,56 +62,21 @@ impl Dashboard {
         };
     }
     pub(super) fn open_tip(&mut self, ui: &mut Ui, id: i64) {
+        self.tips.close = false;
         self.tips.focus = Some(id);
-        self.tips.shown = true;
         ui.open_dialog(POPUP);
     }
-    pub(super) fn prepare_tips(&mut self, ui: &mut Ui) {
-        // Live rosters also exist in game. Require a selection-only signal.
-        let live = self.live.as_ref().filter(|_| self.automation.history);
-        let snapshot = live.and_then(|m| {
-            self.worker
-                .as_ref()?
-                .live_snapshot(&self.account, m, self.live_frame)
-        });
-        let current = live
-            .filter(|_| self.worker.is_none() || snapshot.is_some())
-            .and_then(|m| matches::my_player(m, &self.account))
-            .map(|p| p.champion_id)
-            .filter(|id| *id > 0);
-        let bench = self.bench.iter().copied().find(|id| *id > 0);
-        let active = !self.account.is_empty()
-            && !self.worker.as_ref().is_some_and(|w| w.in_progress())
-            && (bench.is_some() || snapshot.is_some_and(|s| s.locked || s.disabled));
-        if !active && self.tips.active {
-            self.reset_tips();
-        }
-        if self.tips.close {
-            ui.close_dialog(POPUP);
-            self.tips.close = false;
-        }
-        if !active {
-            return;
-        }
-        self.tips.active = true;
-        if self.tips.current != current
+    pub(super) fn draft_tips(&mut self, ui: &mut Ui, current: Option<i64>, bench: &[i64]) {
+        if self.tips.close
             || self
                 .tips
                 .focus
-                .is_some_and(|id| Some(id) != current && !self.bench.contains(&id))
+                .is_some_and(|id| Some(id) != current && !bench.contains(&id))
         {
-            self.tips.focus = current.or(bench);
+            ui.close_dialog(POPUP);
+            self.tips.close = false;
+            self.tips.focus = None;
         }
-        self.tips.current = current;
-        if !cfg!(windows)
-            && self.tips.auto
-            && !self.tips.shown
-            && let Some(id) = current.or(bench)
-        {
-            self.open_tip(ui, id);
-        }
-    }
-    pub(super) fn tips_dialog(&mut self, ui: &mut Ui) {
         let Some(id) = self.tips.focus else { return };
         let width = (ui.window_size().0 - 40.).clamp(260., 450.);
         let mut focus = id;
@@ -126,11 +88,10 @@ impl Dashboard {
                     ui.close_dialog(POPUP);
                 }
                 ui.scroll().fill().gap(8).children(|ui| {
-                    let current = self.tips.current;
                     let mut ids = Vec::new();
                     for hero in current
                         .into_iter()
-                        .chain(self.bench.iter().copied())
+                        .chain(bench.iter().copied())
                         .filter(|x| *x > 0)
                     {
                         if !ids.contains(&hero) {
@@ -176,13 +137,13 @@ impl Dashboard {
                             ui.text(short)
                                 .font_semibold()
                                 .when_some(full, |el, text| el.tooltip(text));
-                            ui.text(summary(x)).text_size(13);
                         });
+                        ui.text(summary(x)).text_size(13);
                         for line in meta_data::mayhem_balance(&self.meta, &self.dict, x).lines() {
                             ui.text(line).w_fill().text_size(13).muted();
                         }
                     }
-                    ui.heading("常见海克斯 · 结算持有场次");
+                    ui.heading("常见海克斯 · 选取场次");
                     let augs = hero(id)
                         .into_iter()
                         .flat_map(metaui::ordered)
@@ -204,7 +165,12 @@ impl Dashboard {
                             self.scoped_icon(self.band, ui, "augment", a.id, 24, Some(id));
                             ui.text(self.names("augment", &[a.id]));
                         });
-                        ui.text(format!("{} 场 · {}", a.games, pick.label)).muted();
+                        let sample = if pick.label == "可选" {
+                            format!("{} 场", a.games)
+                        } else {
+                            format!("{} 场 · {}", a.games, pick.label)
+                        };
+                        ui.text(sample).muted();
                         if !pick.reason.is_empty() {
                             ui.text(pick.reason).muted();
                         }
@@ -241,7 +207,7 @@ impl Dashboard {
                         } else {
                             "备战席"
                         };
-                        ui.row().items_center().gap(8).children(|ui| {
+                        ui.flow().w_fill().items_center().gap(8).children(|ui| {
                             let title = name(x);
                             let (short, full) = bench::compact_name(&title);
                             if ui
@@ -313,11 +279,22 @@ fn selection_sheet_clicks() -> Result<()> {
         }
         let mut buf = cpui::Offscreen::new(width as f32, 800., 1.)?;
         let mut ctx = cpui::Context::new(palette(false));
+        struct Window(Dashboard);
+        impl cpui::App for Window {
+            fn ui(&mut self, ui: &mut Ui) {
+                let bench = self.0.bench.clone();
+                let current = Some(1);
+                let width = ui.available_width() as i32 - 20;
+                self.0.draft_comparison(ui, width, current, &bench);
+                self.0.draft_tips(ui, current, &bench);
+            }
+        }
+        let mut window = Window(app);
         macro_rules! draw {
             () => {{
                 for _ in 0..3 {
                     std::thread::sleep(std::time::Duration::from_millis(120));
-                    ctx.frame(&mut buf, &mut app);
+                    ctx.frame(&mut buf, &mut window);
                 }
                 ctx.accessibility()
                     .nodes
@@ -338,21 +315,25 @@ fn selection_sheet_clicks() -> Result<()> {
                     .expect($token);
                 ctx.input.pointer =
                     Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
-                ctx.frame(&mut buf, &mut app);
+                ctx.frame(&mut buf, &mut window);
                 ctx.input.down = true;
                 ctx.input.pressed = true;
-                ctx.frame(&mut buf, &mut app);
+                ctx.frame(&mut buf, &mut window);
                 ctx.input.down = false;
                 ctx.input.released = true;
                 draw!()
             }};
         }
         assert!(!draw!().contains("关闭提示"));
-        app.db.save_setting(KEY, "1")?;
-        app.tips = Tips::load(&app.db)?;
+        let pinned = click!("应用内固定");
+        assert!(pinned.contains("已固定"));
+        assert_eq!(window.0.pinned, Some(1));
+        assert!(!click!("取消固定").contains("已固定"));
+        window.0.db.save_setting(KEY, "1")?;
+        window.0.tips = Tips::load(&window.0.db)?;
         draw!();
-        let labels = draw!();
-        for token in ["关闭提示", "备战席 · 奥拉夫", "常见海克斯"] {
+        let labels = click!("套路");
+        for token in ["关闭提示", "备战席 · 奥拉夫", "常见海克斯 · 选取场次"] {
             let r = ctx
                 .accessibility()
                 .nodes
@@ -384,24 +365,27 @@ fn selection_sheet_clicks() -> Result<()> {
             )?;
         }
         click!("备战席 · 奥拉夫");
-        assert_eq!(app.tips.focus, Some(2));
+        assert_eq!(window.0.tips.focus, Some(2));
         click!("关闭提示");
-        app.apply_events([BridgeEvent::Bench(vec![2])]);
+        window.0.apply_events([BridgeEvent::Bench(vec![2])]);
         assert!(!draw!().contains("关闭提示"));
         if width > 500 {
-            app.band = 1;
-            app.meta.bands.clear();
+            window.0.band = 1;
+            window.0.meta.bands.clear();
             draw!();
             assert!(click!("套路").contains("该分段暂无有效样本"));
         }
-        app.apply_events([BridgeEvent::Bench(vec![])]);
+        window.0.apply_events([BridgeEvent::Bench(vec![])]);
         assert!(!draw!().contains("关闭提示"));
-        assert!(!app.tips.shown);
-        app.apply_events([BridgeEvent::Bench(vec![2])]);
-        assert!(draw!().contains("关闭提示"));
-        app.apply_events([BridgeEvent::Account("test-other".into())]);
+        assert!(window.0.tips.focus.is_none());
+        window.0.apply_events([BridgeEvent::Bench(vec![2])]);
         assert!(!draw!().contains("关闭提示"));
-        assert!(app.tips.focus.is_none());
+        assert!(click!("套路").contains("关闭提示"));
+        window
+            .0
+            .apply_events([BridgeEvent::Account("test-other".into())]);
+        assert!(!draw!().contains("关闭提示"));
+        assert!(window.0.tips.focus.is_none());
     }
     Ok(())
 }

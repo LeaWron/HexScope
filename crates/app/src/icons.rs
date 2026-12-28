@@ -97,6 +97,20 @@ pub(super) struct IconStore {
     rx: Option<mpsc::Receiver<(String, Option<Bitmap>)>>,
 }
 impl IconStore {
+    #[cfg(test)]
+    pub(super) fn seed_profile_icon(&mut self, id: i64, bytes: &[u8]) {
+        self.images.insert(format!("profileicon/{id}"), Bitmap::from_png(bytes).unwrap());
+    }
+
+    pub(super) fn profile_icon(&self, ui: &mut Ui, id: i64, size: i32) {
+        let key = format!("profileicon/{id}");
+        if let Some(image) = self.images.get(&key) {
+            ui.image(image).size(size, size);
+        } else if let Some(tx) = &self.tx && self.requested.borrow_mut().insert(key.clone()) {
+            let _ = tx.send(("profileicon", id, key, None));
+        }
+    }
+
     pub(super) fn has_item(&self, id: i64) -> bool {
         self.images.contains_key(&format!("item/{id}"))
     }
@@ -156,40 +170,49 @@ impl IconStore {
                             break;
                         }
                         let pinned = portrait_version.as_ref().filter(|_| kind == "champion");
-                        let image = dir.icon(kind, id).and_then(|path| {
-                            let path = if pinned.is_some() {
-                                dir.0.join("portrait").join(format!("{id}.png"))
-                            } else {
-                                path
-                            };
-                            cached(&path, || {
-                                let client = client.as_ref()?;
-                                let link = if let Some(v) = pinned {
-                                    url("champion", id, "")?.replace("/latest/", &format!("/{v}/"))
-                                } else if let Some(link) = remote {
-                                    link
-                                } else {
-                                    let v = if matches!(kind, "item" | "spell") {
-                                        version.get_or_init(|| latest(client)).as_str()
-                                    } else {
-                                        ""
-                                    };
-                                    url(kind, id, v)?
-                                };
-                                active.upgrade()?;
-                                Some(
-                                    client
-                                        .get(link)
-                                        .send()
-                                        .ok()?
-                                        .error_for_status()
-                                        .ok()?
-                                        .bytes()
-                                        .ok()?
-                                        .to_vec(),
-                                )
+                        let image = if kind == "profileicon" {
+                            client.as_ref().and_then(|http| {
+                                let v = version.get_or_init(|| latest(http));
+                                let url = format!("https://ddragon.leagueoflegends.com/cdn/{v}/img/profileicon/{id}.png");
+                                let bytes = http.get(url).send().ok()?.error_for_status().ok()?.bytes().ok()?;
+                                Bitmap::from_png(&bytes).ok()
                             })
-                        });
+                        } else {
+                            dir.icon(kind, id).and_then(|path| {
+                                let path = if pinned.is_some() {
+                                    dir.0.join("portrait").join(format!("{id}.png"))
+                                } else {
+                                    path
+                                };
+                                cached(&path, || {
+                                    let client = client.as_ref()?;
+                                    let link = if let Some(v) = pinned {
+                                        url("champion", id, "")?.replace("/latest/", &format!("/{v}/"))
+                                    } else if let Some(link) = remote {
+                                        link
+                                    } else {
+                                        let v = if matches!(kind, "item" | "spell") {
+                                            version.get_or_init(|| latest(client)).as_str()
+                                        } else {
+                                            ""
+                                        };
+                                        url(kind, id, v)?
+                                    };
+                                    active.upgrade()?;
+                                    Some(
+                                        client
+                                            .get(link)
+                                            .send()
+                                            .ok()?
+                                            .error_for_status()
+                                            .ok()?
+                                            .bytes()
+                                            .ok()?
+                                            .to_vec(),
+                                    )
+                                })
+                            })
+                        };
                         if done.send((key, image)).is_err() {
                             break;
                         }
@@ -236,7 +259,7 @@ impl Dashboard {
                 (entries.next().is_none() && a.games > 0 && a.games <= h.games).then_some(a)
             }) {
             Some(a) => format!(
-                "{name} · {label} · 结算持有 {} 场{}",
+                "{name} · {label} · 样本 {} 场{}",
                 a.games,
                 if a.low_sample { " · 样本少" } else { "" }
             ),
@@ -621,10 +644,10 @@ fn scoped_augment_statistics() -> Result<()> {
         }
     }
     for (band, expected) in [
-        "全分段 · 结算持有 15121 场",
-        "娱乐段 · 结算持有 7086 场",
-        "中分段 · 结算持有 5199 场",
-        "高分段 · 结算持有 994 场 · 样本少",
+        "全分段 · 样本 15121 场",
+        "娱乐段 · 样本 7086 场",
+        "中分段 · 样本 5199 场",
+        "高分段 · 样本 994 场 · 样本少",
     ]
     .into_iter()
     .enumerate()

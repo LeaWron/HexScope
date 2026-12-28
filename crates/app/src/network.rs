@@ -202,10 +202,10 @@ fn network_offscreen() -> Result<()> {
     app.network.mode = 0;
     let (tx, rx) = mpsc::channel();
     app.network.probe = Some(rx);
-    tx.send("AramHex heroes.json 下载：HTTP 503；CDragon 16.24 · 装备正常".into())?;
+    tx.send("ARAMKit 清单下载：HTTP 503；CDragon 16.24 · 装备正常".into())?;
     let report = labels(&mut app);
     assert!(
-        report.contains("heroes.json 下载：HTTP 503") && report.contains("装备正常"),
+        report.contains("ARAMKit 清单下载：HTTP 503") && report.contains("装备正常"),
         "{report}"
     );
     assert!(app.sync_status.is_empty());

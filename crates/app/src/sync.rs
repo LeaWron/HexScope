@@ -1,4 +1,5 @@
 use super::*;
+use meta_data::KitProgress;
 use std::sync::mpsc;
 
 // Bump when the dictionary parser changes independently of the game patch.
@@ -190,49 +191,29 @@ fn refresh_dictionary(
 }
 
 fn save_statistics(db: &Storage, meta: &MetaSnapshot) -> Result<()> {
-    if meta.source != "aramhex"
-        || meta.patch_version.trim().is_empty()
-        || meta.patch_version == "演示"
-    {
-        return Err("AramHex 统计版本无效".into());
-    }
-    let previous = db.read_snapshot("aramhex", Some(&meta.patch_version))?;
-    let check = |rows: &[ChampionMeta], old: Option<&Vec<ChampionMeta>>| {
-        rows.iter().any(|h| !h.spells.is_empty())
-            && rows.iter().any(|h| !h.augments.is_empty())
-            && old.into_iter().flatten().all(|h| {
-                rows.iter().any(|next| {
-                    next.id == h.id
-                        && (h.spells.is_empty() || !next.spells.is_empty())
-                        && (h.augments.is_empty() || !next.augments.is_empty())
-                })
-            })
-    };
-    if !check(&meta.champions, previous.as_ref().map(|m| &m.champions))
-        || meta.bands.len() != 3
-        || ["casual", "mid", "high"].iter().any(|&band| {
-            !meta
-                .bands
-                .get(band)
-                .is_some_and(|rows| check(rows, previous.as_ref().and_then(|m| m.bands.get(band))))
-        })
-        || !meta
-            .champions
-            .iter()
-            .any(|h| meta.equipment.get(&h.id).is_some_and(|v| !v.is_empty()))
-        || previous.is_some_and(|old| {
-            old.equipment
-                .iter()
-                .any(|(id, v)| !v.is_empty() && meta.equipment.get(id).is_none_or(Vec::is_empty))
-        })
-    {
-        return Err("AramHex 统计不完整".into());
+    if meta.source != "aramkit" {
+        return Err("ARAMKit 统计来源无效".into());
     }
     db.save_meta_snapshot(meta)
-        .map_err(|_| "AramHex 统计写入缓存失败".into())
+}
+
+fn sync_reason(message: &str) -> String {
+    if message.contains(['@', '/', '\\', '?', '\n']) {
+        if message.contains("超时") || message.contains("timed out") {
+            return "资料请求超时".into();
+        }
+        if message.contains("缓存") {
+            return "本地缓存读写失败".into();
+        }
+        return "资料连接失败，请检查网络".into();
+    }
+    message.trim_end_matches("，请重新同步")
+        .replace("，请检查网络或代理后重试", "")
+        .replace("versions.json", "更新清单")
 }
 
 pub(super) enum Event {
+    Progress(KitProgress),
     DictionaryFailed,
     Dictionary(MetaSnapshot, bool),
     Finished(
@@ -241,13 +222,8 @@ pub(super) enum Event {
     ),
 }
 impl Dashboard {
-    pub(super) fn refresh_old_dictionary(&mut self) {
-        if !stale(&self.dict) || self.sync_rx.is_some() || self.network.saved.is_none() {
-            return;
-        }
-        if self.reserve_upgrade().unwrap_or(false) {
-            self.start_sync(false);
-        }
+    pub(super) fn startup_sync(&mut self) {
+        self.start_sync(false);
     }
 
     fn reserve_upgrade(&self) -> Result<bool> {
@@ -281,54 +257,61 @@ impl Dashboard {
     }
 
     fn start_sync(&mut self, full: bool) {
+        if self.sync_rx.is_some() {
+            return;
+        }
         let Some(network) = self.network.saved.clone() else {
             return;
         };
         let (tx, rx) = mpsc::channel();
         self.sync_rx = Some(rx);
-        self.sync_status = "正在更新 CDragon 中文字典…".into();
+        let dictionary = full || self.reserve_upgrade().unwrap_or(false);
+        self.sync_status = if dictionary {
+            "正在更新 CDragon 中文字典…"
+        } else {
+            "正在检查 ARAMKit 更新…"
+        }.into();
+        let active = (
+            self.meta.patch_version.clone(),
+            // Rebuild legacy batches once, retaining both cache path identities.
+            self.meta.kit.sync_date().to_owned(),
+            self.meta.kit.data_path.clone(),
+            self.meta.kit.resource_path.clone(),
+        );
         let path = self.path.clone();
         std::thread::spawn(move || {
             let mut dictionary_error = None;
-            let run = || -> Result<_> {
-                let db = Storage::open(path).map_err(|_| "打开本地缓存失败")?;
-                let dict = refresh_dictionary(&db, || {
-                    if full {
-                        return meta_data::sync_cdragon_dictionary_with_network(&network);
+            let mut run = || -> Result<_> {
+                let db = Storage::open(&path).map_err(|_| "打开本地缓存失败")?;
+                if dictionary {
+                    let dict = refresh_dictionary(&db, || {
+                        if full {
+                            return meta_data::sync_cdragon_dictionary_with_network(&network);
+                        }
+                        let old = db
+                            .load_latest_meta_snapshot("cdragon")?
+                            .ok_or("缺少旧字典")?;
+                        meta_data::upgrade_dictionary_with_network(&old, &network)
+                    })
+                    .map_err(|e| format!("字典 · {e}"));
+                    match dict {
+                        Ok(dict) => tx.send(Event::Dictionary(dict, true))?,
+                        Err(e) => {
+                            dictionary_error = Some(sync_reason(&e));
+                            tx.send(Event::DictionaryFailed)?;
+                        }
                     }
-                    let old = db
-                        .load_latest_meta_snapshot("cdragon")?
-                        .ok_or("缺少旧字典")?;
-                    meta_data::upgrade_dictionary_with_network(&old, &network)
-                })
-                .map_err(|e| format!("字典 · {e}"));
-                match dict {
-                    Ok(dict) => tx.send(Event::Dictionary(dict, full))?,
-                    Err(e) if full => {
-                        dictionary_error = Some(if e.contains("://") || e.contains('@') {
-                            "字典更新失败".into()
-                        } else {
-                            e
-                        });
-                        tx.send(Event::DictionaryFailed)?;
-                    }
-                    Err(e) => return Err(e.into()),
                 }
-                if !full {
-                    return Ok(None);
-                }
-                let meta = meta_data::sync_aramhex_meta_with_network(&network)?;
-                save_statistics(&db, &meta)?;
-                Ok(Some(meta))
+                let root = std::path::Path::new(&path).with_file_name("aramkit");
+                meta_data::refresh_aramkit_with_progress(
+                    &root,
+                    &network,
+                    (&active.0, &active.1, &active.2, &active.3),
+                    |meta| save_statistics(&db, meta).map_err(|_| "统计写入本地数据库失败".into()),
+                    |stage| { let _ = tx.send(Event::Progress(stage)); },
+                )
             };
-            let result = run().map_err(|e| {
-                let message = e.to_string();
-                if message.contains("://") || message.contains('@') {
-                    "资料处理失败，请重新同步".into()
-                } else {
-                    message
-                }
-            });
+            let result = run().map_err(|e| e.to_string());
             let _ = tx.send(Event::Finished(dictionary_error, result));
         });
     }
@@ -338,29 +321,59 @@ impl Dashboard {
             if self.page != 4 {
                 ui.text("请先在设置中保存资料网络");
             }
-        } else if self.sync_rx.is_none() && ui.button("同步最新数据").clicked() {
-            self.start_sync(true);
+        } else if self.sync_rx.is_none() {
+            let label = if self.sync_status.contains("同步失败") { "重试同步" } else { "同步最新数据" };
+            if ui.button(label).clicked() {
+                self.start_sync(true);
+            }
         }
     }
     pub(super) fn sync_feedback(&self, ui: &mut Ui) {
         if !self.sync_status.is_empty() {
-            if let Some(reason) = self.sync_status.strip_prefix("同步失败 · ") {
-                ui.text("同步失败，保留原数据");
+            if let Some((state, reason)) = self.sync_status.split_once(" · 同步失败 · ") {
+                ui.text(format!("{state} · 同步失败"));
                 ui.text(reason);
             } else {
                 ui.text(&self.sync_status).muted();
             }
         }
     }
+
+    fn statistics_failed(&mut self, reason: &str) {
+        let data = if self.meta.champions.is_empty() { "暂无本地统计" } else { "统计沿用原数据" };
+        let prefix = if self.sync_status.starts_with("中文字典已更新") {
+            "字典已更新，"
+        } else {
+            ""
+        };
+        self.sync_status = format!("{prefix}{data} · 同步失败 · {}", sync_reason(reason));
+    }
+
     pub(super) fn poll_sync(&mut self) {
         while let Some(rx) = &self.sync_rx {
             match rx.try_recv() {
+                Ok(Event::Progress(stage)) => {
+                    let prefix = if self.sync_status.starts_with("中文字典已更新") {
+                        "中文字典已更新 · "
+                    } else {
+                        ""
+                    };
+                    let status = match stage {
+                        KitProgress::Resources => "正在读取海克斯资料".into(),
+                        KitProgress::Rankings => "正在读取英雄榜".into(),
+                        KitProgress::Files { done, total } => format!("正在处理统计文件 {done}/{total}"),
+                        KitProgress::Saving => "正在保存统计".into(),
+                        KitProgress::Cleaning => "正在清理旧缓存".into(),
+                        KitProgress::CleanupFailed => "旧缓存清理失败".into(),
+                    };
+                    self.sync_status = format!("{prefix}{status}");
+                }
                 Ok(Event::DictionaryFailed) => {
                     self.sync_status = "字典更新失败，正在同步统计…".into();
                 }
                 Ok(Event::Dictionary(dict, full)) => {
                     let status = if full {
-                        "中文字典已更新，正在同步 AramHex 统计…"
+                        "中文字典已更新，正在同步 ARAMKit 统计…"
                     } else {
                         "中文字典已更新"
                     };
@@ -377,38 +390,37 @@ impl Dashboard {
                         self.bytes = bytes;
                     }
                     match result {
-                        Ok(None) => self.sync_status = "中文字典已更新".into(),
+                        Ok(None) => self.sync_status = match dictionary_error {
+                            Some(e) => format!("ARAMKit 已是最新 · {e}"),
+                            None => "ARAMKit 已是最新".into(),
+                        },
                         Ok(Some(meta)) => {
+                            let cleanup_failed = self.sync_status.ends_with("旧缓存清理失败");
                             let selected = self.band_rows().get(self.hero).map(|h| h.id);
-                            self.band = 0;
-                            self.hero = meta
-                                .champions
+                            self.hero = crate::stats_rows(&meta, self.band)
                                 .iter()
                                 .position(|h| Some(h.id) == selected)
                                 .unwrap_or(0);
                             self.reset_comparison();
                             self.assist.reset();
-                            self.meta = meta;
+                            let previous = std::mem::replace(&mut self.meta, meta);
+                            // A full batch owns over a million equipment rows.
+                            std::thread::spawn(move || drop(previous));
                             self.sync_status = match dictionary_error {
                                 Some(e) => format!("统计已更新，字典沿用原数据 · {e}"),
                                 None => format!("已同步 {} 位英雄", self.meta.champions.len()),
                             };
-                        }
-                        Err(e) => {
-                            self.sync_status = match dictionary_error {
-                                Some(d) => format!("同步失败 · {d}；{e}（请重试）"),
-                                None if self.sync_status.starts_with("中文字典已更新") => {
-                                    format!("字典已更新，统计沿用原数据 · {e}（请重试）")
-                                }
-                                None => format!("同步失败 · {e}（请重试）"),
+                            if cleanup_failed {
+                                self.sync_status.push_str(" · 旧缓存清理失败");
                             }
                         }
+                        Err(e) => self.statistics_failed(&e),
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(_) => {
                     self.sync_rx = None;
-                    self.sync_status = "同步线程已退出，点击“同步最新数据”重试".into();
+                    self.statistics_failed("同步线程已退出");
                 }
             }
         }
@@ -422,7 +434,7 @@ fn live_reload() -> Result<()> {
         &Storage::open(":memory:")?,
         meta_data::sync_cdragon_dictionary,
     )?;
-    let meta = meta_data::sync_aramhex_meta()?;
+    let meta = meta_data::sync_aramkit_meta(&std::path::PathBuf::from(std::env::var_os("HEXSCOPE_KIT_DIR").ok_or("missing HEXSCOPE_KIT_DIR")?))?;
     let path = std::env::temp_dir().join(format!(
         "lolhelper-live-{}-{}.db",
         std::process::id(),
@@ -433,9 +445,9 @@ fn live_reload() -> Result<()> {
     assert_eq!(app.dict, dict);
     assert_eq!(app.meta.champions.len(), meta.champions.len());
     assert_eq!(app.meta.patch_version, meta.patch_version);
-    assert_eq!(app.meta.bands.len(), 3);
+    assert_eq!(app.meta.bands.len(), 1);
     assert_eq!(app.meta.equipment.len(), meta.equipment.len());
-    for band in ["casual", "mid", "high"] {
+    for band in ["high"] {
         assert!(!app.meta.bands[band].is_empty());
     }
     println!(
@@ -560,19 +572,19 @@ fn check_refresh(revision: Option<u32>) -> Result<()> {
     let dict = refresh_dictionary(&app.db, || Ok(fresh))?;
     let (tx, rx) = mpsc::channel();
     app.sync_rx = Some(rx);
-    app.refresh_old_dictionary(); // Must not replace an active receiver.
+    app.startup_sync(); // Must not replace an active receiver.
     tx.send(Event::Dictionary(dict.clone(), true))?;
-    tx.send(Event::Finished(None, Err("AramHex offline".into())))?;
+    tx.send(Event::Finished(None, Err("ARAMKit offline".into())))?;
     app.poll_sync();
     assert_eq!(app.detail.get(), Some(("item", id, None)));
     assert_eq!(app.dict, dict);
-    assert!(app.sync_status.contains("重试"));
+    assert!(app.sync_status.contains("同步失败"));
     drop(app);
-    let mut restarted = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
+    let restarted = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
     assert_eq!(restarted.dict, dict);
     assert_eq!(dict.dictionary_revision, Some(3));
     assert!(!stale(&restarted.dict));
-    restarted.refresh_old_dictionary();
+    assert!(!restarted.reserve_upgrade()?);
     assert!(restarted.sync_rx.is_none());
     drop(restarted);
     std::fs::remove_file(path)?;
@@ -650,10 +662,9 @@ fn upgrade_live() -> Result<()> {
     let old = app.dict.clone();
     assert!(matches!(old.dictionary_revision, Some(1 | 2)));
     assert!(stale(&old));
-    app.refresh_old_dictionary();
+    app.startup_sync();
     while app.sync_rx.is_some() {
         app.poll_sync();
-        assert!(!app.sync_status.contains("正在同步 AramHex"));
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     println!("{}", app.sync_status);
@@ -719,27 +730,44 @@ fn upgrade_live() -> Result<()> {
         }
     }
     drop(app);
-    let mut restarted = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
+    let restarted = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
     assert_eq!(restarted.dict, new);
-    restarted.refresh_old_dictionary();
+    assert!(!restarted.reserve_upgrade()?);
     assert!(restarted.sync_rx.is_none());
     drop(restarted);
     std::fs::remove_file(path)?;
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn fixture() -> MetaSnapshot {
+    let mut stats = meta_data::sample();
+    stats.source = "aramkit".into();
+    stats.patch_version = "16.24".into();
+    stats.kit.date = "2026-12-28".into();
+    stats.kit.data_path = "batch-a".into();
+    stats.kit.resource_path = "assets".into();
+    stats.bands.insert("high".into(), stats.champions.clone());
+    for key in ["all", "high"] {
+        let details = stats.kit.bands.entry(key.into()).or_default();
+        for h in &stats.champions {
+            details.insert(h.id, Default::default());
+        }
+    }
+    stats
+}
+
 #[test]
 fn statistics_survive_partial_failure() -> Result<()> {
     let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
     let dict = app.dict.clone();
-    let mut stats = meta_data::sample();
-    stats.patch_version = "16.24".into();
+    let mut stats = fixture();
     stats.updated_at += 1;
     stats.champions[0].spells.push(Recommendation {
         ids: vec![4, 32],
         ..Default::default()
     });
-    for band in ["casual", "mid", "high"] {
+    for band in ["high"] {
         stats.bands.insert(band.into(), stats.champions.clone());
     }
     stats
@@ -757,11 +785,11 @@ fn statistics_survive_partial_failure() -> Result<()> {
     assert_eq!(app.dict, dict);
     assert_eq!(app.meta, stats);
     assert!(app.sync_status.contains("统计已更新"));
-    let cached = app.db.load_latest_meta_snapshot("aramhex")?.unwrap();
+    let cached = app.db.load_latest_meta_snapshot("aramkit")?.unwrap();
     let mut partial = stats.clone();
     partial.champions.pop();
     assert!(save_statistics(&app.db, &partial).is_err());
-    assert_eq!(app.db.load_latest_meta_snapshot("aramhex")?, Some(cached));
+    assert_eq!(app.db.load_latest_meta_snapshot("aramkit")?, Some(cached));
     Ok(())
 }
 
@@ -773,67 +801,81 @@ fn statistics_guard_reload() -> Result<()> {
         chrono::Utc::now().timestamp_micros()
     ));
     let db = Storage::open(&path)?;
-    let mut stats = meta_data::sample();
-    stats.patch_version = "16.24".into();
-    stats.updated_at = 1;
-    for h in &mut stats.champions[..2] {
-        h.spells.push(Recommendation {
-            ids: vec![4, 32],
-            ..Default::default()
-        });
-        stats.equipment.insert(
-            h.id,
-            vec![Recommendation {
-                ids: vec![3118],
-                ..Default::default()
-            }],
-        );
+    let mut stats = fixture();
+    // Use one exactly round-trippable fixture row.
+    stats.champions.truncate(1);
+    stats.bands.get_mut("high").unwrap().truncate(1);
+    for details in stats.kit.bands.values_mut() {
+        details.retain(|id, _| *id == stats.champions[0].id);
     }
-    for band in ["casual", "mid", "high"] {
-        stats.bands.insert(band.into(), stats.champions.clone());
-    }
-    save_statistics(&db, &stats)?;
-    let cached = db.load_latest_meta_snapshot("aramhex")?.unwrap();
-    let mut dict = meta_data::dictionary();
-    dict.patch_version = "16.25".into();
-    dict.updated_at = 2;
-    refresh_dictionary(&db, || Ok(dict))?;
-    let id = stats.champions[0].id;
-    for case in 0..6 {
-        let mut partial = stats.clone();
-        partial.updated_at += 1;
-        let high = partial.bands.get_mut("high").unwrap();
-        match case {
-            0 => {
-                high.pop();
-            }
-            1 => high[0].spells.clear(),
-            2 => partial.champions[0].spells.clear(),
-            3 => partial.equipment.get_mut(&id).unwrap().clear(),
-            4 => high[0].augments.clear(),
-            _ => high.clear(),
-        }
-        assert!(save_statistics(&db, &partial).is_err());
-    }
-    drop(db);
+    let mut legacy = stats.clone();
+    legacy.source = "aramhex".into();
+    legacy.updated_at = i64::MAX;
+    db.save_meta_snapshot(&legacy)?;
+    db.save_setting("preserved", "yes")?;
+    let mut old = Dashboard::load(db, path.display().to_string())?;
+    assert_ne!(old.meta.source, legacy.source);
+    seed(&mut old.db)?;
+    save_statistics(&old.db, &stats)?;
+    let mut partial = stats.clone();
+    partial.kit.data_path = "batch-b".into();
+    partial.bands.get_mut("high").unwrap().pop();
+    assert!(save_statistics(&old.db, &partial).is_err());
+    drop(old);
     let app = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
-    assert_eq!(app.dict.patch_version, "16.25");
-    assert_eq!(app.meta, cached);
-    stats.updated_at += 1;
-    stats.champions[0].spells[0].ids = vec![4, 6];
+    assert_eq!(app.meta, stats);
+    assert_eq!(app.meta.kit.sync_date(), "");
+    for hero in stats.kit.bands.get_mut("high").unwrap().values_mut() {
+        hero.special_items = Some(Vec::new());
+    }
     save_statistics(&app.db, &stats)?;
-    stats.patch_version = "16.25".into();
-    stats.updated_at += 1;
-    stats.champions[0].spells.clear();
-    stats.equipment.remove(&id);
+    let upgraded = app.db.load_latest_meta_snapshot("aramkit")?.unwrap();
+    assert_eq!(upgraded.kit.sync_date(), stats.kit.date);
+    assert_eq!(upgraded.kit.data_path, app.meta.kit.data_path);
+    stats.kit.data_path = "batch-b".into();
+    stats.champions[0].win_rate = 45.;
     save_statistics(&app.db, &stats)?;
     drop(app);
-    let saved = Storage::open(&path)?
-        .load_latest_meta_snapshot("aramhex")?
-        .unwrap();
-    assert_eq!(saved.patch_version, stats.patch_version);
-    assert!(saved.champions[0].spells.is_empty());
-    assert!(!saved.equipment.contains_key(&id));
+    let app = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
+    assert_eq!(app.meta, stats);
+    assert_eq!(app.db.setting("preserved")?.as_deref(), Some("yes"));
+    assert_eq!(app.db.db_stats()?.0, 8);
+    assert_eq!(app.db.load_latest_meta_snapshot("aramhex")?, Some(legacy));
+    drop(app);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn startup_offline_does_not_block_archive_or_duplicate_sync() -> Result<()> {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!(
+        "kit-offline-{}-{}.db",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let db = Storage::open(&path)?;
+    save_statistics(&db, &fixture())?;
+    let mut app = Dashboard::load(db, path.display().to_string())?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let proxy = listener.local_addr()?.to_string();
+    app.network.saved = Some(meta_data::DataNetwork::Http(proxy));
+    app.startup_sync();
+    app.start_sync(true);
+    seed(&mut app.db)?;
+    assert_eq!(app.db.db_stats()?.0, 8);
+    // Closing the loopback proxy fails both mirrors without external traffic.
+    drop(listener);
+    let event = app.sync_rx.as_ref().unwrap().recv_timeout(Duration::from_secs(10))?;
+    assert!(matches!(event, Event::Finished(None, Err(_))));
+    let old = app.meta.clone();
+    drop(app);
+    let restarted = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
+    assert_eq!(restarted.meta, old);
+    assert_eq!(restarted.db.db_stats()?.0, 8);
+    drop(restarted);
     std::fs::remove_file(path)?;
     Ok(())
 }
@@ -853,7 +895,7 @@ fn statistics_failure_offscreen() -> Result<()> {
     tx.send(Event::Dictionary(meta_data::dictionary(), true))?;
     tx.send(Event::Finished(
         None,
-        Err("AramHex hero_spells.json 双召为空".into()),
+        Err("ARAMKit hero_spells.json 双召为空".into()),
     ))?;
     app.poll_sync();
     assert_eq!(app.meta, old);
@@ -872,7 +914,7 @@ fn statistics_failure_offscreen() -> Result<()> {
 fn offline_public_restart() -> Result<()> {
     let path = std::env::var("HEXSCOPE_PUBLIC_COPY")?;
     for first in [true, false] {
-        let mut app = Dashboard::load(Storage::open(&path)?, path.clone())?;
+        let app = Dashboard::load(Storage::open(&path)?, path.clone())?;
         if first {
             app.db.save_setting("fixture_setting", "kept")?;
             if stale(&app.dict) {
@@ -887,7 +929,6 @@ fn offline_public_restart() -> Result<()> {
             if stale(&app.dict) {
                 assert!(!app.reserve_upgrade()?);
             }
-            app.refresh_old_dictionary();
         }
         println!(
             "{} {:?} {} / {} {} {} {}",
@@ -901,7 +942,7 @@ fn offline_public_restart() -> Result<()> {
         );
         assert_ne!(app.meta.patch_version, "演示");
         assert_ne!(app.dict.patch_version, "演示");
-        assert_eq!(app.meta.bands.len(), 3);
+        assert_eq!(app.meta.bands.len(), 1);
         assert!(!app.meta.equipment.is_empty());
         assert!(app.sync_rx.is_none());
     }
@@ -911,12 +952,12 @@ fn offline_public_restart() -> Result<()> {
 #[test]
 fn placeholder_cannot_shadow_cache() -> Result<()> {
     let db = Storage::open(":memory:")?;
-    let mut stats = meta_data::sample();
-    stats.patch_version = "16.24".into();
+    let stats = fixture();
     db.save_meta_snapshot(&stats)?;
-    let mut demo = meta_data::sample();
+    let mut demo = fixture();
+    demo.patch_version = "演示".into();
     demo.updated_at = 100;
-    db.save_meta_snapshot(&demo)?;
+    assert!(db.save_meta_snapshot(&demo).is_err());
     assert_eq!(
         Dashboard::load(db, String::new())?.meta.patch_version,
         "16.24"
@@ -927,7 +968,7 @@ fn placeholder_cannot_shadow_cache() -> Result<()> {
 #[test]
 fn dictionary_only_feedback_and_memory_fallback() -> Result<()> {
     let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
-    for source in ["aramhex", "cdragon"] {
+    for source in ["aramkit", "cdragon"] {
         assert!(app.db.load_latest_meta_snapshot(source)?.is_none());
     }
     let (tx, rx) = mpsc::channel();
@@ -979,7 +1020,7 @@ fn public_cache_recovery() -> Result<()> {
     let app = open()?;
     assert_eq!(app.dict, upgraded);
     assert!(!app.reserve_upgrade_at(100000)?);
-    for original in [&app.dict, &app.meta] {
+    for original in [&app.dict] {
         let latest = || app.db.load_latest_meta_snapshot(&original.source);
         let mut next = original.clone();
         next.patch_version = "next".into();
@@ -997,6 +1038,55 @@ fn public_cache_recovery() -> Result<()> {
         next.equipment.clear();
         app.db.save_meta_snapshot(&next)?;
         assert_eq!(latest()?, Some(next));
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_failure_activates_saved_statistics() -> Result<()> {
+    let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+    let stats = fixture();
+    save_statistics(&app.db, &stats)?;
+    let (tx, rx) = mpsc::channel();
+    app.sync_rx = Some(rx);
+    tx.send(Event::Progress(KitProgress::CleanupFailed))?;
+    tx.send(Event::Finished(None, Ok(Some(stats.clone()))))?;
+    app.poll_sync();
+    assert_eq!(app.meta, stats);
+    assert_eq!(app.meta.kit, app.db.load_latest_meta_snapshot("aramkit")?.unwrap().kit);
+    assert!(app.sync_status.contains("已同步"));
+    assert!(app.sync_status.contains("旧缓存清理失败"));
+    Ok(())
+}
+
+#[test]
+fn progress_and_retry_offscreen() -> Result<()> {
+    assert_eq!(sync_reason("https://name:token@host/private?key=1 timed out"), "资料请求超时");
+    for page in [0, 4] {
+        let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+        app.page = page;
+        app.settings_nav.group = 2;
+        app.meta = MetaSnapshot::default();
+        let mut ctx = cpui::Context::new(palette(false));
+        let mut buf = cpui::Offscreen::new(720., 680., 1.)?;
+        let (tx, rx) = mpsc::channel();
+        app.sync_rx = Some(rx);
+        tx.send(Event::Progress(KitProgress::Files { done: 217, total: 695 }))?;
+        for label in ["正在处理统计文件 217/695", "重试同步"] {
+            for _ in 0..3 {
+                ctx.frame(&mut buf, &mut app);
+            }
+            let bounds = ctx.accessibility().nodes.iter()
+                .find(|(_, n)| n.label().or(n.value()) == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("page={page} missing {label}"));
+            println!("page={page} {label} {bounds:?}");
+            assert!(bounds.x0 >= 0. && bounds.y0 >= 0. && bounds.x1 <= 720. && bounds.y1 <= 680.);
+            if app.sync_rx.is_some() {
+                tx.send(Event::Finished(None, Err("连接失败".into())))?;
+            }
+        }
+        assert_eq!(app.sync_status, "暂无本地统计 · 同步失败 · 连接失败");
     }
     Ok(())
 }

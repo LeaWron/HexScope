@@ -22,7 +22,7 @@ pub fn mayhem_balance(stats: &MetaSnapshot, dict: &MetaSnapshot, hero: i64) -> &
                 s.split('.')
                     .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
             });
-    if stats.source != "aramhex" || stats.patch_version != PATCH || !compatible {
+    if stats.source != "aramkit" || stats.patch_version != PATCH || !compatible {
         return "";
     }
     VALUES.get(&hero).map_or("", String::as_str)
@@ -43,10 +43,10 @@ fn mayhem_overrides_and_cache() {
     let mut m = crate::sample();
     let mut dict = crate::dictionary();
     for (patch, source) in [
-        ("16.23", "aramhex"),
-        ("16.240", "aramhex"),
+        ("16.23", "aramkit"),
+        ("16.240", "aramkit"),
         ("16.24", "cdragon"),
-        ("16.25", "aramhex"),
+        ("16.25", "aramkit"),
     ] {
         m.patch_version = patch.into();
         m.source = source.into();

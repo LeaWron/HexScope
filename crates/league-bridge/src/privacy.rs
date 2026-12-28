@@ -11,12 +11,13 @@ const VISIBLE: Duration = Duration::from_secs(2);
 const LEASE: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub(super) struct Cache {
+    pub(super) history_enabled: bool,
     pub(super) raw_slots: Vec<(i64, String, String)>,
     pub(super) expires_at: i64,
     pub(super) candidates: Vec<(usize, i64, String)>,
     numbers: numeric::Lookup,
     names: HashMap<String, (String, String)>,
-    automatic: std::collections::HashSet<String>,
+    automatic: HashMap<String, Instant>,
     client: Option<(Arc<LcuClient>, Instant)>,
     live: Option<(HashMap<String, String>, Instant)>,
     visible_live: HashMap<String, (Instant, Instant)>,
@@ -112,7 +113,20 @@ impl Cache {
         denied: &std::collections::HashSet<String>,
         cooling: bool,
     ) {
-        self.automatic.clear();
+        // A withdrawn player must be verified again, even if the same ID returns.
+        self.automatic.retain(|id, _| {
+            if m.participants.iter().any(|p| p.puuid == *id)
+                || self.candidates.iter().any(|v| v.2 == *id)
+            {
+                return true;
+            }
+            self.queue.retain(|(uid, _)| uid != id);
+            self.names.remove(id);
+            if matches!(self.results.get(id), Some((Outcome::Known(false), _))) {
+                self.results.remove(id);
+            }
+            false
+        });
         for (p, seat) in m.participants.iter_mut().zip(seats.iter_mut()) {
             if self.identity_stopped(&p.puuid) {
                 p.premade_group_id = None;
@@ -127,7 +141,9 @@ impl Cache {
             if denied.contains(&id) || !self.authorized(&id) {
                 continue;
             }
-            self.automatic.insert(id.clone());
+            self.automatic
+                .entry(id.clone())
+                .or_insert_with(Instant::now);
             if !cooling {
                 self.demand(&id);
             }
@@ -154,7 +170,9 @@ impl Cache {
         for p in &m.participants {
             let id = &p.puuid;
             if !denied.contains(id) && self.live_current(&m.platform_id, id, &p.riot_name) {
-                self.automatic.insert(id.clone());
+                self.automatic
+                    .entry(id.clone())
+                    .or_insert_with(Instant::now);
                 self.renew(id);
                 if !cooling {
                     self.demand(id);
@@ -533,12 +551,12 @@ impl BridgeWorker {
             let cache = &mut st.privacy;
             cache
                 .visible_live
-                .retain(|id, (_, t)| cache.automatic.contains(id) || *t >= started);
+                .retain(|id, (_, t)| cache.automatic.contains_key(id) || *t >= started);
             st.prune_games();
             let cache = &mut st.privacy;
             cache
                 .queue
-                .retain(|(id, seen)| cache.automatic.contains(id) || *seen >= started);
+                .retain(|(id, seen)| cache.automatic.contains_key(id) || *seen >= started);
         }
     }
 
@@ -803,7 +821,11 @@ pub(super) fn start(state: &history::Shared) {
                     st.privacy.queue.clear();
                     continue;
                 }
-                let jobs = std::iter::from_fn(|| st.privacy.next()).collect::<Vec<_>>();
+                let mut jobs = Vec::new();
+                while let Some((client, id)) = st.privacy.next() {
+                    let issued = st.privacy.automatic.get(&id).copied();
+                    jobs.push((client, id, issued));
+                }
                 let numbers = numeric::take(&mut st);
                 (
                     jobs,
@@ -818,7 +840,7 @@ pub(super) fn start(state: &history::Shared) {
                     let state = &state;
                     scope.spawn(move || number.run(state));
                 }
-                for (client, id) in jobs {
+                for (client, id, issued) in jobs {
                     let owner = owner.clone();
                     let state = &state;
                     scope.spawn(move || {
@@ -835,6 +857,7 @@ pub(super) fn start(state: &history::Shared) {
                                 || st.connection != connection
                                 || st.owner != owner
                                 || st.denied.contains(&id)
+                                || st.privacy.automatic.get(&id).copied() != issued
                                 || !st
                                     .privacy
                                     .current()
@@ -847,6 +870,7 @@ pub(super) fn start(state: &history::Shared) {
                         let result = fetch(&client, &id, &mut name);
                         let mut st = state.lock().unwrap();
                         if st.generation != generation
+                            || st.privacy.automatic.get(&id).copied() != issued
                             || st.connection != connection
                             || st.owner != owner
                         {
@@ -868,7 +892,7 @@ pub(super) fn start(state: &history::Shared) {
                             || !st.privacy.revoked_since(&id, started)
                         {
                             let public = result == Outcome::Known(false)
-                                && st.privacy.automatic.contains(&id);
+                                && st.privacy.automatic.contains_key(&id);
                             st.privacy.finish_named(&client, id, result, name);
                             if public
                                 && !st.profile_pending
@@ -1465,7 +1489,7 @@ mod tests {
                 assert!(
                     std::str::from_utf8(&buf[..len])
                         .unwrap()
-                        .contains(&format!("/{id}/SUMMARY?startIndex=0&count=20"))
+                        .contains(&format!("/{id}/SUMMARY?startIndex=0&count=50"))
                 );
                 let body = json!({"games":[{"gameId":n,"participants":[{"puuid":id,"riotIdGameName":id},{"puuid":"stranger","riotIdGameName":"Other"}]}]}).to_string();
                 write!(
@@ -1589,17 +1613,17 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             SUMMARY_PORT.set(listener.local_addr()?.port());
             let server = thread::spawn(move || {
-                for (offset, ids) in [
-                    (0, 1..21),
-                    (0, 1..21),
-                    (20, 20..40),
-                    (40, 40..41),
-                    (41, 41..43),
+                for (offset, size, ids) in [
+                    (0, 50, 1..21),
+                    (0, 20, 1..21),
+                    (20, 20, 20..40),
+                    (40, 20, 40..41),
+                    (41, 20, 41..43),
                 ] {
                     let (mut socket, _) = listener.accept().unwrap();
                     let mut buf = [0; 2048];
                     let n = socket.read(&mut buf).unwrap();
-                    assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with(&format!("GET /match-history-query/v1/products/lol/player/p/SUMMARY?startIndex={offset}&count=20 ")));
+                    assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with(&format!("GET /match-history-query/v1/products/lol/player/p/SUMMARY?startIndex={offset}&count={size} ")));
                     let games:Vec<_>=ids.map(|id|json!({"json":{"gameId":id,"platformId":"HN1","participants":[{"puuid":"p","riotIdGameName":"Player","teamId":200}]}})).collect();
                     let body = json!({"totalCount":43,"games":games}).to_string();
                     write!(
@@ -1628,7 +1652,7 @@ mod tests {
                     let page = result.unwrap();
                     assert_eq!(page.records.len(), 20);
                     assert!(!page.archived);
-                    assert_eq!(auto.request(1), Err(Failure::End));
+                    assert!(!page.end);
                 } else {
                     assert_eq!(result.err(), Some(Failure::Forbidden));
                 }

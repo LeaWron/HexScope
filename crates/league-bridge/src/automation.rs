@@ -22,6 +22,8 @@ pub struct AutomationConfig {
     pub spell_band: usize,
     pub spell_strategy: usize,
     pub history: bool,
+    pub hide_flash_tag: bool,
+    #[serde(rename = "recent_count", alias = "count")]
     pub count: usize,
     pub archive: bool,
     // Earlier builds serialized an unused "borderless" field. Require an
@@ -38,7 +40,7 @@ impl AutomationConfig {
             Some(v) => Self::decode(&v)?,
             None => Self {
                 size: 1,
-                count: 20,
+                count: older::RECENT_SIZE,
                 threshold: 2,
                 keep: true,
                 leader: true,
@@ -82,6 +84,22 @@ impl AutomationConfig {
             .copied()
             .find(|i| *i > 0 && *i != current && bench.contains(i))
     }
+}
+#[test]
+fn recent_count_migration() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    for (legacy, expected) in [(10, 10), (20, 50), (30, 30)] {
+        db.save_setting(
+            "automation",
+            &serde_json::json!({"count":legacy}).to_string(),
+        )?;
+        let mut cfg = AutomationConfig::load(&db)?;
+        assert_eq!(cfg.count, expected);
+        cfg.count = 20;
+        cfg.save(&db)?;
+        assert_eq!(AutomationConfig::load(&db)?.count, 20);
+    }
+    Ok(())
 }
 #[test]
 fn pool_and_settings() -> Result<()> {
@@ -211,6 +229,11 @@ impl Guarded<'_> {
     }
 }
 impl Actions for Guarded<'_> {
+    fn ready_region(&self) -> String {
+        // Connection discovery already resolved the platform for this poll.
+        // Accept is a local LCU request, independent of account-history routing.
+        self.0.c.platform_id.clone()
+    }
     fn automation_paused(&self) -> bool {
         self.paused()
     }
@@ -260,6 +283,8 @@ pub(super) struct Flow {
     pub(super) selection: Option<Selection>,
     pub(super) blocked: bool,
     ready: Option<ready::Pending>,
+    pub(super) ready_sent: bool,
+    matching: bool,
     start: i64,
     pending: Option<(i64, i64)>,
     party: Vec<String>,
@@ -345,7 +370,12 @@ impl Flow {
         }
         self.in_gap = phase == "None";
         self.reached_lobby = phase == "Lobby";
-        self.ready = None;
+        // A ready check can be visible before gameflow leaves Matchmaking.
+        if !self.matching || phase != "ReadyCheck" {
+            self.ready = None;
+            self.ready_sent = false;
+        }
+        self.matching = phase == "Matchmaking";
         self.start = time;
         self.selection = None;
         self.blocked = false;
@@ -389,8 +419,21 @@ impl Flow {
         }
         let due = |delay: i32| time - self.start >= i64::from(delay) * 1000;
         match phase {
-            "ReadyCheck" if !*acted => {
-                self.check_ready(c, time, cfg, me, db, acted)?;
+            // A prompt can open and be cancelled entirely inside Matchmaking.
+            // Re-arm only on an explicit end, never on a missing/stale response.
+            "Matchmaking" if *acted && self.ready_sent => {
+                if let Ok(check) = c.read("/lol-matchmaking/v1/ready-check")
+                    && matches!(
+                        check["state"].as_str(),
+                        Some("Invalid" | "PartyNotReady" | "StrangerNotReady")
+                    )
+                {
+                    self.ready_sent = false;
+                    *acted = false;
+                }
+            }
+            "ReadyCheck" | "Matchmaking" if !*acted && !self.ready_sent => {
+                self.check_ready(c, time, cfg, me, db, acted, phase == "Matchmaking")?;
             }
             "PreEndOfGame" | "EndOfGame" => {
                 let mut honor = Ok(());
@@ -547,20 +590,8 @@ impl Flow {
                     let ids = if cfg.spell_strategy == 1 {
                         vec![4, 32]
                     } else {
-                        db.load_latest_meta_snapshot("aramhex")?
-                            .and_then(|mut m| {
-                                let rows = match cfg.spell_band {
-                                    0 => m.champions,
-                                    1 => m.bands.remove("casual")?,
-                                    2 => m.bands.remove("mid")?,
-                                    3 => m.bands.remove("high")?,
-                                    _ => return None,
-                                };
-                                rows.into_iter().find(|h| h.id == current)
-                            })
-                            .and_then(|h| h.spells.into_iter().max_by_key(|r| r.games))
+                        db.kit_spell_ids(current, cfg.spell_band)?
                             .ok_or("缺少推荐双召")?
-                            .ids
                     };
                     if let [a, b] = ids.as_slice()
                         && a != b

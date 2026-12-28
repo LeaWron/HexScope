@@ -15,6 +15,8 @@ pub struct MatchRecord {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize, Debug)]
 pub struct ParticipantRecord {
     #[serde(default)]
+    pub excluded_from_analysis: bool,
+    #[serde(default)]
     pub solo_kills: i64,
     #[serde(default)]
     pub double_kills: i64,
@@ -100,12 +102,74 @@ pub struct SessionCache {
     pub updated_at: i64,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KitStats {
+    pub date: String,
+    pub data_path: String,
+    pub resource_path: String,
+    pub bands: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, KitChampion>>,
+}
+impl KitStats {
+    pub fn sync_date(&self) -> &str {
+        if self.bands.get("high").is_some_and(|rows| {
+            !rows.is_empty() && rows.values().all(|h| h.special_items.is_some())
+        }) {
+            &self.date
+        } else {
+            ""
+        }
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KitChampion {
+    pub augments: Vec<KitAugment>,
+    pub stages: std::collections::BTreeMap<u8, Vec<KitAugment>>,
+    pub combos: Vec<Recommendation>,
+    // None distinguishes pre-upgrade snapshots from a published empty table.
+    // Retain the original wire key for snapshots with compact high singles.
+    #[serde(
+        default,
+        rename = "high_items",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub special_items: Option<Vec<KitItem>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub special_builds: Vec<KitBuild>,
+    /// General all-band equipment remains on MetaSnapshot.
+    #[serde(deserialize_with = "read_equipment")]
+    pub equipment: Vec<Recommendation>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KitBuild {
+    pub augment: i64,
+    pub ids: Box<[i64]>,
+    pub games: u64,
+    pub win_rate: f64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KitItem {
+    pub augment: i64,
+    pub item: i64,
+    pub games: u64,
+    pub win_rate: f64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KitAugment {
+    pub id: i64,
+    pub rank: usize,
+    pub tier: String,
+    pub games: u64,
+    pub win_rate: f64,
+    pub pick_rate: f64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MetaSnapshot {
+    #[serde(default)]
+    pub kit: KitStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictionary_revision: Option<u32>,
     #[serde(default)]
     pub bands: std::collections::BTreeMap<String, Vec<ChampionMeta>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_equipment_map")]
     pub equipment: std::collections::BTreeMap<i64, Vec<Recommendation>>,
     pub patch_version: String,
     pub source: String,
@@ -137,11 +201,6 @@ impl ChampionMeta {
         self.augments
             .iter()
             .filter(|a| !a.low_sample && a.games > 0)
-    }
-    /// Final-slot holding percentage among this band's hero appearances.
-    pub fn augment_hold_pct(&self, id: i64) -> Option<f64> {
-        let a = self.augments.iter().find(|a| a.id == id)?;
-        (a.games > 0 && a.games <= self.games).then(|| 100. * a.games as f64 / self.games as f64)
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -222,13 +281,56 @@ pub struct Recommendation {
     pub ordered: Option<bool>,
     pub low_sample: bool,
 }
+impl Recommendation {
+    /// Filtered items, archetypes, profiles and routes have different denominators.
+    /// A flattened equipment row only carries its own sample and win rate.
+    pub fn normalize_equipment(&mut self) {
+        self.pick_rate = None;
+        self.low_sample |= self.games < 20;
+    }
+}
+
+// Upgrade both locations in previously saved snapshots even on a manifest hit.
+fn read_equipment<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Recommendation>, D::Error> {
+    let mut rows = Vec::<Recommendation>::deserialize(d)?;
+    rows.iter_mut()
+        .for_each(Recommendation::normalize_equipment);
+    Ok(rows)
+}
+
+fn read_equipment_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::BTreeMap<i64, Vec<Recommendation>>, D::Error> {
+    let mut rows = std::collections::BTreeMap::<i64, Vec<Recommendation>>::deserialize(d)?;
+    rows.values_mut()
+        .flatten()
+        .for_each(Recommendation::normalize_equipment);
+    Ok(rows)
+}
+
 pub type Details = std::collections::BTreeMap<String, std::collections::BTreeMap<String, f64>>;
 pub type RoleDetails =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+pub fn excluded_from_analysis(game: &serde_json::Value, player: &serde_json::Value) -> bool {
+    game["gameType"].as_str() != Some("MATCHED_GAME")
+        || game["endOfGameResult"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Abort_"))
+        || player["gameEndedInEarlySurrender"].as_bool() == Some(true)
+}
+
 pub fn details(raw: &[u8]) -> serde_json::Result<Details> {
     match_details(raw).map(|v| v.0)
 }
 pub fn match_details(raw: &[u8]) -> serde_json::Result<(Details, RoleDetails)> {
+    extract_match(raw, false)
+}
+
+pub fn history_metrics(raw: &[u8]) -> serde_json::Result<Details> {
+    extract_match(raw, true).map(|v| v.0)
+}
+
+fn extract_match(raw: &[u8], history: bool) -> serde_json::Result<(Details, RoleDetails)> {
     let root: serde_json::Value = serde_json::from_slice(raw)?;
     let game = root
         .get("json")
@@ -257,6 +359,9 @@ pub fn match_details(raw: &[u8]) -> serde_json::Result<(Details, RoleDetails)> {
                     .or_default()
                     .insert(key.into(), value);
             }
+        }
+        if history && excluded_from_analysis(game, p) {
+            row.insert("excludedFromAnalysis".into(), 1.);
         }
         // SGP challenge fields override the corresponding base statistics.
         for src in [p, &p["PlayerBehavior"], &p["challenges"]] {
@@ -297,6 +402,16 @@ pub fn match_details(raw: &[u8]) -> serde_json::Result<(Details, RoleDetails)> {
                 if d > 0. && n >= 0. {
                     row.insert(key.into(), n / d * scale);
                 }
+            }
+        }
+    }
+    if history {
+        let count = game["participants"].as_array().map_or(0, Vec::len);
+        for row in out.values_mut() {
+            row.insert("historyCount".into(), count as f64);
+            row.insert("mapId".into(), game["mapId"].as_f64().unwrap_or_default());
+            if game["gameMode"] != "CHERRY" {
+                row.remove("playerSubteamId");
             }
         }
     }

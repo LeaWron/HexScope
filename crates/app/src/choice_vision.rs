@@ -22,20 +22,27 @@ impl Choice {
     }
 }
 
-fn key(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if ('！'..='～').contains(&c) {
-                char::from_u32(c as u32 - 0xfee0).unwrap()
-            } else {
-                c
-            }
-        })
-        .filter(|c| {
-            !c.is_whitespace() && !"，。、「」『』【】《》…·—–‘’“”!?.,:;()[]-'\"".contains(*c)
-        })
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+use overlay_ocr::screen::title_key as key;
+
+// The localized client catalog includes other modes (e.g. Typhoon has
+// multiple IDs). Prefer only a unique ID from the same patch's mode list.
+// Keep dictionary-only names, so one unranked card does not hide its peers.
+pub(crate) fn mode_filter<'a>(
+    entries: impl IntoIterator<Item = (i64, &'a str)>,
+) -> impl Fn(i64, &str) -> bool {
+    let mut ids = HashMap::new();
+    for (id, title) in entries {
+        let slot = ids.entry(key(title)).or_insert(Some(id));
+        if *slot != Some(id) {
+            *slot = None;
+        }
+    }
+    move |id, title| ids.get(&key(title)).is_none_or(|v| *v == Some(id))
+}
+
+pub(crate) enum Rejection {
+    Layout,
+    UnknownTitle,
 }
 
 pub(crate) struct Matcher {
@@ -70,10 +77,15 @@ impl Matcher {
         self.detect_scaled(lines, 1.)
     }
 
-    // Only horizontal distance limits scale. Boxes remain in client coordinates.
+    #[cfg(test)]
     pub(crate) fn detect_scaled(&self, lines: &[OcrLine], scale: f32) -> Option<Vec<Choice>> {
-        if !(scale > 0. && scale <= 1.) {
-            return None;
+        self.classify(lines, scale).ok()
+    }
+
+    pub(crate) fn classify(&self, lines: &[OcrLine], scale: f32) -> Result<Vec<Choice>, Rejection> {
+        use Rejection::*;
+        if !(scale > 0. && scale.is_finite()) {
+            return Err(Layout);
         }
         let mut parts = Vec::new();
         for l in lines {
@@ -84,7 +96,7 @@ impl Matcher {
                 && l.x + l.width <= 1.
                 && l.y + l.height <= 1.)
             {
-                return None;
+                return Err(Layout);
             }
             let b = Choice {
                 id: 0,
@@ -103,15 +115,17 @@ impl Matcher {
             }
         }
         parts.sort_by(|a, b| a.0.cy().total_cmp(&b.0.cy()));
-        let mut hits = Vec::new();
+        let mut candidate = None;
+        let mut missing = false;
         while let Some((first, _)) = parts.first() {
             let top = first.cy();
             let n = parts.partition_point(|(b, _)| b.cy() - top <= 0.012);
             let mut row = parts.drain(..n).collect::<Vec<_>>();
             row.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
             let mut iter = row.into_iter().peekable();
-            let mut unknown = false;
-            let before = hits.len();
+            let mut hits = Vec::new();
+            let mut seen = HashSet::new();
+            let mut invalid = false;
             while let Some((mut b, mut s)) = iter.next() {
                 // Match only the maximal contiguous run, never a prefix of a description.
                 while let Some((next, _)) = iter.peek() {
@@ -120,55 +134,69 @@ impl Matcher {
                         break;
                     }
                     if gap < -0.003 * scale || (next.cy() - b.cy()).abs() > 0.008 {
-                        unknown = true;
+                        invalid = true;
                         break;
                     }
-                    let (r, t) = iter.next()?;
+                    let (r, t) = iter.next().ok_or(Layout)?;
                     s.push_str(&t);
                     b.width = r.x + r.width - b.x;
                     let bottom = (b.y + b.height).max(r.y + r.height);
                     b.y = b.y.min(r.y);
                     b.height = bottom - b.y;
                 }
-                if let Some(id) = self.names.get(&s) {
-                    b.id = (*id)?;
-                    if s.chars().count() < 2 || !(0.009..=0.22).contains(&(b.width / scale)) {
-                        return None;
+                if let Some(id) = self
+                    .names
+                    .get(&s)
+                    .or_else(|| s.strip_suffix('!').and_then(|bare| self.names.get(bare)))
+                {
+                    b.id = id.ok_or(Layout)?;
+                    if !seen.insert(b.id) {
+                        return Err(Layout);
                     }
-                    hits.push(b);
-                } else {
-                    unknown = true;
                 }
+                invalid |= s.chars().count() < 2 || !(0.009..=0.22).contains(&(b.width / scale));
+                hits.push(b);
             }
-            if (unknown || before > 0) && hits.len() > before {
-                return None;
+            if seen.is_empty() {
+                missing |= !invalid && valid_row(&mut hits, scale);
+                continue;
             }
-        }
-        if !matches!(hits.len(), 3 | 4) {
-            return None;
-        }
-        hits.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let a = hits[0];
-        let z = *hits.last()?;
-        let pitch = (z.cx() - a.cx()) / (hits.len() - 1) as f32;
-        if !(0.115..=0.26).contains(&(pitch / scale))
-            || ((z.cx() + a.cx()) / 2. - 0.5).abs() > pitch * 0.18
-        {
-            return None;
-        }
-        let mut seen = HashSet::new();
-        for (i, b) in hits.iter().enumerate() {
-            if !seen.insert(b.id)
-                || (b.cy() - a.cy()).abs() > 0.012
-                || !(0.66..=1.5).contains(&(b.height / a.height))
-                || b.width > pitch * 0.90
-                || (b.cx() - a.cx() - pitch * i as f32).abs() > pitch * 0.13
-            {
-                return None;
+            if invalid || candidate.is_some() || !valid_row(&mut hits, scale) {
+                return Err(Layout);
             }
+            candidate = Some(if hits.len() == seen.len() {
+                Ok(hits)
+            } else {
+                Err(UnknownTitle)
+            });
         }
-        Some(hits)
+        candidate.unwrap_or(Err(if missing { UnknownTitle } else { Layout }))
     }
+}
+
+fn valid_row(hits: &mut [Choice], scale: f32) -> bool {
+    if !matches!(hits.len(), 3 | 4) {
+        return false;
+    }
+    hits.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let a = hits[0];
+    let z = hits[hits.len() - 1];
+    let pitch = (z.cx() - a.cx()) / (hits.len() - 1) as f32;
+    if !(0.115..=0.26).contains(&(pitch / scale))
+        || ((z.cx() + a.cx()) / 2. - 0.5).abs() > pitch * 0.18
+    {
+        return false;
+    }
+    for (i, b) in hits.iter().enumerate() {
+        if (b.cy() - a.cy()).abs() > 0.012
+            || !(0.66..=1.5).contains(&(b.height / a.height))
+            || b.width > pitch * 0.90
+            || (b.cx() - a.cx() - pitch * i as f32).abs() > pitch * 0.13
+        {
+            return false;
+        }
+    }
+    true
 }
 
 const CONFIRM_GAP: Duration = Duration::from_millis(1500);
@@ -237,6 +265,24 @@ impl Tracker {
         self.last = Some((now, v));
         self.visible(now)
     }
+}
+
+#[test]
+fn mode_filter_requires_unambiguous_same_mode_names() {
+    let allowed = mode_filter([
+        (1087, "台风"),
+        (1996, "升级：耀光"),
+        (1322, "罪恶快感"),
+        (3004, "罪恶快感！"),
+        (4, "同名"),
+        (5, "同名"),
+    ]);
+    assert!(allowed(1087, "台风") && !allowed(87, "台风"));
+    assert!(allowed(1996, "升级耀光") && !allowed(996, "升级:耀光"));
+    assert!(!allowed(4, "同名") && !allowed(5, "同名"));
+    assert!(allowed(1316, "刃下生风"));
+    assert!(allowed(1322, "罪恶快感") && allowed(3004, "罪恶快感!"));
+    assert!(!allowed(1322, "罪恶快感！") && !allowed(3004, "罪恶快感"));
 }
 
 #[cfg(test)]
@@ -332,8 +378,31 @@ mod tests {
         }
     }
     #[test]
+    fn punctuation_separates_distinct_mode_cards() {
+        let lookup = Matcher::new([(1322, "罪恶快感"), (3004, "罪恶快感！"), (2111, "邦！")]);
+        let mut r = row(3, 0.2);
+        for (line, name) in r.iter_mut().zip(["罪恶快感", "罪恶快感!", "邦！"]) {
+            line.text = name.to_string();
+        }
+        assert_eq!(
+            lookup
+                .detect(&r)
+                .unwrap()
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            [1322, 3004, 2111]
+        );
+        r[1].text = "罪恶快感".into();
+        assert!(lookup.detect(&r).is_none());
+        r[1].text = "罪恶快感！".into();
+        r[2].text = "邦".into();
+        assert!(lookup.detect(&r).is_none());
+    }
+    #[test]
     fn conflicts() {
-        for extra in [(2, "红 叶!"), (9, "金光")] {
+        // Whitespace, width and commas still collapse onto one spelling.
+        for extra in [(2, "红 叶"), (2, "红 叶，"), (9, "金光")] {
             assert!(
                 Matcher::new(DATA.into_iter().chain([extra]))
                     .detect(&row(3, 0.2))
@@ -437,4 +506,20 @@ mod tests {
         assert!(t.update(ms(3400), f()).is_none());
         assert!(t.update(ms(3600), f()).is_none());
     }
+}
+
+// The row pitch scales with the client band even on ultrawide displays.
+// Stay inside the card body, away from the gutters and reroll controls.
+pub(crate) fn hit(cards: &[Choice], x: f32, y: f32) -> Option<i64> {
+    if !matches!(cards.len(), 3 | 4) {
+        return None;
+    }
+    let pitch = cards
+        .windows(2)
+        .map(|p| p[1].cx() - p[0].cx())
+        .reduce(f32::min)?;
+    cards
+        .iter()
+        .find(|c| (x - c.cx()).abs() < pitch * 0.40 && (-0.12..0.135).contains(&(y - c.cy())))
+        .map(|c| c.id)
 }

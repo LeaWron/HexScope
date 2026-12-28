@@ -189,14 +189,25 @@ fn manual_override_and_spells() -> Result<()> {
     cfg.spells = true;
     cfg.spell_band = 3;
     let mut meta = MetaSnapshot {
-        source: "aramhex".into(),
+        source: "aramkit".into(),
+        patch_version: "16.24".into(),
         ..Default::default()
     };
     let hero: ChampionMeta = serde_json::from_value(
         json!({"id":3,"tier":"A","win_rate":0.5,"balance":"","augments":[],"combos":[],"build":[],"spells":[{"group":"","ids":[4,7],"games":50,"win_rate":0.5,"low_sample":false}]}),
     )?;
     meta.champions.push(hero.clone());
-    db.save_meta_snapshot(&meta)?;
+    meta.kit.date = "2026-12-25".into();
+    meta.kit.data_path = "batch".into();
+    meta.kit.resource_path = "assets".into();
+    for key in ["all", "high"] {
+        meta.kit
+            .bands
+            .entry(key.into())
+            .or_default()
+            .insert(hero.id, Default::default());
+    }
+    assert!(db.save_meta_snapshot(&meta).is_err());
     let mut tick = |c: &Mock, t| {
         f.tick(
             c,

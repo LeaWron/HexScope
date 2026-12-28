@@ -40,6 +40,10 @@ impl AutomationConfig {
     pub(super) fn decode(raw: &str) -> Result<Self> {
         let mut cfg: Self = serde_json::from_str(raw)?;
         let old: Value = serde_json::from_str(raw)?;
+        // The old default and an explicit 20 had identical serialized values.
+        if old.get("recent_count").is_none() && matches!(cfg.count, 0 | 20) {
+            cfg.count = older::RECENT_SIZE;
+        }
         if old.get("ready").is_none() {
             // Legacy switches have no queue identity. Only retain inert preferences.
             let rule = Rule {
@@ -72,7 +76,7 @@ impl AutomationConfig {
 #[derive(PartialEq)]
 pub(super) struct Pending {
     queue: u32,
-    game: u64,
+    game: i64,
     lobby: String,
     account: String,
     region: String,
@@ -80,45 +84,117 @@ pub(super) struct Pending {
     since: i64,
 }
 
+// Only explicit numeric queue IDs (including decimal JSON strings) identify
+// a rule. Zero means the client has not populated that copy yet.
+fn queue_id(search: &Value, session: &Value) -> Option<u32> {
+    let data = &session["gameData"];
+    let mut queue = None;
+    for field in [
+        &search["queueId"],
+        &data["queue"]["id"],
+        &data["queueId"],
+        &session["queueId"],
+        &session["queue"]["id"],
+    ] {
+        if field.is_null() {
+            continue;
+        }
+        let id = u32::try_from(pick::number(field)?).ok()?;
+        if id == 0 {
+            continue;
+        }
+        if queue.is_some_and(|q| q != id) {
+            return None;
+        }
+        queue = Some(id);
+    }
+    queue
+}
+
+fn unanswered(check: &Value) -> bool {
+    check["state"] == "InProgress"
+        && check["playerResponse"] == "None"
+        && check["suppressUx"] != true
+        && !check["timer"].as_f64().is_some_and(|t| t < 0.)
+}
+
 fn snapshot(
     c: &impl Actions,
     cfg: &AutomationConfig,
     me: &str,
     since: i64,
+    matching: bool,
 ) -> Result<Option<Pending>> {
-    let search = c.read("/lol-matchmaking/v1/search")?;
-    let Some(queue) = search["queueId"]
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok())
-    else {
+    let search = match c.read("/lol-matchmaking/v1/search") {
+        Ok(value) => value,
+        // The search resource may already have been removed by the time
+        // gameflow and the dedicated ready-check endpoint expose the prompt.
+        Err(e)
+            if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+                == Some(reqwest::StatusCode::NOT_FOUND) =>
+        {
+            Value::Null
+        }
+        Err(e) => return Err(e),
+    };
+    // During a normal queue poll a search with no prompt is all we need.
+    if matching && search["searchState"] != "Found" && !unanswered(&search["readyCheck"]) {
+        return Ok(None);
+    }
+    if (!search["searchState"].is_null()
+        && !matches!(search["searchState"].as_str(), Some("Found" | "Searching")))
+        || matches!(
+            search["readyCheck"]["playerResponse"].as_str(),
+            Some("Accepted" | "Declined")
+        )
+    {
+        return Ok(None);
+    }
+    let session = c.read("/lol-gameflow/v1/session")?;
+    let data = &session["gameData"];
+    let Some(queue) = queue_id(&search, &session) else {
         return Ok(None);
     };
     let Some(rule) = cfg.active(mode(queue)) else {
         return Ok(None);
     };
-    let session = c.read("/lol-gameflow/v1/session")?;
-    let data = &session["gameData"];
-    if search["searchState"] != "Found"
-        || session["phase"] != "ReadyCheck"
-        || data["isCustomGame"] != false
-        || data["queue"]["id"] != queue
+    if !matches!(
+        session["phase"].as_str(),
+        Some("ReadyCheck" | "Matchmaking")
+    ) || [
+        &data["isCustomGame"],
+        &session["isCustomGame"],
+        &search["isCustomGame"],
+    ]
+    .into_iter()
+    .any(|v| !v.is_null() && v != false)
+        || (session["phase"] == "Matchmaking"
+            && search["searchState"] != "Found"
+            && !unanswered(&search["readyCheck"]))
+    {
+        return Ok(None);
+    }
+    // Decline retains its explicit, fully populated match requirements.
+    if rule.decline
+        && (matching
+            || session["phase"] != "ReadyCheck"
+            || search["searchState"] != "Found"
+            || data["isCustomGame"] != false
+            || data["queue"]["id"] != queue
+            || search["queueId"] != queue)
     {
         return Ok(None);
     }
     let region = c.ready_region();
-    if region.is_empty()
-        || region == "TENCENT"
+    if (rule.decline && (region.is_empty() || region == "TENCENT"))
         || me.trim().is_empty()
         || c.read("/lol-summoner/v1/current-summoner")?["puuid"] != me
     {
         return Ok(None);
     }
-    let check = c.read("/lol-matchmaking/v1/ready-check")?;
-    if check["state"] != "InProgress"
-        || check["playerResponse"] != "None"
-        || check["suppressUx"] == true
-        || check["timer"].as_f64().is_some_and(|t| t < 0.)
-    {
+    // This local action needs no SGP shard. The same connected client,
+    // owner, queue and unanswered prompt must all survive the recheck.
+    if !unanswered(&c.read("/lol-matchmaking/v1/ready-check")?) {
         return Ok(None);
     }
     Ok(Some(Pending {
@@ -128,7 +204,7 @@ fn snapshot(
         region,
         account: me.to_owned(),
         lobby: string(&search["lobbyId"]),
-        game: data["gameId"].as_u64().unwrap_or_default(),
+        game: pick::number(&data["gameId"]).unwrap_or_default(),
     }))
 }
 
@@ -141,23 +217,34 @@ impl Flow {
         me: &str,
         db: &Storage,
         acted: &mut bool,
+        matching: bool,
     ) -> Result<()> {
         // Taking the old timer first also invalidates it on every read error.
         let old = self.ready.take();
-        if cfg.ready_count() == 0 || *acted {
+        if *acted
+            || !cfg
+                .ready
+                .keys()
+                .any(|&id| cfg.active(id).is_some_and(|r| !matching || r.accept))
+        {
             return Ok(());
         }
-        // Bound the lifetime even if a client keeps reporting the same stale phase.
         let started = std::time::Instant::now();
-        let age = time - self.start;
-        const WINDOW_MS: i64 = 12_000;
-        if !(0..WINDOW_MS).contains(&age) {
-            *acted = true;
-            return Ok(());
-        }
-        let Some(mut current) = snapshot(c, cfg, me, time)? else {
+        let Some(mut current) = snapshot(c, cfg, me, time, matching)? else {
             return Ok(());
         };
+        // The queue may have been open for minutes before a ready check.
+        // Expire stale timers, not a newly verified prompt.
+        const WINDOW_MS: i64 = 12_000;
+        let age = if current.rule.decline {
+            time - self.start
+        } else {
+            old.as_ref().map_or(0, |p| time - p.since)
+        };
+        if !(0..WINDOW_MS).contains(&age) {
+            *acted = current.rule.decline;
+            return Ok(());
+        }
         if let Some(old) = old {
             current.since = old.since;
             if current != old || time < old.since {
@@ -170,17 +257,36 @@ impl Flow {
             return Ok(());
         }
         // A settings change can be committed while the worker is polling.
-        if snapshot(c, cfg, me, current.since)?.as_ref() != Some(&current)
+        if snapshot(c, cfg, me, current.since, matching)?.as_ref() != Some(&current)
             || AutomationConfig::load(db)?.active(mode(current.queue)) != Some(current.rule)
             || started.elapsed().as_millis() >= (WINDOW_MS - age) as u128
         {
             return Ok(());
         }
-        *acted = true;
         if current.rule.decline {
-            c.post("/lol-matchmaking/v1/ready-check/decline")
-        } else {
-            c.accept_ready_check()
+            *acted = true;
+            return c.post("/lol-matchmaking/v1/ready-check/decline");
+        }
+        match c.accept_ready_check() {
+            Ok(()) => {
+                self.ready_sent = true;
+                *acted = true;
+                Ok(())
+            }
+            Err(error) => {
+                // Preserve the user's elapsed delay. A lost response is
+                // retried only after a new check still reports None.
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(|e| e.status())
+                    .is_some_and(|code| code.is_client_error())
+                {
+                    *acted = true;
+                } else {
+                    self.ready = Some(current);
+                }
+                Err(error)
+            }
         }
     }
 }
@@ -240,22 +346,56 @@ mod tests {
         fault: Cell<&'static str>,
         on_recheck: Cell<&'static str>,
         posts: Cell<i32>,
+        fail_post: Cell<bool>,
     }
     impl Actions for Client {
         fn read(&self, path: &str) -> Result<Value> {
             let f = self.fault.get();
             let q = self.queue.get();
             Ok(match path {
+                "/lol-matchmaking/v1/search" if f == "strings" => {
+                    json!({"queueId":"2400","searchState":"Found"})
+                }
+                "/lol-matchmaking/v1/search" if f == "sparse" => {
+                    json!({"queueId":0,"searchState":"Found"})
+                }
+                "/lol-matchmaking/v1/search" if f == "searching" => {
+                    json!({"queueId":q,"searchState":"Searching"})
+                }
+                "/lol-matchmaking/v1/search" if f == "unknown" => {
+                    json!({"queueId":"24e2","searchState":"Found"})
+                }
                 "/lol-matchmaking/v1/search" if f == "error" => return Err("mock".into()),
                 "/lol-matchmaking/v1/search" => {
                     json!({"queueId":q,"searchState":if f=="cancel"{"Canceled"}else{"Found"}})
                 }
+                "/lol-gameflow/v1/session" if f == "strings" => {
+                    json!({"phase":"ReadyCheck","gameData":{"gameId":"91","queue":{"id":"2400"},"isCustomGame":false}})
+                }
+                "/lol-gameflow/v1/session" if f == "sparse" => {
+                    json!({"phase":"ReadyCheck","gameData":{"queueId":q}})
+                }
+                "/lol-gameflow/v1/session" if f == "matchmaking" => {
+                    json!({"phase":"Matchmaking","gameData":{"queue":{"id":0},"isCustomGame":false}})
+                }
+                "/lol-gameflow/v1/session" if f == "conflict" => {
+                    json!({"phase":"ReadyCheck","gameData":{"queue":{"id":q},"queueId":450,"isCustomGame":false}})
+                }
                 "/lol-gameflow/v1/session" => {
                     json!({"phase":if f=="phase"{"Lobby"}else{"ReadyCheck"},"gameData":{"isCustomGame":f=="custom","gameId":if f=="game"{2}else{1},"queue":{"id":if f=="stale"{450}else{q}}}})
                 }
+                "/riotclient/region-locale" if f == "tencent" => json!({"region":"TENCENT"}),
+                "/lol-login/v1/session"
+                | "/lol-platform-config/v1/namespaces/LoginDataPacket/platformId" => Value::Null,
                 "/riotclient/region-locale" => json!({"region":if f=="region"{"HN2"}else{"HN1"}}),
                 "/lol-summoner/v1/current-summoner" => {
                     json!({"puuid":if f=="account"{"y"}else{"x"}})
+                }
+                "/lol-matchmaking/v1/ready-check" if f == "suppressed" => {
+                    json!({"state":"InProgress","playerResponse":"None","suppressUx":true})
+                }
+                "/lol-matchmaking/v1/ready-check" if f == "declined" => {
+                    json!({"state":"InProgress","playerResponse":"Declined"})
                 }
                 "/lol-matchmaking/v1/ready-check" => {
                     if self.on_recheck.get() != "" {
@@ -272,6 +412,9 @@ mod tests {
             Ok(())
         }
         fn accept_ready_check(&self) -> Result<()> {
+            if self.fail_post.replace(false) {
+                return Err("transient".into());
+            }
             self.posts.set(self.posts.get() + 1);
             Ok(())
         }
@@ -284,6 +427,175 @@ mod tests {
         fn swap_bench_champion(&self, _: i64, _: &str) -> Result<()> {
             panic!()
         }
+    }
+
+    #[test]
+    fn pending_acceptance() -> Result<()> {
+        let db = Storage::open(":memory:")?;
+        let mut cfg = AutomationConfig::default();
+        cfg.ready.entry(2400).or_default().accept = true;
+        cfg.save(&db)?;
+        let c = Client::default();
+        c.queue.set(2400);
+        let mut misses = Vec::new();
+        for (fault, expected) in [
+            ("strings", 1),
+            ("sparse", 1),
+            ("searching", 1),
+            ("matchmaking", 1),
+            ("tencent", 1),
+            ("unknown", 0),
+            ("conflict", 0),
+            ("manual", 0),
+            ("declined", 0),
+            ("suppressed", 0),
+            ("ended", 0),
+            ("custom", 0),
+            ("account", 0),
+            ("cancel", 0),
+            ("phase", 0),
+            ("stale", 0),
+        ] {
+            let phase = if fault == "matchmaking" {
+                "Matchmaking"
+            } else {
+                "ReadyCheck"
+            };
+            let mut flow = Flow::default();
+            flow.enter(phase, 0);
+            let mut acted = false;
+            c.fault.set(fault);
+            c.posts.set(0);
+            for t in [0, 750] {
+                flow.tick(&c, t, &cfg, phase, "x", &db, None, &mut vec![], &mut acted)?;
+            }
+            if c.posts.get() != expected {
+                misses.push((fault, c.posts.get(), expected));
+            }
+        }
+        assert!(misses.is_empty(), "{misses:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn ready_during_long_queue_keeps_delay_and_does_not_post_twice() -> Result<()> {
+        let db = Storage::open(":memory:")?;
+        let mut cfg = AutomationConfig::default();
+        let rule = cfg.ready.entry(2400).or_default();
+        rule.accept = true;
+        rule.delay = 1;
+        cfg.save(&db)?;
+        let c = Client::default();
+        c.queue.set(2400);
+        for wait in [0, 1500] {
+            let mut flow = Flow::default();
+            let mut acted = false;
+            c.posts.set(0);
+            flow.enter("Matchmaking", 0);
+            for (phase, time) in [
+                ("Matchmaking", 30_000),
+                ("Matchmaking", 30_000 + wait),
+                ("ReadyCheck", 31_500),
+            ] {
+                if phase == "ReadyCheck" {
+                    flow.enter(phase, time);
+                    acted = false;
+                }
+                flow.tick(
+                    &c,
+                    time,
+                    &cfg,
+                    phase,
+                    "x",
+                    &db,
+                    None,
+                    &mut vec![],
+                    &mut acted,
+                )?;
+            }
+            assert_eq!(c.posts.get(), 1);
+            assert!(flow.ready_sent);
+            flow.enter("Matchmaking", 33_000);
+            assert!(!flow.ready_sent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn early_ready_resets_after_explicit_cancellation() -> Result<()> {
+        let db = Storage::open(":memory:")?;
+        let mut cfg = AutomationConfig::default();
+        cfg.ready.entry(2400).or_default().accept = true;
+        cfg.save(&db)?;
+        let c = Client::default();
+        c.queue.set(2400);
+        let mut flow = Flow::default();
+        let mut acted = false;
+        flow.enter("Matchmaking", 0);
+        for (i, (state, count, sent)) in [
+            ("matchmaking", 1, true),
+            ("matchmaking", 1, true),
+            ("manual", 1, true),
+            ("ended", 1, false),
+            ("matchmaking", 2, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            c.fault.set(state);
+            flow.tick(
+                &c,
+                30000 + i as i64 * 750,
+                &cfg,
+                "Matchmaking",
+                "x",
+                &db,
+                None,
+                &mut vec![],
+                &mut acted,
+            )?;
+            assert_eq!(c.posts.get(), count, "{state}");
+            assert_eq!(flow.ready_sent, sent, "{state}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_only_while_unanswered() -> Result<()> {
+        let db = Storage::open(":memory:")?;
+        let mut cfg = AutomationConfig::default();
+        let rule = cfg.ready.entry(2400).or_default();
+        rule.accept = true;
+        rule.delay = 2;
+        cfg.save(&db)?;
+        for fault in ["", "manual", "cancel", "account", "stale", "declined"] {
+            let c = Client::default();
+            c.queue.set(2400);
+            c.fail_post.set(true);
+            let mut flow = Flow::default();
+            let mut acted = false;
+            flow.enter("ReadyCheck", 0);
+            let mut tick = |t| {
+                flow.tick(
+                    &c,
+                    t,
+                    &cfg,
+                    "ReadyCheck",
+                    "x",
+                    &db,
+                    None,
+                    &mut vec![],
+                    &mut acted,
+                )
+            };
+            tick(0)?;
+            assert!(tick(2000).is_err());
+            c.fault.set(fault);
+            tick(2750)?;
+            tick(3500)?;
+            assert_eq!(c.posts.get(), i32::from(fault.is_empty()), "{fault}");
+        }
+        Ok(())
     }
 
     #[test]

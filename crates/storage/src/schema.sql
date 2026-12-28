@@ -129,3 +129,28 @@ CREATE TABLE IF NOT EXISTS match_reviews (
     PRIMARY KEY(platform_id, owner, game_id),
     FOREIGN KEY(platform_id, game_id) REFERENCES matches(platform_id, game_id) ON DELETE CASCADE
 );
+
+-- Derived from the latest usable ARAMKit snapshot, including legacy imports.
+CREATE TABLE IF NOT EXISTS kit_spells (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    pairs BLOB NOT NULL,
+    checksum INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS kit_spells_insert AFTER INSERT ON meta_snapshots
+WHEN NEW.source = 'aramkit' BEGIN DELETE FROM kit_spells; END;
+CREATE TRIGGER IF NOT EXISTS kit_spells_update AFTER UPDATE ON meta_snapshots
+WHEN OLD.source = 'aramkit' OR NEW.source = 'aramkit' BEGIN DELETE FROM kit_spells; END;
+CREATE TRIGGER IF NOT EXISTS kit_spells_delete AFTER DELETE ON meta_snapshots
+WHEN OLD.source = 'aramkit' BEGIN DELETE FROM kit_spells; END;
+
+-- Keep one previous batch even when both batches share a patch.
+CREATE TABLE IF NOT EXISTS kit_previous (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    patch_version TEXT NOT NULL,
+    payload_zstd BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kit_current (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    patch_version TEXT NOT NULL,
+    checksum INTEGER NOT NULL
+);

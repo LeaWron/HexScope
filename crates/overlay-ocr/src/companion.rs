@@ -2,6 +2,8 @@
 //! Coordinates are physical pixels relative to the foreground client origin.
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+pub(crate) use win::{badge, own_layer};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -10,6 +12,7 @@ pub enum Mode {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
+    Blue,
     #[default]
     Normal,
     Preferred,
@@ -46,14 +49,26 @@ pub struct Tab {
     pub label: &'static str,
     pub selected: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Bench(usize),
+    Team(usize),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftBadge {
+    pub slot: Slot,
+    pub text: String,
+    pub me: bool,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
+    pub draft: Vec<DraftBadge>,
     pub mode: Mode,
     pub context: u64,
+    pub choice_ids: Vec<i64>,
     pub title: String,
     pub rows: Vec<Row>,
     pub tabs: Vec<Tab>,
-    pub meter: Option<String>,
     pub tags: Vec<Tag>,
     pub reserved: Vec<Rect>,
 }
@@ -64,6 +79,8 @@ pub enum Event {
     Page(usize),
     Tab(usize),
 }
+mod style;
+pub use style::GameStyle;
 #[derive(Default)]
 pub struct Hud {
     #[cfg(windows)]
@@ -136,7 +153,38 @@ impl Hud {
     }
 }
 #[cfg(any(windows, test))]
-mod layout {
+pub(crate) fn hud_font(h: i32, dpi: u32) -> i32 {
+    ((dpi.clamp(96, 288) * 15 / 96) as i32)
+        .min(h / 40)
+        .clamp(12, 34)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn choice_metrics(w: i32, h: i32, dpi: u32, cards: usize) -> (i32, i32, i32) {
+    // At 1080p the three-card row leaves 420 px for 28 em.
+    // Four cards move the first centre half a pitch further left.
+    let inset = if cards == 4 { 724 } else { 540 };
+    let available = w / 2 - (i64::from(h) * inset / 1080) as i32;
+    let target = (dpi.saturating_mul(15) / 96) as i32;
+    let font = target
+        .max(h / 72)
+        .min(available / 28)
+        .max(h / 90)
+        .min(h / 40)
+        .max(12);
+    // Keep room for the header and its three two-em controls.
+    let min_em = if i64::from(w) * 4 <= i64::from(h) * 5 {
+        15
+    } else if i64::from(w) * 3 <= i64::from(h) * 4 {
+        16
+    } else {
+        20
+    };
+    let panel = available.clamp(min_em * font, 28 * font).min(w - 12);
+    (font, font + (font * 2 / 5).max(6), panel)
+}
+#[cfg(any(windows, test))]
+pub(crate) mod layout {
     use super::*;
     #[derive(Default)]
     pub struct Chord(pub bool);
@@ -354,7 +402,11 @@ mod layout {
             }
             let unit = self.font * 2;
             if self.tiles[0].rect.w == unit * 3 {
-                return Some(Event::Collapsed(false));
+                return Some(if x < unit {
+                    Event::Moved
+                } else {
+                    Event::Collapsed(false)
+                });
             }
             if d <= unit {
                 return Some(Event::Collapsed(true));
@@ -388,6 +440,7 @@ mod layout {
             (3840, 2160, 192),
         ] {
             let normal = plan(&frame, &Position::default(), w, h, dpi).unwrap();
+            assert_eq!(normal.tiles.len(), 2);
             let header = normal.tiles[0].rect;
             let mut x = 0;
             for (i, t) in normal.tabs.iter().enumerate() {
@@ -421,66 +474,55 @@ mod layout {
             )
             .unwrap();
             assert!(small.tabs.is_empty());
-            assert_eq!(small.hit_at(1, 1), Some(Event::Collapsed(false)));
+            assert_eq!(small.hit_at(1, 1), Some(Event::Moved));
+            assert_eq!(
+                small.hit_at(small.tiles[0].rect.w - 1, 1),
+                Some(Event::Collapsed(false))
+            );
         }
     }
     #[test]
-    fn health_stays_on_every_shop_page() {
-        let text = "估算 · 承伤 13524  回血 6453";
-        let mut f = Frame {
+    fn shop_keeps_joint_samples_with_names() {
+        let f = Frame {
             mode: Mode::Game,
-            meter: Some(text.into()),
             tabs: vec![Tab {
-                id: 0,
-                label: "出门装",
+                id: 1,
+                label: "热门装备",
                 selected: true,
             }],
-            rows: vec![row("守护者".into(), Tone::Normal); 10],
+            rows: [
+                "ARAMKit·全分段 命运之武器×风暴狂涌",
+                "  52.35%·21657场",
+                "本地 利刃×风暴狂涌 100.0%·1场·样本少",
+                "本地 命运之武器×风暴狂涌",
+                "  100.0%·1场·样本少",
+                "已购未知 · 同步中",
+                "已选 利刃、命运之武器",
+                " 槽1新增 利刃 · 槽2新增 命运之武器",
+                "16.24 · 全分段 · ARAMKit",
+            ]
+            .map(|text| row(text.into(), Tone::Reference))
+            .into(),
             ..Default::default()
         };
-        for (w, h, dpi) in [(640, 480, 96), (1280, 720, 144), (1920, 1080, 96)] {
-            for page in [0, 1, 2] {
-                let p = Position {
-                    page,
-                    ..Default::default()
-                };
-                let view = plan(&f, &p, w, h, dpi).unwrap();
-                let tile = &view.tiles[2];
-                assert_eq!(tile.lines[0].text, text);
-                assert!(
-                    tile.rect.x >= 0
-                        && tile.rect.x + tile.rect.w <= w
-                        && tile.rect.y + tile.rect.h <= h * 14 / 100
-                );
-                assert!(
-                    view.tiles[..2]
-                        .iter()
-                        .all(|t| !t.rect.intersects(tile.rect))
-                );
-                let small = plan(
-                    &f,
-                    &Position {
-                        folded: true,
-                        ..Default::default()
-                    },
-                    w,
-                    h,
-                    dpi,
-                )
-                .unwrap();
-                assert_eq!(small.tiles.len(), 1);
+        for (w, h, expected_page) in [(1600, 900, 1), (1920, 1080, 0)] {
+            let mut pos = Position::default();
+            let mut actual = Vec::new();
+            loop {
+                let p = plan(&f, &pos, w, h, 96).unwrap();
+                let lines = &p.tiles[1].lines;
+                assert!(!lines[0].text.starts_with("  "));
+                if pos.page == expected_page {
+                    assert!(lines.windows(2).any(|pair| pair == &f.rows[3..5]));
+                }
+                actual.extend_from_slice(lines);
+                pos.page += 1;
+                if pos.page == p.pages {
+                    break;
+                }
             }
+            assert_eq!(actual, f.rows);
         }
-        let p = Position::default();
-        let r = plan(&f, &p, 1280, 720, 96).unwrap().tiles[2].rect;
-        f.reserved.push(r);
-        assert!(
-            plan(&f, &p, 1280, 720, 96)
-                .unwrap()
-                .tiles
-                .iter()
-                .all(|t| !t.rect.intersects(r))
-        );
     }
     #[test]
     fn all_shop_rows_are_reachable() {
@@ -513,19 +555,117 @@ mod layout {
     fn row(text: String, tone: Tone) -> Row {
         Row { text, tone }
     }
-    pub fn plan(f: &Frame, p: &Position, w: i32, h: i32, dpi: u32) -> Option<Plan> {
-        if !(640..=16384).contains(&w) || !(480..=16384).contains(&h) || f.reserved.len() > 64 {
+    // The cropped reference ends inside the client. Reconstruct its width
+    // from the centred countdown, then scale against the physical client.
+    pub fn draft_plan(badges: &[DraftBadge], w: i32, h: i32) -> Option<Plan> {
+        if w <= 0 || h <= 0 {
             return None;
         }
-        let font = ((dpi.clamp(96, 288) * 15 / 96) as i32)
-            .min(h / 40)
-            .clamp(12, 34);
-        let line = font + 6;
-        let top = h * 14 / 100;
+        let x = |v: i32| (v * w + 938) / 1876;
+        let y = |v: i32| (v * h + 528) / 1056;
+        let mut tiles = vec![];
+        for b in badges {
+            let rect = match b.slot {
+                Slot::Bench(i) if i <= (1876 - 511 - 82) / 86 => Rect {
+                    x: x(511 + 86 * i as i32),
+                    y: y(88),
+                    w: x(82),
+                    h: y(24),
+                },
+                Slot::Team(i) if i < 5 => Rect {
+                    x: x(317),
+                    y: y(171 + 117 * i as i32),
+                    w: x(117),
+                    h: y(53),
+                },
+                _ => continue,
+            };
+            let lines = b
+                .text
+                .lines()
+                .enumerate()
+                .map(|(i, t)| {
+                    row(
+                        t.into(),
+                        if i > 0 {
+                            if b.me {
+                                Tone::LowSample
+                            } else {
+                                Tone::Reference
+                            }
+                        } else {
+                            match t.chars().next() {
+                                Some('S' | 'A') => Tone::Preferred,
+                                Some('B') => Tone::Blue,
+                                Some('D') => Tone::LowSample,
+                                _ => Tone::Normal,
+                            }
+                        },
+                    )
+                })
+                .collect();
+            tiles.push(Tile { rect, lines });
+        }
+        (!tiles.is_empty()).then_some(Plan {
+            tiles,
+            font: x(17).min(y(18)),
+            pages: 1,
+            tabs: vec![],
+            limits: (0, 0),
+        })
+    }
+    #[test]
+    fn draft_scale_replay() {
+        let mut badges = vec![];
+        for i in [0, 2, 3, 4, 9] {
+            badges.push(DraftBadge {
+                slot: Slot::Bench(i),
+                text: "C 47.1%".into(),
+                me: false,
+            });
+        }
+        for i in 0..5 {
+            badges.push(DraftBadge {
+                slot: Slot::Team(i),
+                text: "B 50.4%\n第74/173".into(),
+                me: i == 2,
+            });
+        }
+        for (w, h) in [
+            (1024, 576),
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+        ] {
+            let plan = draft_plan(&badges, w, h).unwrap();
+            assert_eq!(plan.tiles.len(), 10);
+            for (i, t) in plan.tiles.iter().enumerate() {
+                assert!(t.rect.x + t.rect.w <= w && t.rect.y + t.rect.h <= h);
+                assert!(!plan.tiles[..i].iter().any(|a| a.rect.intersects(t.rect)));
+                if w == 1920 {
+                    println!("slot {:?} {:?}", badges[i].slot, t.rect)
+                }
+            }
+            assert!(plan.tiles[1].rect.x - plan.tiles[0].rect.x > plan.tiles[0].rect.w * 2);
+        }
+        assert!(draft_plan(&badges, 0, 0).is_none());
+    }
+    pub fn plan(f: &Frame, p: &Position, w: i32, h: i32, dpi: u32) -> Option<Plan> {
+        if w < 640 || h < 480 || h.checked_mul(14).is_none() || f.reserved.len() > 64 {
+            return None;
+        }
+        let (font, line, panel) = if f.mode == Mode::Game && matches!(f.choice_ids.len(), 3 | 4) {
+            choice_metrics(w, h, dpi, f.choice_ids.len())
+        } else {
+            let font = hud_font(h, dpi);
+            (font, font + 6, (28 * font).min(w - 12))
+        };
         let n = if f.mode == Mode::Client {
             (h / 4 / line - 2).clamp(1, 6) as usize
         } else {
-            ((top - line * 2) / line).clamp(1, 6) as usize
+            // Leave all four pick labels together even at high DPI.
+            ((h * 14 / 100 / line - 2).clamp(1, 6) as usize).max(f.choice_ids.len().min(4))
         };
         let mut labels = Vec::new();
         let mut summary = Vec::new();
@@ -610,6 +750,16 @@ mod layout {
                     end += 1;
                 }
             }
+            // The shop indents the sample line under its combination. Page
+            // the two rows together, independent of language or source.
+            if shop && rows[i].tone == Tone::Reference {
+                while end < rows.len()
+                    && rows[end].tone == Tone::Reference
+                    && rows[end].text.starts_with("  ")
+                {
+                    end += 1;
+                }
+            }
             let used = i - starts.last().unwrap();
             if used == n || (end - i <= n && used + end - i > n) {
                 starts.push(i);
@@ -626,30 +776,30 @@ mod layout {
         let pages = starts.len();
         starts.push(rows.len());
         let page = p.page % pages;
-        let meter_width = f.meter.as_ref().map(|m| width(m, font) + font);
-        let width = if p.folded {
-            6 * font
-        } else {
-            (28 * font).min(w - 12)
-        };
+        let width = if p.folded { 6 * font } else { panel };
         let height = if p.folded {
             2 * line
         } else {
             2 * line + line * n.min(rows.len()) as i32
         };
-        let limits = (
-            w - width,
-            if f.mode == Mode::Game { top } else { h } - height,
-        );
-        let (a, b) = p.xy.unwrap_or((0.02, 0.05));
+        let limits = (w - width, h - height);
+        let (a, b) = p.xy.unwrap_or(if f.mode == Mode::Game {
+            GameStyle::default().xy()
+        } else {
+            (0.02, 0.05)
+        });
         let rect = Rect {
-            x: (limits.0 as f32 * a.clamp(0., 1.)) as i32,
-            y: (limits.1 as f32 * b.clamp(0., 1.)) as i32,
+            x: (limits.0 as f32 * a.clamp(0., 1.)).round() as i32,
+            y: (limits.1 as f32 * b.clamp(0., 1.)).round() as i32,
             w: width,
             h: height,
         };
+        // A positioned game HUD is a layered window outside the capture.
+        // Never snap it across the screen as the cursor crosses an OCR crop.
+        // The Win32 visibility check still guards the crops against other apps.
+        let placed = f.mode == Mode::Game && p.xy.is_some();
         let free = |r: Rect| {
-            !f.reserved.iter().any(|v| v.intersects(r))
+            (placed || !f.reserved.iter().any(|v| v.intersects(r)))
                 && !labels.iter().any(|v| v.rect.intersects(r))
         };
         let alt = if free(rect) {
@@ -706,36 +856,6 @@ mod layout {
                 lines: rows.drain(starts[page]..starts[page + 1]).collect(),
             });
             labels.retain(|l| !l.rect.intersects(rect));
-        }
-        // A separate click-through tile keeps the meter visible on every
-        // shop page without taking a line from the recommendations.
-        if !p.folded
-            && f.mode == Mode::Game
-            && let (Some(meter), Some(mw)) = (&f.meter, meter_width)
-        {
-            let gap = font / 2;
-            let meter = [rect.x + rect.w + gap, rect.x - mw - gap, 0, w - mw]
-                .into_iter()
-                .map(|x| Rect {
-                    x,
-                    y: rect.y,
-                    w: mw,
-                    h: line * 2,
-                })
-                .find(|r| {
-                    r.x >= 0
-                        && r.x + r.w <= w
-                        && !r.intersects(rect)
-                        && !f.reserved.iter().any(|b| b.intersects(*r))
-                        && !labels.iter().any(|b| b.rect.intersects(*r))
-                })
-                .map(|r| Tile {
-                    rect: r,
-                    lines: vec![row(meter.clone(), Tone::Preferred)],
-                });
-            if let Some(tile) = meter {
-                tiles.push(tile);
-            }
         }
         tiles.extend(labels);
         Some(Plan {
@@ -891,6 +1011,7 @@ mod tests {
             let f = Frame {
                 mode: Mode::Game,
                 rows: vec![Row::default(); 32],
+                choice_ids: vec![1, 2, 3, 4],
                 ..Default::default()
             };
             let mut p = Position {
@@ -900,9 +1021,12 @@ mod tests {
             let a = plan(&f, &p, w, h, dpi).unwrap();
             assert!(a.pages > 1);
             assert_eq!(a.tiles[0].rect.x, a.limits.0);
+            assert_eq!(a.tiles[0].rect.y, a.limits.1);
+            assert_eq!(a.tiles[1].rect.y + a.tiles[1].rect.h, h);
+            assert!(a.tiles[1].lines.len() >= 4);
             for tile in &a.tiles {
                 let r = tile.rect;
-                assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= w && r.y + r.h <= h * 14 / 100)
+                assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= w && r.y + r.h <= h)
             }
             let right = a.tiles[0].rect.w;
             assert_eq!(a.hit(right), None);
@@ -913,7 +1037,8 @@ mod tests {
             p.folded = true;
             let b = plan(&f, &p, w, h, dpi).unwrap();
             assert_eq!(b.tiles.len(), 1);
-            assert_eq!(b.hit(1), Some(Event::Collapsed(false)));
+            assert_eq!(b.hit(1), Some(Event::Moved));
+            assert_eq!(b.hit(b.tiles[0].rect.w - 1), Some(Event::Collapsed(false)));
         }
     }
     #[test]
@@ -955,6 +1080,50 @@ mod tests {
         hud.update(Frame::default());
         hud.clear();
         assert_eq!(hud.poll(), None);
+    }
+    #[test]
+    fn game_drag_across_capture_regions() {
+        let f = Frame {
+            mode: Mode::Game,
+            choice_ids: vec![1, 2, 3, 4],
+            rows: (1..=4)
+                .map(|i| Row {
+                    text: format!("{i} 候选"),
+                    tone: Tone::Normal,
+                })
+                .collect(),
+            reserved: vec![Rect {
+                x: 312,
+                y: 260,
+                w: 640,
+                h: 95,
+            }],
+            ..Default::default()
+        };
+        for (w, h, dpi) in [(1280, 720, 144), (2000, 1125, 120), (3440, 1440, 192)] {
+            for i in 0..=100 {
+                let xy = (i as f32 / 100., i as f32 / 100.);
+                let p = Position {
+                    xy: Some(xy),
+                    ..Default::default()
+                };
+                let plan = plan(&f, &p, w, h, dpi).unwrap();
+                let r = plan.tiles[0].rect;
+                assert_eq!(
+                    (r.x, r.y),
+                    (
+                        (xy.0 * plan.limits.0 as f32).round() as i32,
+                        (xy.1 * plan.limits.1 as f32).round() as i32
+                    )
+                );
+                assert_eq!(plan.tiles[1].lines.len(), 4);
+                assert!(
+                    plan.tiles
+                        .iter()
+                        .all(|v| v.rect.y + v.rect.h <= h && v.rect.x + v.rect.w <= w)
+                );
+            }
+        }
     }
     #[test]
     fn fail_closed() {

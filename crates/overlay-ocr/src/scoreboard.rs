@@ -187,7 +187,7 @@ impl Tracker {
         let right = w / 2 + px(667.);
         let close = |a: i32, b: i32| a.abs_diff(b) <= px(12.) as u32;
         let row = (0..5).any(|r| close(y, h / 2 + px(-232. + 84. * r as f32)));
-        if !(12..=128).contains(&side)
+        if side < 12
             || !(close(x, left) || close(x, right))
             || !self
                 .first
@@ -649,6 +649,9 @@ mod tests {
             (1920, 1080),
             (2560, 1440),
             (3840, 2160),
+            (5120, 2880),
+            (6016, 3384),
+            (7680, 4320),
         ] {
             let k = [0, 0, w, h, 7, 96];
             let s = h as f32 / 1200.;

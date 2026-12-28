@@ -98,6 +98,28 @@ impl State {
         frame
     }
 
+    // Withdraw the draft projection immediately. The next live_tick validates
+    // the game ID before publishing or dispatching any history for the new frame.
+    pub(super) fn handoff(&mut self, last: &str, phase: &str, id: &str, region: &str) -> bool {
+        if !matches!(
+            (last, phase),
+            ("ChampSelect", "GameStart" | "InProgress") | ("GameStart", "InProgress")
+        ) || !self
+            .scope
+            .as_ref()
+            .is_some_and(|(o, r, g, _)| o == id && r == region && *g > 0)
+        {
+            return false;
+        }
+        self.pick_frame.store(u64::MAX, Ordering::Release);
+        self.pick_frame = Default::default();
+        self.panel.clear();
+        self.roster_view = None;
+        self.locked = false;
+        self.disabled = false;
+        true
+    }
+
     pub fn reset(&mut self) {
         self.pick_frame.store(u64::MAX, Ordering::Release);
         self.pick_frame = Default::default();
@@ -271,9 +293,19 @@ impl Job {
             }
         }
     }
+    #[cfg(test)]
     fn consume(&self, db: &mut Storage, state: &Shared, raw: &[u8]) -> Result<Option<MatchRecord>> {
         let record = older::checked_match(&self.session.platform_id, &self.player, raw)
             .map_err(|_| "invalid history match")?;
+        self.store_record(db, state, raw, record)
+    }
+    fn store_record(
+        &self,
+        db: &mut Storage,
+        state: &Shared,
+        raw: &[u8],
+        record: MatchRecord,
+    ) -> Result<Option<MatchRecord>> {
         let _guard = COMMIT.lock().unwrap();
         let cfg = AutomationConfig::load(db)?;
         self.check_session(db)?;
@@ -336,63 +368,223 @@ impl Job {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn run(
         &self,
         db: &mut Storage,
         state: &Shared,
         tx: &mpsc::Sender<BridgeEvent>,
     ) -> std::result::Result<(), &'static str> {
-        let cfg = AutomationConfig::load(db).map_err(|_| "无法读取同步设置")?;
-        {
-            let st = state.lock().unwrap();
-            if !self.allowed(&st, &cfg) {
-                return Ok(());
-            }
-        }
-        self.check_session(db)?;
-        let client = SgpClient::new(self.session.clone());
-        if state.lock().unwrap().cooling_down() {
-            return Err("战绩查询限频，请稍后重试");
-        }
-        let games = match client.and_then(|c| c.fetch_match_history(&self.player, self.count)) {
-            Ok(games) => games,
-            Err(e) => {
-                let mut st = state.lock().unwrap();
+        self.run_streaming(db, state, |event| {
+            let _ = tx.send(event);
+        })
+    }
+
+    pub(super) fn run_streaming(
+        &self,
+        db: &mut Storage,
+        state: &Shared,
+        emit: impl Fn(BridgeEvent),
+    ) -> std::result::Result<(), &'static str> {
+        let mut offset = 0;
+        let mut seen = std::collections::HashSet::new();
+        let mut valid = 0;
+        let mut result = Ok(());
+        let client = SgpClient::new(self.session.clone()).map_err(|_| "战绩请求失败")?;
+        loop {
+            let cfg = AutomationConfig::load(db).map_err(|_| "无法读取同步设置")?;
+            self.check_session(db)?;
+            let cutoff = {
+                let st = state.lock().unwrap();
                 if !self.allowed(&st, &cfg) {
                     return Ok(());
                 }
-                if st.throttle(e.as_ref()) {
+                if st.cooling_down() {
                     return Err("战绩查询限频，请稍后重试");
                 }
-                return Err(if let Some(status) = denial(e.as_ref()) {
-                    let expiry = self.live.map_or(0, |_| self.session.expires_at);
-                    st.deny(&self.player, status, expiry);
-                    if status == 401 {
-                        "登录已失效，请重新登录客户端"
-                    } else {
-                        "服务拒绝访问战绩（403）"
+                st.roster_view
+                    .as_ref()
+                    .map(|(_, m, _)| (m.game_id, m.game_creation))
+            };
+            let count = self.count - valid;
+            let (games, end) = match client.fetch_range(&self.player, offset, count) {
+                Ok(page) => page,
+                Err(e) => {
+                    let mut st = state.lock().unwrap();
+                    if !self.allowed(&st, &cfg) {
+                        return Ok(());
                     }
-                } else {
-                    "战绩请求失败"
-                });
-            }
-        };
-        self.check_session(db)?;
-        if games.len() > self.count {
-            return Err("战绩数量异常");
-        }
-        let mut result = Ok(());
-        for game in games {
-            match self.consume(db, state, game.get().as_bytes()) {
-                Ok(Some(record)) => {
-                    let _ = tx.send(BridgeEvent::Archived(record));
+                    if st.throttle(e.as_ref()) {
+                        return Err("战绩查询限频，请稍后重试");
+                    }
+                    return Err(if let Some(status) = denial(e.as_ref()) {
+                        let expiry = self.live.map_or(0, |_| self.session.expires_at);
+                        st.deny(&self.player, status, expiry);
+                        if status == 401 {
+                            "登录已失效，请重新登录客户端"
+                        } else {
+                            "服务拒绝访问战绩（403）"
+                        }
+                    } else {
+                        "战绩请求失败"
+                    });
                 }
-                Ok(None) => (),
-                Err(_) => result = Err("部分战绩解析或写库失败"),
+            };
+            self.check_session(db)?;
+            if games.len() > count {
+                return Err("战绩数量异常");
             }
+            offset += games.len();
+            let mut dated = false;
+            for game in games {
+                let raw = game.get().as_bytes();
+                let Ok(record) = older::checked_rows(
+                    &self.session.platform_id,
+                    &self.player,
+                    raw,
+                    !self.persist,
+                ) else {
+                    result = Err("部分战绩解析或写库失败");
+                    continue;
+                };
+                if !seen.insert(record.game_id) {
+                    continue;
+                }
+                let time = record.game_creation;
+                dated |= time > 0;
+                let usable = time > 0
+                    && cutoff.is_none_or(|(id, start)| {
+                        record.game_id != id && (start <= 0 || time < start)
+                    });
+                match self.store_record(db, state, raw, record) {
+                    Ok(record) => {
+                        valid += usize::from(usable);
+                        if let Some(record) = record {
+                            emit(BridgeEvent::Archived(record));
+                        }
+                    }
+                    Err(_) => result = Err("部分战绩解析或写库失败"),
+                }
+            }
+            if self.live.is_none() || end || valid >= self.count || !dated {
+                break;
+            }
+            notify_live(state);
         }
         result
     }
+}
+
+#[test]
+fn live_fills_fifty_after_current_and_overlapping_pages() -> Result<()> {
+    replay_pages(false)?;
+    replay_pages(true)
+}
+
+#[cfg(test)]
+fn replay_pages(persist: bool) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut db = Storage::open(":memory:")?;
+    AutomationConfig {
+        history: true,
+        archive: persist,
+        ..Default::default()
+    }
+    .save(&db)?;
+    let state = Shared::default();
+    let game = parse_sgp_match_json(
+        "HN1",
+        br#"{"gameId":100,"gameCreation":100,"participants":[{"puuid":"p"}]}"#,
+    )?;
+    {
+        let mut st = state.lock().unwrap();
+        st.owner = Some(("p".into(), "HN1".into()));
+        st.publish_roster(&game, vec![]);
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let old = SUMMARY_PORT.replace(listener.local_addr()?.port());
+    let (ready, first_page) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let weak = Arc::downgrade(&state);
+    state.lock().unwrap().live_ready = Some(Box::new(move || {
+        let state = weak.upgrade().unwrap();
+        let st = state.lock().unwrap();
+        let count = if persist {
+            rx.try_iter()
+                .filter(|e| matches!(e, BridgeEvent::Archived(m) if m.game_id < 100))
+                .count()
+        } else {
+            st.games.iter().filter(|g| g.0.game_id < 100).count()
+        };
+        ready.send(count).unwrap();
+    }));
+    let server =
+        thread::spawn(move || {
+            for (offset, count, range) in [(0, 50, 81..101), (20, 31, 51..82), (51, 1, 50..51)] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&socket).read_line(&mut line).unwrap();
+                assert!(line.contains(&format!("/p/SUMMARY?startIndex={offset}&count={count} ")));
+                if offset == 20 {
+                    assert_eq!(first_page.try_recv().unwrap(), 19);
+                    eprintln!(
+                        "persist={persist} first page ready: 19 prior games before second response"
+                    );
+                }
+                let games: Vec<_> = range.rev().map(|id| serde_json::json!({
+                "gameId":id, "gameCreation":id, "participants":[{"puuid":"p","teamId":100}]
+            })).collect();
+                let body = serde_json::json!({"games":games, "hasMore":true}).to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+    let job = Job {
+        connection: 0,
+        active: Arc::new(true.into()),
+        session: SessionCache {
+            platform_id: "HN1".into(),
+            puuid: "p".into(),
+            expires_at: now() + 60000,
+            sgp_token: "synthetic".into(),
+            ..Default::default()
+        },
+        player: "p".into(),
+        count: 50,
+        lease: None,
+        live: Some(0),
+        persist,
+    };
+    let result = job.run(&mut db, &state, &tx);
+    SUMMARY_PORT.set(old);
+    result?;
+    server.join().unwrap();
+    if persist {
+        assert_eq!(
+            db.list_matches()?
+                .iter()
+                .filter(|g| g.game_id < 100)
+                .count(),
+            50
+        );
+    } else {
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .games
+                .iter()
+                .filter(|g| g.0.game_id < 100)
+                .count(),
+            50
+        );
+        assert!(db.list_matches()?.is_empty());
+    }
+    Ok(())
 }
 
 #[test]
@@ -586,4 +778,111 @@ fn roster_frame_swap_and_withdrawal() {
     let restored = publish(&data);
     assert_ne!(restored.1, hidden.1);
     assert!(worker.live_snapshot("me", &hidden.0, hidden.1).is_none());
+}
+
+#[test]
+fn live_roster_delta_replay() -> Result<()> {
+    use serde_json::json;
+    let (w, _rx) = older::tests::fixture();
+    let c = LcuClient::new(config("1", "fixture", "HN1").unwrap()).unwrap();
+    let active = Arc::new(true.into());
+    let s = SessionCache {
+        platform_id: "HN1".into(),
+        puuid: "owner".into(),
+        expires_at: now() + 60000,
+        sgp_token: "synthetic".into(),
+        ..Default::default()
+    };
+    let mut db = Storage::open(":memory:")?;
+    db.save_session_cache(&s)?;
+    let cfg = AutomationConfig {
+        history: true,
+        ..Default::default()
+    };
+    cfg.save(&db)?;
+    w.state.lock().unwrap().owner = Some((s.puuid.clone(), s.platform_id.clone()));
+    let me = json!({"puuid":"owner","gameName":"Owner"});
+    let tick = |game: &Value, phase| {
+        let (m, g, conn, _, reset) = live_tick(
+            &w.state,
+            &c,
+            &s,
+            game,
+            &me,
+            phase,
+            true,
+            &w.commands.picks,
+            &active,
+            std::time::Instant::now(),
+            None,
+        );
+        let jobs = live_jobs(&w.state, &cfg, &s, &m, &active, g, conn);
+        eprintln!(
+            "{phase} generation={g} reset={reset} eligible={} cached={}",
+            jobs.len(),
+            w.state.lock().unwrap().games.len()
+        );
+        jobs
+    };
+    let rows = json!([
+        {"puuid":"owner","gameName":"Owner","championId":1},
+        {"puuid":"stable","gameName":"Stable","championId":2},
+        {"puuid":"extra","championId":3}
+    ]);
+    let draft = json!({"gameId":7,"myTeam":rows});
+    tick(&draft, "ChampSelect");
+    w.state.lock().unwrap().privacy.seed_public("stable");
+    let jobs = tick(&draft, "ChampSelect");
+    let job = jobs.iter().find(|j| j.player == "stable").unwrap();
+    let raw = br#"{"gameId":6,"gameCreation":6,"participants":[{"puuid":"stable","riotIdGameName":"Stable","teamId":100}]}"#;
+    job.consume(&mut db, &w.state, raw)?;
+    assert_eq!(w.state.lock().unwrap().games.len(), 1);
+    let mut game =
+        json!({"phase":"InProgress","gameData":{"gameId":7,"queueId":420,"teamOne":rows}});
+    {
+        let mut st = w.state.lock().unwrap();
+        assert!(st.handoff("ChampSelect", "GameStart", "owner", "HN1"));
+        assert!(st.roster_view.is_none());
+        assert!(st.handoff("GameStart", "InProgress", "owner", "HN1"));
+    }
+    let mut retained = vec![];
+    for change in 0..3 {
+        let team = &mut game["gameData"]["teamOne"];
+        match change {
+            1 => team[2]["gameName"] = json!("Extra"),
+            2 => team.as_array_mut().unwrap().swap(1, 2),
+            _ => {}
+        }
+        let next = tick(&game, "InProgress");
+        retained.push(
+            next.iter()
+                .any(|j| j.player == job.player && j.live == job.live && j.lease == job.lease)
+                && w.state.lock().unwrap().games.len() == 1,
+        );
+    }
+    assert_eq!(retained, [true; 3]);
+    game["gameData"]["teamOne"][2]["nameVisibilityType"] = json!("HIDDEN");
+    tick(&game, "InProgress");
+    job.consume(&mut db, &w.state, raw)?;
+    assert!(w.state.lock().unwrap().games.is_empty());
+    game["gameData"]["teamOne"][2]["nameVisibilityType"] = json!("VISIBLE");
+    assert!(
+        !tick(&game, "InProgress")
+            .iter()
+            .any(|j| j.player == "stable")
+    );
+    w.state.lock().unwrap().privacy.seed_public("stable");
+    let rejoined = tick(&game, "InProgress");
+    let fresh = rejoined.iter().find(|j| j.player == "stable").unwrap();
+    assert_ne!(fresh.lease, job.lease);
+    job.consume(&mut db, &w.state, raw)?;
+    assert!(w.state.lock().unwrap().games.is_empty());
+    fresh.consume(&mut db, &w.state, raw)?;
+    assert_eq!(w.state.lock().unwrap().games.len(), 1);
+    game["gameData"]["gameId"] = json!(8);
+    tick(&game, "InProgress");
+    assert_ne!(Some(w.state.lock().unwrap().generation), job.live);
+    fresh.consume(&mut db, &w.state, raw)?;
+    assert!(w.state.lock().unwrap().games.is_empty());
+    Ok(())
 }

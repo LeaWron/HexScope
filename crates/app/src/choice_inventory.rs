@@ -6,7 +6,6 @@ include!("hero_index.rs");
 type Reply = Result<Snapshot, &'static str>;
 #[derive(Default)]
 pub(super) struct Inventory {
-    pub(super) meter: Option<health::Totals>,
     pub(super) level: Option<u8>,
     pub(super) review: Option<(f64, inventory::Skills)>,
     pub(super) trial: crate::archmage::Live,
@@ -21,25 +20,6 @@ pub(super) struct Inventory {
     failures: u32,
 }
 impl Inventory {
-    pub(super) fn measure(&mut self, on: bool) {
-        if on != self.meter.is_some() {
-            self.meter = on.then(health::Totals::default);
-            self.epoch += 1;
-            self.next = None;
-        }
-    }
-    fn health(&mut self, epoch: u64, at: Instant, data: Option<inventory::Health>) {
-        if self.epoch != epoch {
-            return;
-        }
-        if let Some(meter) = self.meter.as_mut() {
-            if data.is_some_and(|v| self.clock.is_some_and(|t| v.time < t)) {
-                *meter = health::Totals::default();
-            } else {
-                meter.observe(data.filter(|_| at.elapsed() <= Duration::from_secs(2)));
-            }
-        }
-    }
     pub(super) fn revoke(&mut self) {
         self.epoch += 1;
         self.review = None;
@@ -55,9 +35,6 @@ impl Inventory {
     pub(super) fn focus(&mut self, w: Option<Window>) {
         if w != self.window {
             self.window = w;
-            if let Some(meter) = self.meter.as_mut() {
-                meter.observe(None);
-            }
             self.epoch += 1;
             self.observed = None;
             self.error = None;
@@ -160,7 +137,7 @@ impl Inventory {
 }
 #[derive(Default)]
 pub(super) struct Poll {
-    pending: Option<(u64, Instant, mpsc::Receiver<inventory::Reading>)>,
+    pending: Option<(u64, Instant, mpsc::Receiver<Reply>)>,
     reader: Option<inventory::Reader>,
 }
 impl Poll {
@@ -172,23 +149,12 @@ impl Poll {
         let inv = &mut s.inventory;
         inv.focus(w);
         if let Some((epoch, start, rx)) = &self.pending {
-            let (result, health) = match rx.try_recv() {
+            let result = match rx.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(_) => (Err("局内连接中断"), None),
+                Err(_) => Err("局内连接中断"),
             };
-            if *epoch == inv.epoch
-                && matches!(result, Err("本人身份未核实" | "本人英雄未核实"))
-                && inv.meter.is_some()
-            {
-                inv.meter = Some(health::Totals::default());
-            }
-            inv.health(*epoch, *start, health);
             inv.finish(*epoch, *start, result);
-            if health.is_some() && inv.meter.is_some() && *epoch == inv.epoch {
-                // A missing item slot has no bearing on a valid HP reading.
-                inv.next = None;
-            }
             self.pending = None;
         }
         let Some(win) = w else { return };
@@ -196,10 +162,7 @@ impl Poll {
             return;
         }
         let start = Instant::now();
-        // Health uses the existing display heartbeat. Without it, retain
-        // the slower inventory-only cadence and the existing failure backoff.
-        let vitals = inv.meter.is_some();
-        inv.next = (!vitals).then(|| start + Duration::from_millis(1200));
+        inv.next = Some(start + Duration::from_millis(1200));
         let (tx, rx) = mpsc::channel();
         let epoch = inv.epoch;
         self.pending = Some((epoch, start, rx));
@@ -226,7 +189,7 @@ impl Poll {
                     .find(|r| r.0 == job.lease.hero())
                     .map(|r| [r.1, r.2])
                     .unwrap_or([&hero, &hero]);
-                let result = reader.fetch(&job.me, &names, vitals);
+                let result = reader.fetch(&job.me, &names);
                 if foreground(&Screen::new()) == Some(win) && job.current() {
                     let _ = tx.send(result);
                 }
@@ -270,45 +233,4 @@ fn inventory_lifecycle() {
     i.finish(6, now - Duration::from_secs(3), reply(7.));
     assert!(i.view(w).0.is_none());
     assert!(Inventory::default().view(w).0.is_none());
-}
-
-#[test]
-fn meter_rejects_stale_gaps_and_old_window() {
-    let mut inv = Inventory::default();
-    let now = Instant::now();
-    let w = Some((15, 1920, 1080));
-    let sample = |time, hp| {
-        Some(inventory::Health {
-            time,
-            current: hp,
-            maximum: 1400.,
-            dead: false,
-            deaths: Some(2),
-        })
-    };
-    let text = |v: &Inventory| v.meter.as_ref().and_then(health::Totals::label);
-    inv.focus(w);
-    inv.measure(true);
-    let e = inv.epoch;
-    inv.health(e, now, sample(5., 1100.));
-    inv.health(e, now, sample(5.3, 910.));
-    assert_eq!(text(&inv).as_deref(), Some("估算 · 承伤 190"));
-    inv.focus(None);
-    inv.focus(w);
-    assert!(text(&inv).is_none());
-    inv.health(e, now, sample(6., 100.));
-    assert!(text(&inv).is_none());
-    let e = inv.epoch;
-    inv.health(e, now, sample(9., 300.));
-    inv.health(e, now, sample(9.3, 320.));
-    inv.health(e, now - Duration::from_secs(3), sample(9.6, 200.));
-    assert!(text(&inv).is_none());
-    inv.health(e, now, sample(10., 990.));
-    inv.health(e, now, sample(16., 110.));
-    assert_eq!(text(&inv).as_deref(), Some("估算 · 承伤 190  回血 20"));
-    inv.health(e, now, sample(8., 700.));
-    assert!(text(&inv).is_none());
-    inv.measure(false);
-    inv.health(e, now, sample(8.5, 300.));
-    assert!(inv.meter.is_none());
 }

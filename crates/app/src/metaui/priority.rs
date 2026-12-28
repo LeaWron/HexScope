@@ -1,5 +1,4 @@
-// Relative *holding* frequency among heroes with data for this augment.
-// This is supporting evidence, never an estimate of win or selection chance.
+// Compare overall Kit pick rates for the same card within one band.
 use super::{Pick, title};
 use core_model::{ChampionMeta, MetaSnapshot};
 use std::collections::{HashMap, HashSet};
@@ -36,20 +35,6 @@ struct Range {
 #[derive(Default)]
 pub(super) struct Profile(HashMap<i64, Range>);
 
-// Wilson bounds keep small differences from breaking a tie on sample noise.
-fn bounds(count: u64, total: u64) -> Option<(f64, f64)> {
-    if count == 0 || count > total {
-        return None;
-    }
-    let z = 1.96;
-    let n = total as f64;
-    let p = count as f64 / n;
-    let middle = p + z * z / (2. * n);
-    let radius = z * ((p * (1. - p) + z * z / (4. * n)) / n).sqrt();
-    let scale = 1. + z * z / n;
-    Some(((middle - radius) / scale, (middle + radius) / scale))
-}
-
 impl Profile {
     pub(super) fn new(
         hero: &ChampionMeta,
@@ -58,7 +43,7 @@ impl Profile {
         band: &str,
     ) -> Self {
         let mut profile = Self::default();
-        if stats.source != "aramhex" || hero.games == 0 {
+        if stats.source != "aramkit" || hero.games == 0 {
             return profile;
         }
         let rows = if band.is_empty() {
@@ -69,8 +54,7 @@ impl Profile {
             return profile;
         };
         let mut ids = HashSet::new();
-        let mut totals = HashMap::<i64, (u64, u64)>::new();
-        let mut invalid = HashSet::new();
+        let mut totals = HashMap::<i64, (f64, usize)>::new();
         for other in rows {
             if other.id <= 0 || !ids.insert(other.id) {
                 return Self::default();
@@ -78,39 +62,30 @@ impl Profile {
             if other.id == hero.id || other.games == 0 {
                 continue;
             }
-            let mut seen = HashSet::new();
+            let Some(data) = super::super::kit(stats, band, other.id) else { continue };
             for a in &other.augments {
-                if !seen.insert(a.id) || a.games > other.games {
-                    invalid.insert(a.id);
-                    continue;
+                if !a.low_sample && let Some(row) = super::super::native_card(data, a) {
+                    let counter = totals.entry(a.id).or_default();
+                    counter.0 += row.pick_rate;
+                    counter.1 += 1;
                 }
-                if a.games == 0 {
-                    continue;
-                }
-                let counter = totals.entry(a.id).or_default();
-                let (Some(count), Some(games)) = (
-                    counter.0.checked_add(a.games),
-                    counter.1.checked_add(other.games),
-                ) else {
-                    invalid.insert(a.id);
-                    continue;
-                };
-                *counter = (count, games);
             }
         }
+        let data = super::super::kit(stats, band, hero.id);
         for a in &hero.augments {
-            if a.low_sample || invalid.contains(&a.id) {
+            if a.low_sample {
                 continue;
             }
-            let Some(&(count, games)) = totals.get(&a.id) else {
-                continue;
-            };
-            let Some((lo, hi)) = bounds(a.games, hero.games) else {
-                continue;
-            };
-            let Some((peer_lo, peer_hi)) = bounds(count, games) else {
-                continue;
-            };
+            // Equal weight per hero. Allow for Kit rounding to 0.01 percentage points.
+            let relative = data.and_then(|x| super::super::native_card(x, a)).and_then(|row| {
+                let &(sum, count) = totals.get(&a.id)?;
+                let mean = sum / count as f64;
+                (mean > 0.005).then(|| (
+                    (row.pick_rate - 0.005) / (mean + 0.005),
+                    (row.pick_rate + 0.005) / (mean - 0.005),
+                ))
+            });
+            let (lower, upper) = relative.unwrap_or((0., f64::INFINITY));
             let entry = |s: &MetaSnapshot| {
                 let mut it = s
                     .assets
@@ -136,8 +111,8 @@ impl Profile {
                 a.id,
                 Range {
                     tier,
-                    lower: lo / peer_hi,
-                    upper: hi / peer_lo,
+                    lower,
+                    upper,
                 },
             );
         }
@@ -179,13 +154,13 @@ impl Profile {
             if support >= 0 && ((support > 0 && stronger) || affinity) {
                 p.cue = Cue::First;
                 if !stronger || support == 0 {
-                    why = Some("本英雄结算持有更常见");
+                    why = Some("总选取率高于同分段其他英雄均值");
                 }
             } else if support < 0 && others().any(|j| signals[j].support() >= 0) {
                 p.cue = Cue::Reroll;
             } else if support == 0 && weak_fit && !signals[i].linked && !signals[i].gear {
                 p.cue = Cue::Reroll;
-                why = Some("本英雄结算持有较少");
+                why = Some("总选取率低于同分段其他英雄均值");
             }
             if let Some(why) = why {
                 if p.reason.is_empty() {
@@ -288,6 +263,22 @@ mod tests {
         let base = || [Cue::First, Cue::Reroll, Cue::None];
         s.champions[0].augments[0].games = 3200;
         s.champions[0].augments[4].games = 125;
+        assert_eq!(cues(&s, &d, &ids, &[], None), [Cue::None; 3]);
+        for h in &s.champions {
+            let data = s.kit.bands.entry("all".into()).or_default().entry(h.id).or_default();
+            for a in &h.augments {
+                data.augments.push(core_model::KitAugment {
+                    id: a.id,
+                    games: a.games,
+                    pick_rate: match (h.id == s.champions[0].id, a.id) {
+                        (true, 1388) => 16.,
+                        (true, 1047) => 2.,
+                        _ => 9.,
+                    },
+                    ..Default::default()
+                });
+            }
+        }
         assert_eq!(cues(&s, &d, &ids, &[], None), base());
         for h in &mut s.champions {
             for a in &mut h.augments {

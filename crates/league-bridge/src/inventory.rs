@@ -181,40 +181,6 @@ fn equipment(v: &Value, row: &Value) -> Result {
         dead: row["isDead"].as_bool(),
     })
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Health {
-    pub time: f64,
-    pub current: f64,
-    pub maximum: f64,
-    pub dead: bool,
-    pub deaths: Option<u64>,
-}
-fn health(v: &Value, row: &Value) -> Option<Health> {
-    let stats = &v["activePlayer"]["championStats"];
-    let maximum = stats["maxHealth"]
-        .as_f64()
-        .filter(|x| x.is_finite() && *x > 0.)?;
-    let current = stats["currentHealth"]
-        .as_f64()
-        .filter(|x| (0.0..=maximum).contains(x))?;
-    Some(Health {
-        time: game_time(v)?,
-        maximum,
-        current,
-        dead: row["isDead"].as_bool()?,
-        deaths: row["scores"]["deaths"].as_u64(),
-    })
-}
-pub type Reading = (Result, Option<Health>);
-fn sample(v: &Value, me: &str, heroes: &[&str], vitals: bool) -> Reading {
-    match own_row(v, me, heroes) {
-        Ok(row) => (
-            equipment(v, row),
-            if vitals { health(v, row) } else { None },
-        ),
-        Err(e) => (Err(e), None),
-    }
-}
 fn read(mut response: reqwest::blocking::Response) -> std::result::Result<Value, &'static str> {
     if response.status() != StatusCode::OK || response.content_length().is_some_and(|n| n > LIMIT) {
         return Err(OFF);
@@ -237,24 +203,21 @@ impl Reader {
     pub fn connect() -> Self {
         Self { http: client() }
     }
-    pub fn fetch(&self, me: &str, heroes: &[&str], vitals: bool) -> Reading {
+    pub fn fetch(&self, me: &str, heroes: &[&str]) -> Result {
         if !full(me) {
-            return (Err(ID), None);
+            return Err(ID);
         }
-        let result = self
+        let value = self
             .http
             .as_ref()
             .ok_or(OFF)
             .and_then(|http| http.get(URL).send().map_err(|_| OFF))
-            .and_then(read);
-        match result {
-            Ok(v) => sample(&v, me, heroes, vitals),
-            Err(e) => (Err(e), None),
-        }
+            .and_then(read)?;
+        parse(&value, me, heroes)
     }
 }
 pub fn fetch(me: &str, heroes: &[&str]) -> Result {
-    Reader::connect().fetch(me, heroes, false).0
+    Reader::connect().fetch(me, heroes)
 }
 
 #[test]
@@ -327,51 +290,4 @@ fn inventory_http() {
     }
     v["allPlayers"][1]["items"] = json!([]);
     assert!(parse(&v, me, &["安妮"]).unwrap().ids.is_empty());
-}
-
-#[test]
-fn current_health_only_for_confirmed_self() {
-    use serde_json::json;
-    let me = "测试本人#108";
-    let mut rows = vec![json!({"isAnonymous":true}); 10];
-    rows[7] = json!({"riotId":me,"championName":"安妮","isBot":false,"isDead":false,"scores":{"deaths":2},"items":[]});
-    let mut v = json!({"gameData":{"gameTime":112.25},"activePlayer":{"riotId":me,"championStats":{"currentHealth":872.5,"maxHealth":1354.5}},"allPlayers":rows});
-    let get = |v: &Value| sample(v, me, &["安妮"], true).1;
-    let (items, h) = sample(&v, me, &["安妮"], true);
-    assert!(items.unwrap().ids.is_empty());
-    assert_eq!(
-        h,
-        Some(Health {
-            current: 872.5,
-            maximum: 1354.5,
-            time: 112.25,
-            dead: false,
-            deaths: Some(2)
-        })
-    );
-    assert_eq!(sample(&v, me, &["安妮"], false).1, None);
-    assert_eq!(sample(&v, me, &["艾克"], true).1, None);
-    for (key, bad) in [
-        ("/activePlayer/riotId", json!("其他#001")),
-        ("/activePlayer/championStats/currentHealth", json!(-1)),
-        ("/activePlayer/championStats/currentHealth", json!(1400)),
-        ("/activePlayer/championStats/maxHealth", json!(0)),
-        ("/allPlayers/7/isDead", Value::Null),
-        ("/allPlayers/0", json!({"riotId":me,"isAnonymous":true})),
-        ("/gameData/gameTime", json!(-1)),
-    ] {
-        let mut changed = v.clone();
-        *changed.pointer_mut(key).unwrap() = bad;
-        assert_eq!(get(&changed), None, "{key}");
-    }
-    let mut duplicate = v.clone();
-    let who = "Écho#021";
-    duplicate["activePlayer"]["riotId"] = json!(who);
-    duplicate["allPlayers"][7]["riotId"] = json!(who);
-    duplicate["allPlayers"][1] = json!({"riotId":"écho#021"});
-    assert_eq!(sample(&duplicate, who, &["安妮"], true).1, None);
-    v["allPlayers"][7]["items"] = Value::Null;
-    assert_eq!(get(&v), h);
-    v["allPlayers"][7]["isAnonymous"] = json!(true);
-    assert_eq!(get(&v), None);
 }

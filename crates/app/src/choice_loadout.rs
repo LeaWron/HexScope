@@ -62,6 +62,30 @@ impl Options {
     }
 }
 impl Dashboard {
+    pub(crate) fn tick_joint_assist(&mut self) {
+        self.tick_assist();
+        let Some(job) = self.assist.job.as_ref() else {
+            return;
+        };
+        let stats = if self.live.as_ref().is_some_and(|m| {
+            m.queue_id == 2400
+                && (m.game_version.is_empty()
+                    || crate::pairs::version(&m.game_version, &self.meta.patch_version))
+                && self.login.as_ref().is_some_and(|(region, owner)| {
+                    owner == &self.account
+                        && crate::concrete_platform(&m.platform_id).as_ref() == Some(region)
+                })
+        }) && job.band == self.band
+            && job.patch == self.dict.patch_version
+            && self.sidebar_verified
+        {
+            self.joint_stats(job.lease.hero())
+        } else {
+            Default::default()
+        };
+        job.session.lock().unwrap().joint = stats;
+    }
+
     pub(crate) fn shop_settings(&mut self, ui: &mut Ui) {
         let mut options = self.assist.shop;
         ui.flow().w_fill().gap(14).items_center().children(|ui| {
@@ -124,5 +148,130 @@ mod tests {
         db.save_setting(KEY, r#"{"visible":[false,false,false,false]}"#)?;
         assert_eq!(Options::load(&db), Options::default());
         Ok(())
+    }
+}
+
+// Keep public and personal denominators separate. Only compare a candidate
+// with cards already held, never with another mutually exclusive offer.
+impl crate::joint::Stats {
+    pub(super) fn pair_bar(&self, held: &[i64], candidate: i64) -> Option<String> {
+        if held.contains(&candidate) {
+            return None;
+        }
+        let (slot, n) = held
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, &id)| {
+                let n = self.cards.get(&(id.min(candidate), id.max(candidate)))?;
+                Some((slot + 1, n))
+            })
+            .max_by_key(|(_, n)| n.games)?;
+        let sparse = if n.games < 20 { "·样本少" } else { "" };
+        Some(format!(
+            "本地配槽{slot} {:.0}%·{}场{sparse}",
+            100. * n.wins as f64 / n.games as f64,
+            n.games
+        ))
+    }
+
+    pub(crate) fn pair_lines(
+        &self,
+        dict: &crate::MetaSnapshot,
+        held: &[i64],
+        candidate: i64,
+    ) -> Vec<String> {
+        self.cards
+            .iter()
+            .filter_map(|(&(a, b), n)| {
+                let partner = if a == candidate {
+                    b
+                } else if b == candidate {
+                    a
+                } else {
+                    return None;
+                };
+                if !held.contains(&partner) || held.contains(&candidate) {
+                    return None;
+                }
+                let name = crate::metaui::title(dict, partner)?;
+                Some(format!("本地·与{name} {}", n.label()))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shop_lines(
+        &self,
+        dict: &crate::MetaSnapshot,
+        held: &[i64],
+        owned: &[i64],
+    ) -> Vec<String> {
+        self.shop_rows(dict, held, owned)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    pub(super) fn shop_rows(
+        &self,
+        dict: &crate::MetaSnapshot,
+        held: &[i64],
+        owned: &[i64],
+    ) -> Vec<(bool, String)> {
+        let mut lines = Vec::new();
+        let names = |a, i| {
+            if !held.contains(&a) || owned.contains(&i) {
+                return None;
+            }
+            let augment = crate::metaui::title(dict, a)?;
+            let item = self.items.get(&i)?;
+            Some(format!("{augment}×{item}"))
+        };
+        for (&(a, i), &(rate, games, low)) in &self.public {
+            if let Some(name) = names(a, i) {
+                lines.push((
+                    if low || games < 20 {
+                        3
+                    } else if rate > 50. + 98. / (games as f64).sqrt() {
+                        0
+                    } else {
+                        2
+                    },
+                    rate,
+                    std::cmp::Reverse(games),
+                    format!(
+                        "ARAMKit·{} {name} {rate:.2}%·{games}场{}",
+                        crate::BAND_NAMES[self.band],
+                        if low || games < 20 { "·样本少" } else { "" }
+                    ),
+                ));
+            }
+        }
+        for (&(a, i), n) in &self.gear {
+            if let Some(name) = names(a, i) {
+                let tag = if n.strong() { "本地高胜" } else { "本地" };
+                lines.push((
+                    if n.strong() { 1 } else { 4 },
+                    100. * n.wins as f64 / n.games as f64,
+                    std::cmp::Reverse(n.games),
+                    format!("{tag} {name} {}", n.label()),
+                ));
+            }
+        }
+        lines.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| {
+                    if a.0 < 2 {
+                        b.1.total_cmp(&a.1)
+                    } else {
+                        a.2.cmp(&b.2)
+                    }
+                })
+                .then(a.2.cmp(&b.2))
+        });
+        lines
+            .into_iter()
+            .map(|(rank, _, _, text)| (rank < 2, text))
+            .collect()
     }
 }
