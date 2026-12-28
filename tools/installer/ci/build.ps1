@@ -168,7 +168,7 @@ $ocrHarness = $messages.executable
 function Invoke-WindowTest([string]$hudCase, [switch]$Ignored) {
     $extra = @()
     if ($Ignored) { $extra = @('--ignored') }
-    & $ocrHarness --exact $hudCase --format pretty --color never @extra | Tee-Object -Variable hudLines
+    & $ocrHarness --exact $hudCase --format pretty --color never --show-output @extra | Tee-Object -Variable hudLines
     if ($LASTEXITCODE -or $hudLines -cnotcontains "test $hudCase ... ok" -or
         !($hudLines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
         throw "Window test failed ($hudCase) $hudLines"

@@ -1613,14 +1613,43 @@ fn draft_first_show_order() {
         };
         let anchor = create();
         ShowWindow(anchor, SW_SHOW);
+        assert_eq!(GetActiveWindow(), anchor);
         let draft = create();
+        // Other desktop windows can separate the two HWNDs. Require an
+        // actual transition from below the anchor to above it.
+        let above = |lower: HWND, upper: HWND, stage: &str| {
+            let mut seen = std::collections::HashSet::new();
+            let mut current = lower;
+            while current != upper {
+                assert!(
+                    !current.is_null() && seen.insert(current),
+                    "{stage}: expected {upper:p} above {lower:p}, visited {seen:?}"
+                );
+                current = GetWindow(current, GW_HWNDPREV);
+            }
+            println!("{stage}: intervening windows={}", seen.len() - 1);
+        };
+        assert_ne!(
+            SetWindowPos(
+                draft,
+                anchor,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            ),
+            0
+        );
+        above(draft, anchor, "initial");
+        assert_eq!(GetActiveWindow(), anchor);
         assert!(place_draft(draft as isize, true, Some((40, 40))).is_some());
         assert_eq!(IsWindowVisible(draft), 0);
-        assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
+        above(anchor, draft, "placed");
         ShowWindow(draft, SW_SHOWNOACTIVATE);
         assert_ne!(IsWindowVisible(draft), 0);
         assert_eq!(GetActiveWindow(), anchor);
-        assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
+        above(anchor, draft, "shown");
         // Feed the same origin calculation to the HWND placement path without
         // requiring a foreground LeagueClientUx process.
         let monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
@@ -1679,13 +1708,13 @@ fn draft_first_show_order() {
                     (x, r.top, x + w, r.top + h)
                 );
                 assert_ne!(IsWindowVisible(draft), 0);
-                assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
+                above(anchor, draft, "positioned");
                 assert_eq!(GetActiveWindow(), anchor);
                 assert_eq!(place_draft(draft as isize, false, None), Some(origin));
             }
         }
         summon_draft(draft as isize);
-        assert_eq!(GetWindow(anchor, GW_HWNDPREV), draft);
+        above(anchor, draft, "summoned");
         DestroyWindow(draft);
         DestroyWindow(anchor);
     }
