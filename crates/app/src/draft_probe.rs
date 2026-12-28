@@ -204,14 +204,19 @@ pub(crate) fn probe() -> crate::Result<()> {
                 20..=28 => 5,
                 step => step,
             };
-            a.feed.listener()((3..=11).contains(&phase).then(|| Draft {
+            let next = (3..=11).contains(&phase).then(|| Draft {
                 side: None,
                 team: vec![],
                 game: if phase < 10 { 1 } else { 2 },
                 current: if matches!(self.step, 26 | 27) { 3 } else { 2 },
                 bench: (1..=12).collect(),
                 cards: vec![],
-            }));
+            });
+            // The listener wakes the event loop. Reposting the same snapshot
+            // on every wake can starve WM_PAINT and the pressed frame.
+            if a.feed.read() != next {
+                a.feed.listener()(next);
+            }
             match self.step {
                 0 if self.main != 0 => {
                     assert!(!opened);
