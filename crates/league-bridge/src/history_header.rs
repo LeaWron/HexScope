@@ -21,6 +21,11 @@ impl HeaderRequest {
         let ctx = &self.job.session;
         if ctx.header_allowed(&self.id).is_err() {
             self.result = None;
+        } else if let Some(header) = &mut self.result
+            && ctx.state.lock().unwrap().rank_denied.contains(&self.id)
+        {
+            header.solo = SoloRank::NotLoaded;
+            header.flex = SoloRank::NotLoaded;
         }
         self.result.as_ref()
     }
@@ -28,12 +33,9 @@ impl HeaderRequest {
 
 impl Session {
     fn header_allowed(&self, id: &str) -> Outcome<()> {
-        self.allowed(id)?;
+        self.resource_allowed(id, false)?;
         let st = self.state.lock().unwrap();
-        if st.history_paused
-            || st.rank_denied.contains(id)
-            || (id != self.owner && st.privacy.public(id) == Some(false))
-        {
+        if st.history_paused || st.privacy.identity_stopped(id) {
             return Err(Hidden);
         }
         Ok(())
@@ -51,7 +53,12 @@ impl Session {
             } else {
                 let row = ctx.read(&format!("/lol-summoner/v2/summoners/puuid/{id}"), None)?;
                 if !profile_source::local_region(&row, &ctx.client.c.platform_id)
-                    || profile_source::disclosure(&row, &id).is_err()
+                    || !matches!(
+                        profile_source::disclosure(&row, &id),
+                        Ok(())
+                            | Err(profile_source::Error::Private
+                                | profile_source::Error::MissingPrivacy)
+                    )
                 {
                     return Err(Hidden);
                 }
@@ -62,24 +69,25 @@ impl Session {
                 ..Default::default()
             };
             ctx.header_allowed(&id)?;
-            match ctx.read(&format!("/lol-ranked/v1/ranked-stats/{id}"), None) {
-                Ok(rank)
-                    if rank.get("puuid").is_none_or(|x| x == &id)
-                        && roster::consistent_ids(&rank, &id)
-                        && roster::name_visible(&rank)
-                        && profile_source::local_region(&rank, &ctx.client.c.platform_id) =>
-                {
-                    header.solo = ranks::queue_rank(&rank, "RANKED_SOLO_5x5");
-                    header.flex = ranks::queue_rank(&rank, "RANKED_FLEX_SR");
+            if !ctx.state.lock().unwrap().rank_denied.contains(&id) {
+                match ctx.read(&format!("/lol-ranked/v1/ranked-stats/{id}"), None) {
+                    Ok(rank)
+                        if rank.get("puuid").is_none_or(|x| x == &id)
+                            && roster::consistent_ids(&rank, &id)
+                            && roster::name_visible(&rank)
+                            && profile_source::local_region(&rank, &ctx.client.c.platform_id) =>
+                    {
+                        header.solo = ranks::queue_rank(&rank, "RANKED_SOLO_5x5");
+                        header.flex = ranks::queue_rank(&rank, "RANKED_FLEX_SR");
+                    }
+                    Err(Unauthorized | Forbidden) => {
+                        let mut st = ctx.state.lock().unwrap();
+                        ctx.check_scope(&st)?;
+                        st.rank_denied.insert(id.clone());
+                    }
+                    Err(e @ (RateLimited | Stale)) => return Err(e),
+                    _ => {}
                 }
-                Err(e @ (Unauthorized | Forbidden)) => {
-                    let mut st = ctx.state.lock().unwrap();
-                    ctx.check_scope(&st)?;
-                    st.rank_denied.insert(id);
-                    return Err(e);
-                }
-                Err(e @ (RateLimited | Stale)) => return Err(e),
-                _ => {}
             }
             ctx.verify_owner()?;
             ctx.header_allowed(&id)?;
@@ -96,7 +104,11 @@ impl Session {
 impl History {
     pub fn header(&mut self) -> Option<&Header> {
         if self.header.is_none() {
-            self.access().ok()?;
+            if let Some(e) = self.terminal
+                && e != Forbidden
+            {
+                return None;
+            }
             self.header = Some(self.job.session.header(&self.id).ok()?);
         }
         self.header.as_mut()?.current()
@@ -118,7 +130,7 @@ impl BridgeWorker {
                 .participants
                 .iter()
                 .any(|p| p.puuid == id && public_identity(id, &p.riot_name))
-            || (id != account && st.privacy.public(id) != Some(true))
+            || st.privacy.identity_stopped(id)
         {
             return Err(Hidden);
         }

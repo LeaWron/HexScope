@@ -61,6 +61,55 @@ fn runs(it: impl Iterator<Item = usize>, gap: usize) -> Vec<(usize, usize)> {
     out
 }
 
+// Endpoints determine the pitch. The tolerance intervals for interior
+// centres are disjoint, so each can independently take its closest match.
+fn title_row(boxes: &[Box2], w: usize, dy: usize) -> Option<Vec<Box2>> {
+    for n in [4, 3] {
+        let mut best = None;
+        for (i, first) in boxes.iter().enumerate() {
+            for j in i + n - 1..boxes.len() {
+                let last = &boxes[j];
+                let left = first.cx();
+                let pitch = (last.cx() - left) / (n - 1);
+                let mut error = (left + last.cx()).abs_diff(w);
+                if pitch < w / 9 || pitch > w * 30 / 100 || error > pitch / 4 {
+                    continue;
+                }
+                let mut row = Vec::with_capacity(n);
+                for k in 0..n {
+                    let target = left + k * pitch;
+                    let candidates = match k {
+                        0 => &boxes[i..=i],
+                        _ if k == n - 1 => &boxes[j..=j],
+                        _ => &boxes[i + 1..j],
+                    };
+                    let Some(p) = candidates
+                        .iter()
+                        .filter(|p| {
+                            p.cx().abs_diff(target) <= pitch / 10
+                                && (p.r - p.l) * 10 <= 9 * pitch
+                                && p.l > dy / 5
+                                && p.r + dy / 5 < w
+                        })
+                        .min_by_key(|p| p.cx().abs_diff(target))
+                    else {
+                        break;
+                    };
+                    error += p.cx().abs_diff(target);
+                    row.push(*p);
+                }
+                if row.len() == n && best.as_ref().is_none_or(|(score, _)| error < *score) {
+                    best = Some((error, row));
+                }
+            }
+        }
+        if let Some((_, row)) = best {
+            return Some(row);
+        }
+    }
+    None
+}
+
 struct Band<'a> {
     data: &'a [u8],
     w: usize,
@@ -119,12 +168,8 @@ impl Band<'_> {
             // A full-width punctuation mark can leave a gap of almost
             // one glyph (e.g. 升级：耀光) within a single title.
             for (l, r) in runs((0..w).filter(|&x| counts[x] >= 2.max(dy / 10)), dy) {
-                if r - l < dy / 2 {
-                    continue;
-                }
                 if r - l < dy || counts[l..r].iter().sum::<usize>() < (r - l) * dy / 9 {
-                    boxes.clear();
-                    break;
+                    continue;
                 }
                 boxes.push(Box2 {
                     l,
@@ -133,22 +178,8 @@ impl Band<'_> {
                     b: start + b,
                 });
             }
-            if !matches!(boxes.len(), 3 | 4) {
-                continue;
-            }
-            let left = boxes[0].cx();
-            let right = boxes.last().unwrap().cx();
-            let pitch = (right - left) / (boxes.len() - 1);
-            if pitch < w / 9 || pitch > w * 30 / 100 || (left + right).abs_diff(w) > pitch / 4 {
-                continue;
-            }
-            if boxes.iter().enumerate().all(|(i, p)| {
-                p.cx().abs_diff(left + i * pitch) <= pitch / 10
-                    && (p.r - p.l) * 10 <= 9 * pitch
-                    && p.l > dy / 5
-                    && p.r + dy / 5 < w
-            }) {
-                rows.push(boxes)
+            if let Some(row) = title_row(&boxes, w, dy) {
+                rows.push(row);
             }
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r[0].h()));
@@ -531,13 +562,16 @@ impl Reader {
                 }
                 // Preserve a located title's geometry without caching a guess.
                 gaps += 1;
-                hits.insert(i, Hit {
-                    area: boxes[i],
-                    text: String::new(),
-                    pixels: Vec::new(),
-                    confirmed: false,
-                    pass: Pass::Normal,
-                });
+                hits.insert(
+                    i,
+                    Hit {
+                        area: boxes[i],
+                        text: String::new(),
+                        pixels: Vec::new(),
+                        confirmed: false,
+                        pass: Pass::Normal,
+                    },
+                );
             }
             if gaps > 0 {
                 let mut known = hits.iter().filter(|h| !h.text.is_empty());
@@ -881,6 +915,46 @@ mod tests {
                 .read(&pixels, w as u32, h as u32, |_, _| panic!())
                 .unwrap();
             assert!(empty.is_empty() && !reader.missed_titles);
+        }
+    }
+
+    #[test]
+    fn death_recap_and_dense_ui_leave_only_centered_titles() {
+        let (w, h) = (1689, 280);
+        for centers in [
+            vec![476, 844, 1212],
+            vec![292, 660, 1028, 1396],
+            vec![292, 660],
+        ] {
+            for dense in [false, true] {
+                let mut data = vec![0; w * h * 4];
+                for y in 121..141 {
+                    let mut stroke = |x| data[4 * (y * w + x)..4 * (y * w + x + 1)].fill(255);
+                    for &c in &centers {
+                        for x in (c - 40..c + 40).step_by(2) {
+                            stroke(x);
+                        }
+                    }
+                    if dense {
+                        for c in [50, 1638] {
+                            for x in (c - 30..c + 30).step_by(2) {
+                                stroke(x);
+                            }
+                        }
+                    } else if y < 124 {
+                        for x in [19, 28, 36, 45] {
+                            stroke(x);
+                        }
+                    }
+                }
+                let rows = Band { data: &data, w, h }.locate(0, h);
+                if centers.len() < 3 {
+                    assert!(rows.is_empty());
+                    continue;
+                }
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].iter().map(|p| p.cx()).collect::<Vec<_>>(), centers);
+            }
         }
     }
 

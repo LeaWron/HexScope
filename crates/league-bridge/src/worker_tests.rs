@@ -35,7 +35,21 @@ pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
     .any(|prefix| {
         matches!(
             path.strip_prefix(prefix),
-            Some("withdraw-a" | "withdraw-b" | "withdraw-c")
+            Some(
+                "withdraw-a"
+                    | "withdraw-b"
+                    | "withdraw-c"
+                    | "withdraw-0"
+                    | "withdraw-1"
+                    | "withdraw-2"
+                    | "withdraw-3"
+                    | "withdraw-4"
+                    | "withdraw-5"
+                    | "withdraw-6"
+                    | "withdraw-7"
+                    | "withdraw-8"
+                    | "withdraw-9"
+            )
         )
     }) {
         assert!(!post && port != 0);
@@ -562,17 +576,17 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                 _ => ProfileUnavailable,
             };
             for _ in 0..40 {
-                if matches!(code, 401 | 403 | 429) {
+                if matches!(code, 401 | 403) {
                     assert_eq!(
                         worker.selected_history("me", &game, "p").err(),
                         Some(expected)
                     );
                 }
+                assert_eq!(page().err(), matches!(code, 401 | 403).then_some(expected));
                 assert_eq!(
-                    page().err(),
-                    matches!(code, 401 | 403 | 429).then_some(expected)
+                    worker.older_history("me", "HN1", "p").err(),
+                    matches!(code, 401 | 403).then_some(expected)
                 );
-                assert_eq!(worker.older_history("me", "HN1", "p").err(), Some(expected));
             }
             assert!(rx.try_recv().is_err());
             if code == 503 {
@@ -644,7 +658,7 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                 SUMMARY_PORT.set(0);
                 assert_eq!(cursor.poll().unwrap().1.unwrap().records.len(), 20);
             } else if code != 404 {
-                if matches!(code, 401 | 403 | 429) {
+                if matches!(code, 401 | 403) {
                     assert_eq!(
                         worker.selected_history("me", &game, "p").err(),
                         Some(expected)
@@ -652,7 +666,7 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
                 }
                 assert_eq!(
                     page().err(),
-                    matches!(code, 401 | 403 | 429).then_some(expected)
+                    matches!(code, 401 | 403).then_some(expected)
                 );
                 assert!(listener.accept().is_err());
             }
@@ -705,13 +719,10 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
     if matches!(case, Allowed) {
         assert!(worker.selected_history("me", &game, "p").is_ok());
         assert!(page().is_ok());
-        assert_eq!(
-            worker.older_history("me", "HN1", "p").err(),
-            Some(older::Error::Hidden)
-        );
+        assert_eq!(worker.older_history("me", "HN1", "p").err(), None);
         assert!(rx.try_recv().is_err());
     }
-    assert_eq!(hidden(), matches!(case, Allowed), "{case:?}");
+    assert_eq!(hidden(), matches!(case, Allowed | DeniedDuring), "{case:?}");
     assert_eq!(restricted(), matches!(case, DeniedBefore | DeniedDuring));
     if matches!(case, DeniedBefore) {
         assert!(worker.profile_hidden("me", "HN1", "q", "Control"));

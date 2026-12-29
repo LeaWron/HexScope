@@ -398,7 +398,7 @@ pub(super) use core_model::{cn_region, same_platform};
 pub(super) fn same_region(v: &Value, r: &str) -> bool {
     same_platform(r, r)
         && ["platformId", "currentPlatformId"].iter().all(|k| {
-            v.get(*k).is_none_or(|x| {
+            v.get(*k).filter(|x| !x.is_null()).is_none_or(|x| {
                 x.as_str().is_some_and(|p| {
                     p.is_empty()
                         || same_platform(p, r)
@@ -617,9 +617,7 @@ impl BridgeWorker {
             return Err(Stale);
         }
         let public = state.privacy.public(id);
-        if id != account && public == Some(false) {
-            return Err(Hidden);
-        }
+        state.privacy.manual_access(id).map_err(|_| Hidden)?;
         let player = Player {
             puuid: id.into(),
             platform: client.c.platform_id.clone(),
@@ -627,7 +625,7 @@ impl BridgeWorker {
             source: Source::Current,
         };
         let session = Session {
-            summary: Arc::new(std::sync::atomic::AtomicBool::new(public == Some(true))),
+            summary: Arc::new(std::sync::atomic::AtomicBool::new(public.is_some())),
             cancelled: Default::default(),
             state: self.state.clone(),
             client,
@@ -905,12 +903,15 @@ impl History {
 }
 impl Session {
     fn allowed(&self, id: &str) -> Outcome<()> {
+        self.resource_allowed(id, true)
+    }
+    fn resource_allowed(&self, id: &str, history: bool) -> Outcome<()> {
         let s = self.state.lock().unwrap();
         self.check(&s)?;
         if s.expired.contains(id) {
             return Err(Unauthorized);
         }
-        if s.denied.contains(id) {
+        if history && s.denied.contains(id) {
             return Err(Forbidden);
         }
         if s.privacy.revoked_since(id, self.attempt) {
@@ -952,8 +953,7 @@ impl Session {
             && same_platform(&self.client.c.platform_id, &p.platform);
         let direct = (warm || self.summary.load(Ordering::Acquire) || learned)
             && self.queue.upgrade().is_some()
-            && sgp_base_url(&p.platform).is_some()
-            && self.state.lock().unwrap().privacy.public(&p.puuid) == Some(true);
+            && sgp_base_url(&p.platform).is_some();
         if !(warm && direct) {
             self.verify_owner()?;
             self.allowed(&p.puuid)?;
@@ -983,9 +983,7 @@ impl Session {
             result
         };
         let mut result = if direct { Ok(None) } else { lcu() };
-        // SUMMARY retains its independent, explicit public-profile requirement.
         if matches!(result, Ok(None))
-            && self.state.lock().unwrap().privacy.public(&p.puuid) == Some(true)
             && sgp_base_url(&p.platform).is_some()
             && let Some(queue) = self.queue.upgrade()
         {
@@ -1103,9 +1101,6 @@ impl Summary {
         }
         let expiry = cache.expires_at;
         ctx.allowed(&self.id)?;
-        if ctx.state.lock().unwrap().privacy.public(&self.id) != Some(true) {
-            return Err(Unavailable);
-        }
         let client = SgpClient::new(cache).map_err(|_| Unavailable)?;
         if Instant::now() >= self.deadline {
             return Err(Timeout);
@@ -1141,7 +1136,7 @@ impl Summary {
         let mut records = Vec::new();
         let mut stats = Metrics::new();
         let mut positions = Vec::with_capacity(games.len());
-        for raw in &games {
+        'games: for raw in &games {
             let body: Value = serde_json::from_str(raw.get()).map_err(|_| Malformed)?;
             let info = body
                 .get("json")
@@ -1149,15 +1144,15 @@ impl Summary {
                 .unwrap_or(&body);
             positions.push(pick::number(&info["gameId"]).unwrap_or_default());
             if !disclosed(info) || !disclosed(&body) || !disclosed(&body["metadata"]) {
-                return Err(Hidden);
+                continue;
             }
             let published = info["participants"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             for row in published.iter().filter(|p| p["puuid"] == self.id) {
-                if !disclosed(row) {
-                    return Err(Hidden);
+                if !participant_visible(row) {
+                    continue 'games;
                 }
                 if !same_region(row, region) {
                     return Err(Stale);
@@ -1165,22 +1160,22 @@ impl Summary {
             }
             let mut m = match older::checked_match(region, &self.id, raw.get().as_bytes()) {
                 Ok(m) => m,
-                Err(older::Error::Invalid) => continue,
-                Err(_) => return Err(Malformed),
+                Err(older::Error::CrossRegion) => return Err(Stale),
+                Err(_) => continue,
             };
             let mut ids = HashSet::new();
             if !m.participants.iter().all(|q| ids.insert(q.puuid.clone())) {
                 continue;
             }
             m.participants.retain(|q| {
-                public_identity(&q.puuid, &q.riot_name)
-                    && profile_source::visible(&q.riot_name)
-                    && (q.puuid == self.id
-                        || q.champion_id > 0
-                            && q.team_id > 0
-                            && published
-                                .iter()
-                                .any(|row| row["puuid"] == q.puuid && disclosed(row)))
+                q.puuid == self.id
+                    || (public_identity(&q.puuid, &q.riot_name)
+                        && profile_source::visible(&q.riot_name)
+                        && q.champion_id > 0
+                        && q.team_id > 0
+                        && published
+                            .iter()
+                            .any(|row| row["puuid"] == q.puuid && participant_visible(row)))
             });
             if !m.participants.iter().any(|q| q.puuid == self.id) {
                 continue;
@@ -1221,8 +1216,7 @@ impl History {
                     || (!state.denied.contains(&p.puuid)
                         && !state.expired.contains(&p.puuid)
                         && !state.privacy.revoked_since(&p.puuid, ctx.attempt)
-                        && state.privacy.manual_access(&p.puuid).is_ok()
-                        && state.privacy.public(&p.puuid) != Some(false));
+                        && state.privacy.manual_access(&p.puuid).is_ok());
                 if !keep {
                     self.stats
                         .borrow_mut()
@@ -1451,14 +1445,19 @@ impl History {
         Ok(())
     }
 }
-fn disclosed(v: &Value) -> bool {
+fn participant_visible(v: &Value) -> bool {
+    roster::name_visible(v)
+        && v.get("visibility").is_none_or(|x| x == "VISIBLE")
+        && v.get("private").is_none_or(|x| x == false)
+}
+pub(super) fn disclosed(v: &Value) -> bool {
     v.get("private").is_none_or(|x| x == false)
         && roster::name_visible(v)
         && v.get("visibility").is_none_or(|x| x == "VISIBLE")
         && ["privacy", "profilePrivacy"]
             .iter()
-            .all(|k| v.get(*k).is_none_or(|x| x == "PUBLIC"))
-        && v.get("isPrivate").is_none_or(|x| x == false)
+            .all(|k| v.get(*k).is_none_or(|x| x.is_null() || x == "PUBLIC"))
+        && v.get("isPrivate").is_none_or(|x| x.is_null() || x == false)
 }
 fn valid_result(game: &Value, stats: &Value) -> bool {
     stats["win"].is_boolean()
@@ -1480,7 +1479,7 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
     let rows = data["games"]["games"].as_array().ok_or(Malformed)?;
     let mut out = vec![];
     for game in rows.iter().take(20) {
-        if !same_region(game, &p.platform) || !disclosed(game) {
+        if !profile_source::local_region(game, &p.platform) || !disclosed(game) {
             continue;
         }
         if game["participantIdentities"].as_array().is_none_or(|ids| {
@@ -1498,13 +1497,7 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
             continue;
         };
         let player = &identity["player"];
-        if ![game, player, data].iter().any(|v| {
-            ["platformId", "currentPlatformId"].iter().any(|key| {
-                v[*key]
-                    .as_str()
-                    .is_some_and(|r| same_platform(r, &p.platform))
-            })
-        }) || !same_region(player, &p.platform)
+        if !profile_source::local_region(player, &p.platform)
             || !roster::name_visible(player)
             || !roster::consistent_ids(player, &p.puuid)
             || player["gameName"]
@@ -1581,7 +1574,7 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
                 || num(r, "championId") <= 0
                 || !valid_result(game, &r["stats"])
                 || [identity, peer, r, &r["stats"]].iter().any(|v| {
-                    !disclosed(v)
+                    !participant_visible(v)
                         || !profile_source::local_region(v, &p.platform)
                         || v.get("puuid").is_some_and(|x| x != uid)
                         || !roster::consistent_ids(v, uid)
@@ -1666,6 +1659,22 @@ mod tests {
         };
         let mut req = worker.archived_header("owner", &game, "owner").unwrap();
         wait(|| req.current().cloned().map(Ok)).unwrap();
+        let mut profile = me();
+        profile.2["profileIconId"] = json!(29);
+        worker.state = regional_server("NA1", vec![
+            profile.clone(), ("/lol-ranked/v1/ranked-stats/owner", 403, json!({})), me(),
+        ]);
+        let mut req = worker.archived_header("owner", &game, "owner").unwrap();
+        assert_eq!(wait(|| req.current().cloned().map(Ok)).unwrap().icon, Some(29));
+        assert!(worker.state.lock().unwrap().rank_denied.contains("owner"));
+        worker.state = regional_server("NA1", vec![profile, me()]);
+        {
+            let mut state = worker.state.lock().unwrap();
+            state.denied.insert("owner".into());
+            state.rank_denied.insert("owner".into());
+        }
+        let mut req = worker.archived_header("owner", &game, "owner").unwrap();
+        assert_eq!(wait(|| req.current().cloned().map(Ok)).unwrap().icon, Some(29));
         worker.state = regional_server("PBE", vec![]);
         game.platform_id = "TENCENT_PBE".into();
         assert!(matches!(worker.archived_header("owner", &game, "owner"), Err(Hidden)));
@@ -1699,7 +1708,8 @@ mod tests {
             &json!({"platformId":"Tencent_Gz100","currentPlatformId":"cn-GZ100"}),
             "GZ100"
         ));
-        for other in [json!("CN-NJ100"), json!("fake_GZ100"), Value::Null] {
+        assert!(same_region(&json!({"currentPlatformId":null}), "GZ100"));
+        for other in [json!("CN-NJ100"), json!("fake_GZ100")] {
             assert!(!same_region(
                 &json!({"platformId":"Tencent_Gz100","currentPlatformId":other}),
                 "GZ100"
@@ -2527,7 +2537,7 @@ mod tests {
         // A rendezvous queue stays full until the receiver starts waiting.
         let (tx, rx) = mpsc::sync_channel(0);
         worker.commands.pages = Some(Arc::new(tx));
-        state.lock().unwrap().privacy.seed_public("other");
+        state.lock().unwrap().privacy.seed_private("other");
         worker.state = state;
         let mut search = worker
             .search_players("owner", "HN1", "New User", "00X")
@@ -2575,9 +2585,9 @@ mod tests {
                     .contains("/other/SUMMARY?startIndex=0&count=20")
             );
             let body=json!({"hasMore":false,"games":[
-                {"gameId":99,"participants":[{"bot":true}]},
+                {"gameId":99,"metadata":{"privacy":"PRIVATE"},"participants":[{"puuid":"other","riotIdGameName":"Skipped"}]},
                 {"gameId":"bad","participants":[{"puuid":"other"}]},
-                {"gameId":101,"participants":[{"puuid":"other","riotIdGameName":"New User"},{"puuid":"anyone"}]}
+                {"gameId":101,"participants":[{"puuid":"other","privacy":"PRIVATE","riotIdGameName":"New User"},{"puuid":"anyone"}]}
             ]}).to_string();
             write!(
                 socket,
@@ -2593,6 +2603,8 @@ mod tests {
         assert_eq!(worker.state.lock().unwrap().search.history_requests, 1);
         assert!(rx.try_recv().is_err());
         assert_eq!(records[0].participants.len(), 1);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].game_id, 101);
         assert_eq!(job.offset, 3);
         assert!(db.list_matches()?.is_empty() && job.ended());
         Ok(())
@@ -2665,7 +2677,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         worker.commands.pages = Some(Arc::new(tx));
         worker.state = regional_server("HN1", vec![me()]);
-        worker.state.lock().unwrap().privacy.seed_public("other");
+        worker.state.lock().unwrap().privacy.seed_private("other");
         let mut h = worker
             .participant_history("owner", "CN_HN1", "other", "New User")
             .unwrap();
@@ -2898,7 +2910,12 @@ mod tests {
         assert_eq!(rows[0].participants.len(), 1);
         assert!(!h.stats().contains_key("3:LAB:7:peer"));
         s.lock().unwrap().denied.insert("other".into());
-        assert!(h.header().is_none());
+        assert_eq!(h.access(), Err(Forbidden));
+        assert_eq!(h.header().unwrap().icon, Some(29));
+        s.lock().unwrap().rank_denied.insert("other".into());
+        let header = h.header().unwrap();
+        assert_eq!(header.icon, Some(29));
+        assert!(matches!(header.solo, SoloRank::NotLoaded));
     }
 
     #[test]
@@ -3295,11 +3312,20 @@ mod tests {
 }
 
 fn check_detail_access(game: &Value, puuid: &str, platform: &str) -> Outcome<()> {
-    let players = game["participantIdentities"].as_array().into_iter().flatten()
-        .map(|id| &id["player"]).filter(|player| player["puuid"] == puuid);
-    for raw in std::iter::once(game).chain(players) {
-        if !same_region(raw, platform) && ["platformId", "currentPlatformId"].iter()
-            .any(|k| raw[*k].as_str().is_some_and(|r| same_platform(r,r) && !same_platform(r,platform))) {
+    let players = game["participantIdentities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|id| &id["player"])
+        .filter(|player| player["puuid"] == puuid);
+    for (resource, raw) in std::iter::once((true, game)).chain(players.map(|p| (false, p))) {
+        if !same_region(raw, platform)
+            && ["platformId", "currentPlatformId"].iter().any(|k| {
+                raw[*k]
+                    .as_str()
+                    .is_some_and(|r| same_platform(r, r) && !same_platform(r, platform))
+            })
+        {
             return Err(Forbidden);
         }
         if !roster::visibility_matches(raw, |key, v| {
@@ -3308,9 +3334,13 @@ fn check_detail_access(game: &Value, puuid: &str, platform: &str) -> Outcome<()>
             } else {
                 v != true
             }
-        }) || raw["private"] == true || raw["isPrivate"] == true
-            || raw["visibility"] == "HIDDEN" || raw["privacy"] == "PRIVATE"
-            || raw["profilePrivacy"] == "PRIVATE" {
+        }) || raw["private"] == true
+            || raw["visibility"] == "HIDDEN"
+            || resource
+                && (raw["isPrivate"] == true
+                    || raw["privacy"] == "PRIVATE"
+                    || raw["profilePrivacy"] == "PRIVATE")
+        {
             return Err(Hidden);
         }
     }

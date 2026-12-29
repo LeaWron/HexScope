@@ -738,6 +738,7 @@ impl Dashboard {
                     }
                 }
                 BridgeEvent::Live((m, frame)) => {
+                    if !m.participants.is_empty() { self.review_key = None; }
                     self.live_frame = frame;
                     if m.participants.is_empty() {
                         self.live_focus = None;

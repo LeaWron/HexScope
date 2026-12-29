@@ -813,7 +813,7 @@ fn scope(account: &str, m: &MatchRecord) -> (String, String, i64, Vec<String>) {
     let mut ids: Vec<_> = m
         .participants
         .iter()
-        .filter(|p| public_identity(&p.puuid, &p.riot_name))
+        .filter(|p| roster::ordinary_id(&p.puuid))
         .map(|p| p.puuid.clone())
         .collect();
     ids.sort_unstable();
@@ -844,10 +844,11 @@ fn notify_live(state: &history::Shared) {
 
 fn lobby_roster(v: &Value, me: &Value, region: &str) -> Option<MatchRecord> {
     let id = me["puuid"].as_str()?;
-    if !roster::profile_allowed(&v["localMember"])
+    if !roster::name_visible(&v["localMember"])
         || v["localMember"]["puuid"] != id
-        || !roster::profile_allowed(v)
-        || !player_search::same_region(v, region)
+        || !roster::name_visible(v)
+        || !profile_source::local_region(v, region)
+        || !profile_source::local_region(me, region)
         || !profile_source::local_region(&v["localMember"], region)
         || !roster::consistent_ids(&v["localMember"], id)
     {
@@ -856,7 +857,7 @@ fn lobby_roster(v: &Value, me: &Value, region: &str) -> Option<MatchRecord> {
     let members = v["members"].as_array()?;
     let data = serde_json::json!({"gameData":{"teamOne":members,"teamTwo":[]}});
     let (mut live, _) = roster::parse_live(region, &data, false, Some(me));
-    if !live.participants.iter().any(|p| p.puuid == id) {
+    if live.participants.is_empty() {
         return None;
     }
     live.source = "lobby".into();
@@ -872,7 +873,11 @@ fn live_jobs(
     generation: u64,
     connection: u64,
 ) -> Vec<history::Job> {
-    if !cfg.history || !active.load(Ordering::Acquire) {
+    if !cfg.history
+        || session.expires_at <= now()
+        || session.sgp_token.trim().is_empty()
+        || !active.load(Ordering::Acquire)
+    {
         return Vec::new();
     }
     let st = shared.lock().unwrap();
@@ -882,10 +887,9 @@ fn live_jobs(
         || st.connection != connection
         || st.scope.as_ref() != Some(&scope(&session.puuid, live))
         || !core_model::same_platform(&live.platform_id, &session.platform_id)
-        || !st
-            .owner
-            .as_ref()
-            .is_some_and(|(o, r)| o == &session.puuid && core_model::same_platform(r, &session.platform_id))
+        || !st.owner.as_ref().is_some_and(|(o, r)| {
+            o == &session.puuid && core_model::same_platform(r, &session.platform_id)
+        })
     {
         return Vec::new();
     }
@@ -894,9 +898,10 @@ fn live_jobs(
         .filter_map(|p| {
             let uid = &p.puuid;
             let own = uid == &session.puuid;
-            if !public_identity(uid, &p.riot_name)
+            if !roster::ordinary_id(uid)
                 || st.denied.contains(uid)
-                || (!p.platform_id.is_empty() && !core_model::same_platform(&p.platform_id, &live.platform_id))
+                || (!p.platform_id.is_empty()
+                    && !core_model::same_platform(&p.platform_id, &live.platform_id))
                 || live.participants.iter().filter(|q| &q.puuid == uid).count() != 1
                 || !st
                     .privacy
@@ -1376,7 +1381,7 @@ fn poll_live(
 ) -> (Option<SessionCache>, Option<Value>) {
     let game = match phase {
         "InProgress" => read("/lol-gameflow/v1/session").filter(current_game),
-        "ChampSelect" if session.is_some() => read("/lol-champ-select/v1/session"),
+        "ChampSelect" => read("/lol-champ-select/v1/session"),
         _ => None,
     };
     (session.filter(|s| s.expires_at > now()), game)
@@ -1399,12 +1404,21 @@ fn live_tick(
     let (id, region) = (&s.puuid, &s.platform_id);
     let mut reset = false;
     let (mut live, mut seats) = roster::parse_live(region, game, select, Some(me));
-    let sources = if history_enabled
-        && !select
-        && s.expires_at > now()
-        && !s.sgp_token.trim().is_empty()
-        && me["puuid"] == s.puuid
-    {
+    let sources = if history_enabled && me["puuid"] == s.puuid && select && live.game_id > 0 {
+        let direct = live
+            .participants
+            .iter()
+            .zip(&seats)
+            .enumerate()
+            .filter(|(_, (p, seat))| {
+                seat.identity == SeatIdentity::Pending
+                    && !seat.is_self
+                    && roster::ordinary_id(&p.puuid)
+            })
+            .map(|(i, (p, _))| (i, p.team_id, p.puuid.clone()))
+            .collect();
+        (direct, roster::Numbers::default())
+    } else if history_enabled && !select && me["puuid"] == s.puuid {
         roster::sources(game, &live, &seats, me)
     } else {
         Default::default()
@@ -1443,15 +1457,14 @@ fn live_tick(
         state.privacy.history_enabled = history_enabled;
         state.privacy.raw_slots = slots;
         state.privacy.set_sources(candidates, numbers);
-        state.privacy.expires_at = s.expires_at;
-        let cooling = state.cooling_down();
+        state.privacy.observe_badges(game, select, &live);
         let history::State {
             privacy, denied, ..
         } = &mut *state;
-        privacy.complete(&mut live, &mut seats, denied, cooling);
+        privacy.complete(&mut live, &mut seats, false);
         privacy.roster(&live);
         if history_enabled {
-            privacy.sustain(&live, denied, cooling);
+            privacy.sustain(&live, denied, false);
         }
         state.scope = Some(scope(id, &live));
         state.prune_games();
@@ -1814,7 +1827,11 @@ fn local_pick_without_session() {
         *bad.pointer_mut(path).unwrap() = value;
         assert!(pick(&bad).is_none());
     }
-    assert!(poll_live("ChampSelect", None, |_| panic!()).1.is_none());
+    assert!(
+        poll_live("ChampSelect", None, |_| Some(Value::Null))
+            .1
+            .is_some()
+    );
 }
 #[test]
 fn own_pick_only() {
@@ -1838,7 +1855,11 @@ fn bind_phase(
     client: &LcuClient,
 ) -> bool {
     let mut state = shared.lock().unwrap();
-    let reset = !state.handoff(last, phase, id, region);
+    let reset = !state.privacy.current().is_some_and(|bound| {
+        Arc::ptr_eq(&bound.active, &client.active)
+            && bound.c.port == client.c.port
+            && bound.c.password == client.c.password
+    }) || !state.handoff(last, phase, id, region);
     if reset {
         let keep_lobby = matches!(last, "Lobby" | "Matchmaking" | "ReadyCheck")
             && matches!(
@@ -2500,8 +2521,8 @@ impl BridgeWorker {
                                 reason: ResetReason::Phase,
                                 changed_connection: false,
                             });
+                            emit(BridgeEvent::Live(Default::default()));
                         }
-                        emit(BridgeEvent::Live(Default::default()));
                         last = phase.clone();
                     } else {
                         shared.lock().unwrap().privacy.bind(c);
@@ -2549,7 +2570,7 @@ impl BridgeWorker {
                         refresh_session();
                         session = cached_session();
                     }
-                    flow.verify_roster = select && session.is_some();
+                    flow.verify_roster = select && (session.is_some() || cfg.history);
                     let bench_read = std::time::Instant::now();
                     flow.lobby = None;
                     flow.draft_flow = None;
@@ -2668,14 +2689,14 @@ impl BridgeWorker {
                             st.privacy.bind(c);
                             st.scope = Some(scope);
                         }
-                        let cooling = st.cooling_down();
+
                         let history::State {
                             privacy, denied, ..
                         } = &mut *st;
-                        privacy.expires_at = s.expires_at;
+
                         privacy.history_enabled = true;
                         privacy.roster(&live);
-                        privacy.sustain(&live, denied, cooling);
+                        privacy.sustain(&live, denied, false);
                         let (generation, connection) = (st.generation, st.connection);
                         drop(st);
                         dispatch(c, &s, &live, generation, connection, &mut sync);
@@ -2690,6 +2711,7 @@ impl BridgeWorker {
                     }
                     let reread = flow.verify_roster;
                     let mut temporary = select && flow.draft_read_failed;
+                    // LCU identity and rank requests need only the verified local binding.
                     let (mut session, mut game) = poll_live(&phase, session, |path| {
                         if select {
                             return flow.verified_session.take();
@@ -2748,8 +2770,13 @@ impl BridgeWorker {
                         if reread && !next.is_empty() {
                             next = flow.confirm_bench(game.as_ref());
                         }
-                        if let Some(s) = session
-                            && let Some(game) = game.as_ref()
+                        if let Some(s) = session.or_else(|| {
+                            (live_phase && cfg.history).then(|| SessionCache {
+                                puuid: id.clone(),
+                                platform_id: region.clone(),
+                                ..Default::default()
+                            })
+                        }) && let Some(game) = game.as_ref()
                             && active.load(Ordering::Acquire)
                         {
                             let (live, generation, connection, frame, reset) = live_tick(
@@ -3619,6 +3646,11 @@ fn dictionary_and_private_lobby_members() {
     let mut v = json!({"localMember":me,"members":[me,{"puuid":"peer","summonerName":"Ally"},{"puuid":"secret","gameName":"Hidden","isPrivate":true},{"puuid":"away","gameName":"Away","platformId":"NA1"}]});
     let m = lobby_roster(&v, &me, "HN1").unwrap();
     assert_eq!(scope("own", &m).3, ["own", "peer"]);
+    v["members"].as_array_mut().unwrap().remove(0);
+    assert_eq!(scope("own", &lobby_roster(&v, &me, "HN1").unwrap()).3, ["peer"]);
+    v["localMember"]["platformId"] = json!("NA1");
+    assert!(lobby_roster(&v, &me, "HN1").is_none());
+    v["localMember"] = me.clone();
     v["localMember"]["puuid"] = json!("peer");
     assert!(lobby_roster(&v, &me, "HN1").is_none());
 }

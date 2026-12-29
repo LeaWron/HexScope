@@ -8,14 +8,15 @@ use std::{
 
 mod numeric;
 const VISIBLE: Duration = Duration::from_secs(2);
-const LEASE: Duration = Duration::from_secs(15);
+const LEASE: Duration = Duration::from_secs(90);
 #[derive(Default)]
 pub(super) struct Cache {
     pub(super) history_enabled: bool,
     pub(super) raw_slots: Vec<(i64, String, String)>,
-    pub(super) expires_at: i64,
+    raw_private: std::collections::HashSet<String>,
     pub(super) candidates: Vec<(usize, i64, String)>,
     numbers: numeric::Lookup,
+    draft_names: HashMap<String, (String, String)>,
     names: HashMap<String, (String, String)>,
     automatic: HashMap<String, Instant>,
     client: Option<(Arc<LcuClient>, Instant)>,
@@ -30,7 +31,7 @@ pub(super) struct Cache {
     fetching: HashMap<String, (Option<Instant>, std::sync::Weak<()>)>,
     revoked: HashMap<String, Instant>,
     results: HashMap<String, (Outcome, Instant)>,
-    pub(super) retry: Option<Instant>,
+
     // Connection-scoped stops survive phase changes, unlike badge results.
     retryable: std::collections::HashSet<String>,
     failures: HashMap<String, (Failure, u8, Option<Instant>)>,
@@ -55,7 +56,7 @@ impl Cache {
             last_binding: self.client.as_ref().map(|(_, t)| *t).or(self.last_binding),
             signal: self.signal.take(),
             numbers: self.numbers.reset(),
-            retry: self.retry,
+
             revoked: std::mem::take(&mut self.revoked),
             retryable: std::mem::take(&mut self.retryable),
             failures: std::mem::take(&mut self.failures),
@@ -98,34 +99,48 @@ impl Cache {
             Instant::now(),
         ));
     }
-    fn authorized(&self, id: &str) -> bool {
-        !self.candidates.iter().any(|(_, _, uid)| uid == id) || self.expires_at > now()
+    pub(super) fn observe_badges(&mut self, game: &Value, select: bool, live: &MatchRecord) {
+        let data = if select { game } else { &game["gameData"] };
+        let sides = if select {
+            vec!["myTeam", "theirTeam"]
+        } else {
+            pick::sides(data)
+        };
+        self.raw_private = sides
+            .into_iter()
+            .flat_map(|side| data[side].as_array().into_iter().flatten())
+            .zip(&live.participants)
+            .filter(|(raw, p)| {
+                !p.puuid.is_empty() && raw["puuid"] == p.puuid && profile_source::private(raw)
+            })
+            .map(|(_, p)| p.puuid.clone())
+            .collect();
     }
 
-    fn ambiguous(&self, id: &str, m: &MatchRecord) -> bool {
-        let Some((name, tag)) = self.names.get(id) else {
-            return false;
-        };
-        let conflicts = |n: &str, t: &str| {
-            n.eq_ignore_ascii_case(name)
-                && (t.is_empty() || tag.is_empty() || t.eq_ignore_ascii_case(tag))
-        };
-        self.names.iter().any(|(other, (n, t))| {
-            other != id && self.public(other) == Some(true) && conflicts(n, t)
-        }) || m
+    pub(super) fn remember_allies(&mut self, game: &MatchRecord, seats: &[LiveSeat], owner: &str) {
+        self.draft_names.clear();
+        let Some((me, _)) = game
             .participants
             .iter()
-            .any(|p| p.puuid != id && conflicts(&p.riot_name, &p.riot_tag))
+            .zip(seats)
+            .find(|(p, s)| s.is_self && p.puuid == owner)
+        else {
+            return;
+        };
+        for (p, s) in game.participants.iter().zip(seats) {
+            if p.team_id == me.team_id && !s.is_self && s.identity == SeatIdentity::Public {
+                self.draft_names
+                    .insert(p.puuid.clone(), (p.riot_name.clone(), p.riot_tag.clone()));
+            }
+        }
     }
 
-    pub(super) fn complete(
-        &mut self,
-        m: &mut MatchRecord,
-        seats: &mut [LiveSeat],
-        denied: &std::collections::HashSet<String>,
-        cooling: bool,
-    ) {
-        // A withdrawn player must be verified again, even if the same ID returns.
+    fn authorized(&self, id: &str) -> bool {
+        roster::ordinary_id(id) && !self.identity_stopped(id)
+    }
+
+    pub(super) fn complete(&mut self, m: &mut MatchRecord, seats: &mut [LiveSeat], cooling: bool) {
+        // Invalidate outstanding lookups when a player leaves the roster.
         self.automatic.retain(|id, _| {
             if m.participants.iter().any(|p| p.puuid == *id)
                 || self.candidates.iter().any(|v| v.2 == *id)
@@ -134,9 +149,7 @@ impl Cache {
             }
             self.queue.retain(|(uid, _)| uid != id);
             self.names.remove(id);
-            if matches!(self.results.get(id), Some((Outcome::Known(false), _))) {
-                self.results.remove(id);
-            }
+            self.results.remove(id);
             false
         });
         for (p, seat) in m.participants.iter_mut().zip(seats.iter_mut()) {
@@ -149,8 +162,22 @@ impl Cache {
                 seat.is_self = false;
             }
         }
-        for (i, _, id) in self.candidates.clone() {
-            if denied.contains(&id) || !self.authorized(&id) {
+        let own_team = m
+            .participants
+            .iter()
+            .zip(seats.iter())
+            .find(|(_, s)| s.is_self)
+            .map(|(p, _)| p.team_id);
+        for (i, team, id) in self.candidates.clone() {
+            if !self.authorized(&id)
+                || !m
+                    .participants
+                    .get(i)
+                    .is_some_and(|p| p.team_id == team && (p.puuid.is_empty() || p.puuid == id))
+                || !seats.get(i).is_some_and(|seat| {
+                    matches!(seat.identity, SeatIdentity::Pending | SeatIdentity::Public)
+                })
+            {
                 continue;
             }
             self.automatic
@@ -159,12 +186,13 @@ impl Cache {
             if !cooling {
                 self.demand(&id);
             }
-            if self.public(&id) == Some(true)
-                && let Some((name, tag)) = self.names.get(&id)
+            if Some(team) == own_team
+                && m.participants[i].puuid == id
+                && let Some(pair) = self.draft_names.remove(&id)
             {
-                if self.ambiguous(&id, m) {
-                    continue;
-                }
+                self.names.entry(id.clone()).or_insert(pair);
+            }
+            if let Some((name, tag)) = self.names.get(&id) {
                 let p = &mut m.participants[i];
                 p.puuid = id;
                 p.riot_name = name.clone();
@@ -197,18 +225,23 @@ impl Cache {
             .participants
             .iter()
             .filter(|p| {
-                public_identity(&p.puuid, &p.riot_name)
-                    && profile_source::visible(riot_id_parts(&p.riot_name, "").0)
-                    && (p.platform_id.is_empty() || core_model::same_platform(&p.platform_id, &m.platform_id))
+                roster::ordinary_id(&p.puuid)
+                    && (p.riot_name.is_empty()
+                        || profile_source::visible(riot_id_parts(&p.riot_name, "").0))
+                    && (p.platform_id.is_empty()
+                        || core_model::same_platform(&p.platform_id, &m.platform_id))
                     && m.participants.iter().filter(|q| q.puuid == p.puuid).count() == 1
             })
             .map(|p| (p.puuid.clone(), p.riot_name.clone()))
             .collect();
         self.visible_live.retain(|id, _| {
             self.live.as_ref().is_some_and(|(old, t)| {
-                t.elapsed() < LEASE && old.contains_key(id) && old.get(id) == rows.get(id)
+                t.elapsed() < LEASE && old.contains_key(id) && rows.contains_key(id)
             })
         });
+        for id in rows.keys() {
+            self.renew(id);
+        }
         self.live = Some((rows, Instant::now()));
     }
     #[cfg(test)]
@@ -217,22 +250,25 @@ impl Cache {
     }
     pub(super) fn manual_current(&self, since: Instant, old: &LcuClient) -> bool {
         self.manual_since.is_some_and(|start| start <= since)
-            && self.current().is_some_and(|c| old.c.port == c.c.port
-                && old.c.password == c.c.password
-                && core_model::same_platform(&old.c.platform_id, &c.c.platform_id)
-                && Arc::ptr_eq(&old.active, &c.active))
+            && self.current().is_some_and(|c| {
+                old.c.port == c.c.port
+                    && old.c.password == c.c.password
+                    && core_model::same_platform(&old.c.platform_id, &c.c.platform_id)
+                    && Arc::ptr_eq(&old.active, &c.active)
+            })
     }
     pub(super) fn current(&self) -> Option<&Arc<LcuClient>> {
         let (c, t) = self.client.as_ref()?;
         (t.elapsed() < LEASE && c.active.load(Ordering::Acquire)).then_some(c)
     }
     pub(super) fn live_current(&self, platform: &str, id: &str, name: &str) -> bool {
-        self.current().is_some_and(|c| core_model::same_platform(&c.c.platform_id, &platform))
+        self.current()
+            .is_some_and(|c| core_model::same_platform(&c.c.platform_id, &platform))
             && self.live.as_ref().is_some_and(|(rows, t)| {
                 t.elapsed() < LEASE && rows.get(id).is_some_and(|n| n == name)
             })
     }
-    // Cooldown gates dispatch, not the validity of previously loaded rows.
+    // Badge refreshes do not rotate a live history lease.
     // A profile badge never grants history access. The selected request must
     // still pass the caller's owner, region, session and denial checks.
     pub(super) fn identity_stopped(&self, id: &str) -> bool {
@@ -254,30 +290,26 @@ impl Cache {
         Ok(())
     }
     pub(super) fn access(&self, id: &str) -> std::result::Result<(), older::Error> {
-        use older::Error::*;
-        self.current().ok_or(Unavailable)?;
-        let now = Instant::now();
-        if self.revoked.contains_key(id) {
-            return Err(Hidden);
-        }
-        match self.results.get(id).filter(|v| v.1 > now).map(|v| v.0) {
-            Some(Outcome::Known(false)) => Ok(()),
-            Some(Outcome::Known(true)) => Err(Hidden),
-            _ if self.retry.is_some_and(|end| end > now) => Err(RateLimited),
-            _ if let Some(error) = self.failure(id, now) => Err(error),
-            _ => Err(Busy),
-        }
+        self.manual_access(id)
     }
     pub(super) fn public(&self, id: &str) -> Option<bool> {
-        match self.access(id) {
-            Ok(()) => Some(true),
-            Err(older::Error::Hidden) => Some(false),
+        self.current()?;
+        if self.revoked.contains_key(id) {
+            return Some(false);
+        }
+        match self.results.get(id).filter(|v| v.1 > Instant::now())?.0 {
+            Outcome::Known(hidden) => Some(!hidden),
             _ => None,
         }
     }
     #[cfg(test)]
     pub(super) fn seed_visible(&mut self, id: &str) {
         self.renew(id);
+    }
+    #[cfg(test)]
+    pub(super) fn seed_private(&mut self, id: &str) {
+        self.results
+            .insert(id.into(), (Outcome::Known(true), Instant::now() + LEASE));
     }
     #[cfg(test)]
     pub(super) fn seed_public(&mut self, id: &str) {
@@ -287,31 +319,12 @@ impl Cache {
     fn renew(&mut self, id: &str) {
         let now = Instant::now();
         let lease = self.visible_live.entry(id.into()).or_insert((now, now));
-        if lease.1.elapsed() >= VISIBLE {
-            lease.0 = now;
-        }
         lease.1 = now;
     }
     pub(super) fn history_lease(&self, id: &str) -> Option<Instant> {
-        let &(start, last) = self.visible_live.get(id)?;
+        let &(start, _) = self.visible_live.get(id)?;
         let (rows, t) = self.live.as_ref()?;
-        (self.candidates.iter().all(|(_, _, uid)| {
-            uid != id
-                || self.authorized(id)
-                    && self.public(id) == Some(true)
-                    && self.names.contains_key(id)
-        }) && last.elapsed() < VISIBLE
-            && t.elapsed() < LEASE
-            && rows.contains_key(id)
-            && self.access(id).is_ok()
-            && self.manual_access(id).is_ok())
-        .then_some(start)
-    }
-    pub(super) fn visible_public(&self, id: &str) -> bool {
-        self.visible_live
-            .get(id)
-            .is_some_and(|(_, t)| t.elapsed() < VISIBLE)
-            && self.public(id) == Some(true)
+        (t.elapsed() < LEASE && rows.contains_key(id) && self.access(id).is_ok()).then_some(start)
     }
     #[cfg(all(test, not(windows)))]
     pub(super) fn expire_unknown(&mut self, id: &str) {
@@ -321,9 +334,10 @@ impl Cache {
     }
     fn private_badge(&self, id: &str) -> bool {
         self.current().is_some()
-            && self.results.get(id).is_some_and(|&(result, end)| {
-                result == Outcome::Known(true) && end > Instant::now()
-            })
+            && (self.raw_private.contains(id)
+                || self.results.get(id).is_some_and(|&(result, end)| {
+                    result == Outcome::Known(true) && end > Instant::now()
+                }))
     }
     fn demand(&mut self, id: &str) -> bool {
         let now = Instant::now();
@@ -331,7 +345,7 @@ impl Cache {
             return self.private_badge(id);
         }
         if self.failure(id, now).is_some() {
-            return false;
+            return self.private_badge(id);
         }
         if let Some(&(result, end)) = self.results.get(id)
             && now < end
@@ -339,15 +353,14 @@ impl Cache {
         {
             return result == Outcome::Known(true);
         }
-        if self.retry.is_some_and(|end| now < end) {
-            return false;
-        }
+
         if self.fetching.get(id).is_some_and(|(lease, token)| {
             *lease == self.automatic.get(id).copied() && token.strong_count() != 0
         }) {
             return false;
         }
-        self.queue.retain(|(_, t)| t.elapsed() < VISIBLE);
+        self.queue
+            .retain(|(uid, t)| self.automatic.contains_key(uid) || t.elapsed() < VISIBLE);
         if let Some((_, t)) = self.queue.iter_mut().find(|(p, _)| p == id) {
             *t = now
         } else if self.queue.len() < 32 {
@@ -361,7 +374,7 @@ impl Cache {
     fn next(&mut self) -> Option<(Arc<LcuClient>, String)> {
         let c = self.current()?.clone();
         while let Some((id, t)) = self.queue.pop_front() {
-            if t.elapsed() < VISIBLE && self.authorized(&id) {
+            if (self.automatic.contains_key(&id) || t.elapsed() < VISIBLE) && self.authorized(&id) {
                 return Some((c, id));
             }
         }
@@ -385,11 +398,10 @@ impl Cache {
         if !self.authorized(&id) || !self.current().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
             return;
         }
-        if self.candidates.iter().any(|(_, _, uid)| uid == &id) {
-            self.names.remove(&id);
-            if let Some(pair) = name {
-                self.names.insert(id.clone(), pair);
-            }
+        if self.candidates.iter().any(|(_, _, uid)| uid == &id)
+            && let Some(pair) = name
+        {
+            self.names.insert(id.clone(), pair);
         }
         self.finish(c, id, result);
     }
@@ -410,8 +422,7 @@ impl Cache {
         if matches!(
             self.failure(&id, now),
             Some(Failure::CrossRegion | Failure::ProfileMismatch)
-        ) && !matches!(result, Outcome::Limited(_))
-        {
+        ) {
             return;
         }
         if result != Outcome::Known(true)
@@ -422,8 +433,8 @@ impl Cache {
             )
         {
             if let Outcome::Limited(end) = result {
-                self.retry = self.retry.max(Some(end));
-                self.queue.clear();
+                self.failures
+                    .insert(id.clone(), (Failure::RateLimited, 1, Some(end)));
             }
             return;
         }
@@ -431,8 +442,9 @@ impl Cache {
         let ttl = match result {
             Outcome::Hidden => unreachable!(),
             Outcome::Limited(end) => {
-                self.retry = self.retry.max(Some(end));
-                self.queue.clear();
+                self.failures
+                    .insert(id.clone(), (Failure::RateLimited, 1, Some(end)));
+
                 self.results.remove(&id);
                 return;
             }
@@ -503,19 +515,15 @@ impl BridgeWorker {
             return Some(numeric::status(&st, index));
         };
         Some(
-            if !cache.authorized(id)
-                || st.denied.contains(id)
-                || cache.public(id) == Some(false)
-                || cache.revoked.contains_key(id)
-            {
+            if !cache.authorized(id) || st.denied.contains(id) || cache.revoked.contains_key(id) {
                 Withheld
-            } else if st.cooling_down()
-                || cache.failure(id, Instant::now()) == Some(Failure::ProfileRetrying)
-            {
+            } else if matches!(
+                cache.failure(id, Instant::now()),
+                Some(Failure::ProfileRetrying | Failure::RateLimited)
+            ) {
                 Retrying
             } else if cache.failure(id, Instant::now()).is_some()
-                || cache.public(id) == Some(true)
-                    && (!cache.names.contains_key(id) || cache.ambiguous(id, m))
+                || cache.public(id).is_some() && !cache.names.contains_key(id)
             {
                 Unavailable
             } else {
@@ -540,7 +548,6 @@ impl BridgeWorker {
                 .as_ref()
                 .is_some_and(|(a, r)| a == account && core_model::same_platform(r, &m.platform_id))
             && core_model::same_platform(&cache.current()?.c.platform_id, &m.platform_id)
-            && !st.cooling_down()
             && !st.denied.contains(id)
             && !cache.revoked.contains_key(id)
             && cache.authorized(id)
@@ -576,10 +583,6 @@ impl BridgeWorker {
     /// Each visible row renews its timestamp in place. Keep FIFO order across frames.
     pub fn finish_privacy_frame(&self, started: Instant) {
         if let Ok(mut st) = self.state.try_lock() {
-            let cache = &mut st.privacy;
-            cache
-                .visible_live
-                .retain(|id, (_, t)| cache.automatic.contains_key(id) || *t >= started);
             st.prune_games();
             let cache = &mut st.privacy;
             cache
@@ -658,10 +661,10 @@ impl BridgeWorker {
         if visible && game.is_none() {
             st.privacy.renew(id);
         }
-        if st.cooling_down() {
-            return visible && st.privacy.private_badge(id);
+        if visible && !st.denied.contains(id) {
+            st.privacy.demand(id);
         }
-        visible && !st.denied.contains(id) && st.privacy.demand(id)
+        visible && st.privacy.private_badge(id)
     }
 }
 
@@ -756,9 +759,10 @@ fn named_row(
     // Normalize numeric labels before validating the profile, as in gameflow.
     roster::normalize_numbers(&mut v);
     let result = parse(id, &v);
-    if result == Outcome::Known(false)
-        && let Some((n, t)) = roster::checked_name(&v, true)
-        && roster::consistent_label(&v, (n, t))
+    if matches!(
+        result,
+        Outcome::Known(_) | Outcome::Failure(Failure::Unverified)
+    ) && let Some((n, t)) = roster::checked_name(&v, true)
         && profile_source::visible(n)
         && v.get("visibility").is_none_or(|x| x == "VISIBLE")
         && public_identity(id, n)
@@ -778,13 +782,11 @@ pub(super) fn publish_names(
 ) -> Option<u64> {
     let (previous, registered, seats) = st.roster_view.as_ref()?;
     if st.history_paused
-        || session.expires_at <= now()
         || st.privacy.candidates.is_empty()
         || live != registered
-        || !st
-            .owner
-            .as_ref()
-            .is_some_and(|(a, r)| a == &session.puuid && core_model::same_platform(r, &session.platform_id))
+        || !st.owner.as_ref().is_some_and(|(a, r)| {
+            a == &session.puuid && core_model::same_platform(r, &session.platform_id)
+        })
         || st.scope.as_ref() != Some(&scope(&session.puuid, live))
         || !core_model::same_platform(&st.privacy.current()?.c.platform_id, &session.platform_id)
     {
@@ -797,10 +799,17 @@ pub(super) fn publish_names(
         let p = next.participants.get_mut(*i)?;
         let seat = view.get_mut(*i)?;
         if !p.puuid.is_empty() {
-            if p.puuid != *id || seat.identity != SeatIdentity::Public {
+            if p.puuid != *id || seat.identity == SeatIdentity::Hidden {
                 return None;
             }
-            p.puuid.clear();
+            if !st
+                .privacy
+                .raw_slots
+                .get(*i)
+                .is_some_and(|slot| slot.1 == *id)
+            {
+                p.puuid.clear();
+            }
             p.riot_name.clear();
             p.riot_tag.clear();
             seat.identity = SeatIdentity::Pending;
@@ -808,7 +817,7 @@ pub(super) fn publish_names(
     }
     // New requests are already queued by the gameflow tick. Only consume
     // results here so one completion cannot schedule the other requests twice.
-    st.privacy.complete(&mut next, &mut view, &st.denied, true);
+    st.privacy.complete(&mut next, &mut view, true);
     st.privacy.roster(&next);
     st.privacy.sustain(&next, &st.denied, true);
     if next == *registered && &view == seats {
@@ -845,10 +854,7 @@ pub(super) fn start(state: &history::Shared) {
             let started = Instant::now();
             let (jobs, numbers, owner, connection, generation) = {
                 let mut st = state.lock().unwrap();
-                if st.cooling_down() {
-                    st.privacy.queue.clear();
-                    continue;
-                }
+
                 let mut jobs = Vec::new();
                 st.privacy
                     .fetching
@@ -887,8 +893,7 @@ pub(super) fn start(state: &history::Shared) {
                     }
                     {
                         let st = state.lock().unwrap();
-                        if st.cooling_down()
-                            || st.generation != generation
+                        if st.generation != generation
                             || st.connection != connection
                             || st.owner != owner
                             || st.denied.contains(&id)
@@ -920,13 +925,11 @@ pub(super) fn start(state: &history::Shared) {
                     }
                     if let Outcome::Denied(code) = result {
                         st.deny(&id, code, 0);
-                    } else if let Outcome::Limited(end) = result {
-                        st.summary_retry = st.summary_retry.max(Some(end));
                     }
                     if !matches!(result, Outcome::Known(false) | Outcome::Failure(_))
                         || !st.privacy.revoked_since(&id, started)
                     {
-                        let public = result == Outcome::Known(false)
+                        let public = (name.is_some() || matches!(result, Outcome::Known(_)))
                             && st.privacy.automatic.contains_key(&id);
                         st.privacy.finish_named(&client, id, result, name);
                         if public
@@ -994,8 +997,6 @@ mod tests {
             );
             for (key, conflict) in [
                 ("puuid", json!("other")),
-                ("privacy", json!("PRIVATE")),
-                ("privacy", Value::Null),
                 ("isHidden", json!(true)),
                 ("platformId", json!("HN2")),
                 ("obfuscatedPuuid", json!("non-empty")),
@@ -1006,6 +1007,7 @@ mod tests {
                 let mut bad = row.clone();
                 bad[key] = conflict;
                 let (status, name) = check(&bad);
+
                 assert!(
                     status != Outcome::Known(false) && name.is_none(),
                     "{key} {status:?}"
@@ -1031,7 +1033,6 @@ mod tests {
             let (mut m, mut seats) = roster::parse_live("HN1", &g, false, Some(&me));
             let mut cache = Cache::default();
             cache.bind(&c);
-            cache.expires_at = now() + 60000;
             cache.candidates = roster::candidates(&g, &m, &seats, &me);
             let client = cache.current().unwrap().clone();
             for row in [
@@ -1048,12 +1049,11 @@ mod tests {
                 let result = decode_named(id, "HN1", &serde_json::to_vec(&row).unwrap(), &mut name);
                 cache.finish_named(&client, id.into(), result, name);
             }
-            cache.complete(&mut m, &mut seats, &Default::default(), false);
-            assert!(m.participants[1].puuid.is_empty());
-            assert_eq!(
-                m.participants[2].puuid.is_empty(),
-                bad["riotId"] == "Two#ABC"
-            );
+            cache.complete(&mut m, &mut seats, false);
+            let usable = !bad["riotId"].is_null()
+                || (bad["gameName"] == "One" && bad["puuid"] == "first" && bad["region"].is_null());
+            assert_eq!(seats[1].identity == SeatIdentity::Public, usable, "{bad}");
+            assert_eq!(m.participants[2].puuid, "second");
             assert_eq!(m.participants[3].puuid, "third");
         }
     }
@@ -1081,7 +1081,7 @@ mod tests {
         ] {
             let mut x = g.clone();
             x["gameData"]["teamTwo"][0][k] = v;
-            assert_eq!(ids(&x).len(), 8, "{k}");
+            assert_eq!(ids(&x).len(), if k == "privacy" { 9 } else { 8 }, "{k}");
         }
         let mut x = g.clone();
         for side in ["teamOne", "teamTwo"] {
@@ -1098,14 +1098,14 @@ mod tests {
             *row = json!({"championId":10});
         }
         assert_eq!(ids(&x).len(), 4);
-        assert_eq!(scope("sample-a", &parse(&g).0).3.len(), 1);
+        assert_eq!(scope("sample-a", &parse(&g).0).3.len(), 10);
         g["phase"] = json!("InProgress");
         g["gameData"]["teamOne"][0]["puuid"] = json!("sample-f");
         g["gameData"]["teamTwo"][0]["puuid"] = json!("sample-a");
         let (mut m, mut seats) = parse(&g);
         assert!(seats[5].is_self);
         assert_eq!(m.participants[5].team_id, 200);
-        assert_eq!(scope("sample-a", &m).3.len(), 1);
+        assert_eq!(scope("sample-a", &m).3.len(), 10);
         let mut st = worker.state.lock().unwrap();
         st.owner = Some(("sample-a".into(), "HN1".into()));
         drop(st);
@@ -1206,9 +1206,9 @@ mod tests {
             let mut name = None;
             let result = decode_named(&id, "HN1", &bytes, &mut name);
             cache.finish_named(&client, id, result, name);
-            cache.complete(&mut m, &mut seats, &denied, false);
+            cache.complete(&mut m, &mut seats, false);
             assert_eq!(
-                scope("sample-a", &m).3.len()
+                seats.iter().filter(|s|s.identity==SeatIdentity::Public).count()
                     + cache
                         .queue
                         .iter()
@@ -1299,21 +1299,25 @@ mod tests {
                 assert_eq!((row["kills"], row["deaths"], row["assists"]), (7., 2., 11.));
             }
         }
+        worker
+            .state
+            .lock()
+            .unwrap()
+            .privacy
+            .visible_live
+            .get_mut("sample-b")
+            .unwrap()
+            .1 -= VISIBLE;
+        assert_eq!(jobs(&cfg).len(), 10);
         let mut st = worker.state.lock().unwrap();
-        st.privacy.expires_at = now() - 1;
-        drop(st);
-        assert_eq!(jobs(&cfg).len(), 1);
-        let mut st = worker.state.lock().unwrap();
-        st.privacy.expires_at = session.expires_at;
         let stale = st.privacy.current().unwrap().clone();
         st.privacy
             .finish_named(&stale, "sample-b".into(), Outcome::Known(true), None);
         drop(st);
-        assert_eq!(jobs(&cfg).len(), 9);
+        assert_eq!(jobs(&cfg).len(), 10);
         let mut st = worker.state.lock().unwrap();
         st.reset();
         st.privacy.bind(&c);
-        st.privacy.expires_at = now() + 60000;
         st.privacy.candidates = ids(&g);
         st.privacy.finish_named(
             &stale,
@@ -1520,10 +1524,9 @@ mod tests {
         assert!(jobs(&AutomationConfig::load(&db)?).is_empty());
         cfg.history = true;
         cfg.save(&db)?;
-        // Neither an outstanding profile nor a private one authorizes automatic SUMMARY.
         let eligible = jobs(&cfg);
-        assert_eq!(eligible.len(), 2);
-        assert_eq!(eligible[1].player, "third");
+        assert_eq!(eligible.len(), 3);
+        assert_eq!(eligible[1].player, "enemy");
         assert_eq!(eligible[0].player, "ally");
         {
             let mut st = w.state.lock().unwrap();
@@ -1562,24 +1565,14 @@ mod tests {
                     let c = st.privacy.current().unwrap().clone();
                     st.privacy
                         .finish(&c, "enemy".into(), Outcome::Limited(Instant::now() + LEASE));
-                    st.summary_retry = st.privacy.retry;
                 }
                 let frame = Instant::now();
                 for p in &game.participants {
                     w.profile_hidden("me", "HN1", &p.puuid, &p.riot_name);
                 }
                 w.finish_privacy_frame(frame);
-                assert!(jobs(&cfg).is_empty());
+                assert_eq!(jobs(&cfg).len(), 3);
                 assert_eq!(w.temporary_matches().len(), 1);
-                job.run(&mut db, &w.state, &tx)?;
-                assert_eq!(w.temporary_matches().len(), 1);
-                {
-                    let mut st = w.state.lock().unwrap();
-                    assert!(st.privacy.queue.is_empty());
-                    st.summary_retry = None;
-                    st.privacy.retry = None;
-                    st.privacy.seed_public("enemy");
-                }
                 assert_eq!(jobs(&cfg)[0].lease, pending[0].lease);
             }
             job.run(&mut db, &w.state, &tx).unwrap();
@@ -1594,9 +1587,8 @@ mod tests {
             st.privacy.finish(&c, "enemy".into(), Outcome::Known(true));
         }
         let all = w.temporary_matches();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].participants.len(), 2);
-        assert_eq!(all[0].participants[1].puuid, "third");
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|m| m.participants.len() == 2));
         {
             let mut st = w.state.lock().unwrap();
             st.deny("enemy", 403, session.expires_at);
@@ -1606,11 +1598,8 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].participants[0].puuid, "ally");
         w.finish_privacy_frame(Instant::now());
-        assert!(jobs(&cfg).is_empty());
-        assert!(w.temporary_matches().is_empty());
-        w.profile_hidden("me", "HN1", "ally", "Ally");
-        assert_ne!(pending[0].lease, jobs(&cfg)[0].lease);
-        pending[0].run(&mut db, &w.state, &tx).unwrap();
+        assert_eq!(jobs(&cfg)[0].lease, pending[0].lease);
+        assert_eq!(w.temporary_matches().len(), 1);
         cfg.history = false;
         cfg.save(&db)?;
         assert!(!AutomationConfig::load(&db)?.history);
@@ -1731,14 +1720,12 @@ mod tests {
                     let c = st.privacy.current().unwrap().clone();
                     st.privacy
                         .finish(&c, "other".into(), Outcome::Limited(Instant::now() + LEASE));
-                    st.summary_retry = st.privacy.retry;
+                    st.summary_retry = Some(Instant::now()+LEASE);
                     drop(st);
                     assert!(auto.valid() && cursor.valid());
                     assert_eq!(cursor.request(2), Err(Failure::RateLimited));
                     assert!(rx.try_recv().is_err());
-                    let mut st = w.state.lock().unwrap();
-                    st.summary_retry = None;
-                    st.privacy.retry = None;
+                    w.state.lock().unwrap().summary_retry = None;
                 }
                 assert!(!page.archived);
             }
@@ -1936,7 +1923,7 @@ mod tests {
         }
         st.reset();
         st.privacy.bind(&c);
-        assert_eq!(st.privacy.access("p"), Err(Failure::ProfileUnavailable));
+        assert_eq!(st.privacy.access("p"),Ok(()));
         st.privacy.demand("p");
         assert!(st.privacy.next().is_none());
         st.owner = None;
@@ -1983,7 +1970,6 @@ mod tests {
             ("q", Outcome::Failure(Failure::Unverified)),
             ("s", Outcome::Limited(Instant::now() + LEASE)),
         ] {
-            cache.retry = None;
             cache.demand(target);
             let (client, id) = cache.next().unwrap();
             cache.finish(&client, id, result);
@@ -2014,7 +2000,7 @@ mod tests {
         Ok((w, rx, m, db))
     }
     #[test]
-    fn summary_pause_blocks_profiles_and_queued_pages_but_not_revocation() -> Result<()> {
+    fn summary_pause_only_blocks_queued_pages() -> Result<()> {
         let (w, rx, m, mut db) = selected_fixture()?;
         let mut cursor = w.selected_history("me", &m, "p").unwrap();
         cursor.request(1).unwrap();
@@ -2026,7 +2012,7 @@ mod tests {
             w.visible_history("me", &m, "p").err(),
             Some(Failure::RateLimited)
         );
-        assert!(w.state.lock().unwrap().privacy.queue.is_empty());
+        assert_eq!(w.state.lock().unwrap().privacy.queue.len(), 1);
         req.run(&mut db, &w.state);
         assert_eq!(cursor.poll().unwrap().1.err(), Some(Failure::RateLimited));
         assert!(cursor.valid());

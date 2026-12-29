@@ -158,7 +158,7 @@ impl Dashboard {
             .collect();
         if !self.players.pages.displaced.is_empty() {
             self.games.append(&mut self.players.pages.displaced);
-            self.games.sort_by_key(|m| std::cmp::Reverse(m.game_creation));
+            self.games.sort_by_key(|m| std::cmp::Reverse(roster_time_ms(m.game_creation)));
         }
         self.index = current
             .as_ref()
@@ -1079,7 +1079,7 @@ impl Dashboard {
                     for mut g in page.records {
                         if g.game_id <= 0
                             || g.game_id == m.game_id
-                            || g.game_creation >= m.game_creation
+                            || roster_time_ms(g.game_creation) >= roster_time_ms(m.game_creation)
                             || !core_model::same_platform(&g.platform_id, &m.platform_id)
                             || g.game_creation <= 0
                         {
@@ -1313,7 +1313,7 @@ impl Dashboard {
             if core_model::same_platform(&g.platform_id, &selected.platform_id)
                 && g.game_id > 0
                 && g.game_creation > 0
-                && g.game_creation < selected.game_creation
+                && roster_time_ms(g.game_creation) < roster_time_ms(selected.game_creation)
                 && let Some(q) = g.participants.iter().find(|q| q.puuid == p.puuid)
                 && history_visible(g, q)
                 && seen.insert(g.game_id)
@@ -1321,7 +1321,7 @@ impl Dashboard {
                 rows.push((self.games.len() + i, q, g));
             }
         }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.2.game_creation));
+        rows.sort_by_key(|r| std::cmp::Reverse(roster_time_ms(r.2.game_creation)));
         rows.truncate(RECENT_SIZE);
         rows
     }

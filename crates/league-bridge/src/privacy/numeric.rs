@@ -1,5 +1,5 @@
 // Some gameflow rows provide only a summonerId. Keep it scoped to that
-// observation. Only a matching local PUBLIC profile supplies a usable PUUID.
+// observation. Only a matching local profile supplies a usable PUUID.
 use super::*;
 use std::collections::HashSet;
 
@@ -8,6 +8,7 @@ pub(super) struct Lookup {
     source: roster::Numbers,
     started: HashMap<i64, Arc<()>>,
     retryable: HashSet<i64>,
+    limited: HashMap<i64, Instant>,
     pub(super) withheld: HashSet<i64>,
 }
 impl Lookup {
@@ -65,7 +66,7 @@ impl Cache {
             for (_, _, id) in &self.candidates {
                 if !old.iter().any(|v| v.2 == *id)
                     && !self.names.contains_key(id)
-                    && matches!(self.results.get(id), Some((Outcome::Known(false), _)))
+                    && matches!(self.results.get(id), Some((Outcome::Known(_), _)))
                 {
                     self.results.remove(id);
                 }
@@ -78,19 +79,13 @@ impl Cache {
             let _ = signal.try_send(());
         }
     }
+    #[cfg(test)]
     pub(crate) fn withheld_number(&self, slot: usize) -> bool {
         self.numbers
             .source
             .slots
             .iter()
             .any(|(i, _, n)| *i == slot && self.numbers.withheld.contains(n))
-    }
-    pub(crate) fn has_withheld_number(&self) -> bool {
-        self.numbers
-            .source
-            .slots
-            .iter()
-            .any(|(_, _, n)| self.numbers.withheld.contains(n))
     }
 }
 
@@ -107,7 +102,7 @@ pub(super) struct Request {
     number: i64,
 }
 pub(super) fn take(st: &mut history::State) -> Vec<Request> {
-    if st.history_paused || st.privacy.expires_at <= now() || st.cooling_down() {
+    if st.history_paused {
         return vec![];
     }
     let (Some(owner), Some(client), Some((_, live, _))) =
@@ -119,6 +114,10 @@ pub(super) fn take(st: &mut history::State) -> Vec<Request> {
     let mut out = Vec::new();
     for &(slot, team, number) in &numbers.source.slots {
         if !numbers.withheld.contains(&number)
+            && !numbers
+                .limited
+                .get(&number)
+                .is_some_and(|end| *end > Instant::now())
             && let std::collections::hash_map::Entry::Vacant(entry) = numbers.started.entry(number)
         {
             let token = entry.insert(Arc::new(())).clone();
@@ -140,6 +139,7 @@ pub(super) fn take(st: &mut history::State) -> Vec<Request> {
 }
 
 struct Profile {
+    result: Outcome,
     uid: String,
     name: (String, String),
 }
@@ -152,15 +152,22 @@ fn decode(data: &[u8], number: i64, region: &str) -> std::result::Result<Profile
         .filter(|s| roster::ordinary_id(s))
         .ok_or(invalid)?
         .to_owned();
+    if v["summonerId"].is_null() {
+        return Err(invalid);
+    }
     if roster::plain_number(&v) != Some(number) || game_roster::restricted(&v) {
         return Err(Outcome::Hidden);
     }
     let mut name = None;
     let result = named_row(&uid, region, v, &mut name);
-    if result != Outcome::Known(false) {
+    if !matches!(
+        result,
+        Outcome::Known(_) | Outcome::Failure(Failure::Unverified)
+    ) {
         return Err(result);
     }
     Ok(Profile {
+        result,
         uid,
         name: name.ok_or(invalid)?,
     })
@@ -177,9 +184,13 @@ pub(super) fn status(st: &history::State, index: usize) -> NameResolution {
     else {
         return NoVerifiedId;
     };
-    if lookups.withheld.contains(n) || st.privacy.expires_at <= now() {
+    if lookups.withheld.contains(n) {
         Withheld
-    } else if st.cooling_down() {
+    } else if lookups
+        .limited
+        .get(n)
+        .is_some_and(|end| *end > Instant::now())
+    {
         Retrying
     } else if lookups.retryable.contains(n) {
         Unavailable
@@ -204,13 +215,14 @@ impl Request {
             && st.session_revision == self.revision
             && st.owner.as_ref() == Some(&self.owner)
             && !st.history_paused
-            && st.privacy.expires_at > now()
-            && st
-                .privacy
-                .current()
-                .is_some_and(|c| Arc::ptr_eq(c, &self.client) && core_model::same_platform(&c.c.platform_id, &self.owner.1))
+            && st.privacy.current().is_some_and(|c| {
+                Arc::ptr_eq(c, &self.client)
+                    && core_model::same_platform(&c.c.platform_id, &self.owner.1)
+            })
             && st.scope.as_ref().is_some_and(|(owner, region, game, _)| {
-                owner == &self.owner.0 && core_model::same_platform(&region, &self.owner.1) && *game == self.game
+                owner == &self.owner.0
+                    && core_model::same_platform(&region, &self.owner.1)
+                    && *game == self.game
             })
             && st
                 .privacy
@@ -231,7 +243,7 @@ impl Request {
     pub(super) fn run(self, state: &history::Shared) {
         {
             let mut st = state.lock().unwrap();
-            if !self.current(&st) || st.cooling_down() {
+            if !self.current(&st) {
                 self.release(&mut st);
                 return;
             }
@@ -258,13 +270,9 @@ impl Request {
             return;
         }
         match result {
-            Ok(Profile { uid, name }) => {
+            Ok(Profile { uid, name, result }) => {
                 if st.privacy.numbers.source.occupied.contains(&uid)
-                    || st.denied.contains(&uid)
-                    || st.expired.contains(&uid)
-                    || st.rank_denied.contains(&uid)
                     || st.privacy.identity_stopped(&uid)
-                    || st.privacy.public(&uid) == Some(false)
                 {
                     st.privacy.numbers.withheld.insert(self.number);
                     return;
@@ -290,11 +298,11 @@ impl Request {
                         .candidates
                         .push((self.slot, self.team, uid.clone()));
                     st.privacy
-                        .finish_named(&self.client, uid, Outcome::Known(false), Some(name));
+                        .finish_named(&self.client, uid, result, Some(name));
                 }
             }
             Err(Outcome::Limited(end)) => {
-                st.summary_retry = st.summary_retry.max(Some(end));
+                st.privacy.numbers.limited.insert(self.number, end);
                 self.release(st);
                 return;
             }
@@ -302,7 +310,10 @@ impl Request {
                 st.privacy.numbers.retryable.insert(self.number);
                 return;
             }
-            Err(Outcome::Failure(Failure::ProfileInvalid | Failure::Unverified)) => return,
+            Err(Outcome::Failure(Failure::ProfileInvalid | Failure::Unverified)) => {
+                st.privacy.numbers.retryable.insert(self.number);
+                return;
+            }
             _ => {
                 st.privacy.numbers.withheld.insert(self.number);
                 return;
@@ -333,9 +344,9 @@ pub(super) fn retry(st: &history::State, account: &str, frame: u64, index: usize
             .as_ref()
             .is_some_and(|(a, r)| a == account && core_model::same_platform(r, &m.platform_id))
         && core_model::same_platform(&st.privacy.current()?.c.platform_id, &m.platform_id)
-        && st.privacy.expires_at > now()
+
         && !st.history_paused
-        && !st.cooling_down()
+
         && st.privacy.numbers.retryable.contains(n)
         && !st.privacy.numbers.withheld.contains(n))
     .then_some(*n)
@@ -391,6 +402,7 @@ mod tests {
     }
     fn profile(uid: &str) -> Profile {
         Profile {
+            result: Outcome::Known(false),
             uid: uid.into(),
             name: (format!("User{uid}"), "ABC".into()),
         }
@@ -412,7 +424,6 @@ mod tests {
             ("obfuscatedSummonerId", json!(13)),
             ("encryptedSummonerId", json!("cipher")),
             ("puuid", json!("hidden")),
-            ("privacy", json!("PRIVATE")),
             ("isHidden", json!(true)),
             ("statusCode", json!(403)),
             ("nameVisibilityType", json!("UNKNOWN")),
@@ -443,9 +454,16 @@ mod tests {
     }
 
     #[test]
-    fn id_profile_requires_matching_public_local_row() {
+    fn id_profile_requires_matching_local_row() {
         let good = json!({"puuid":"member","summonerId":"13","privacy":"PUBLIC","platformId":"HN1","gameName":1234,"tagLine":"ABC"});
         let test = |v: &Value| decode(&serde_json::to_vec(v).unwrap(), 13, "HN1");
+        for label in [Value::Null, json!("PRIVATE")] {
+            let mut v = good.clone();
+            v["privacy"] = label.clone();
+            let p = test(&v).unwrap();
+            assert_eq!(p.name.0, "1234");
+            assert_eq!(p.result == Outcome::Known(true), label == "PRIVATE");
+        }
         let p = test(&good).unwrap();
         assert_eq!(
             (p.uid, p.name),
@@ -454,8 +472,6 @@ mod tests {
         for (field, value) in [
             ("summonerId", json!(14)),
             ("summonerId", Value::Null),
-            ("privacy", Value::Null),
-            ("privacy", json!("PRIVATE")),
             ("isMasked", json!(true)),
             ("isAlias", json!(true)),
             ("platformId", json!("HN2")),
@@ -571,7 +587,7 @@ mod tests {
                 2 => st.owner.as_mut().unwrap().0 = "other".into(),
                 3 => st.owner.as_mut().unwrap().1 = "HN2".into(),
                 4 => st.history_paused = true,
-                5 => st.privacy.expires_at = now() - 1,
+                5 => st.summary_retry = Some(Instant::now() + LEASE),
                 6 => st.scope.as_mut().unwrap().2 += 1,
                 7 => st.session_revision += 1,
                 8 => st.roster_view.as_mut().unwrap().2[0].identity = SeatIdentity::Hidden,
@@ -584,6 +600,11 @@ mod tests {
                 &mut st,
                 Ok(profile(if case == 12 { "local" } else { "one" })),
             );
+            if matches!(case, 5 | 9) {
+                assert!(publish_names(&mut st, &s, &mut m, &w.commands.picks).is_some());
+                assert_eq!(m.participants[0].puuid, "one");
+                continue;
+            }
             assert!(st.privacy.candidates.is_empty(), "{case}");
             assert!(publish_names(&mut st, &s, &mut m, &w.commands.picks).is_none());
             assert!(m.participants[0].puuid.is_empty());

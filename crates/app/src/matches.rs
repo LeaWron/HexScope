@@ -370,10 +370,10 @@ impl<'a> PrivacyBadges<'a> {
                         BadgeView::Teams => p.team_id > 0,
                         BadgeView::All | BadgeView::Live => true,
                     }) && disclosed(m, p)
-                        && league_bridge::public_identity(
+                        && (matches!(view, BadgeView::Live) || league_bridge::public_identity(
                             &p.puuid,
                             core_model::riot_id_parts(&p.riot_name, "").0,
-                        )
+                        ))
                 })
                 .filter_map(|p| {
                     let label = match signals(account, p) {
@@ -405,7 +405,7 @@ impl Dashboard {
             return PrivacyBadges::default();
         }
         PrivacyBadges::collect(m, self.verified_player(m), view, |account, p| {
-            let hidden = if matches!(view, BadgeView::Profile(_)) {
+            let hidden = if matches!(view, BadgeView::Profile(_)) || (live && p.riot_name.is_empty()) {
                 worker.cached_profile_hidden(account, &m.platform_id, &p.puuid)
             } else if live {
                 worker.profile_hidden(account, &m.platform_id, &p.puuid, &p.riot_name)
@@ -751,11 +751,15 @@ impl Dashboard {
     fn history(&self, p: &P) -> Vec<(usize, &P)> {
         Self::history_at(&self.games, self.index, p)
     }
+    fn history_sample(m: &MatchRecord, p: &P) -> bool {
+        history_visible(m, p) || (p.riot_name.trim().is_empty() && m.game_id > 0
+            && p.game_id == m.game_id && disclosed(m, p))
+    }
     fn history_at<'a>(games: &'a [MatchRecord], idx: usize, p: &P) -> Vec<(usize, &'a P)> {
         let Some(m) = games.get(idx) else {
             return Vec::new();
         };
-        if !history_visible(m, p) {
+        if !Self::history_sample(m, p) {
             return Vec::new();
         }
         let mut seen = std::collections::HashSet::new();
@@ -770,7 +774,7 @@ impl Dashboard {
             .filter_map(|(i, g)| {
                 g.participants
                     .iter()
-                    .find(|q| q.puuid == p.puuid && history_visible(g, q))
+                    .find(|q| q.puuid == p.puuid && Self::history_sample(g, q))
                     .filter(|_| seen.insert(g.game_id))
                     .map(|q| (i, q))
             })
@@ -1878,6 +1882,7 @@ impl Dashboard {
             recent.iter().flatten().map(|r| r.2),
             self.min,
             false,
+            |p| records.result_of(p),
         );
         ui.scroll().both_axes().fill().children(|ui| {
             ui.column().gap(6).children(|ui| {
@@ -1916,7 +1921,7 @@ impl Dashboard {
                             if k != "—" {
                                 ui.text(format!("KDA {k}")).text_size(12);
                             }
-                            labels.header(ui, &roster);
+                            labels.header(self, m, ui, &roster);
                         });
                         let mut show_status = false;
                         let mut show_rank = false;
@@ -1936,10 +1941,10 @@ impl Dashboard {
                                 if self.mine(m, p) {
                                     tags.push(("我".into(), t.accent, None));
                                 } else if let Some(&text) = labels.met.get(&p.puuid) {
-                                    tags.push((text.into(), t.warning, None));
+                                    tags.push((text.into(), t.warning, Some(labels.encounter_tip(self, &p.puuid, &records))));
                                 }
                                 if let Some(i) = party {
-                                    tags.push((format!("小队 {}", squad(i)), squad_color(i), None));
+                                    tags.push((format!("小队 {}", squad(i)), squad_color(i), Some(labels.party_tip(self, m, i))));
                                 }
                                 if cross {
                                     tags.push(("跨队相遇".into(), t.warning, None));
@@ -1950,7 +1955,7 @@ impl Dashboard {
                                     String::new()
                                 };
                                 tags.extend(flash_tag(!self.automation.hide_flash_tag, recent.iter().map(|r| (r.2, r.1)), &records));
-                                tags.extend(form_tags(&h, &records, &t));
+                                tags.extend(form_tags(self, recent.iter().map(|r| (r.2, r.1)), &records, &t));
                                 show_status |= !status.is_empty();
                                 let rank = if history_visible(m, p) {
                                     self.history_rank(&m.platform_id, &p.puuid)

@@ -41,6 +41,29 @@ impl Event {
                 };
                 ("bridge", name, values)
             }
+            Self::Ocr(O::Window {
+                kind,
+                index,
+                total,
+                visible,
+                topmost,
+                width,
+                height,
+                error,
+            }) => (
+                "ocr",
+                "window",
+                vec![
+                    kind as i64,
+                    index as i64,
+                    total as i64,
+                    visible as i64,
+                    topmost as i64,
+                    width as i64,
+                    height as i64,
+                    error as i64,
+                ],
+            ),
             Self::Ocr(O::Capture {
                 width,
                 height,
@@ -138,6 +161,16 @@ fn only_whitelisted_fields() {
     for event in [
         Event::Bridge(league_bridge::DiagEvent::Queue(2400)),
         Event::Ocr(overlay_ocr::DiagEvent::Draft { blocked_tiles: 2 }),
+        Event::Ocr(overlay_ocr::DiagEvent::Window {
+            kind: 1,
+            index: 0,
+            total: 2,
+            visible: true,
+            topmost: true,
+            width: 240,
+            height: 42,
+            error: 0,
+        }),
         Event::Hud(false, 0, 3, 2),
     ] {
         let line = event.line(chrono::Utc::now());
@@ -148,7 +181,7 @@ fn only_whitelisted_fields() {
         ));
         assert!(matches!(
             line["event"].as_str(),
-            Some("queue" | "draft" | "hud")
+            Some("queue" | "draft" | "window" | "hud")
         ));
         assert!(
             line["values"]

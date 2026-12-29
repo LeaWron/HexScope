@@ -113,10 +113,11 @@ impl Book {
                 continue;
             };
             let Some((rate, _)) = h.stat else { continue };
-            if !matches!(h.tier.as_str(), "S" | "A" | "B" | "C" | "D") {
-                continue;
-            }
-            let mut text = format!("{} {rate:.1}%", h.tier);
+            let mut text = if matches!(h.tier.as_str(), "S" | "A" | "B" | "C" | "D") {
+                format!("{} {rate:.1}%", h.tier)
+            } else {
+                format!("{rate:.1}%")
+            };
             if matches!(slot, Slot::Team(_)) {
                 let rank = h.rank.filter(|&r| r <= self.total);
                 if me || rank.is_some() {
@@ -312,6 +313,8 @@ fn attached_rows_keep_holes_and_identity() {
     d.team[3].0 = 1;
     d.current = 6;
     assert_eq!(b.attached(&d).draft[4].text, "B 51.0%\n我·英雄榜 #106");
+    b.heroes.get_mut(&6).unwrap().tier = "S+".into();
+    assert_eq!(b.attached(&d).draft[4].text, "51.0%\n我·英雄榜 #106");
     b.heroes.get_mut(&6).unwrap().stat = None;
     assert!(!b.attached(&d).draft.iter().any(|t| t.me));
 }

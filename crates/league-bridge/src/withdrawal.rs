@@ -42,7 +42,10 @@ fn collect(listener: &TcpListener, n: usize) -> HashMap<String, TcpStream> {
         } else {
             "profile"
         };
-        let id = [A, B, C].into_iter().find(|id| path.contains(id)).unwrap();
+        let id = path
+            .split('/')
+            .find(|id| id.starts_with("withdraw-"))
+            .unwrap();
         assert!(
             requests.insert(format!("{route}/{id}"), socket).is_none(),
             "duplicate {path}"
@@ -80,7 +83,7 @@ fn withdrawal_parallel_names() -> Result<()> {
         st.owner = Some(("me".into(), "HN1".into()));
         st.reset();
         st.privacy.bind(&c);
-        st.privacy.expires_at = now() + 60000;
+
         for (i, id) in [A, B, C].into_iter().enumerate() {
             st.privacy.candidates.push((i, 100, id.into()));
             st.privacy.demand(id);
@@ -110,10 +113,10 @@ fn withdrawal_parallel_names() -> Result<()> {
     }
     let st = w.state.lock().unwrap();
     assert!(st.denied.is_empty());
-    assert_eq!(st.privacy.names.len(), 2);
+    assert_eq!(st.privacy.names.len(), 3);
     assert_eq!(st.privacy.public(C), Some(false));
     assert!(st.privacy.queue.is_empty());
-    for id in [A, B] {
+    for id in [A, B, C] {
         assert_eq!(st.privacy.names[id].0, format!("New{id}"));
     }
     drop(st);
@@ -146,7 +149,7 @@ fn withdrawal_parallel_rank_and_summary() -> Result<()> {
     let launch = |game: i64| {
         let (mut m, seats) = roster::parse_live(
             "HN1",
-            &json!({"myTeam":[{"puuid":A,"gameName":"Alpha"},{"puuid":B,"gameName":"Bravo"},{"puuid":C,"gameName":"Charlie"}]}),
+            &json!({"myTeam":[{"puuid":A,"gameName":"Alpha"},{"puuid":B,"gameName":"Bravo"}]}),
             true,
             None,
         );
@@ -157,7 +160,7 @@ fn withdrawal_parallel_rank_and_summary() -> Result<()> {
         st.scope = Some(scope("me", &m));
         st.privacy.bind(&c);
         st.privacy.roster(&m);
-        for id in [A, B, C] {
+        for id in [A, B] {
             st.privacy.seed_visible(id);
         }
         for id in [A, B] {
@@ -284,7 +287,7 @@ fn withdrawal_parallel_rank_and_summary() -> Result<()> {
     assert_eq!(pruned.games[0].0.participants.len(), 1);
     assert_eq!(pruned.games[0].0.participants[0].puuid, B);
     assert!(!pruned.games[0].1.contains_key(A));
-    assert_eq!(pruned.solo_rank(A), SoloRank::NotLoaded);
+    assert!(matches!(pruned.solo_rank(A), SoloRank::Ranked { .. }));
     w.state.lock().unwrap().privacy.seed_visible(A);
     assert_eq!(w.temporary_matches()[0].participants.len(), 1);
     let (m, frame, mut pending) = launch(3);
@@ -312,6 +315,164 @@ fn withdrawal_parallel_rank_and_summary() -> Result<()> {
             &w.state, &cfg, &session, &m, &active, generation, connection
         )
         .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn ten_players_load_before_names_and_keep_draft_allies() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let (w, _, _) = fixture();
+    let c = LcuClient::new(config(&port.to_string(), "fixture", "HN1").unwrap())?;
+    let cfg = AutomationConfig {
+        history: true,
+        archive: false,
+        count: 20,
+        ..Default::default()
+    };
+    let id = |i| format!("withdraw-{i}");
+    let s = SessionCache {
+        puuid: id(0),
+        platform_id: "HN1".into(),
+        sgp_token: "synthetic".into(),
+        expires_at: now() + 60000,
+        updated_at: now(),
+    };
+    let me = json!({"puuid":id(0),"gameName":"Local","tagLine":"ABC"});
+    let draft = json!({"gameId":71,"localPlayerCellId":0,"myTeam":(0..5).map(|i|json!({"puuid":id(i),"cellId":i,"gameName":format!("Ally{i}"),"tagLine":"ABC"})).collect::<Vec<_>>()});
+    let game = json!({"phase":"InProgress","isPrivate":true,"gameData":{"gameId":71,
+        "teamOne":(0..5).rev().map(|i|json!({"puuid":id(i)})).collect::<Vec<_>>(),
+        "teamTwo":(5..10).map(|i|json!({"puuid":id(i),"teamParticipantId":if i<7{42}else{0},"internalName":"legacy","privacy":if i<9{"PRIVATE"}else{"PUBLIC"}})).collect::<Vec<_>>()}});
+    let tick = |phase, v| {
+        live_tick(
+            &w.state,
+            &c,
+            &s,
+            v,
+            &me,
+            phase,
+            true,
+            &w.commands.picks,
+            &c.active,
+            Instant::now(),
+            None,
+        )
+    };
+    bind_phase(&w.state, "", "ChampSelect", &s.puuid, "HN1", &c);
+    let (_, g, _, _, _) = tick("ChampSelect", &draft);
+    assert!(!bind_phase(
+        &w.state,
+        "ChampSelect",
+        "InProgress",
+        &s.puuid,
+        "HN1",
+        &c
+    ));
+    let (mut live, generation, connection, _, reset) = tick("InProgress", &game);
+    assert!(!reset && g == generation);
+    for p in &live.participants[..4] {
+        assert_eq!(
+            p.riot_name,
+            format!("Ally{}", p.puuid.chars().last().unwrap())
+        );
+    }
+    assert!(
+        live.participants[5..]
+            .iter()
+            .all(|p| p.riot_name.is_empty())
+    );
+    let jobs = live_jobs(&w.state, &cfg, &s, &live, &c.active, g, connection);
+    assert_eq!(jobs.len(), 10);
+    start(&w.state);
+    ranks::Loader::new(w.commands.ranks.clone()).dispatch(&c, &w.state, g, &live);
+    let ranks = w.commands.ranks.lock().unwrap().take_pending();
+    assert_eq!(ranks.len(), 10);
+    let mut summaries = vec![];
+    for job in jobs {
+        let state = w.state.clone();
+        let mut db = Storage::open(":memory:")?;
+        cfg.save(&db)?;
+        db.save_session_cache(&s)?;
+        summaries.push(thread::spawn(move || {
+            SUMMARY_PORT.set(port);
+            job.run(&mut db, &state, &mpsc::channel().0).unwrap();
+            assert!(db.list_matches().unwrap().is_empty());
+        }));
+    }
+    let mut requests = collect(&listener, 30);
+    for i in 0..10 {
+        let uid = id(i);
+        let mut profile = json!({"puuid":uid,"gameName":format!("Player{i}"),"tagLine":"ABC"});
+        if i != 9 {
+            profile["privacy"] = json!(if i >= 5 { "PRIVATE" } else { "PUBLIC" });
+        }
+        reply(
+            requests.remove(&format!("profile/{uid}")).unwrap(),
+            200,
+            profile,
+        );
+    }
+    wait_for(|| w.state.lock().unwrap().privacy.names.len() == 9);
+    let frame = publish_names(
+        &mut w.state.lock().unwrap(),
+        &s,
+        &mut live,
+        &w.commands.picks,
+    )
+    .unwrap();
+    for p in &live.participants {
+        assert!(!p.riot_name.is_empty());
+        assert_eq!(
+            w.profile_hidden(&s.puuid, "HN1", &p.puuid, &p.riot_name),
+            (5..9).any(|i| id(i) == p.puuid)
+        );
+    }
+    assert_eq!(
+        live.participants[5].premade_group_id.as_deref(),
+        Some("team:200:42")
+    );
+    assert_eq!(
+        live.participants[5].premade_group_id,
+        live.participants[6].premade_group_id
+    );
+    for i in 0..10 {
+        let uid = id(i);
+        reply(
+            requests.remove(&format!("summary/{uid}")).unwrap(),
+            200,
+            json!({"games":[{"gameId":101,"participants":[{"puuid":uid,"kills":3},{"puuid":"unnamed"}]}]}),
+        );
+        reply(
+            requests.remove(&format!("rank/{uid}")).unwrap(),
+            200,
+            json!({"queueMap":{"RANKED_SOLO_5x5":{"tier":"MASTER","leaguePoints":17}}}),
+        );
+    }
+    for h in summaries.into_iter().chain(ranks.into_values()) {
+        h.join().unwrap();
+    }
+    let snap = w.live_snapshot(&s.puuid, &live, frame).unwrap();
+    assert_eq!(snap.solo_ranks.len(), 10);
+    assert_eq!(snap.games[0].0.participants.len(), 10);
+    for i in 5..9 {
+        assert!(matches!(
+            snap.solo_rank(&id(i)),
+            SoloRank::Ranked { lp: 17, .. }
+        ));
+    }
+    {
+        let mut st = w.state.lock().unwrap();
+        st.deny(&id(5), 403, s.expires_at);
+        st.rank_denied.insert(id(5));
+    }
+    let snap = w.live_snapshot(&s.puuid, &live, frame).unwrap();
+    assert_eq!(snap.solo_ranks.len(), 9);
+    assert_eq!(snap.games[0].0.participants.len(), 9);
+    assert_eq!(
+        live_jobs(&w.state, &cfg, &s, &live, &c.active, g, connection).len(),
+        9
     );
     Ok(())
 }

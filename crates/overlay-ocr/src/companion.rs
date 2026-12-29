@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub(crate) use win::{badge, scan_above};
+pub(crate) use win::{LayerId, badge, scan_above};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -77,6 +77,7 @@ pub struct Frame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Moved,
+    Hide,
     Collapsed(bool),
     Page(usize),
     Tab(usize),
@@ -409,20 +410,24 @@ pub(crate) mod layout {
                 return None;
             }
             let unit = self.font * 2;
-            if self.tiles[0].rect.w == unit * 3 {
-                return Some(if x < unit {
-                    Event::Moved
-                } else {
-                    Event::Collapsed(false)
-                });
-            }
-            if d <= unit {
-                return Some(Event::Collapsed(true));
-            }
-            if self.pages > 1 && d <= unit * 3 {
-                return Some(Event::Page(if d <= unit * 2 { 1 } else { self.pages - 1 }));
-            }
-            Some(Event::Moved)
+            self.controls()
+                .nth(((d - 1) / unit) as usize)
+                .map(|(_, event)| event)
+                .or(Some(Event::Moved))
+        }
+
+        // Right to left, each button occupies two font widths.
+        pub fn controls(&self) -> impl Iterator<Item = (&'static str, Event)> {
+            let folded = self.tiles[0].rect.w == self.font * 6;
+            let paging = !folded && self.pages > 1;
+            [
+                Some(("×", Event::Hide)),
+                Some((if folded { "+" } else { "−" }, Event::Collapsed(!folded))),
+                paging.then_some(("›", Event::Page(1))),
+                paging.then_some(("‹", Event::Page(self.pages - 1))),
+            ]
+            .into_iter()
+            .flatten()
         }
     }
     #[test]
@@ -464,9 +469,9 @@ pub(crate) mod layout {
             }
             assert_eq!(x, header.w);
             assert_eq!(normal.hit_at(0, 0), Some(Event::Moved));
-            assert_eq!(normal.hit_at(header.w - 1, 0), Some(Event::Collapsed(true)));
+            assert_eq!(normal.hit_at(header.w - 1, 0), Some(Event::Hide));
             assert_eq!(
-                normal.hit_at(header.w - 3 * normal.font, 0),
+                normal.hit_at(header.w - 5 * normal.font, 0),
                 Some(Event::Page(1))
             );
             assert_eq!(normal.hit_at(1, header.h), None);
@@ -485,7 +490,7 @@ pub(crate) mod layout {
             assert_eq!(small.hit_at(1, 1), Some(Event::Moved));
             assert_eq!(
                 small.hit_at(small.tiles[0].rect.w - 1, 1),
-                Some(Event::Collapsed(false))
+                Some(Event::Hide)
             );
         }
     }
@@ -869,7 +874,7 @@ pub(crate) mod layout {
             },
             lines: vec![row(
                 if p.folded {
-                    "展开 ＋".into()
+                    String::new()
                 } else if pages == 1 {
                     f.title.clone()
                 } else {
@@ -1003,8 +1008,8 @@ mod tests {
                 }
                 seen.extend_from_slice(lines);
                 let right = a.tiles[0].rect.w;
-                assert_eq!(a.hit(right - 5 * a.font), Some(Event::Page(pages - 1)));
-                let Some(Event::Page(step)) = a.hit(right - 3 * a.font) else {
+                assert_eq!(a.hit(right - 7 * a.font), Some(Event::Page(pages - 1)));
+                let Some(Event::Page(step)) = a.hit(right - 5 * a.font) else {
                     panic!()
                 };
                 pos.page = (pos.page + step) % pages;
@@ -1064,14 +1069,16 @@ mod tests {
             let right = a.tiles[0].rect.w;
             assert_eq!(a.hit(right), None);
             assert_eq!(a.hit(1), Some(Event::Moved));
-            assert_eq!(a.hit(right - 1), Some(Event::Collapsed(true)));
-            assert_eq!(a.hit(right - 3 * a.font), Some(Event::Page(1)));
-            assert_eq!(a.hit(right - 5 * a.font), Some(Event::Page(a.pages - 1)));
+            assert_eq!(a.hit(right - 3 * a.font), Some(Event::Collapsed(true)));
+            assert_eq!(a.hit(right - 1), Some(Event::Hide));
+            assert_eq!(a.hit(right - 5 * a.font), Some(Event::Page(1)));
+            assert_eq!(a.hit(right - 7 * a.font), Some(Event::Page(a.pages - 1)));
             p.folded = true;
             let b = plan(&f, &p, w, h, dpi).unwrap();
             assert_eq!(b.tiles.len(), 1);
             assert_eq!(b.hit(1), Some(Event::Moved));
-            assert_eq!(b.hit(b.tiles[0].rect.w - 1), Some(Event::Collapsed(false)));
+            assert_eq!(b.hit(3 * b.font), Some(Event::Collapsed(false)));
+            assert_eq!(b.hit(b.tiles[0].rect.w - 1), Some(Event::Hide));
         }
     }
     #[test]

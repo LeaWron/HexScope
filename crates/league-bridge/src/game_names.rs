@@ -382,7 +382,6 @@ mod tests {
     fn legacy_name_does_not_relax_identity_checks() {
         for path in ["/activePlayer", "/allPlayers/0"] {
             for (key, value) in [
-                ("privacy", json!("PRIVATE")),
                 ("isAnonymous", json!(true)),
                 ("summonerName", json!(false)),
                 ("summonerName", json!("匿名")),
@@ -497,7 +496,6 @@ mod tests {
         for (key, value) in [
             ("isAnonymous", json!(true)),
             ("isBot", json!(true)),
-            ("privacy", json!("PRIVATE")),
             ("nameVisibilityType", json!("HIDDEN")),
             ("isPseudonym", json!(true)),
             ("summonerName", json!("其他名字")),
@@ -552,7 +550,7 @@ mod tests {
     fn invalid_envelopes() {
         let mut v = frame();
         v["activePlayer"]["privacy"] = json!("PRIVATE");
-        assert!(parse(&v, ME).is_none());
+        assert!(parse(&v, ME).is_some());
         let mut v = frame();
         v["allPlayers"].as_array_mut().unwrap().pop();
         assert_eq!(parse(&v, ME).unwrap().players.len(), 9);

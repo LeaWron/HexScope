@@ -311,7 +311,7 @@ impl Dashboard {
 
     fn owner_record(&self, m: &MatchRecord, region: &str) -> bool {
         platform_code(&m.platform_id) == region
-            && m.participants.iter().any(|p| p.puuid == self.account && history_visible(m, p))
+            && m.participants.iter().any(|p| p.puuid == self.account && Self::history_sample(m, p))
             && !self.players.pages.temporary.contains(&(crate::platform_code(&m.platform_id), m.game_id))
     }
 
@@ -326,26 +326,47 @@ impl Dashboard {
         }
     }
 
+    pub(super) fn idle_controls(&mut self, ui: &mut Ui, mut i: usize) {
+        let region = platform_code(&self.games[i].platform_id);
+        let older = (i + 1..self.games.len()).find(|&j| self.owner_record(&self.games[j], &region));
+        let newer = (0..i).rev().find(|&j| self.owner_record(&self.games[j], &region));
+        if let Some(j) = older && ui.button("上一场").clicked() {
+            i = j;
+            self.review_key = self.game_key(i);
+        }
+        if let Some(j) = newer && ui.button("下一场").clicked() {
+            i = j;
+            self.review_key = self.game_key(i);
+        }
+        if self.index != i {
+            self.index = i;
+            self.analyze();
+        }
+        let m = &self.games[i];
+        if let Some(p) = m.participants.iter().find(|p| p.puuid == self.account) {
+            let records = Self::records(&self.db, &self.games, &self.details);
+            ui.text(format!("{} · {} · {} · {}", match_mode(m), start_label(records.start(m), true),
+                records.compact_result(p), self.hero_label(p.champion_id)));
+        }
+        if ui.button("完整复盘").clicked() {
+            self.open_review(i);
+        }
+    }
+
     pub(super) fn idle_record(&mut self) -> Option<usize> {
         self.login.as_ref()?;
-        if let Some(key) = &self.review_key {
-            let region = self.review_region()?;
-            // Player tabs share index with the comparison and may have moved it.
-            let index = if self.game_key(self.index).as_ref() == Some(key) {
-                self.index
-            } else {
-                self.locate_game(key)?
-            };
-            if !self.owner_record(&self.games[index], &region) {
-                return None;
-            }
-            if self.index != index {
-                self.index = index;
-                self.analyze();
-            }
-            return Some(index);
-        }
         let region = self.review_region()?;
+        if let Some(key) = &self.review_key {
+            let current = if self.game_key(self.index).as_ref() == Some(key) {
+                Some(self.index)
+            } else {
+                self.locate_game(key)
+            };
+            if let Some(i) = current.filter(|&i| self.owner_record(&self.games[i], &region)) {
+                return Some(i);
+            }
+            self.review_key = None;
+        }
         if let Some((owner, platform, index)) = &self.idle_latest
             && owner == &self.account && core_model::same_platform(platform, &region)
         {

@@ -151,7 +151,7 @@ impl Lookup {
                 match reply {
                     Ok(()) => (),
                     Err(e @ (lookup::Error::IdentityUnavailable | lookup::Error::Stale |
-                        lookup::Error::Unauthorized | lookup::Error::Forbidden | lookup::Error::Hidden)) => {
+                        lookup::Error::Unauthorized | lookup::Error::Forbidden)) => {
                         self.history_error(e);
                         return;
                     }
@@ -209,8 +209,7 @@ impl Lookup {
         }
         if matches!(
             e,
-            lookup::Error::Hidden
-                | lookup::Error::IdentityUnavailable
+            lookup::Error::IdentityUnavailable
                 | lookup::Error::Forbidden
                 | lookup::Error::Unauthorized
         ) {
@@ -870,6 +869,8 @@ fn player_lookup_remote_view() -> Result<()> {
         };
         20
     ];
+    v.0.players.lookup.history_error(lookup::Error::Hidden);
+    assert_eq!(v.0.players.lookup.records.len(), 20);
     v.0.players.lookup.history_error(lookup::Error::Busy);
     assert!(v.0.players.lookup.retry_after.is_some());
     v.0.players.lookup.history_error(lookup::Error::RateLimited);

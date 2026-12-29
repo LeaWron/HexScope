@@ -1,5 +1,5 @@
 use super::*;
-use crate::companion::{Hud, Mode};
+use crate::companion::{Hud, LayerId, Mode};
 use std::{
     mem::{size_of, zeroed},
     ptr::null_mut,
@@ -136,6 +136,7 @@ impl Target {
 }
 
 struct Button {
+    layer: LayerId,
     hint: Hint,
     offer: Vec<i64>,
     origin: (i32, i32),
@@ -154,6 +155,7 @@ impl Button {
             h.text.clone()
         };
         crate::companion::badge(
+            self.layer,
             hwnd,
             self.origin,
             self.rect,
@@ -235,7 +237,18 @@ impl Bars {
         send: mpsc::Sender<(i64, Vec<i64>)>,
         active: impl Fn() -> bool,
     ) -> R<Self> {
+        Self::show_checked(t, hints, send, active, || t.uncovered())
+    }
+
+    fn show_checked(
+        t: Target,
+        hints: &[Hint],
+        send: mpsc::Sender<(i64, Vec<i64>)>,
+        active: impl Fn() -> bool,
+        uncovered: impl Fn() -> R<()>,
+    ) -> R<Self> {
         unsafe {
+            PeekMessageW(&mut zeroed(), null_mut(), 0, 0, PM_NOREMOVE);
             let row = badge_row(
                 t.w,
                 t.h,
@@ -275,13 +288,14 @@ impl Bars {
                 let text = h.text.clone();
                 let height = badge_height(font, text.lines().count() as i32);
                 let y = bar_top(t.h, h.y, height).ok_or(DRAW)?;
+                let layer = LayerId(2, bars.windows.len(), hints.len());
                 let win = CreateWindowExW(
-                    WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
                     class,
                     null_mut(),
                     WS_POPUP,
-                    0,
-                    0,
+                    t.x + x,
+                    t.y + y,
                     width,
                     height,
                     null_mut(),
@@ -290,10 +304,11 @@ impl Bars {
                     null_mut(),
                 );
                 if win.is_null() {
+                    layer.report(win, GetLastError());
                     return Err(DRAW.into());
                 }
                 bars.windows.push(win);
-                t.uncovered()?;
+                uncovered()?;
                 let rect = crate::companion::Rect {
                     x,
                     y,
@@ -301,6 +316,7 @@ impl Bars {
                     h: height,
                 };
                 let button = Box::new(Button {
+                    layer,
                     hint: h.clone(),
                     offer: hints.iter().map(|hint| hint.id).collect(),
                     origin: (t.x, t.y),
@@ -310,13 +326,21 @@ impl Bars {
                     pressed: Default::default(),
                     send: send.clone(),
                 });
-                SetWindowLongPtrW(win, GWLP_USERDATA, (&*button as *const Button) as isize);
+                SetLastError(0);
+                if SetWindowLongPtrW(win, GWLP_USERDATA, (&*button as *const Button) as isize) == 0
+                {
+                    let error = GetLastError();
+                    if error != 0 {
+                        layer.report(win, error);
+                        return Err(DRAW.into());
+                    }
+                }
                 bars.buttons.push(button);
                 if !active() || !bars.buttons.last().unwrap().paint(win) {
                     return Err(DRAW.into());
                 }
             }
-            t.uncovered()?;
+            uncovered()?;
             Ok(bars)
         }
     }
@@ -346,7 +370,10 @@ impl Display {
     }
 }
 pub struct Screen {
-    clicks: (mpsc::Sender<(i64, Vec<i64>)>, mpsc::Receiver<(i64, Vec<i64>)>),
+    clicks: (
+        mpsc::Sender<(i64, Vec<i64>)>,
+        mpsc::Receiver<(i64, Vec<i64>)>,
+    ),
     face: CardFace,
     visibility: usize,
     pipe: Pipeline,
@@ -650,4 +677,48 @@ pub fn choice_button((win, w, h): (usize, i32, i32)) -> Option<(bool, f32, f32)>
             (point.y - t.y) as f32 / h as f32,
         ))
     }
+}
+
+#[cfg(test)]
+impl Screen {
+    pub(crate) fn first_bar_pixels() {
+        thread::spawn(|| {
+            let _dpi = Dpi::enter().unwrap();
+            let t = Target {
+                win: unsafe { GetDesktopWindow() } as usize,
+                pid: 0,
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            };
+            let hints = [0.3, 0.52, 0.74].map(|x| Hint {
+                id: 1,
+                selected: false,
+                x,
+                y: 0.4,
+                text: "A".into(),
+                preferred: true,
+            });
+            let bars =
+                Bars::show_checked(t, &hints, mpsc::channel().0, || true, || Ok(())).unwrap();
+            assert_eq!(bars.windows.len(), 3);
+            for (i, &hwnd) in bars.windows.iter().enumerate() {
+                let b = &bars.buttons[i];
+                assert_eq!(
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) },
+                    (&**b as *const Button) as isize
+                );
+                b.layer.check_pixel(hwnd, b.rect, 0x97f756, 8);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "interactive desktop, also run by synthetic_header_drag"]
+fn first_choice_button_pixels() {
+    Screen::first_bar_pixels();
 }

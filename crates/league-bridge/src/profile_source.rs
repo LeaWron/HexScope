@@ -67,9 +67,13 @@ impl<'de> serde::Deserialize<'de> for Row {
 pub(super) fn local_region(v: &Value, region: &str) -> bool {
     player_search::same_region(v, region)
         && !["region", "rsoPlatformId"].iter().any(|k| {
-            v.get(*k).is_some_and(|x| {
-                !x.as_str()
-                    .is_some_and(|r| player_search::same_platform(r, region))
+            v.get(*k).filter(|x| !x.is_null()).is_some_and(|x| {
+                !x.as_str().is_some_and(|r| {
+                    r.is_empty()
+                        || player_search::same_platform(r, region)
+                        || (["CN", "TENCENT"].iter().any(|v| r.eq_ignore_ascii_case(v))
+                            && player_search::cn_region(region).is_some())
+                })
             })
         })
 }
@@ -113,6 +117,9 @@ fn current_riot_id(v: &Value) -> bool {
             .all(|k| v.get(*k).is_none_or(|x| x == "" || x == name))
 }
 
+pub(super) fn private(v: &Value) -> bool {
+    v["privacy"] == "PRIVATE" || v["profilePrivacy"] == "PRIVATE" || v["isPrivate"] == true
+}
 pub(super) fn disclosure(v: &Value, id: &str) -> Check {
     if !identity(id) {
         return Err(Ambiguous);
@@ -152,7 +159,7 @@ pub(super) fn disclosure(v: &Value, id: &str) -> Check {
             Some(_) => uncertain = true,
         }
     }
-    if v["privacy"] == "PRIVATE" || v["profilePrivacy"] == "PRIVATE" || v["isPrivate"] == true {
+    if private(v) {
         return Err(Private);
     }
     if uncertain

@@ -39,6 +39,16 @@ mod installed_smoke;
 
 #[derive(Clone, Copy, Debug)]
 pub enum DiagEvent {
+    Window {
+        kind: u8, // 0 draft, 1 HUD, 2 choice button
+        index: usize,
+        total: usize,
+        visible: bool,
+        topmost: bool,
+        width: i32,
+        height: i32,
+        error: u32,
+    },
     Capture {
         width: i32,
         height: i32,

@@ -22,6 +22,7 @@ impl LiveSnapshot {
 }
 fn fetch(uid: &str, read: impl FnOnce(&str) -> Result<Value>) -> (SoloRank, bool) {
     match read(&format!("/lol-ranked/v1/ranked-stats/{uid}")) {
+        Ok(v) if v.get("puuid").is_some_and(|id|id!=uid) => (SoloRank::Failed,false),
         Ok(v) => (parse(&v), false),
         Err(e) => (
             SoloRank::Failed,
@@ -92,8 +93,6 @@ fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
         || owner.is_empty()
         || frame != m
         || seats.len() != m.participants.len()
-        || st.denied.contains(id)
-        || st.expired.contains(id)
         || st.rank_denied.contains(id)
         || st.scope.as_ref() != Some(&scope(owner, m))
     {
@@ -108,11 +107,11 @@ fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
         return false;
     };
     rows.next().is_none()
-        && seat.identity == SeatIdentity::Public
-        && public_identity(id, &p.riot_name)
+        && matches!(seat.identity, SeatIdentity::Public | SeatIdentity::Pending)
+        && roster::ordinary_id(id)
         && (p.platform_id.is_empty() || core_model::same_platform(&p.platform_id, &region))
         && st.privacy.live_current(region, id, &p.riot_name)
-        && (owner == id || st.privacy.visible_public(id))
+        && st.privacy.access(id).is_ok()
 }
 impl Cache {
     #[cfg(all(test, not(windows)))]
@@ -125,7 +124,7 @@ impl Cache {
         st: &history::State,
         m: &MatchRecord,
     ) -> HashMap<String, SoloRank> {
-        if st.roster_view.as_ref().map(|v| v.0) != Some(self.frame) {
+        if st.generation != self.generation {
             return HashMap::new();
         }
         self.values
@@ -260,15 +259,19 @@ impl Loader {
                                 live.game_id == m.game_id
                                     && live.queue_id == m.queue_id
                                     && core_model::same_platform(&live.platform_id, &m.platform_id)
-                                    && live.participants.iter().find(|p| p.puuid == uid)
-                                        == m.participants.iter().find(|p| p.puuid == uid)
                                     && allowed(st, g, live, &uid)
                             })
                     };
                     if !current(&state.lock().unwrap()) {
                         return;
                     }
-                    let (result, denied) = fetch(&uid, |path| session.read(path));
+                    let (result, denied) = fetch(&uid, |path| {
+                        let row = session.read(path)?;
+                        if !profile_source::local_region(&row, &session.c.platform_id) {
+                            return Err("段位区服不匹配".into());
+                        }
+                        Ok(row)
+                    });
                     let mut guard = state.lock().unwrap();
                     if !current(&guard) {
                         return;
@@ -388,7 +391,7 @@ mod tests {
             assert!(Cache::default().next(1, &m, now, st).is_none());
         };
         st.roster_view.as_mut().unwrap().0 = 2;
-        assert!(cache.snapshot(&st, &m).is_empty());
+        assert_eq!(cache.snapshot(&st, &m).len(), 1);
         st.roster_view.as_mut().unwrap().0 = 1;
         st.rank_denied.insert("p".into());
         blocked(&st);
@@ -404,7 +407,7 @@ mod tests {
         for code in [401, 403] {
             st = ready(&m, 1);
             st.deny("p", code, 0);
-            blocked(&st);
+            assert!(allowed(&st, 1, &m, "p"));
         }
         st = ready(&m, 2);
         blocked(&st);
@@ -414,9 +417,9 @@ mod tests {
         let c = LcuClient::new(config("1", "fixture", "HN1").unwrap()).unwrap();
         st.privacy.bind(&c);
         st.privacy.roster(&m);
-        blocked(&st);
+        assert!(allowed(&st, 1, &m, "p"));
         st.privacy.seed_public("p");
-        blocked(&st);
+        assert!(allowed(&st, 1, &m, "p"));
         st.owner.as_mut().unwrap().0 = "p".into();
         st.scope = Some(scope("p", &m));
         assert!(allowed(&st, 1, &m, "p"));

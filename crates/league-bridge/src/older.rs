@@ -492,6 +492,9 @@ fn checked_rows_with_results(
 ) -> Outcome<MatchRecord> {
     let v: Value = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
     for info in [&v, &v["json"], &v["info"], &v["metadata"]] {
+        if !player_search::disclosed(info) {
+            return Err(Error::Invalid);
+        }
         for field in [
             "platformId",
             "platformID",
@@ -499,18 +502,38 @@ fn checked_rows_with_results(
             "currentPlatformId",
             "rsoPlatformId",
         ] {
-            if let Some(p) = info.get(field)
-                && !p
-                    .as_str()
-                    .is_some_and(|id| player_search::same_platform(id, region))
+            if let Some(p) = info.get(field).filter(|v| !v.is_null() && *v != "")
+                && !p.as_str().is_some_and(|id| {
+                    player_search::same_platform(id, region)
+                        || (player_search::cn_region(region).is_some()
+                            && ["CN", "TENCENT"].iter().any(|r| id.eq_ignore_ascii_case(r)))
+                })
             {
                 return Err(Error::CrossRegion);
             }
         }
     }
+    let info = v.get("json").or_else(|| v.get("info")).unwrap_or(&v);
+    for p in info["participants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["puuid"] == player)
+    {
+        if !profile_source::local_region(p, region) {
+            return Err(Error::CrossRegion);
+        }
+        if !roster::consistent_ids(p, player)
+            || !roster::name_visible(p)
+            || p["visibility"] == "HIDDEN"
+            || p["private"] == true
+        {
+            return Err(Error::Invalid);
+        }
+    }
     let m = parse_sgp_match(region, &v, summary.then_some(player), details)
         .map_err(|_| Error::Invalid)?;
-    if !m.participants.iter().any(|p| p.puuid == player) {
+    if m.participants.iter().filter(|p| p.puuid == player).count() != 1 {
         return Err(Error::Invalid);
     }
     Ok(m)

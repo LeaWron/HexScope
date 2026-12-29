@@ -202,7 +202,8 @@ fn draft_target(bound: Option<Target>, draft: isize) -> Option<Target> {
                         while ancestor != candidate.root {
                             let mut bounds = zeroed();
                             let mut origin = zeroed();
-                            if ancestor.is_null() || !seen.insert(ancestor)
+                            if ancestor.is_null()
+                                || !seen.insert(ancestor)
                                 || IsWindowVisible(ancestor) == 0
                                 || GetClientRect(ancestor, &mut bounds) == 0
                                 || ClientToScreen(ancestor, &mut origin) == 0
@@ -213,7 +214,9 @@ fn draft_target(bound: Option<Target>, draft: isize) -> Option<Target> {
                             let y = p.y.max(origin.y);
                             let w = (p.x + p.w).min(origin.x + bounds.right) - x;
                             let h = (p.y + p.h).min(origin.y + bounds.bottom) - y;
-                            if w <= 0 || h <= 0 { return 1; }
+                            if w <= 0 || h <= 0 {
+                                return 1;
+                            }
                             p = Rect { x, y, w, h };
                             ancestor = GetParent(ancestor);
                         }
@@ -398,7 +401,7 @@ unsafe extern "system" {
     fn DwmGetWindowAttribute(hwnd: HWND, attr: u32, value: *mut u32, size: u32) -> i32;
 }
 
-fn blocks(hwnd: HWND) -> bool {
+fn layer_properties(hwnd: HWND) -> crate::capture::Layer {
     unsafe {
         const DWMWA_CLOAKED: u32 = 14;
         let mut cloak = 0;
@@ -417,7 +420,6 @@ fn blocks(hwnd: HWND) -> bool {
             transparent: style & WS_EX_TRANSPARENT != 0,
             tool_or_noactivate: style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0,
         }
-        .blocks()
     }
 }
 
@@ -442,7 +444,7 @@ pub(crate) fn scan_above(
                 || IsIconic(above) != 0
                 || own(above)
                 || own_layer(above)
-                || !blocks(above)
+                || !layer_properties(above).blocks()
             {
                 skipped += 1;
                 continue;
@@ -545,10 +547,47 @@ unsafe extern "system" fn header_proc(
     }
 }
 
-fn create_tile(head: bool) -> HWND {
+#[derive(Clone, Copy)]
+pub(crate) struct LayerId(pub u8, pub usize, pub usize);
+
+impl LayerId {
+    pub(crate) fn report(self, hwnd: HWND, mut error: u32) -> Option<Rect> {
+        unsafe {
+            let mut r: RECT = zeroed();
+            let measured = !hwnd.is_null() && GetWindowRect(hwnd, &mut r) != 0;
+            if !measured && !hwnd.is_null() && error == 0 {
+                error = GetLastError();
+            }
+            let visible = !hwnd.is_null() && IsWindowVisible(hwnd) != 0;
+            let topmost =
+                !hwnd.is_null() && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            let width = r.right - r.left;
+            let height = r.bottom - r.top;
+            crate::diagnose(crate::DiagEvent::Window {
+                kind: self.0,
+                index: self.1,
+                total: self.2,
+                visible,
+                topmost,
+                width,
+                height,
+                error,
+            });
+            (measured && visible && topmost).then_some(Rect {
+                x: r.left,
+                y: r.top,
+                w: width,
+                h: height,
+            })
+        }
+    }
+}
+
+fn create_tile(head: bool, origin: (i32, i32), r: Rect, id: LayerId) -> HWND {
     unsafe {
         let h = CreateWindowExW(
-            WS_EX_TOOLWINDOW
+            WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE
                 | WS_EX_LAYERED
                 | if !head { WS_EX_TRANSPARENT } else { 0 },
@@ -560,16 +599,19 @@ fn create_tile(head: bool) -> HWND {
                 } else {
                     0
                 },
-            0,
-            0,
-            0,
-            0,
+            origin.0 + r.x,
+            origin.1 + r.y,
+            r.w,
+            r.h,
             null_mut(),
             null_mut(),
             null_mut(),
             null_mut(),
         );
-        if head && !h.is_null() && SetWindowSubclass(h, header_proc, 1, 0) == 0 {
+        if h.is_null() {
+            id.report(h, GetLastError());
+        } else if head && SetWindowSubclass(h, header_proc, 1, 0) == 0 {
+            id.report(h, GetLastError());
             DestroyWindow(h);
             return null_mut();
         }
@@ -596,6 +638,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
             return;
         }
+        PeekMessageW(&mut zeroed(), null_mut(), 0, 0, PM_NOREMOVE);
         let mut positions = [Position::default(), Position::default()];
         let mut ws: Vec<Window> = vec![];
         let mut prev: Option<(Target, Plan)> = None;
@@ -605,6 +648,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
         let mut typing = [false; 128];
         let mut drag_context = None;
         let mut last_style = Hud::game_style();
+        let mut closed_epoch = None;
         let mut epoch = 0;
         let mut chord = Chord::default();
         let mut rejected = None;
@@ -679,6 +723,19 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                                 handled = true;
                                 if let Some(mut event) = plan.hit_at(x, y) {
                                     match event {
+                                        Event::Hide => {
+                                            let state = &HIDDEN[Mode::Game as usize];
+                                            let epoch = state.load(Ordering::Acquire);
+                                            let next = epoch.wrapping_add(1);
+                                            if epoch & 1 == 0
+                                                && state.compare_exchange(
+                                                    epoch, next, Ordering::AcqRel, Ordering::Acquire,
+                                                ).is_ok()
+                                            {
+                                                closed_epoch = Some(next);
+                                            }
+                                            continue;
+                                        }
                                         Event::Collapsed(c) => {
                                             p.folded = c;
                                             FOLD[f.mode as usize].store(c, Ordering::Relaxed)
@@ -774,12 +831,13 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                             {
                                 return None;
                             }
-                            let hwnd = create_tile(false);
+                            let id = LayerId(0, ws.len(), plan.tiles.len());
+                            let hwnd = create_tile(false, (t.x, t.y), tile.rect, id);
                             if hwnd.is_null() {
                                 return None;
                             }
                             ws.push(Window(hwnd));
-                            if !paint(hwnd, (t.x, t.y), tile, &plan, false, None, None) {
+                            if !paint(id, hwnd, (t.x, t.y), tile, &plan, false, None, None) {
                                 return None;
                             }
                         }
@@ -836,7 +894,8 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     if !visible(t, &plan, &ws, &[]) {
                         return None;
                     }
-                    let hwnd = create_tile(false);
+                    let id = LayerId(0, 0, 1);
+                    let hwnd = create_tile(false, (t.x, t.y), rect, id);
                     if hwnd.is_null() {
                         return None;
                     }
@@ -847,7 +906,16 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                             && live(stamp.elapsed(), mail.lock().unwrap().revision != revision)
                     };
                     if !valid()
-                        || !paint(hwnd, (t.x, t.y), &plan.tiles[0], &plan, false, None, None)
+                        || !paint(
+                            id,
+                            hwnd,
+                            (t.x, t.y),
+                            &plan.tiles[0],
+                            &plan,
+                            false,
+                            None,
+                            None,
+                        )
                         || !valid()
                     {
                         return None;
@@ -943,9 +1011,14 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     }
                     ws.truncate(plan.tiles.len());
                     for (i, tile) in plan.tiles.iter().enumerate() {
+                        let id = LayerId(1, i, plan.tiles.len());
                         if i == ws.len() {
-                            let hwnd =
-                                create_tile(i == 0 || (i == 1 && f.search_results.is_some()));
+                            let hwnd = create_tile(
+                                i == 0 || (i == 1 && f.search_results.is_some()),
+                                (t.x, t.y),
+                                tile.rect,
+                                id,
+                            );
                             if hwnd.is_null() {
                                 return None;
                             }
@@ -953,7 +1026,16 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         }
                         if GetForegroundWindow() != t.win
                             || !live(stamp.elapsed(), mail.lock().unwrap().epoch != epoch)
-                            || !paint(ws[i].0, (t.x, t.y), tile, &plan, i == 0, Some(style), None)
+                            || !paint(
+                                id,
+                                ws[i].0,
+                                (t.x, t.y),
+                                tile,
+                                &plan,
+                                i == 0,
+                                Some(style),
+                                None,
+                            )
                         {
                             return None;
                         }
@@ -970,9 +1052,19 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
             prev = next;
         }
         clear(&mut ws, &mut drag);
+        // Only undo this worker's close action, never a subsequent shortcut.
+        if let Some(epoch) = closed_epoch {
+            let _ = HIDDEN[Mode::Game as usize].compare_exchange(
+                epoch,
+                epoch.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 }
 pub(crate) fn badge(
+    id: LayerId,
     hwnd: HWND,
     origin: (i32, i32),
     rect: Rect,
@@ -1006,6 +1098,7 @@ pub(crate) fn badge(
         limits: (0, 0),
     };
     paint(
+        id,
         hwnd,
         origin,
         &p.tiles[0],
@@ -1023,6 +1116,7 @@ pub(crate) fn badge(
 }
 
 fn paint(
+    id: LayerId,
     hwnd: HWND,
     origin: (i32, i32),
     tile: &Tile,
@@ -1049,6 +1143,8 @@ fn paint(
         info.bmiHeader.biBitCount = 32;
         let mut bits = null_mut();
         let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let first = IsWindowVisible(hwnd) == 0;
+        let mut error = 0;
         let ok = !bits.is_null()
             && render(dc, bmp, tile, p, head, border, || {
                 if let Some(style) = style {
@@ -1061,44 +1157,60 @@ fn paint(
                         round_badge(pixels, r.w, r.h, p.font, color);
                     }
                 }
-                UpdateLayeredWindow(
-                    hwnd,
-                    null_mut(),
-                    &POINT {
-                        x: origin.0 + r.x,
-                        y: origin.1 + r.y,
-                    },
-                    &SIZE { cx: r.w, cy: r.h },
-                    dc,
-                    &POINT { x: 0, y: 0 },
-                    0,
-                    &BLENDFUNCTION {
-                        BlendOp: 0,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: if style.is_some() { 255 } else { 242 },
-                        AlphaFormat: if style.is_some() {
-                            AC_SRC_ALPHA as u8
-                        } else {
-                            0
+                #[cfg(test)]
+                {
+                    assert_ne!(GdiFlush(), 0);
+                    let dib = std::slice::from_raw_parts(bits.cast::<u8>(), len);
+                    assert!(dib.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]),
+                        "empty DIB for layer {}", id.1);
+                }
+                let submit = || {
+                    UpdateLayeredWindow(
+                        hwnd,
+                        null_mut(),
+                        &POINT {
+                            x: origin.0 + r.x,
+                            y: origin.1 + r.y,
                         },
-                    },
-                    ULW_ALPHA,
-                ) != 0
+                        &SIZE { cx: r.w, cy: r.h },
+                        dc,
+                        &POINT { x: 0, y: 0 },
+                        0,
+                        &BLENDFUNCTION {
+                            BlendOp: 0,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: if style.is_some() { 255 } else { 242 },
+                            AlphaFormat: if style.is_some() {
+                                AC_SRC_ALPHA as u8
+                            } else {
+                                0
+                            },
+                        },
+                        ULW_ALPHA,
+                    ) != 0
+                };
+                if !submit() {
+                    error = GetLastError();
+                    return false;
+                }
+                if first {
+                    // ShowWindow returns prior visibility, not success. Re-submit
+                    // the same premultiplied DIB after the visibility transition.
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    if !submit() {
+                        error = GetLastError();
+                        return false;
+                    }
+                }
+                true
             });
         DeleteDC(dc);
         DeleteObject(bmp);
         if !ok {
+            id.report(hwnd, error);
             return false;
         }
-        crate::capture::drawn::publish(
-            hwnd,
-            Rect {
-                x: origin.0 + r.x,
-                y: origin.1 + r.y,
-                ..r
-            },
-        );
-        SetWindowPos(
+        if SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             0,
@@ -1106,7 +1218,21 @@ fn paint(
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        ) != 0
+        ) == 0
+        {
+            id.report(hwnd, GetLastError());
+            return false;
+        }
+        let rect = Rect {
+            x: origin.0 + r.x,
+            y: origin.1 + r.y,
+            ..r
+        };
+        if id.report(hwnd, 0) != Some(rect) {
+            return false;
+        }
+        crate::capture::drawn::publish(hwnd, rect);
+        true
     }
 }
 
@@ -1226,12 +1352,8 @@ fn render(
                 }
                 bounds.left = p.font + 3;
             }
-            if head && !compact {
-                for (i, c) in ["−", "›", "‹"]
-                    .iter()
-                    .take(if p.pages > 1 { 3 } else { 1 })
-                    .enumerate()
-                {
+            if head {
+                for (i, (c, _)) in p.controls().enumerate() {
                     let right = r.w - i as i32 * 2 * p.font;
                     bounds.right = right - 2 * p.font;
                     draw(
@@ -1358,13 +1480,165 @@ fn render(
     }
 }
 
+#[cfg(test)]
+impl LayerId {
+    pub(crate) fn check_pixel(self, hwnd: HWND, expected: Rect, color: u32, tolerance: u8) {
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmFlush() -> i32;
+            fn DwmIsCompositionEnabled(enabled: *mut i32) -> i32;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> HANDLE;
+            fn CloseDesktop(desktop: HANDLE) -> i32;
+        }
+        unsafe {
+            assert_eq!(self.report(hwnd, 0), Some(expected), "layer {}", self.1);
+            let mut enabled = 0;
+            let composed = DwmIsCompositionEnabled(&mut enabled) >= 0 && enabled != 0;
+            let input = OpenInputDesktop(0, 0, 1); // DESKTOP_READOBJECTS
+            let interactive = !input.is_null();
+            if interactive {
+                CloseDesktop(input);
+            }
+            if composed && interactive {
+                assert_eq!(DwmFlush(), 0);
+            }
+            let point = POINT { x: expected.x + expected.w / 2, y: expected.y };
+            // WindowFromPoint can skip click-through layered windows.
+            let mut above = GetWindow(hwnd, GW_HWNDPREV);
+            let mut seen = std::collections::HashSet::new();
+            let mut clear = !MonitorFromPoint(point, MONITOR_DEFAULTTONULL).is_null();
+            while clear && !above.is_null() {
+                assert!(seen.insert(above));
+                if IsWindowVisible(above) != 0 && IsIconic(above) == 0 {
+                    let layer = layer_properties(above);
+                    if layer.cloaked || layer.alpha == Some(0) {
+                        above = GetWindow(above, GW_HWNDPREV);
+                        continue;
+                    }
+                    let mut rect = zeroed();
+                    clear = GetWindowRect(above, &mut rect) != 0 && PtInRect(&rect, point) == 0;
+                }
+                above = GetWindow(above, GW_HWNDPREV);
+            }
+            if !clear {
+                assert!(self.1 != 0 || !interactive, "first layer sample off-screen or covered");
+                eprintln!("layer {} off-screen or covered, checked DIB only", self.1);
+                return;
+            }
+            let desktop = GetDC(null_mut());
+            if desktop.is_null() && !interactive {
+                eprintln!("no input desktop or screen DC, checked DIB only");
+                return;
+            }
+            assert!(!desktop.is_null());
+            let dc = CreateCompatibleDC(desktop);
+            let bmp = CreateCompatibleBitmap(desktop, 1, 1);
+            let old = SelectObject(dc, bmp);
+            // Top edge, away from text and rounded corners. CAPTUREBLT
+            // includes the compositor's layered windows.
+            let ok = BitBlt(
+                dc,
+                0,
+                0,
+                1,
+                1,
+                desktop,
+                point.x,
+                point.y,
+                SRCCOPY | CAPTUREBLT,
+            );
+            let sample = GetPixel(dc, 0, 0);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), desktop);
+            if (ok == 0 || sample == u32::MAX || sample == 0) && (!interactive || !composed) {
+                eprintln!("layer {} empty screen capture (interactive={interactive}, DWM={composed}), checked DIB only", self.1);
+                return;
+            }
+            assert_ne!(ok, 0);
+            assert_ne!(sample, u32::MAX);
+            for shift in [0, 8, 16] {
+                assert!(
+                    ((sample >> shift) as u8).abs_diff((color >> shift) as u8) <= tolerance,
+                    "layer {} pixel {sample:x}, expected {color:x}",
+                    self.1
+                );
+            }
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "interactive desktop, also run by synthetic_header_drag"]
+    fn first_tile_pixels() {
+        for draft in [false, true] {
+            thread::spawn(move || unsafe {
+                assert!(
+                    !SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                        .is_null()
+                );
+                PeekMessageW(&mut zeroed(), null_mut(), 0, 0, PM_NOREMOVE);
+                let p = if draft {
+                    let badges = [0, 1].map(|i| DraftBadge {
+                        slot: Slot::Bench(i),
+                        text: "D 45.6%".into(),
+                        me: false,
+                    });
+                    draft_plan(&badges, 1280, 720).unwrap()
+                } else {
+                    let f = Frame {
+                        mode: Mode::Game,
+                        title: "HUD".into(),
+                        rows: vec![Row {
+                            text: "Body".into(),
+                            tone: Tone::Normal,
+                        }],
+                        ..Default::default()
+                    };
+                    plan(&f, &Position::default(), 1280, 720, 96).unwrap()
+                };
+                assert_eq!(p.tiles.len(), 2);
+                let mut windows = vec![];
+                for (i, tile) in p.tiles.iter().enumerate() {
+                    let id = LayerId(u8::from(!draft), i, 2);
+                    let head = !draft && i == 0;
+                    let win = Window(create_tile(head, (0, 0), tile.rect, id));
+                    assert!(!win.0.is_null());
+                    let style = (!draft).then_some(GameStyle {
+                        transparency: 0,
+                        ..Default::default()
+                    });
+                    assert!(paint(id, win.0, (0, 0), tile, &p, head, style, None));
+                    windows.push((id, win, tile.rect, head));
+                }
+                for (id, win, r, head) in &windows {
+                    id.check_pixel(
+                        win.0,
+                        *r,
+                        if *head { 0x54311b } else { 0x271a11 },
+                        if draft { 14 } else { 8 },
+                    );
+                }
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "run separately from other native window tests"]
     fn synthetic_header_drag() {
+        // CI selects this exact test. Exercise clean threads before creating back.
+        first_tile_pixels();
+        crate::screen::Screen::first_bar_pixels();
         #[link(name = "user32")]
         unsafe extern "system" {
             fn GetCapture() -> HWND;
@@ -1402,7 +1676,15 @@ mod tests {
             ShowWindow(back.0, SW_SHOWNOACTIVATE);
             let active = GetActiveWindow();
             let foreground = GetForegroundWindow();
-            let ws = [Window(create_tile(true)), Window(create_tile(false))];
+            let initial = plan(&frame, &Position::default(), 1280, 720, 96).unwrap();
+            let ws = [0, 1].map(|i| {
+                Window(create_tile(
+                    i == 0,
+                    (40, 40),
+                    initial.tiles[i].rect,
+                    LayerId(1, i, 2),
+                ))
+            });
             let head = ws[0].0;
             for (dpi, transparency) in [(96, 0), (120, 50), (144, 100), (192, 0)] {
                 let mut style = GameStyle {
@@ -1419,7 +1701,16 @@ mod tests {
                     assert_eq!(p.tiles.len(), 2);
                     for (i, tile) in p.tiles.iter().enumerate() {
                         let h = ws[i].0;
-                        assert!(paint(h, (40, 40), tile, &p, i == 0, Some(style), None));
+                        assert!(paint(
+                            LayerId(1, i, 2),
+                            h,
+                            (40, 40),
+                            tile,
+                            &p,
+                            i == 0,
+                            Some(style),
+                            None
+                        ));
                         let mut r = zeroed();
                         assert_ne!(GetWindowRect(h, &mut r), 0);
                         assert_eq!(
@@ -1508,15 +1799,16 @@ mod tests {
             assert!(p.pages > 1);
             assert_eq!(p.hit(-1), None);
             assert_eq!(p.hit(0), Some(Event::Moved));
-            assert_eq!(p.hit(r.w - 3 * p.font), Some(Event::Page(1)));
-            assert_eq!(p.hit(r.w - 1), Some(Event::Collapsed(true)));
+            assert_eq!(p.hit(r.w - 5 * p.font), Some(Event::Page(1)));
+            assert_eq!(p.hit(r.w - 3 * p.font), Some(Event::Collapsed(true)));
+            assert_eq!(p.hit(r.w - 1), Some(Event::Hide));
             assert_eq!(p.hit(r.w), None);
 
             let mut windows = Vec::new();
             unsafe {
                 for (i, tile) in p.tiles.iter().enumerate() {
                     let head = i == 0;
-                    let hwnd = create_tile(head);
+                    let hwnd = create_tile(head, (0, 0), tile.rect, LayerId(1, i, 2));
                     if head {
                         assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, 0, 0), HTCLIENT as isize);
                         assert_eq!(

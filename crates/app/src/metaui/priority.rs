@@ -55,10 +55,14 @@ impl Profile {
             return profile;
         };
         let mut ids = HashSet::new();
+        let duplicates: HashSet<_> = rows.iter().map(|r| r.id).filter(|id| !ids.insert(*id)).collect();
+        if hero.id <= 0 || duplicates.contains(&hero.id) {
+            return profile;
+        }
         let mut totals = HashMap::<i64, (f64, usize)>::new();
         for other in rows {
-            if other.id <= 0 || !ids.insert(other.id) {
-                return Self::default();
+            if other.id <= 0 || duplicates.contains(&other.id) {
+                continue;
             }
             if other.id == hero.id || other.games == 0 {
                 continue;
@@ -313,6 +317,13 @@ mod tests {
             }
         }
         assert_eq!(cues(&s, &d, &ids, &[], None), base());
+        let mut partial = s.clone();
+        for id in [0, 99999, 99999] {
+            let mut extra = s.champions[1].clone();
+            extra.id = id;
+            partial.champions.push(extra);
+        }
+        assert_eq!(cues(&partial, &d, &ids, &[], None), base());
         for h in &mut s.champions {
             for a in &mut h.augments {
                 a.win_rate = f64::NAN;

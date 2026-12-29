@@ -7,6 +7,29 @@ struct HistoryCards {
     compare: Option<usize>,
 }
 
+fn neutral_colors(t: &cpui::Theme) -> (Color, Color) {
+    (t.muted_foreground, t.border_strong)
+}
+
+#[test]
+fn neutral_history_contrast() {
+    fn luminance(c: Color) -> f32 {
+        let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+    for dark in [false, true] {
+        let t = crate::skin::palette(dark);
+        let (text, stripe) = neutral_colors(&t);
+        let bg = luminance(t.muted);
+        assert_ne!(text, stripe);
+        for (color, minimum) in [(text, 4.5), (stripe, 3.0)] {
+            assert_ne!(color, t.muted);
+            let fg = luminance(color);
+            assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= minimum);
+        }
+    }
+}
+
 fn neutral_result(result: core_model::ParticipantResult) -> &'static str {
     match result {
         core_model::ParticipantResult::Remake => "重开",
@@ -64,11 +87,12 @@ impl Dashboard {
     ) -> bool {
         let t = ui.theme();
         let (outcome, remake) = history_result(records, m, q);
+        let (neutral, stripe) = neutral_colors(&t);
         let (label, color) = match outcome {
             Some(true) => ("胜利", Color::hex(0x428bff)),
             Some(false) => ("失败", t.danger),
-            None if remake => ("重开", t.muted),
-            None => (neutral_result(records.result_of(q)), t.muted),
+            None if remake => ("重开", neutral),
+            None => (neutral_result(records.result_of(q)), neutral),
         };
         let width = width.max(384.);
         let small = width < 580.;
@@ -93,7 +117,7 @@ impl Dashboard {
             })
             .hover(|s| s.bg(t.muted))
             .children_with_response(|ui| {
-                ui.column().w(4).h(74).rounded(2).bg(color).children(|_| {});
+                ui.column().w(4).h(74).rounded(2).bg(if outcome.is_none() { stripe } else { color }).children(|_| {});
                 ui.column().w(96).gap(1).children(|ui| {
                     ui.text(format!("{label} {marker}"))
                         .text_color(color)

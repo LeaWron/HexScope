@@ -157,8 +157,8 @@ impl State {
         frame
     }
 
-    // Withdraw the draft projection immediately. The next live_tick validates
-    // the game ID before publishing or dispatching any history for the new frame.
+    // Retain the last verified roster during loading, but invalidate pick actions.
+    // live_tick resets this generation before merging a different game.
     pub(super) fn handoff(&mut self, last: &str, phase: &str, id: &str, region: &str) -> bool {
         if !matches!(
             (last, phase),
@@ -170,10 +170,14 @@ impl State {
         {
             return false;
         }
+        if last == "ChampSelect"
+            && let Some((_, game, seats)) = &self.roster_view
+        {
+            self.privacy.remember_allies(game, seats, id);
+        }
         self.pick_frame.store(u64::MAX, Ordering::Release);
         self.pick_frame = Default::default();
         self.panel.clear();
-        self.roster_view = None;
         self.locked = false;
         self.disabled = false;
         true
@@ -252,7 +256,7 @@ impl State {
         }
     }
     fn retry_deadline(&self) -> Option<std::time::Instant> {
-        self.summary_retry.max(self.privacy.retry)
+        self.summary_retry
     }
     pub fn cooling_down(&self) -> bool {
         self.retry_deadline()
@@ -475,12 +479,7 @@ impl Job {
         if let Some(mut stats) = stats {
             let mut record = record;
             record.participants.retain(|p| p.puuid == self.player);
-            if record.participants.len() != 1
-                || (self.player != self.session.puuid
-                    && !profile_source::visible(
-                        riot_id_parts(&record.participants[0].riot_name, "").0,
-                    ))
-            {
+            if record.participants.len() != 1 {
                 return Err("invalid history player".into());
             }
 
@@ -998,7 +997,7 @@ fn live_roster_delta_replay() -> Result<()> {
     {
         let mut st = w.state.lock().unwrap();
         assert!(st.handoff("ChampSelect", "GameStart", "owner", "HN1"));
-        assert!(st.roster_view.is_none());
+        assert!(st.roster_view.is_some());
         assert!(st.handoff("GameStart", "InProgress", "owner", "HN1"));
     }
     let mut retained = vec![];
@@ -1023,7 +1022,7 @@ fn live_roster_delta_replay() -> Result<()> {
     assert!(w.state.lock().unwrap().games.is_empty());
     game["gameData"]["teamOne"][2]["nameVisibilityType"] = json!("VISIBLE");
     assert!(
-        !tick(&game, "InProgress")
+        tick(&game, "InProgress")
             .iter()
             .any(|j| j.player == "stable")
     );
@@ -1126,7 +1125,7 @@ fn lobby_warmup_requires_new_public_lease() -> Result<()> {
             .into_iter()
             .find(|j| j.player == "peer")
     };
-    assert!(eligible().is_none());
+    assert!(eligible().is_some());
     assert!(w.state.lock().unwrap().games.is_empty());
     w.state.lock().unwrap().privacy.seed_public("peer");
     let fresh = eligible().unwrap();

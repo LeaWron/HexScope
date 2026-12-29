@@ -145,15 +145,9 @@ pub(super) fn join(
                     .find(|(index, _, _)| *index == i)
                     .map_or(&p.puuid, |(_, _, id)| id);
                 if *blocked
-                    || st.privacy.withheld_number(i)
                     || s.identity == SeatIdentity::Hidden
                     || (!id.is_empty()
-                        && (st.denied.contains(id)
-                            || st.expired.contains(id)
-                            || st.rank_denied.contains(id)
-                            || st.privacy.identity_stopped(id)
-                            || st.privacy.public(id) == Some(false)
-                            || st.privacy.revoked_since(id, start)))
+                        && (st.privacy.identity_stopped(id) || st.privacy.revoked_since(id, start)))
                 {
                     return Err(CombatGap::Restricted);
                 }
