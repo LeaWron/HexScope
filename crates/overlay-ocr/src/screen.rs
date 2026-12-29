@@ -224,6 +224,7 @@ fn badge_row(
         .collect::<Option<Vec<_>>>()?
         .into_iter()
         .min()?;
+    width = width.min(h * (if hints.len() == 4 { 254 } else { 304 }) / 1080);
     let mut font = (h / 39).min(width / 12);
     let bottom = hints
         .iter()
@@ -238,9 +239,9 @@ fn badge_row(
     if font == 0 || lines == 0 {
         return None;
     }
-    let (_, line, panel) = crate::companion::choice_metrics(w, h, dpi, hints.len());
+    let (_, _, panel) = crate::companion::choice_metrics(w, h, dpi, hints.len());
     let hud_x = ((w - panel) as f32 * (style.x as f32 / 10000.)).round() as i32;
-    let hud_y = ((h - 8 * line) as f32 * (style.y as f32 / 10000.)).round() as i32;
+    let hud_y = (h as f32 * (style.y as f32 / 10000.)).round() as i32;
     let (start, end) = if hud_y >= bottom {
         (0, w)
     } else if hud_x <= w - hud_x - panel {
@@ -292,6 +293,34 @@ fn badge_row(
 }
 
 #[cfg(any(windows, test))]
+fn fit_badge(text: &str, width: i32, height: i32, font: i32) -> Option<(String, i32, i32)> {
+    for px in (1..=font).rev() {
+        let mut out = String::new();
+        for (i, line) in text.lines().enumerate() {
+            if i > 0 {
+                out.push('\n')
+            }
+            let mut used = 0;
+            let available = (width - 10) * 10;
+            for ch in line.chars() {
+                let cost = if ch.is_ascii() { 6 } else { 10 } * px;
+                if used > 0 && used + cost > available {
+                    out.push('\n');
+                    used = 0
+                }
+                out.push(ch);
+                used += cost;
+            }
+        }
+        let size = badge_height(px, out.lines().count() as i32);
+        if size <= height {
+            return Some((out, px, size));
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
 fn badge_height(font: i32, lines: i32) -> i32 {
     // Denser combination rows still accommodate the 1.2 em heading.
     let line = if lines > 5 {
@@ -305,6 +334,15 @@ fn badge_height(font: i32, lines: i32) -> i32 {
 #[cfg(test)]
 mod placement {
     use super::*;
+    #[test]
+    fn wrapped_card_content() {
+        let text = "推荐\n第2轮 胜率 53.4% (+2.2%) 总榜 #7 配 长名称海克斯";
+        for w in [254, 304] {
+            let (out, _, height) = fit_badge(text, w, 182, 24).unwrap();
+            assert!(height <= 182 && out.lines().count() > 2);
+            assert_eq!(out.replace('\n', ""), text.replace('\n', ""));
+        }
+    }
     const SIZES: &[(i32, i32)] = &[
         (1280, 720),
         (1280, 800),
@@ -671,8 +709,9 @@ pub fn detect_shop_open(width: i32, height: i32, rgba: &[u8]) -> bool {
 }
 
 fn shop_strip(height: i32, stride: i32, data: &[u8], w: i32, h: i32) -> bool {
-    let pixel = |x: i32, i: i32| {
-        let at = 4 * (((i * 2 + 1) * h / 24) as usize * stride as usize + x as usize);
+    let [height, stride, w, h] = [height, stride, w, h].map(i64::from);
+    let pixel = |x: i64, i: i64| {
+        let at = (4 * (((i * 2 + 1) * h / 24) * stride + x)) as usize;
         (data[at], data[at + 1], data[at + 2])
     };
     let rail = |x| {
@@ -706,9 +745,21 @@ fn shop_strip(height: i32, stride: i32, data: &[u8], w: i32, h: i32) -> bool {
         rail(left)
             && panel(left + inset)
             && (left + span..w.min(left + height * 106 / 100)).any(|right| {
-                rail(right) && panel(right - inset) && panel(left + (right - left) * 3 / 4)
+                // Item icons can occlude one column of the build tree.
+                rail(right)
+                    && panel(right - inset)
+                    && [12, 11, 13]
+                        .into_iter()
+                        .any(|k| panel(left + (right - left) * k / 16))
             })
     })
+}
+
+#[test]
+fn shop_extreme_height() {
+    for height in [22_369_622, i32::MAX] {
+        assert!(!shop_strip(height, 640, &[], 640, height));
+    }
 }
 
 #[test]
@@ -719,7 +770,9 @@ fn shop_geometry() {
         for y in h / 4..h * 3 / 5 {
             for x in left..=left + h {
                 let at = ((y * w + x) * 4) as usize;
-                data[at..at + 3].copy_from_slice(if x == left || x == left + h {
+                data[at..at + 3].copy_from_slice(if (x - left - h * 3 / 4).abs() < h / 30 {
+                    &[250, 240, 150]
+                } else if x == left || x == left + h {
                     &[120, 100, 63]
                 } else {
                     &[6, 26, 35]

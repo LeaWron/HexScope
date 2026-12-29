@@ -116,12 +116,22 @@ pub struct SessionCache {
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KitStats {
+    #[serde(default)]
+    pub skills_ready: bool,
     pub date: String,
     pub data_path: String,
     pub resource_path: String,
     pub bands: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, KitChampion>>,
 }
 impl KitStats {
+    /// Preserve cache paths but force a parse of pre-skill snapshots.
+    pub fn refresh_date(&self) -> &str {
+        if !self.skills_ready {
+            return "";
+        }
+        self.sync_date()
+    }
+
     pub fn sync_date(&self) -> &str {
         if ["high", "all"].iter().any(|&band| {
             self.bands.get(band).is_some_and(|rows| {

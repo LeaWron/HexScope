@@ -154,13 +154,7 @@ impl Canvas {
                 })
             }
             Paint::Check => {
-                let radius = (6. * self.scale).round() as i32;
-                self.each(d, |_, p, x, y| {
-                    if inside(x, y, d.w, d.h, radius) {
-                        blend(p, 0x020912, 128)
-                    }
-                });
-                let badge = self.pixels(rect(r.x + r.w - 13, r.y + r.h - 13, 15, 15));
+                let badge = self.pixels(rect(r.x + r.w - 10, r.y + r.h - 10, 12, 12));
                 self.each(badge, |_, p, x, y| {
                     if inside(x, y, badge.w, badge.h, badge.w / 2) {
                         let (x, y) = (x * 15 / badge.w, y * 15 / badge.h);

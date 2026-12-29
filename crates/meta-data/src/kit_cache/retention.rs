@@ -56,8 +56,8 @@ impl KitCache {
             index.current = Batch(data.into(), resources.into());
         }
         let candidate = Batch(self.data_path().into(), self.resource_path().into());
-        if index.retry.iter().any(|p| candidate.owns(p)) {
-            self.mirrors
+        if let Some(mirrors) = &self.mirrors && index.retry.iter().any(|p| candidate.owns(p)) {
+            mirrors
                 .preferred
                 .store(usize::from(index.retry_com), Relaxed);
         }
@@ -145,7 +145,7 @@ impl Refresh<'_> {
         // A transport failure clears last. A validation failure can involve the
         // ranking, dictionary and both files for one hero. Keep unrelated hits.
         if let Some(ref last) = self.last {
-            self.index.retry_com = self.cache.mirrors.preferred.load(Relaxed) == 0;
+            self.index.retry_com = self.cache.mirrors.as_ref().is_some_and(|m| m.preferred.load(Relaxed) == 0);
             let pair = last
                 .strip_suffix("-single-augments.json")
                 .map(|p| format!("{p}.json"));
@@ -176,11 +176,11 @@ fn test_cache(name: &str) -> KitCache {
             resource_path: "resources".into(),
             data_date: String::new(),
         },
-        mirrors: Mirrors {
+        mirrors: Some(Mirrors {
             client: Client::new(),
             origins: Default::default(),
             preferred: AtomicUsize::new(0),
-        },
+        }),
         locks: Mutex::default(),
     }
 }

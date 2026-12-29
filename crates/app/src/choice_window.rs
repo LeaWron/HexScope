@@ -5,12 +5,64 @@ const KEY: &str = "game_window_style";
 const ANCHORS: [(i32, i32); 4] = [(200, 0), (9800, 580), (200, 9800), (9800, 9800)];
 
 pub(super) fn load(db: &crate::Storage) -> GameStyle {
-    db.setting(KEY)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<[i32; 3]>(&s).ok())
+    const MIGRATED: &str = "game_window_style_v2";
+    let Ok(saved) = db.setting(KEY) else {
+        return GameStyle::default();
+    };
+    let mut style = saved
+        .and_then(|s| {
+            serde_json::from_str::<[i32; 3]>(&s).ok().or_else(|| {
+                let [x, y] = serde_json::from_str::<[i32; 2]>(&s).ok()?;
+                Some([x, y, 55])
+            })
+        })
         .and_then(|[x, y, transparency]| GameStyle { x, y, transparency }.checked())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if matches!(db.setting(MIGRATED), Ok(None)) {
+        if (style.x, style.y) == ANCHORS[0] {
+            (style.x, style.y) = ANCHORS[1];
+            if style.transparency == 55 {
+                style.transparency = 25;
+            }
+            if db
+                .save_setting(
+                    KEY,
+                    &serde_json::json!([style.x, style.y, style.transparency]).to_string(),
+                )
+                .is_err()
+            {
+                return style;
+            }
+        }
+        let _ = db.save_setting(MIGRATED, "1");
+    }
+    style
+}
+
+#[test]
+fn migrate_old_anchor_once() -> crate::Result<()> {
+    for (raw, expected) in [
+        ("[200,0]", [9800, 580, 25]),
+        ("[200,0,55]", [9800, 580, 25]),
+        ("[200,0,79]", [9800, 580, 79]),
+        ("[201,0,55]", [201, 0, 55]),
+    ] {
+        let db = crate::Storage::open(":memory:")?;
+        db.save_setting(KEY, raw)?;
+        let style = load(&db);
+        assert_eq!([style.x, style.y, style.transparency], expected);
+        assert_eq!(load(&db), style);
+        db.save_setting(KEY, "[200,0,55]")?;
+        assert_eq!(
+            load(&db),
+            GameStyle {
+                x: 200,
+                y: 0,
+                transparency: 55
+            }
+        );
+    }
+    Ok(())
 }
 
 impl Dashboard {

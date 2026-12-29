@@ -20,7 +20,6 @@ type Window = (usize, i32, i32);
 pub(super) fn foreground(screen: &Screen) -> Option<Window> {
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn GetForegroundWindow() -> isize;
         fn GetClientRect(hwnd: isize, rect: *mut i32) -> i32;
         fn SetThreadDpiAwarenessContext(value: isize) -> isize;
     }
@@ -30,14 +29,14 @@ pub(super) fn foreground(screen: &Screen) -> Option<Window> {
         if old == 0 {
             return None;
         }
-        let win = GetForegroundWindow();
+        let win = overlay_ocr::game_foreground();
         let mut r = [0; 4];
         let valid = win != 0
             && overlay_ocr::game_active(screen, win as usize)
             && GetClientRect(win, r.as_mut_ptr()) != 0
             && r[2] > 0
             && r[3] > 0
-            && GetForegroundWindow() == win;
+            && overlay_ocr::game_foreground() == win;
         SetThreadDpiAwarenessContext(old);
         valid.then_some((win as usize, r[2], r[3]))
     }
@@ -231,7 +230,7 @@ impl Session {
             self.current = c.before;
             self.normalize_tab();
             if changed {
-                self.auto.invalidate();
+                self.auto.discard_offer();
                 self.pause()
             } else {
                 self.revision += 1;
@@ -303,22 +302,23 @@ impl Session {
         };
         let verified = clicked && self.window.and_then(|w| self.inventory.signal(w)).is_some();
         if manual || !pick::transformed(d, old, &held) {
-            let seen = self
-                .auto
-                .acquire(&held, old.len(), manual || swap || !verified);
+            let seen = self.auto.acquire(&held, old, manual || !verified);
             if let Some(book) = &self.book {
                 book.correct(old, &held);
-                if clicked && let Some(seen) = seen {
-                    book.complete(old.len(), seen, held[old.len()]);
+                if clicked && let Some((picked, seen)) = seen {
+                    book.complete(old.len(), seen, picked);
                 }
             }
         }
         if !clicked {
+            if self.current.transform_pending && old.last().is_some_and(|id| !held.contains(id)) {
+                self.provisional = None;
+            }
             self.rollback = None;
             self.clicks = Default::default();
         }
         let transform_pending = held.last().is_some_and(|&id| pick::kind(d, id).is_some());
-        let round = self.current.round.filter(|_| !held.is_empty());
+        let round = self.current.round;
         let mage = resolve(d, "大法师").filter(|id| held.contains(id));
         self.change(
             Progress {
@@ -353,6 +353,12 @@ impl Session {
         }
         let held = &self.current.held;
         let event = match event {
+            SetRound(value) => {
+                if value != Some(0) {
+                    self.lock_round(value);
+                }
+                return;
+            }
             ToggleExpand => {
                 self.expanded = !self.expanded;
                 return;
@@ -397,6 +403,7 @@ impl Session {
                         e.tier = Quality::OPTIONS[i - FILTER].0
                     }
                 }
+                SearchChar(ch) if !ch.is_control() => e.query.push(ch.to_ascii_lowercase()),
                 SearchKey(8) => {
                     e.query.pop();
                 }
@@ -576,6 +583,12 @@ impl Session {
             return;
         }
         let round = self.estimate(*w, ids);
+        if round.is_some() && self.current.transform_pending && self.provisional == Some(*w) {
+            self.current.transform_pending = false;
+            self.provisional = None;
+            self.rollback = None;
+            self.mark = None;
+        }
         self.auto.observe(*t, ids, round);
     }
     fn last(&self) -> String {
@@ -610,15 +623,13 @@ impl Work {
         let mut bars = Self::format_bars(cards, result, &self.context, round);
         for ((bar, rate), &id) in bars.iter_mut().zip(rates).zip(&ids) {
             bar.selected = selected == Some(id);
+            if let Some((_, line)) = self.context.pair_hint(&progress.held, id, &joint) {
+                bar.text.push('\n');
+                bar.text.push_str(&line);
+            }
             if let Some(rate) = rate {
                 bar.text.push('\n');
                 bar.text.push_str(&rate);
-            }
-            if self.context.compatible
-                && let Some(line) = joint.pair_bar(&progress.held, id)
-            {
-                bar.text.push('\n');
-                bar.text.push_str(&line);
             }
         }
         bars
@@ -637,30 +648,28 @@ impl Work {
         cards
             .iter()
             .zip(result.picks)
-            .map(|(c, p)| Hint { id:c.id,selected:false,
+            .map(|(c, p)| Hint {
+                id: c.id,
+                selected: false,
                 x: c.x + c.width / 2.,
                 y: bottom,
                 preferred: p.rank == 1,
                 text: if c.id == 0 {
                     "未识别".into()
-                } else if p.games > 0
-                    && let Some(stats) = ctx.card_stats.get(&c.id)
-                {
-                    let label = p.ranked_caption(false);
-                    if let Some(row) = round.and_then(|n| ctx.stage(n, c.id))
-                        && let Some(rate) = ctx.overall_rate(c.id)
-                    {
-                        format!(
-                            "{label}\n{} #{} · 本轮选取{:.2}%\n本轮胜率{:.2}%\n{}场\n总胜率{rate:.2}%",
-                            row.tier, row.rank, row.pick_rate, row.win_rate, row.games
-                        )
-                    } else if round.is_some() {
-                        format!("{label}\n总榜 {stats}")
-                    } else {
-                        format!("{label}\n{stats}")
-                    }
                 } else {
-                    p.ranked_caption(true)
+                    let stats = ctx.card_stats.get(&c.id);
+                    let mut text = p.ranked_caption(stats.is_none());
+                    if let Some(n) = round
+                        && let Some(line) = ctx.stage_line(n, c.id)
+                    {
+                        text.push('\n');
+                        text.push_str(&line);
+                    }
+                    if let Some(stats) = stats {
+                        text.push('\n');
+                        text.push_str(&stats.overall);
+                    }
+                    text
                 },
             })
             .collect()
@@ -803,17 +812,26 @@ impl Work {
                         id,
                         name: name(&self.dict, id),
                         rarity: rarity(id),
+                        tier_rank: self
+                            .context
+                            .card_stats
+                            .get(&id)
+                            .map(|v| v.tier_rank.clone())
+                            .unwrap_or_default(),
                         subtitle: self
                             .context
                             .card_stats
                             .get(&id)
-                            .cloned()
+                            .map(|v| v.subtitle.clone())
                             .unwrap_or_default(),
                         icon: self.icons.get("augment", id),
                     })
                     .collect(),
             });
         let mut view = GameHudView {
+            round_label: p.round.map_or_else(|| "自动".into(), rounds::round_label),
+            round_manual: s.current.round,
+            round_max: self.context.round_max(),
             hero_name: self.title.clone(),
             hero_icon: self.icons.get("champion", self.context.hero_id()),
             expanded: s.expanded || search.is_some(),
@@ -853,19 +871,14 @@ impl Work {
             &self.items,
             &self.icons,
         );
-        view.pick_banner = ids.iter().find_map(|&id| {
-            p.held.iter().find_map(|&aug| {
-                let n = joint.cards.get(&(id.min(aug), id.max(aug)))?;
-                n.strong().then(|| {
-                    format!(
-                        "{} × {} · {}",
-                        name(&self.dict, id),
-                        name(&self.dict, aug),
-                        n.label()
-                    )
-                })
+        view.pick_banner = ids
+            .iter()
+            .filter_map(|&id| {
+                let (priority, line) = self.context.pair_hint(&p.held, id, &joint)?;
+                Some((priority, format!("{} · {line}", name(&self.dict, id))))
             })
-        });
+            .min_by_key(|x| x.0)
+            .map(|x| x.1);
         if let Some(mut editor) = editing {
             editor.game_hud = Some(view);
             return editor;
@@ -1118,7 +1131,7 @@ impl Controls {
         }
         ui.row().gap(5).children(|ui| {
             ui.text("选卡轮次");
-            for r in 0..=4 {
+            for r in 0..=8 {
                 let value = (r != 0).then_some(r);
                 let label = if r == 0 {
                     "自动".into()
@@ -1383,7 +1396,7 @@ impl Session {
         self.recall = None;
         self.transition(None);
         self.clicks = Default::default();
-        self.auto.invalidate();
+        self.auto = Default::default();
         self.current = Progress::default();
         self.active_tab = Default::default();
         self.shop_open = false;
@@ -1413,7 +1426,7 @@ impl Session {
             self.window = window;
             self.manual_tab = None;
             self.revision += 1;
-            self.auto.focus(window);
+            self.auto.discard_offer();
             self.inventory.focus(window);
             self.selected_tab = None;
             self.live = None;
@@ -1993,8 +2006,8 @@ mod tests {
         assert!(s.apply(d, vec![1047, 1068, 1098, 1388], true));
         s.edit_event(d, WIN, OpenAddSlot);
         s.edit_event(d, WIN, SearchTier(0));
-        for k in b"ZGH" {
-            s.edit_event(d, WIN, SearchKey(*k))
+        for ch in "珠光".chars() {
+            s.edit_event(d, WIN, SearchChar(ch))
         }
         s.observe_shop(Some(false));
         s.observe_shop(Some(false));
@@ -2020,6 +2033,15 @@ mod tests {
         assert_eq!(view.active_tab, HudTabKind::Synergy);
         assert_eq!(view.synergy_count, 2);
         assert_eq!(view.synergies[0].triggers.len(), 2);
+        let mut s = work.session.lock().unwrap();
+        let stats = Arc::get_mut(&mut s.joint).unwrap();
+        stats.public.insert((1047, 4001), (57.1, 56, false));
+        stats.public.insert((1047, 4002), (55.5, 10000, false));
+        stats.public.insert((1047, 4003), (100., 1, false));
+        drop(s);
+        let view = work.frame(WIN, 1).game_hud.unwrap();
+        let position = |id| view.synergies.iter().position(|r| r.item.id == id).unwrap();
+        assert!(position(4002) < position(4001) && position(4001) < position(4003));
         let mut s = work.session.lock().unwrap();
         s.edit_event(d, WIN, OpenSlot(4));
         assert!(s.editor.is_some());
@@ -2198,7 +2220,13 @@ mod tests {
                 }],
             );
         work.context = metaui::tactics::Context::new(&stats.champions[0], &work.dict, &stats);
-        work.context.card_stats.insert(2116, "总榜数据".into());
+        work.context.card_stats.insert(
+            2116,
+            metaui::tactics::CardStats {
+                overall: "总榜数据".into(),
+                ..Default::default()
+            },
+        );
         let ids = [1036, 2116, 1071, 1048];
         let mut cards = ids.map(|id| Choice {
             id,
@@ -2210,10 +2238,12 @@ mod tests {
         for n in [3, 4] {
             let advice = work.context.advise(&ids[..n], &[], Some(1), None);
             let bars = Work::format_bars(&cards[..n], advice, &work.context, Some(1));
-            assert_eq!(
-                bars[1].text,
-                "第1名 · 首选\nA #37 · 本轮选取2.42%\n本轮胜率45.71%\n159760场\n总胜率46.08%"
+            assert!(
+                bars[1]
+                    .text
+                    .starts_with("第1名 · 首选\n第1轮 A #37 · 选2.4% · 胜45.7%(")
             );
+            assert!(bars[1].text.ends_with(" · 16.0万\n总榜数据"));
             assert!(bars[1].preferred && !bars[2].preferred && !bars[2].text.contains("首选"));
             let bottom = if n == 3 { 182. } else { 170. };
             assert!(bars.iter().all(|b| (b.y * 1080.).round() == bottom));
@@ -2310,11 +2340,79 @@ mod tests {
                 assert_eq!(s.current.held.len(), i + 1);
             }
             let n = 2000 + 3 * i as i64;
-            present(&work, [n, n + 1, n + 2], (i < 3).then_some(i as u8 + 2));
+            if i == 3 {
+                pulse(&work, 1, 61., 21, true);
+            }
+            present(&work, [n, n + 1, n + 2], Some(i as u8 + 2));
         }
         let mut s = work.session.lock().unwrap();
         s.undo();
         assert_eq!(s.estimate(WIN, &[2006, 2007, 2008]), None);
+    }
+    fn chaos_next(replacement: &[i64]) {
+        let mut w = fixture();
+        let dict = &mut w.dict;
+        dict.assets.push(core_model::Asset {
+            id: 1243,
+            name: "质变：混沌".into(),
+            ..dict.assets[0].clone()
+        });
+        pulse(&w, 1, 1., 3, false);
+        pulse(&w, 1, 2., 3, false);
+        let offer = [1243, 1068, 1388];
+        present(&w, offer, Some(1));
+        let next = [1048, 1068, 1388];
+        {
+            let mut s = w.session.lock().unwrap();
+            s.click_hint(&w.dict, 1243, &offer);
+            assert!(s.current.transform_pending && s.provisional == Some(WIN));
+            assert_eq!(s.estimate(WIN, &next), None);
+            if !replacement.is_empty() {
+                assert!(s.apply(&w.dict, replacement.to_vec(), replacement.len() == 1));
+            }
+        }
+        pulse(&w, 1, 3., 7, false);
+        present(&w, next, Some(2));
+        let s = w.session.lock().unwrap();
+        assert!(!s.current.transform_pending && s.provisional.is_none());
+    }
+    #[test]
+    fn chaos_untouched() {
+        chaos_next(&[]);
+    }
+    #[test]
+    fn chaos_two_grants() {
+        chaos_next(&[1047, 1098]);
+    }
+    #[test]
+    fn chaos_manual_swap() {
+        chaos_next(&[1047]);
+    }
+    #[test]
+    fn multi_grant_and_manual_round() {
+        use overlay_ocr::companion::Event::SetRound;
+        let w = fixture();
+        pulse(&w, 1, 1., 3, false);
+        pulse(&w, 1, 2., 3, false);
+        present(&w, [1047, 1068, 1388], Some(1));
+        {
+            let mut s = w.session.lock().unwrap();
+            assert!(s.apply_from(&w.dict, vec![1047, 1048], false, true));
+            assert!(s.apply(&w.dict, vec![1098], true));
+            s.remove_slot(&w.dict, 0);
+        }
+        pulse(&w, 1, 3., 7, false);
+        present(&w, [1048, 1098, 1388], Some(2));
+        for value in [Some(8), None] {
+            w.session
+                .lock()
+                .unwrap()
+                .edit_event(&w.dict, WIN, SetRound(value));
+            let v = w.frame(WIN, 1).game_hud.unwrap();
+            assert_eq!(v.round_manual, value);
+            assert_eq!(v.round_label, rounds::round_label(value.unwrap_or(2)));
+            assert_eq!(v.round_max, 8);
+        }
     }
     #[test]
     fn round_delay_and_extras() {
@@ -2331,7 +2429,7 @@ mod tests {
         pulse(&w, 1, 4., 6, true);
         present(&w, next, None);
         pulse(&w, 1, 5., 7, false);
-        present(&w, next, None);
+        present(&w, next, Some(2));
         pulse(&w, 1, 6., 7, true);
         present(&w, next, Some(2));
         {
@@ -2341,7 +2439,7 @@ mod tests {
             s.apply_from(&w.dict, vec![1047, 1098], false, true);
         }
         pulse(&w, 1, 7., 15, true);
-        present(&w, [1048, 1068, 1388], None);
+        present(&w, [1048, 1068, 1388], Some(3));
         let mut s = w.session.lock().unwrap();
         s.lock_round(Some(3));
         s.close();
@@ -2584,7 +2682,7 @@ mod tests {
         pulse(&w, 2, 4., 3, false);
         present(&w, ids, None);
         pulse(&w, 4, 5., 3, false);
-        present(&w, [1048, 1098, 1388], None);
+        present(&w, [1048, 1098, 1388], Some(1));
         present(&w, ids, Some(1));
         pulse(&w, 4, 5., 3, false);
         present(&w, ids, None);
@@ -2593,7 +2691,7 @@ mod tests {
         let mut s = w.session.lock().unwrap();
         assert!(s.apply(&w.dict, vec![1047], true));
         s.undo();
-        assert_eq!(s.estimate(WIN, &ids), None);
+        assert_eq!(s.estimate(WIN, &ids), Some(1));
     }
     #[test]
     fn joint_work_replay() -> crate::Result<()> {
@@ -2618,7 +2716,10 @@ mod tests {
         work.context = metaui::tactics::Context::new(&h, &app.dict, &app.meta);
         work.context.card_stats.insert(
             12,
-            "S #1 · 选取率4.06%\n+5pp · 胜率55%\n金色胜率 1/3 · 100场".into(),
+            metaui::tactics::CardStats {
+                overall: "总榜 S #1 · 选4.1% · 胜55.0%(+5.0%)\n金色 1/3 · 100场".into(),
+                ..Default::default()
+            },
         );
         work.items.insert(4646, "风暴狂涌".into());
         let cards = [12, 1047, 1068].map(|id| Choice {
@@ -2642,11 +2743,8 @@ mod tests {
         }
         let bars = work.bars(&cards);
         let hint = &bars[0].text;
-        assert!(
-            hint.contains("我选") && hint.contains("本地配") && hint.contains("样本少"),
-            "{hint}"
-        );
-        assert_eq!(hint.lines().count(), 6);
+        assert!(hint.contains("我选") && !hint.contains("个人胜"), "{hint}");
+        assert_eq!(hint.lines().count(), 4);
         assert!(!bars[1].text.contains("本地"));
         let frame = || {
             work.frame(WIN, 1)
@@ -2733,14 +2831,14 @@ mod tests {
             s.shop_tab(WIN, BUILD_TAB);
             s.apply_from(&d, vec![1048, 1], false, true);
         }
-        assert!(gear().contains("核心 无尽") && w.bars(&cards)[0].text.ends_with("已选联动"));
+        assert!(gear().contains("核心 无尽") && w.bars(&cards)[0].text.contains("配 "));
         w.session
             .lock()
             .unwrap()
             .apply_from(&d, vec![1098, 2, 3], false, true);
-        assert!(gear().contains("核心 鞋子") && w.bars(&cards)[1].text.ends_with("已选联动"));
+        assert!(gear().contains("核心 鞋子") && w.bars(&cards)[1].text.contains("配 "));
         w.session.lock().unwrap().undo();
-        assert!(gear().contains("核心 无尽") && w.bars(&cards)[0].text.ends_with("已选联动"));
+        assert!(gear().contains("核心 无尽") && w.bars(&cards)[0].text.contains("配 "));
     }
     #[test]
     fn ambiguous_names() {

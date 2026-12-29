@@ -57,7 +57,7 @@ impl Drop for Dpi {
 }
 fn foreground() -> Option<Target> {
     unsafe {
-        let win = GetForegroundWindow();
+        let win = crate::game_foreground() as HWND;
         if win.is_null() || IsWindowVisible(win) == 0 || IsIconic(win) != 0 {
             return None;
         }
@@ -78,7 +78,7 @@ fn foreground() -> Option<Target> {
         let mut pt = zeroed();
         if GetClientRect(win, &mut rect) == 0
             || ClientToScreen(win, &mut pt) == 0
-            || GetForegroundWindow() != win
+            || crate::game_foreground() as HWND != win
         {
             return None;
         }
@@ -286,8 +286,13 @@ impl Bars {
                 {
                     return Err(DRAW.into());
                 }
-                let text = h.text.clone();
-                let height = badge_height(font, text.lines().count() as i32);
+                let (text, font, height) = fit_badge(
+                    &h.text,
+                    width,
+                    (182 * t.h / 1080).min((h.y * t.h as f32).round() as i32),
+                    font,
+                )
+                .ok_or(DRAW)?;
                 let y = bar_top(t.h, h.y, height).ok_or(DRAW)?;
                 let layer = LayerId(2, bars.windows.len(), hints.len());
                 let win = CreateWindowExW(
@@ -318,7 +323,7 @@ impl Bars {
                 };
                 let button = Box::new(Button {
                     layer,
-                    hint: h.clone(),
+                    hint: Hint { text, ..h.clone() },
                     offer: hints.iter().map(|hint| hint.id).collect(),
                     origin: (t.x, t.y),
                     rect,
@@ -490,14 +495,19 @@ impl Screen {
         {
             return Ok(());
         }
-        if visible() && hints.len() <= 4
+        if visible()
+            && hints.len() <= 4
             && let Some((_, sampled)) = self.target
             && let Some(budget) = remaining(sampled.elapsed())
             && let Some(tx) = &self.display.refresh
         {
             let (ready, result) = mpsc::channel();
-            if tx.send(DisplayCommand::Replace(sampled, hints.to_vec(), ready)).is_ok() {
-                let status = result.recv_timeout(budget.min(Duration::from_millis(400)))
+            if tx
+                .send(DisplayCommand::Replace(sampled, hints.to_vec(), ready))
+                .is_ok()
+            {
+                let status = result
+                    .recv_timeout(budget.min(Duration::from_millis(400)))
                     .unwrap_or_else(|_| Err(DRAW.into()));
                 if status.is_ok() {
                     self.display.hints = hints.to_vec();
@@ -573,12 +583,18 @@ impl Screen {
                             drop(bars);
                             // A reroll hides the old buttons during the confirmation frame.
                             if next.is_empty() {
-                                bars = Bars { windows: vec![], buttons: vec![] };
-                                if ack.send(Ok(())).is_err() { return; }
+                                bars = Bars {
+                                    windows: vec![],
+                                    buttons: vec![],
+                                };
+                                if ack.send(Ok(())).is_err() {
+                                    return;
+                                }
                                 continue;
                             }
                             let result = Bars::show(t, &next, send.clone(), || {
-                                visible() && remaining(sampled.elapsed()).is_some()
+                                visible()
+                                    && remaining(sampled.elapsed()).is_some()
                                     && matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
                             });
                             match result {
@@ -588,7 +604,9 @@ impl Screen {
                                     return;
                                 }
                             }
-                            if ack.send(Ok(())).is_err() { return; }
+                            if ack.send(Ok(())).is_err() {
+                                return;
+                            }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,

@@ -154,26 +154,6 @@ mod tests {
 // Keep public and personal denominators separate. Only compare a candidate
 // with cards already held, never with another mutually exclusive offer.
 impl crate::joint::Stats {
-    pub(super) fn pair_bar(&self, held: &[i64], candidate: i64) -> Option<String> {
-        if held.contains(&candidate) {
-            return None;
-        }
-        let (slot, n) = held
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, &id)| {
-                let n = self.cards.get(&(id.min(candidate), id.max(candidate)))?;
-                Some((slot + 1, n))
-            })
-            .max_by_key(|(_, n)| n.games)?;
-        let sparse = if n.games < 20 { "·样本少" } else { "" };
-        Some(format!(
-            "本地配槽{slot} {:.0}%·{}场{sparse}",
-            100. * n.wins as f64 / n.games as f64,
-            n.games
-        ))
-    }
-
     pub(crate) fn pair_lines(
         &self,
         dict: &crate::MetaSnapshot,

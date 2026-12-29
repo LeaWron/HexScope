@@ -74,12 +74,18 @@ impl Worker {
             *stamp = Instant::now();
             return;
         }
-        let same_session = m.latest.as_ref().zip(f.as_ref()).is_some_and(|((_, old), next)| {
-            old.mode == next.mode && old.context == next.context
-                && (next.mode == Mode::Game
-                    || (old.tabs == next.tabs && old.choice_ids == next.choice_ids
-                        && old.search_results.is_some() == next.search_results.is_some()))
-        });
+        let same_session = m
+            .latest
+            .as_ref()
+            .zip(f.as_ref())
+            .is_some_and(|((_, old), next)| {
+                old.mode == next.mode
+                    && old.context == next.context
+                    && (next.mode == Mode::Game
+                        || (old.tabs == next.tabs
+                            && old.choice_ids == next.choice_ids
+                            && old.search_results.is_some() == next.search_results.is_some()))
+            });
         if !same_session {
             m.epoch += 1;
         }
@@ -123,7 +129,15 @@ struct Target {
 fn target(mode: Mode) -> Option<Target> {
     unsafe {
         let win = GetForegroundWindow();
-        window_target(mode, win, win)
+        window_target(
+            mode,
+            if mode == Mode::Game {
+                crate::game_foreground() as HWND
+            } else {
+                win
+            },
+            win,
+        )
     }
 }
 fn draft_target(bound: Option<Target>, draft: isize) -> Option<Target> {
@@ -280,7 +294,11 @@ fn window_target(mode: Mode, win: HWND, front: HWND) -> Option<Target> {
         if dpi == 0
             || GetClientRect(win, &mut r) == 0
             || ClientToScreen(win, &mut pt) == 0
-            || GetForegroundWindow() != front
+            || (if mode == Mode::Game {
+                crate::game_foreground() as HWND != win
+            } else {
+                GetForegroundWindow() != front
+            })
         {
             return None;
         }
@@ -579,7 +597,6 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
         let mut prev: Option<(Target, Plan)> = None;
         let mut bound = None;
 
-        let mut typing = [false; 128];
         let mut closed_epoch = None;
         let mut epoch = 0;
         let mut chord = Chord::default();
@@ -607,8 +624,10 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                 dock_plan = None;
                 epoch = e;
                 chord = Chord::default();
-                if latest.as_ref().is_none_or(|(_, frame)| frame.mode != Mode::Game
-                    || game.as_ref().is_some_and(|g| !g.in_context(frame.context))) {
+                if latest.as_ref().is_none_or(|(_, frame)| {
+                    frame.mode != Mode::Game
+                        || game.as_ref().is_some_and(|g| !g.in_context(frame.context))
+                }) {
                     game = None;
                 } else if let Some(g) = &game {
                     // Explicit revocation followed by a repost before this tick.
@@ -617,21 +636,18 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                 ws.clear();
                 prev = None;
             }
-            let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
-                2
-            } else {
-                1
-            };
             let mut msg: MSG = zeroed();
             for _ in 0..128 {
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
                     break;
                 }
+                TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             let Some((stamp, f)) = latest.filter(|(s, frame)| {
                 // Draft lifetime is controlled by the bridge's explicit revocation.
-                !frame.draft.is_empty() || live(s.elapsed(), Some(*s) == rejected)
+                !frame.draft.is_empty()
+                    || live(s.elapsed(), Some(*s) == rejected)
                     || game.as_ref().is_some_and(game::Game::dragging)
             }) else {
                 game = None;
@@ -799,9 +815,11 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                 if game.as_ref().is_some_and(|g| !g.belongs_to(t, f.context)) {
                     game = None;
                 }
-                if game.is_some() && (!live(stamp.elapsed(), false)
-                    || mail.lock().unwrap().revision != revision
-                    || size.is_some_and(|s| s != (t.w, t.h))) {
+                if game.is_some()
+                    && (!live(stamp.elapsed(), false)
+                        || mail.lock().unwrap().revision != revision
+                        || size.is_some_and(|s| s != (t.w, t.h)))
+                {
                     return Some(());
                 }
                 if size.is_some_and(|s| s != (t.w, t.h)) {
@@ -822,7 +840,8 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                             continue;
                         }
                         if let Event::OpenSlot(slot) | Event::RemoveSlot(slot) = event
-                            && !g.same_slot(view, slot) {
+                            && !g.same_slot(view, slot)
+                        {
                             continue;
                         }
                         match event {
@@ -861,21 +880,6 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                     return Some(());
                 }
                 let fold = Hud::folded(f.mode);
-                if view.search.is_some()
-                    && !fold
-                    && sample(t).is_some()
-                    && GetAsyncKeyState(17) >= 0
-                    && GetAsyncKeyState(18) >= 0
-                {
-                    for k in (65u8..=90).chain(48..=57).chain([8, 27, 13]) {
-                        let down = GetAsyncKeyState(k.into()) < 0;
-                        if !std::mem::replace(&mut typing[k as usize], down) && down {
-                            let _ = tx.send((epoch, Event::SearchKey(k)));
-                        }
-                    }
-                } else {
-                    typing.fill(false);
-                }
                 if game.is_none() {
                     game = Some(game::Game::new(t, &f, fold)?)
                 }
@@ -883,10 +887,11 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                 if !game.as_ref()?.belongs_to(current, f.context) {
                     return None;
                 }
-                if current != t || !live(stamp.elapsed(), mail.lock().unwrap().revision != revision) {
+                if current != t || !live(stamp.elapsed(), mail.lock().unwrap().revision != revision)
+                {
                     return Some(());
                 }
-                game.as_mut()?.update(t, &f, fold, primary, send)
+                game.as_mut()?.update(t, &f, fold)
             });
             if next.is_none() {
                 game = None;
@@ -1287,10 +1292,23 @@ fn render(
                         top: y,
                         bottom: y + h,
                     },
-                    if i == 0
-                        && let Some(color) = border
-                    {
-                        color
+                    if let Some(color) = border {
+                        let s = &line.text;
+                        if i == 0 {
+                            color
+                        } else if s.contains("冲突") || s.contains("(-") {
+                            0x8080ff
+                        } else if s.contains("配 ") {
+                            0xff94db
+                        } else if s.contains("第") && s.contains("轮") {
+                            0x56caff
+                        } else if s.contains("总榜") {
+                            0xffce79
+                        } else if s.contains("(+") {
+                            0xade35c
+                        } else {
+                            0xfff6ed
+                        }
                     } else {
                         match line.tone {
                             Tone::Blue => 0xffac77,
@@ -1349,7 +1367,9 @@ impl LayerId {
                 CloseDesktop(input);
             }
             if !interactive || !composed || DwmFlush() != 0 {
-                eprintln!("screen unavailable: interactive={interactive}, DWM={composed}, hwnd={hwnd:p}");
+                eprintln!(
+                    "screen unavailable: interactive={interactive}, DWM={composed}, hwnd={hwnd:p}"
+                );
                 return;
             }
             let point = POINT {
@@ -1439,16 +1459,32 @@ mod tests {
     #[test]
     fn queued_game_actions_survive_offer_refresh() {
         let (tx, rx) = mpsc::channel();
-        let worker = Worker { mail: Default::default(), events: Mutex::new(rx), join: None };
-        let mut f = Frame { mode: Mode::Game, context: 42, game_hud: Some(Default::default()), ..Default::default() };
+        let worker = Worker {
+            mail: Default::default(),
+            events: Mutex::new(rx),
+            join: None,
+        };
+        let mut f = Frame {
+            mode: Mode::Game,
+            context: 42,
+            game_hud: Some(Default::default()),
+            ..Default::default()
+        };
         worker.post(Some(f.clone()), None);
         let epoch = worker.mail.lock().unwrap().epoch;
-        let actions = [Event::ToggleExpand, Event::SelectHudTab(HudTabKind::Synergy)];
-        for event in actions { tx.send((epoch, event)).unwrap(); }
+        let actions = [
+            Event::ToggleExpand,
+            Event::SelectHudTab(HudTabKind::Synergy),
+        ];
+        for event in actions {
+            tx.send((epoch, event)).unwrap();
+        }
         f.choice_ids = vec![1, 2, 3];
         f.tabs.push(Tab::default());
         worker.post(Some(f.clone()), None);
-        for event in actions { assert_eq!(worker.poll(), Some(event)); }
+        for event in actions {
+            assert_eq!(worker.poll(), Some(event));
+        }
         tx.send((epoch, Event::Hide)).unwrap();
         f.context += 1;
         worker.post(Some(f), None);
@@ -1520,6 +1556,7 @@ mod tests {
         crate::screen::Screen::first_bar_pixels();
         #[link(name = "user32")]
         unsafe extern "system" {
+            fn GetFocus() -> HWND;
             fn GetCapture() -> HWND;
             fn GetActiveWindow() -> HWND;
         }
@@ -1557,7 +1594,7 @@ mod tests {
             ));
             assert!(!back.0.is_null());
             ShowWindow(back.0, SW_SHOWNOACTIVATE);
-            let active = GetActiveWindow();
+
             let foreground = GetForegroundWindow();
             let saved = Hud::game_style();
             for (dpi, transparency) in [(96, 0), (120, 50), (144, 100), (192, 0)] {
@@ -1585,7 +1622,7 @@ mod tests {
                 );
                 assert!(own_layer(h));
                 assert_eq!(GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT, 0);
-                g.update(t, &frame, false, 1, |_| panic!()).unwrap();
+                g.update(t, &frame, false).unwrap();
                 let mut r = RECT::default();
                 assert_ne!(GetWindowRect(h, &mut r), 0);
                 assert_eq!((r.left, r.top), (40, 40));
@@ -1600,28 +1637,30 @@ mod tests {
                     0x715740,
                     8,
                 );
-                assert_eq!(
-                    SendMessageW(h, WM_MOUSEACTIVATE, 0, 0),
-                    MA_NOACTIVATE as isize
-                );
+                // The real desktop cursor can be over either kind of control.
+                let activation = SendMessageW(h, WM_MOUSEACTIVATE, 0, 0);
+                assert!([MA_ACTIVATE as isize, MA_NOACTIVATE as isize].contains(&activation));
                 assert_eq!(SendMessageW(h, WM_NCHITTEST, 0, 0), HTCLIENT as isize);
                 let point = |x: i32, y: i32| ((y << 16) | x) as isize;
                 SendMessageW(h, WM_LBUTTONDOWN, 1, point(6, 6));
+                assert_eq!(GetActiveWindow(), h);
+                assert_eq!(GetFocus(), h);
                 assert_eq!(GetCapture(), h);
                 for (step, ids) in [(1, vec![1, 2, 3]), (2, vec![])] {
                     let mut refreshed = (*frame).clone();
                     refreshed.choice_ids = ids;
                     SendMessageW(h, WM_MOUSEMOVE, 1, point(86, 66));
-                    g.update(t, &Arc::new(refreshed), false, 1, |_| panic!()).unwrap();
+                    assert_ne!(GetWindowRect(h, &mut r), 0);
+                    assert_eq!((r.left, r.top), (40 + 80 * step, 40 + 60 * step));
+                    g.update(t, &Arc::new(refreshed), false).unwrap();
                     assert!(g.dragging());
                     assert_eq!(GetCapture(), h);
                     assert_ne!(GetWindowRect(h, &mut r), 0);
                     assert_eq!((r.left, r.top), (40 + 80 * step, 40 + 60 * step));
                 }
                 SendMessageW(h, WM_LBUTTONUP, 0, point(66, 66));
-                let mut events = vec![];
-                g.update(t, &frame, false, 1, |e| events.push(e)).unwrap();
-                assert_eq!(events, [Event::Moved]);
+                assert_eq!(g.drain(), [(frame.context, Event::Moved)]);
+                g.update(t, &frame, false).unwrap();
                 assert!(GetCapture().is_null());
                 assert_ne!(GetWindowRect(h, &mut r), 0);
                 assert_eq!((r.left, r.top), (260, 220));
@@ -1637,28 +1676,70 @@ mod tests {
                     SendMessageW(h, WM_LBUTTONDOWN, 1, pos);
                     SendMessageW(h, WM_LBUTTONUP, 0, pos);
                     assert_eq!(g.drain(), [(frame.context, e)]);
+                    if e == Event::OpenAddSlot {
+                        SendMessageW(h, WM_CHAR, '海' as usize, 0);
+                        SendMessageW(h, WM_CHAR, 'Q' as usize, 0);
+                        SendMessageW(h, WM_KEYDOWN, 8, 0);
+                        SendMessageW(h, WM_KEYDOWN, 27, 0);
+                        assert_eq!(
+                            g.drain(),
+                            [
+                                Event::SearchChar('海'),
+                                Event::SearchChar('Q'),
+                                Event::SearchKey(8),
+                                Event::SearchKey(27)
+                            ]
+                            .map(|e| (frame.context, e))
+                        );
+                    }
                 }
                 assert_eq!(
                     SendMessageW(
                         h,
                         WM_MOUSEWHEEL,
                         (-120i16 as u16 as usize) << 16,
-                        point(280, 430)
+                        point(260 + g.px(60), 220 + g.px(176))
                     ),
                     0
                 );
-                assert!(g.scroll() > 0);
-                g.update(t, &frame, false, 1, |_| panic!()).unwrap();
+                assert!(g.section_scroll(3) > 0);
+                SendMessageW(h, WM_LBUTTONDOWN, 1, point(g.px(200), g.px(16)));
+                SendMessageW(
+                    h,
+                    WM_MOUSEWHEEL,
+                    (-480i16 as u16 as usize) << 16,
+                    point(260 + g.px(200), 220 + g.px(50)),
+                );
+                SendMessageW(h, WM_LBUTTONDOWN, 1, point(g.px(200), g.px(140)));
+                assert_eq!(g.drain(), [(frame.context, Event::SetRound(Some(8)))]);
+                SendMessageW(h, WM_LBUTTONDOWN, 1, point(6, 6));
+                ReleaseCapture();
+                assert!(!g.dragging());
+                assert_eq!(g.drain(), [(frame.context, Event::Moved)]);
+                g.update(t, &frame, false).unwrap();
                 let mut other = (*frame).clone();
                 other.game_hud.as_mut().unwrap().active_tab = HudTabKind::Synergy;
-                g.update(t, &Arc::new(other), false, 1, |_| panic!())
-                    .unwrap();
+                g.update(t, &Arc::new(other), false).unwrap();
                 assert_eq!(g.scroll(), 0);
-                assert_eq!(GetActiveWindow(), active);
+                for msg in [WM_KILLFOCUS, WM_ACTIVATE] {
+                    SendMessageW(h, WM_LBUTTONDOWN, 1, point(6, 6));
+                    assert!(g.dragging());
+                    SendMessageW(h, msg, 0, 0);
+                    assert!(!g.dragging());
+                    assert!(GetCapture().is_null());
+                    assert_eq!(g.drain(), [(frame.context, Event::Moved)]);
+                    assert_ne!(GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE as i32, 0);
+                }
+                // Synthetic loss messages leave the actual thread focus unchanged.
+                SendMessageW(h, WM_LBUTTONDOWN, 1, point(6, 6));
+                ReleaseCapture();
+                assert_ne!(GetActiveWindow(), h);
+                assert_ne!(GetFocus(), h);
+                assert!(GetCapture().is_null());
                 let now = GetForegroundWindow();
                 assert_ne!(now, h, "HUD took foreground");
                 if now != foreground {
-                    eprintln!("external foreground change {foreground:p} -> {now:p}, HUD={h:p}");
+                    eprintln!("foreground {foreground:p} -> {now:p}, HUD={h:p}, active={:p}, focus={:p}, capture={:p}", GetActiveWindow(), GetFocus(), GetCapture());
                 }
             }
             Hud::set_game_style(saved);

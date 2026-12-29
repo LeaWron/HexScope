@@ -1471,10 +1471,10 @@ fn kit_card_replay() -> crate::Result<()> {
         ..Default::default()
     };
     let ctx = metaui::tactics::Context::new(h, &d, &s);
-    assert!(ctx.card_stats[&1038].starts_with("S #1 · 选取率4.06%"));
+    assert!(ctx.card_stats[&1038].subtitle.starts_with("选取 4.06%"));
     for (hero, overall, first, independent) in [
-        (h, "4.06%", "2.38%", "1.55%"),
-        (&s.bands["high"][0], "5.64%", "3.32%", "1.64%"),
+        (h, "4.1%", "2.4%", "1.6%"),
+        (&s.bands["high"][0], "5.6%", "3.3%", "1.6%"),
     ] {
         let context = metaui::tactics::Context::new(hero, &d, &s);
         let ids = [1038, 12317, 1388];
@@ -1493,13 +1493,13 @@ fn kit_card_replay() -> crate::Result<()> {
                 Some(round),
             );
             let expected = if round == 1 {
-                format!("本轮选取{first}")
+                format!("选{first}")
             } else {
-                format!("选取率{overall}")
+                format!("选{overall}")
             };
             assert!(bars[0].text.contains(&expected), "{}", bars[0].text);
             assert!(bars[1].text.contains("总榜"));
-            assert!(bars[1].text.contains(&format!("选取率{independent}")));
+            assert!(bars[1].text.contains(&format!("选{independent}")));
             println!(
                 "band={} round={round}\n{}\n{}",
                 context.band, bars[0].text, bars[1].text
@@ -1515,7 +1515,7 @@ fn kit_card_replay() -> crate::Result<()> {
         .low_sample = true;
     let low_ctx = metaui::tactics::Context::new(&low.champions[0], &d, &low);
     let pick = &low_ctx.advise(&[1038], &[], None, None).picks[0];
-    assert!(!low_ctx.card_stats.contains_key(&1038));
+    assert!(low_ctx.card_stats.contains_key(&1038));
     assert_eq!(low_ctx.hud_caption(pick), "首选 · 低样本");
     println!("1038 {}", low_ctx.hud_caption(pick));
     let ids = [1388, 1038, 1030, 2132];
@@ -1542,15 +1542,11 @@ fn kit_card_replay() -> crate::Result<()> {
             Some(1),
         );
         assert_eq!(bars.len(), size);
-        assert!(bars[0].text.contains("本轮选取2.78%"));
-        assert!(
-            bars.iter()
-                .all(|b| !b.text.contains("第") && !b.text.contains("轮次"))
-        );
+        assert!(bars[0].text.contains("选2.8%"));
         let lines = bars[0].text.lines().collect::<Vec<_>>();
-        assert_eq!(&lines[2..4], &["本轮胜率54.81%", "88356场"]);
-        assert_eq!(lines.len(), 5);
-        assert!(lines[4].starts_with("总胜率"));
+        assert!(lines[1].contains("胜54.8%(") && lines[1].ends_with("8.8万"));
+        assert_eq!(lines.len(), 4);
+        assert!(lines[2].starts_with("总榜"));
         println!("{}", bars[0].text);
     }
     let gear = ctx.advise(&[], &[2132], None, None).equipment;
@@ -1595,15 +1591,21 @@ fn shop_recording() {
         return;
     };
     let root = std::path::PathBuf::from(root);
-    // The 15-second contact sheets show scoreboards but no open shop.
     let mut worst = Duration::ZERO;
     let mut total = Duration::ZERO;
-    for n in 0..=75 {
-        let file = if n == 75 {
-            root.join("hud_mock/shop_open.png")
-        } else {
-            root.join(format!("video3/frames/t_{:04}s.png", 15 * n))
-        };
+    let mut count = 0;
+    let mut hits = 0;
+    let frames = (0..75)
+        .map(|n| (format!("video3/frames/t_{:04}s.png", 15 * n), false))
+        .chain((0..74).map(|n| {
+            (
+                format!("video4/frames/t_{:04}s.png", 10 * n),
+                matches!(n, 26 | 27 | 71),
+            )
+        }))
+        .chain([("hud_mock/shop_open.png".into(), true)]);
+    for (path, expected) in frames {
+        let file = root.join(path);
         let b = cpui::Bitmap::from_png(&std::fs::read(&file).unwrap()).unwrap();
         let (w, h) = b.size();
         let data = b.rgba();
@@ -1612,7 +1614,13 @@ fn shop_recording() {
         let elapsed = start.elapsed();
         worst = worst.max(elapsed);
         total += elapsed;
-        assert_eq!(open, n == 75, "{}", file.display());
+        count += 1;
+        hits += u32::from(open);
+        assert_eq!(open, expected, "{}", file.display());
     }
-    println!("76 frames: mean {:?}, max {worst:?}", total / 76);
+    assert_eq!(hits, 4);
+    println!(
+        "{count} frames, {hits} shops, mean {:?}, max {worst:?}",
+        total / count
+    );
 }

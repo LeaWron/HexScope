@@ -1,7 +1,7 @@
 use super::Hud;
 use std::sync::Mutex;
 
-/// Coordinates are ten-thousandths of the available travel, not desktop pixels.
+/// Coordinates are ten-thousandths of horizontal travel and full client height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GameStyle {
     pub x: i32,
@@ -33,12 +33,12 @@ impl GameStyle {
         (self.x as f32 / 10000., self.y as f32 / 10000.)
     }
     #[cfg(any(windows, test))]
-    pub(super) fn moved(self, pixel: (i32, i32), limits: (i32, i32)) -> Self {
+    pub(super) fn moved(self, pixel: (i32, i32), extent: (i32, i32)) -> Self {
         let coordinate =
             |v: i32, max: i32| (v.clamp(0, max.max(0)) * 10000 + max.max(0) / 2) / max.max(1);
         Self {
-            x: coordinate(pixel.0, limits.0),
-            y: coordinate(pixel.1, limits.1),
+            x: coordinate(pixel.0, extent.0),
+            y: coordinate(pixel.1, extent.1),
             ..self
         }
     }

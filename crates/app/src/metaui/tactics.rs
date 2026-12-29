@@ -4,13 +4,32 @@ mod priority;
 use core_model::{ChampionMeta, MetaSnapshot, Recommendation};
 pub(crate) use priority::Cue;
 
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct CardStats {
+    pub tier_rank: String,
+    pub subtitle: String,
+    pub overall: String,
+}
+
+fn compact_games(games: u64) -> String {
+    if games >= 10000 {
+        format!("{:.1}万", games as f64 / 10000.)
+    } else {
+        games.to_string()
+    }
+}
+
+fn win(rate: f64, base: f64) -> String {
+    format!("{rate:.1}%({:+.1}%)", rate - base)
+}
+
 // Outcome statistics stay outside the mechanics and ownership model.
 fn card_stats(
     h: &ChampionMeta,
     d: &MetaSnapshot,
     s: &MetaSnapshot,
     data: &core_model::KitChampion,
-) -> std::collections::HashMap<i64, String> {
+) -> std::collections::HashMap<i64, CardStats> {
     let mut out = std::collections::HashMap::new();
     if !crate::metaui::has_augment_stats(s) || h.games == 0 || !(0.0..=100.).contains(&h.win_rate) {
         return out;
@@ -18,7 +37,6 @@ fn card_stats(
     let mut rows = vec![];
     for a in &h.augments {
         if a.id <= 0
-            || a.low_sample
             || !(1..=h.games).contains(&a.games)
             || !(0.0..=100.).contains(&a.win_rate)
             || h.augments.iter().filter(|x| x.id == a.id).count() != 1
@@ -57,17 +75,26 @@ fn card_stats(
         let Some(native) = super::native_card(data, a) else {
             continue;
         };
+        let tier_rank = format!("{} #{}", native.tier, native.rank);
+        let games = compact_games(a.games);
+        let rate = win(a.win_rate, h.win_rate);
+        let subtitle = format!(
+            "选取 {:.2}% · 胜率 {:.1}% ({:+.1}%) · {games}场",
+            native.pick_rate,
+            a.win_rate,
+            a.win_rate - h.win_rate
+        );
+        let overall = format!(
+            "总榜 {tier_rank} · 选{:.1}% · 胜{rate}\n{quality} {rank}/{total} · {games}场",
+            native.pick_rate
+        );
         out.insert(
             a.id,
-            format!(
-                "{} #{} · 选取率{:.2}%\n{:+.2}pp · 胜率{:.2}%\n{quality}胜率 {rank}/{total} · {}场",
-                native.tier,
-                native.rank,
-                native.pick_rate,
-                a.win_rate - h.win_rate,
-                a.win_rate,
-                a.games
-            ),
+            CardStats {
+                tier_rank,
+                subtitle,
+                overall,
+            },
         );
     }
     out
@@ -76,7 +103,7 @@ fn card_stats(
 pub(crate) struct Context {
     skills: Vec<overlay_ocr::companion::HudSkillOrder>,
     hero: ChampionMeta,
-    pub(crate) card_stats: std::collections::HashMap<i64, String>,
+    pub(crate) card_stats: std::collections::HashMap<i64, CardStats>,
     pick_rates: std::collections::HashMap<i64, f64>,
     stages: std::collections::BTreeMap<u8, Vec<core_model::KitAugment>>,
     combos: Vec<Recommendation>,
@@ -421,6 +448,107 @@ impl Context {
             compatible,
         }
     }
+    pub(crate) fn round_max(&self) -> u8 {
+        self.stages
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or_default()
+            .max(8)
+    }
+
+    pub(crate) fn stage_line(&self, n: u8, id: i64) -> Option<String> {
+        let row = self.stage(n, id)?;
+        Some(format!(
+            "第{n}轮 {} #{} · 选{:.1}% · 胜{} · {}",
+            row.tier,
+            row.rank,
+            row.pick_rate,
+            win(row.win_rate, self.hero.win_rate),
+            compact_games(row.games)
+        ))
+    }
+
+    fn combo(&self, id: i64, other: i64) -> Option<&Recommendation> {
+        self.combos.iter().find(|r| {
+            r.games > 0
+                && (0.0..=100.).contains(&r.win_rate)
+                && (r.ids == [id, other] || r.ids == [other, id])
+        })
+    }
+
+    pub(crate) fn pair_hint(
+        &self,
+        held: &[i64],
+        id: i64,
+        joint: &crate::joint::Stats,
+    ) -> Option<(u8, String)> {
+        if !self.compatible || held.contains(&id) || held.is_empty() {
+            return None;
+        }
+        let d = &self.dict;
+        let candidate = title(d, id)?;
+        let valid = |id, name| {
+            d.assets.iter().any(|a| {
+                a.id == id && a.icon.starts_with("augment/") && supported(id, name, &a.description)
+            })
+        };
+        if let Some((name, row)) = held
+            .iter()
+            .filter_map(|&other| Some((title(d, other)?, self.combo(id, other)?)))
+            .max_by_key(|(_, r)| r.games)
+        {
+            return Some((
+                0,
+                format!(
+                    "配 {name} · 胜{} · {}",
+                    win(row.win_rate, self.hero.win_rate),
+                    compact_games(row.games)
+                ),
+            ));
+        }
+        if valid(id, candidate)
+            && let Some((name, (weight, reason))) = held
+                .iter()
+                .filter_map(|&other| {
+                    let name = title(d, other)?;
+                    if !valid(other, name) {
+                        return None;
+                    }
+                    Some((
+                        name,
+                        pair(rule_name(id, candidate), rule_name(other, name))?,
+                    ))
+                })
+                .min_by_key(|(_, (weight, _))| *weight)
+        {
+            return Some((
+                1,
+                if weight < 0 {
+                    format!("与 {name} 冲突 · {reason}")
+                } else {
+                    format!("配 {name} · {reason}")
+                },
+            ));
+        }
+        let (name, n) = held
+            .iter()
+            .filter_map(|&other| {
+                let n = joint.cards.get(&(id.min(other), id.max(other)))?;
+                n.strong().then_some((title(d, other)?, n))
+            })
+            .max_by_key(|(_, n)| n.games)?;
+        Some((
+            2,
+            format!(
+                "配 {name} · 个人胜{} · {}场",
+                win(100. * n.wins as f64 / n.games as f64, self.hero.win_rate),
+                compact_games(n.games)
+            ),
+        ))
+    }
+
+    #[cfg(test)]
     pub(crate) fn overall_rate(&self, id: i64) -> Option<f64> {
         self.hero
             .augments
@@ -591,11 +719,7 @@ impl Context {
                         reasons.push(format!("第{n}轮 · {}", super::kit_line(row)));
                     }
                     for &(other, name) in &known {
-                        if let Some(row) = self.combos.iter().find(|r| {
-                            r.games > 0
-                                && (0.0..=100.).contains(&r.win_rate)
-                                && (r.ids == [id, other] || r.ids == [other, id])
-                        }) {
+                        if let Some(row) = self.combo(id, other) {
                             reasons.push(format!("与{name}组合 · {}", super::combo_line(row)));
                         }
                     }
@@ -849,6 +973,58 @@ mod tests {
         );
     }
     #[test]
+    fn dynamic_stages_and_pair_priority() {
+        let mut c = context();
+        let mut j = crate::joint::Stats::default();
+        j.cards.insert(
+            (1047, 1048),
+            crate::joint::Count {
+                games: 25,
+                wins: 25,
+            },
+        );
+        assert_eq!(c.pair_hint(&[1048], 1047, &j).unwrap().0, 1);
+        assert!(c.pair_hint(&[1004], 3055, &j).unwrap().1.contains("冲突"));
+        c.combos.push(Recommendation {
+            ids: vec![1048, 1047],
+            games: 195000,
+            win_rate: 53.4,
+            ..Default::default()
+        });
+        assert_eq!(
+            c.pair_hint(&[1048], 1047, &j).unwrap().1,
+            "配 珠光护手 · 胜53.4%(+3.4%) · 19.5万"
+        );
+        j.cards.insert(
+            (1047, 1068),
+            crate::joint::Count {
+                games: 25,
+                wins: 25,
+            },
+        );
+        assert_eq!(
+            c.pair_hint(&[1068], 1047, &j).unwrap().1,
+            "配 循环往复 · 个人胜100.0%(+50.0%) · 25场"
+        );
+        let row = core_model::KitAugment {
+            id: 1047,
+            tier: "A".into(),
+            rank: 3,
+            games: 9999,
+            pick_rate: 1.,
+            win_rate: 49.,
+        };
+        c.stages.insert(4, vec![row.clone()]);
+        assert!(c.stage_line(5, 1047).is_none());
+        c.stages.insert(5, vec![row.clone()]);
+        c.stages.insert(10, vec![row]);
+        assert_eq!(c.round_max(), 10);
+        assert_eq!(
+            c.stage_line(5, 1047).unwrap(),
+            "第5轮 A #3 · 选1.0% · 胜49.0%(-1.0%) · 9999"
+        );
+    }
+    #[test]
     fn round_and_conflict() {
         let c = context();
         let get = |r| c.advise(&[1388, 1068], &[], r, None);
@@ -1082,12 +1258,13 @@ fn displayed_rates_rank_before_rounding() {
         .collect();
     let check = |s: &MetaSnapshot| Context::new(&s.champions[0], s, s).card_stats;
     let m = check(&s);
-    assert_eq!(m.len(), 4);
+    assert_eq!(m.len(), 5);
     assert_eq!(m[&1], m[&2]);
-    assert!(m[&1].starts_with("A #7 · 选取率3.25%"));
-    assert!(m[&1].ends_with("银色胜率 1/3 · 800场"));
-    assert!(m[&3].ends_with("52.99%\n银色胜率 3/3 · 800场"));
-    assert!(m[&4].ends_with("金色胜率 1/1 · 800场"));
+    assert_eq!(m[&1].tier_rank, "A #7");
+    assert!(m[&1].subtitle.starts_with("选取 3.25%"));
+    assert!(m[&1].overall.ends_with("银色 2/4 · 800场"));
+    assert!(m[&3].overall.ends_with("银色 4/4 · 800场"));
+    assert!(m[&4].overall.ends_with("金色 1/1 · 800场"));
     let mut d = s.clone();
     d.patch_version = "16.23".into();
     assert!(Context::new(&s.champions[0], &d, &s).card_stats.is_empty());
@@ -1205,10 +1382,26 @@ impl Context {
         }
         view.synergies = merged.into_values().collect();
         view.synergies.sort_by(|a, b| {
-            b.win_rate
-                .total_cmp(&a.win_rate)
+            (a.games < 50)
+                .cmp(&(b.games < 50))
+                .then_with(|| {
+                    smoothed(b.win_rate, b.games, self.hero.win_rate).total_cmp(&smoothed(
+                        a.win_rate,
+                        a.games,
+                        self.hero.win_rate,
+                    ))
+                })
                 .then(b.games.cmp(&a.games))
         });
         view.synergy_count = view.synergies.len();
     }
+}
+
+fn smoothed(rate: f64, games: u64, base: f64) -> f64 {
+    const PRIOR: f64 = 300.;
+    (rate * games as f64 + base * PRIOR) / (games as f64 + PRIOR)
+}
+#[test]
+fn core_beats_sparse_synergy() {
+    assert!(smoothed(55.5, 10000, 50.) > smoothed(57.1, 56, 50.));
 }

@@ -94,6 +94,8 @@ pub enum Event {
     Collapsed(bool),
     Page(usize),
     Tab(usize),
+    SetRound(Option<u8>),
+    SearchChar(char),
     SearchKey(u8),
     Replace(i64),
 }
@@ -182,6 +184,7 @@ pub struct HudArchmageData {
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HudSearchCandidate {
+    pub tier_rank: String,
     pub id: i64,
     pub name: String,
     pub rarity: AugmentRarity,
@@ -199,6 +202,9 @@ pub struct HudSearchPanel {
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GameHudView {
+    pub round_label: String,
+    pub round_manual: Option<u8>,
+    pub round_max: u8,
     pub hero_name: String,
     pub hero_icon: Option<IconPixels>,
     pub status_pill: Option<(String, u8)>,

@@ -39,6 +39,9 @@ pub struct Node {
 pub struct Scene {
     pub nodes: Vec<Node>,
     hits: Vec<(Rect, Event)>,
+    zones: [Option<(Rect, usize)>; 4],
+    offsets: [usize; 4],
+    field: Option<Rect>,
     tips: Vec<(Rect, String)>,
 }
 impl Scene {
@@ -112,7 +115,7 @@ impl Scene {
         }
         self.tips.push((r, tip))
     }
-    fn header(&mut self, v: &GameHudView, fold: bool) -> i32 {
+    fn header(&mut self, v: &GameHudView, fold: bool, focused: bool) -> i32 {
         self.hits.push((rect(0, 0, 396, 36), Event::Moved));
         for x in [10, 15] {
             for y in [12, 17, 22] {
@@ -122,7 +125,24 @@ impl Scene {
         self.icon(rect(24, 7, 22, 22), &v.hero_icon, &v.hero_name, 0, 11);
         let end = if fold { 332 } else { 264 };
         let mut right = end - 4;
-        if let Some((s, t)) = &v.status_pill {
+        if !fold {
+            right -= 78;
+            self.pill(
+                ROUND,
+                format!(
+                    "{} ▾",
+                    if v.round_label.is_empty() {
+                        "自动"
+                    } else {
+                        &v.round_label
+                    }
+                ),
+                GOLD,
+            );
+        }
+        if let Some((s, t)) = &v.status_pill
+            && (fold || v.hero_name.chars().count() <= 3)
+        {
             right -= 78;
             self.pill(
                 rect(right, 8, 78, 20),
@@ -189,14 +209,18 @@ impl Scene {
             self.panel(rect(12, y - 3, 372, 1), 0x324763, 0x324763, 0, 0, false);
         }
         if let Some(p) = &v.search {
-            self.card(rect(12, y, 372, 32));
+            let field = rect(12, y, if p.editing_existing { 266 } else { 318 }, 32);
+            self.panel(field, CARD, CARD, 6, if focused { BLUE } else { 0 }, false);
+            self.field = Some(field);
             let empty = p.query.is_empty();
             self.label(
                 rect(21, y, if p.editing_existing { 254 } else { 306 }, 32),
-                if empty {
-                    "输入拼音/字母筛选..."
+                if focused {
+                    format!("{}|", p.query)
+                } else if empty {
+                    "输入中文或拼音".into()
                 } else {
-                    &p.query
+                    p.query.clone()
                 },
                 14,
                 if empty { MUTED } else { WHITE },
@@ -289,11 +313,12 @@ impl Scene {
         self.label(rect(x, y, w, 19), format!("{rate:.1}%"), 14, GREEN, true);
         self.label(rect(x, y + 19, w, 17), format!("{n}场"), 12, MUTED, true)
     }
-    fn chain(&mut self, x: i32, y: i32, w: i32, row: &HudBuildRow) {
-        let count = row.items.len().max(1) as i32;
+    fn chain(&mut self, x: i32, y: i32, w: i32, row: &HudBuildRow, limit: usize) {
+        let items = &row.items[..row.items.len().min(limit)];
+        let count = items.len().max(1) as i32;
         let step = ((w + 16) / count).min(50);
         let size = 32.min((step - 4).max(1));
-        for (i, item) in row.items.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             let left = x + i as i32 * step;
             if i > 0 && step - size >= 10 {
                 self.label(
@@ -310,6 +335,30 @@ impl Scene {
                 Some((row.win_rate, row.games)),
             )
         }
+    }
+    fn section(&mut self, id: usize, r: Rect, title: &str, n: usize, limit: usize) -> usize {
+        let h = n.min(limit) as i32 * r.h;
+        let max = n.saturating_sub(limit);
+        let offset = self.offsets[id].min(max);
+        self.offsets[id] = offset;
+        self.zones[id] = Some((rect(r.x, r.y, r.w, h + 26), max));
+        self.label(rect(r.x, r.y, 90, 26), title, 14, WHITE, false);
+        self.card(rect(r.x, r.y + 26, r.w, h));
+        if max > 0 {
+            self.bar(r.x + r.w - 5, r.y + 26, h, offset, max, limit);
+        }
+        offset
+    }
+    fn bar(&mut self, x: i32, y: i32, h: i32, pos: usize, max: usize, limit: usize) {
+        let size = (h * limit as i32 / (max + limit) as i32).max(10);
+        self.panel(
+            rect(x, y + (h - size) * pos as i32 / max as i32, 3, size),
+            MUTED,
+            MUTED,
+            1,
+            0,
+            false,
+        );
     }
     fn general(&mut self, v: &GameHudView) -> i32 {
         let mut y = 0;
@@ -354,51 +403,57 @@ impl Scene {
                 y += 30
             }
         }
-        if !v.starters.is_empty() || !v.boots.is_empty() {
-            for (x, s, rows) in [
-                (12, "出门装", v.starters.len()),
-                (200, "鞋子", v.boots.len()),
-            ] {
-                if rows > 0 {
-                    self.label(rect(x, y, 182, 26), s, 14, WHITE, false);
-                    self.card(rect(x, y + 26, 182, rows as i32 * 40 + 4))
+        let mut bottom = y;
+        for (id, x, title, n) in [
+            (0, 12, "出门装", v.starters.len()),
+            (1, 200, "鞋子", v.boots.len()),
+        ] {
+            if n == 0 {
+                continue;
+            }
+            let start = self.section(id, rect(x, y, 182, 38), title, n, 3);
+            for i in 0..n.min(3) {
+                let top = y + 27 + i as i32 * 38;
+                if id == 0 {
+                    let row = &v.starters[start + i];
+                    self.chain(16, top, 88, row, 4);
+                    self.stats(120, top, 66, row.win_rate, row.games);
+                } else {
+                    let b = &v.boots[start + i];
+                    self.item(rect(212, top + 2, 32, 32), b, None);
+                    if let Some(rate) = b.win_rate {
+                        self.stats(258, top, 110, rate, b.games)
+                    }
                 }
             }
-            y += 30;
-            for (i, row) in v.starters.iter().enumerate() {
-                let top = y + i as i32 * 40;
-                self.chain(18, top, 102, row);
-                self.stats(122, top, 70, row.win_rate, row.games)
-            }
-            for (i, b) in v.boots.iter().enumerate() {
-                let top = y + i as i32 * 40;
-                self.item(rect(212, top + 2, 32, 32), b, None);
-                if let Some(rate) = b.win_rate {
-                    self.stats(258, top, 110, rate, b.games)
-                }
-            }
-            y += v.boots.len().max(v.starters.len()) as i32 * 40 + 6
+            bottom = bottom.max(y + 30 + n.min(3) as i32 * 38);
         }
+        y = bottom;
         if !v.cores.is_empty() {
-            self.label(rect(12, y, 370, 26), "核心组合", 14, WHITE, false);
+            let start = self.section(2, rect(12, y, 370, 41), "核心组合", v.cores.len(), 3);
             y += 26;
-            for row in &v.cores {
-                self.card(rect(12, y, 370, 42));
-                self.chain(22, y + 3, 255, row);
-                self.stats(282, y + 3, 96, row.win_rate, row.games);
-                y += 46
+            for row in v.cores.iter().skip(start).take(3) {
+                self.chain(18, y + 2, 245, row, row.items.len());
+                self.stats(278, y + 2, 94, row.win_rate, row.games);
+                y += 41;
             }
         }
         if !v.popular.is_empty() {
-            self.label(rect(12, y, 370, 26), "热门单件", 14, WHITE, false);
+            let start = self.section(
+                3,
+                rect(12, y, 370, 56),
+                "热门单件",
+                v.popular.len().div_ceil(6),
+                2,
+            );
             y += 26;
-            for row in v.popular.chunks(6) {
+            for row in v.popular.chunks(6).skip(start).take(2) {
                 for (i, b) in row.iter().enumerate() {
-                    let x = 12 + i as i32 * 62;
+                    let x = 12 + i as i32 * 61;
                     self.item(rect(x + 15, y, 32, 32), b, None);
                     if let Some(rate) = b.win_rate {
                         self.label(
-                            rect(x, y + 33, 62, 19),
+                            rect(x, y + 33, 61, 19),
                             format!("{rate:.1}%"),
                             12,
                             MUTED,
@@ -406,7 +461,7 @@ impl Scene {
                         )
                     }
                 }
-                y += 56
+                y += 56;
             }
         }
         y
@@ -415,20 +470,37 @@ impl Scene {
         let mut y = 0;
         if let Some(p) = &v.search {
             for a in &p.candidates {
-                let r = rect(12, y, 370, 42);
+                let lines = wrap(&a.subtitle, 46);
+                let height = 54 + 19 * (lines.len() as i32 - 1);
+                let r = rect(12, y, 370, height);
                 self.card(r);
                 self.hits.push((r, Event::SearchPick(a.id)));
                 self.icon(
-                    rect(18, y + 5, 32, 32),
+                    rect(18, y + 10, 32, 32),
                     &a.icon,
                     &a.name,
                     rarity(a.rarity),
                     6,
                 );
-                self.label(rect(60, y, 183, 42), &a.name, 14, WHITE, false);
-                self.label(rect(244, y, 136, 42), &a.subtitle, 12, MUTED, true);
+                self.label(rect(58, y, 230, 27), &a.name, 15, WHITE, false);
+                self.label(
+                    rect(288, y, 90, 27),
+                    &a.tier_rank,
+                    14,
+                    rarity(a.rarity),
+                    true,
+                );
+                for (i, line) in lines.into_iter().enumerate() {
+                    self.label(
+                        rect(58, y + 26 + 19 * i as i32, 319, 21),
+                        line,
+                        12,
+                        MUTED,
+                        false,
+                    )
+                }
                 self.tips.push((r, format!("{}  {}", a.name, a.subtitle)));
-                y += 46
+                y += height + 4
             }
             if y == 0 {
                 self.label(rect(12, 0, 370, 30), "无匹配结果", 13, MUTED, true);
@@ -444,17 +516,36 @@ impl Scene {
                     }
                     // T02 merges by item ID and sorts by win rate and sample size.
                     for row in &v.synergies {
-                        let h = 54 + ((row.triggers.len().saturating_sub(1) / 10) as i32) * 22;
+                        let mut names = wrap(&row.item.name, 28);
+                        if names.len() > 2 {
+                            let rest = names.split_off(1).concat();
+                            names.push(rest);
+                        }
+                        let extra = if names.len() > 1 { 20 } else { 0 };
+                        let h =
+                            54 + extra + ((row.triggers.len().saturating_sub(1) / 10) as i32) * 22;
                         self.card(rect(12, y, 370, h));
                         self.item(
                             rect(20, y + 10, 34, 34),
                             &row.item,
                             Some((row.win_rate, row.games)),
                         );
-                        self.label(rect(66, y + 2, 216, 24), &row.item.name, 15, WHITE, false);
+                        for (i, name) in names.into_iter().enumerate() {
+                            self.label(
+                                rect(66, y + 2 + i as i32 * 20, 216, 21),
+                                name,
+                                15,
+                                WHITE,
+                                false,
+                            )
+                        }
                         for (i, a) in row.triggers.iter().enumerate() {
-                            let r =
-                                rect(66 + i as i32 % 10 * 22, y + 28 + i as i32 / 10 * 22, 18, 18);
+                            let r = rect(
+                                66 + i as i32 % 10 * 22,
+                                y + extra + 28 + i as i32 / 10 * 22,
+                                18,
+                                18,
+                            );
                             self.icon(r, &a.icon, &a.name, rarity(a.rarity), 4);
                             self.tips.push((r, a.name.clone()))
                         }
@@ -501,7 +592,55 @@ impl Scene {
         y
     }
 }
+#[derive(Default)]
+pub struct Drag(Cell<Option<(i32, i32)>>);
+impl Drag {
+    pub fn start(&self, x: i32, y: i32) {
+        self.0.set(Some((x, y)))
+    }
+    pub fn offset(&self) -> Option<(i32, i32)> {
+        self.0.get()
+    }
+    pub fn moving(&self, flags: usize) -> bool {
+        const MK_LBUTTON: usize = 1;
+        self.offset().is_some() && flags & MK_LBUTTON != 0
+    }
+    pub fn finish(&self) -> bool {
+        self.0.take().is_some()
+    }
+}
+pub fn drag_position(offset: (i32, i32), cursor: (i32, i32), limits: (i32, i32)) -> (i32, i32) {
+    (
+        (cursor.0 - offset.0).clamp(0, limits.0.max(0)),
+        (cursor.1 - offset.1).clamp(0, limits.1.max(0)),
+    )
+}
+const ROUND: Rect = Rect {
+    x: 182,
+    y: 7,
+    w: 78,
+    h: 22,
+};
+fn wrap(text: &str, max: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut width = 0;
+    for ch in text.chars() {
+        let n = if ch.is_ascii() { 1 } else { 2 };
+        if width + n > max {
+            lines.push(String::new());
+            width = 0;
+        }
+        lines.last_mut().unwrap().push(ch);
+        width += n;
+    }
+    lines
+}
 pub struct Layout {
+    menu: Option<usize>,
+    rounds: usize,
+    selected: usize,
+    pub offsets: [usize; 4],
+    folded: bool,
     pub fixed: Scene,
     pub body: Scene,
     pub top: i32,
@@ -514,7 +653,7 @@ impl Layout {
     pub fn new(v: &GameHudView, w: i32, h: i32, dpi: u32, fold: bool) -> Self {
         let mut fixed = Scene::default();
         let mut body = Scene::default();
-        let top = fixed.header(v, fold);
+        let top = fixed.header(v, fold, false);
         let total = if fold { 0 } else { body.body(v) };
         let scale = ((h as f32 / 1080.).powf(0.75) * (dpi as f32 / 96.).powf(0.25))
             .clamp(0.75, 2.5)
@@ -526,6 +665,11 @@ impl Layout {
             .max(0);
         let height = top + viewport + if fold { 0 } else { 8 };
         Self {
+            menu: None,
+            rounds: v.round_max.max(8) as usize + 1,
+            selected: v.round_manual.unwrap_or(0) as usize,
+            offsets: [0; 4],
+            folded: fold,
             fixed,
             body,
             top,
@@ -547,20 +691,136 @@ impl Layout {
         } else {
             (
                 ((w - width) as f32 * a).round() as i32,
-                ((h - height) as f32 * b).round() as i32,
+                (h as f32 * b).round() as i32,
             )
         };
         rect(x.clamp(0, w - width), y.clamp(0, h - height), width, height)
     }
-    pub fn restore_scroll(&self, previous: &Self, old: &GameHudView, new: &GameHudView) {
+    pub fn restore_scroll(&mut self, previous: &Self, old: &GameHudView, new: &GameHudView) {
         fn search_key(view: &GameHudView) -> Option<(usize, usize, &str)> {
             view.search
                 .as_ref()
                 .map(|p| (p.slot, p.active_tier, p.query.as_str()))
         }
-        if old.active_tab == new.active_tab && search_key(old) == search_key(new) {
+        if old.hero_name == new.hero_name
+            && old.active_tab == new.active_tab
+            && search_key(old) == search_key(new)
+        {
+            self.offsets = previous.offsets;
+            if !self.folded {
+                self.menu = previous.menu.map(|n| n.min(self.rounds - 5))
+            }
+            self.refresh(new, false);
             self.scroll.set(previous.scroll.get().min(self.max_scroll));
         }
+    }
+    pub fn refresh(&mut self, v: &GameHudView, focused: bool) {
+        self.fixed = Scene::default();
+        self.fixed.header(v, self.folded, focused);
+        if !self.folded {
+            self.body = Scene {
+                offsets: self.offsets,
+                ..Default::default()
+            };
+            self.body.body(v);
+            self.offsets = self.body.offsets;
+        }
+    }
+    fn contains(&self, r: Rect, x: i32, y: i32) -> bool {
+        (self.px(r.x)..self.px(r.x + r.w)).contains(&x)
+            && (self.px(r.y)..self.px(r.y + r.h)).contains(&y)
+    }
+    fn menu_rect(&self) -> Rect {
+        rect(172, 32, 100, 5 * ((self.height - 32) / 5).min(24))
+    }
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+    pub fn dismiss(&mut self) -> bool {
+        self.menu.take().is_some()
+    }
+    pub fn popup(&self) -> Option<Scene> {
+        let start = self.menu?;
+        let r = self.menu_rect();
+        let mut s = Scene::default();
+        s.panel(r, CARD, CARD, 5, GOLD, false);
+        for i in 0..5 {
+            let n = start + i;
+            let name = if n == 0 {
+                "自动".into()
+            } else {
+                format!("第 {n} 轮")
+            };
+            let chosen = n == self.selected;
+            s.label(
+                rect(r.x, r.y + i as i32 * (r.h / 5), 94, r.h / 5),
+                if chosen { format!("✓ {name}") } else { name },
+                (r.h / 5 - 2).min(13),
+                if chosen { GOLD } else { WHITE },
+                true,
+            )
+        }
+        s.bar(266, r.y, r.h, start, self.rounds - 5, 5);
+        Some(s)
+    }
+    pub fn needs_activation(&self, x: i32, y: i32) -> bool {
+        self.menu_open()
+            || self.round_at(x, y)
+            || self.search_at(x, y)
+            || matches!(
+                self.hit(x, y),
+                Some(Event::Moved | Event::OpenSlot(_) | Event::OpenAddSlot)
+            )
+    }
+    pub fn search_at(&self, x: i32, y: i32) -> bool {
+        self.menu.is_none() && self.fixed.field.is_some_and(|r| self.contains(r, x, y))
+    }
+    pub fn round_at(&self, x: i32, y: i32) -> bool {
+        !self.folded
+            && (self.contains(ROUND, x, y)
+                || self.menu.is_some() && self.contains(self.menu_rect(), x, y))
+    }
+    pub fn click(&mut self, x: i32, y: i32) -> Option<Event> {
+        if let Some(start) = self.menu.take() {
+            let r = self.menu_rect();
+            if self.contains(r, x, y) {
+                let i = (1..5).filter(|i| y >= self.px(r.y + i * (r.h / 5))).count();
+                let n = (start + i) as u8;
+                return Some(Event::SetRound((n != 0).then_some(n)));
+            }
+            return None;
+        }
+        if self.round_at(x, y) {
+            self.menu = Some(self.selected.saturating_sub(2).min(self.rounds - 5));
+            return None;
+        }
+        self.hit(x, y)
+    }
+    pub fn route(&mut self, x: i32, y: i32, delta: i32) {
+        let step = -(delta.signum() as isize) * ((delta.abs() / 120).max(1) as isize);
+        let advance = |pos: &mut usize, max: usize| {
+            let old = *pos;
+            *pos = pos.saturating_add_signed(step).min(max);
+            old != *pos
+        };
+        let menu = self.menu_rect();
+        if self.contains(menu, x, y)
+            && let Some(pos) = &mut self.menu
+        {
+            if advance(pos, self.rounds - 5) {
+                return;
+            }
+        } else if (self.px(self.top)..self.px(self.height - 8)).contains(&y) {
+            for (i, z) in self.body.zones.iter().enumerate() {
+                if let Some((mut r, max)) = *z {
+                    r.y += self.top - self.scroll.get();
+                    if self.contains(r, x, y) && advance(&mut self.offsets[i], max) {
+                        return;
+                    }
+                }
+            }
+        }
+        self.wheel(delta)
     }
     pub fn wheel(&self, delta: i32) {
         self.scroll.set(
@@ -607,6 +867,9 @@ impl Layout {
         self.region(x, y, |s| &s.hits).map(|(_, e)| *e)
     }
     pub fn tip(&self, x: i32, y: i32) -> Option<(Rect, String)> {
+        if self.menu.is_some() {
+            return None;
+        }
         let (r, s) = self.region(x, y, |s| &s.tips)?;
         let w = (s
             .chars()
@@ -633,6 +896,116 @@ mod tests {
         Layout::new(v, 1920, 1080, 96, false)
     }
     #[test]
+    fn independent_sections_and_popup() {
+        let mut v = GameHudView {
+            expanded: true,
+            skill_orders: vec![HudSkillOrder::default()],
+            starters: vec![HudBuildRow::default(); 11],
+            boots: vec![HudItemChip::default(); 6],
+            cores: vec![HudBuildRow::default(); 5],
+            popular: vec![HudItemChip::default(); 24],
+            ..Default::default()
+        };
+        let mut l = make(&v);
+        for i in 0..4 {
+            let (r, _) = l.body.zones[i].unwrap();
+            l.route(r.x + 5, l.top + r.y + 1, -120);
+            assert_eq!(l.offsets[i], 1);
+            assert_eq!(l.scroll.get(), 0);
+        }
+        l.route(30, l.top + 46, -1200);
+        assert_eq!(l.offsets, [8, 1, 1, 1]);
+        l.route(30, l.top + 46, -120);
+        assert!(l.scroll.get() > 0);
+        let mut next = make(&v);
+        next.restore_scroll(&l, &v, &v);
+        assert_eq!(next.offsets, l.offsets);
+        let old = v.clone();
+        v.hero_name = "新英雄".into();
+        let mut reset = make(&v);
+        reset.restore_scroll(&l, &old, &v);
+        assert_eq!(reset.offsets, [0; 4]);
+        let height = l.height;
+        assert!(l.needs_activation(200, 15));
+        l.click(200, 15);
+        assert!(l.needs_activation(200, 140));
+        assert!(l.popup().is_some());
+        assert!(l.menu_open());
+        l.route(200, 48, -600);
+        assert_eq!(l.click(200, 140), Some(Event::SetRound(Some(8))));
+        assert_eq!(l.height, height);
+        l.click(200, 15);
+        assert_eq!(l.click(200, 40), Some(Event::SetRound(None)));
+        l.click(200, 15);
+        assert_eq!(l.click(384, 12), None);
+        assert!(l.popup().is_none());
+        assert!(!l.dismiss());
+    }
+    #[test]
+    fn message_drag() {
+        let drag = Drag::default();
+        assert!(!drag.moving(1));
+        drag.start(10, 5);
+        assert!(drag.moving(1));
+        assert_eq!(drag.offset(), Some((10, 5)));
+        assert!(drag.moving(5));
+        assert!(!drag.moving(4));
+        assert!(drag.finish());
+        assert!(!drag.finish());
+    }
+    #[test]
+    fn drag_and_top_anchor() {
+        let v = GameHudView {
+            expanded: true,
+            popular: vec![HudItemChip::default(); 60],
+            ..Default::default()
+        };
+        for (w, h) in [
+            (1280, 720),
+            (1920, 1080),
+            (3440, 1440),
+            (3840, 2160),
+            (800, 600),
+        ] {
+            let l = Layout::new(&v, w, h, 96, false);
+            let small = Layout::new(&v, w, h, 96, true);
+            let limits = (w - l.px(396), h - l.px(l.height));
+            let pos = drag_position((10, 5), (210, 65), limits);
+            let style = GameStyle::default().moved(pos, (limits.0, h));
+            assert_eq!(l.bounds(w, h, style).y, small.bounds(w, h, style).y);
+            assert_eq!(drag_position((10, 5), (-20, h + 10), limits), (0, limits.1));
+        }
+    }
+    #[test]
+    fn candidate_keeps_statistics() {
+        let subtitle = "选取 5.66% · 胜率 53.4% (+2.2%) · 19.4万场".repeat(2);
+        let v = GameHudView {
+            search: Some(HudSearchPanel {
+                candidates: vec![HudSearchCandidate {
+                    subtitle: subtitle.clone(),
+                    tier_rank: "S #7".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut l = make(&v);
+        l.refresh(&v, true);
+        assert!(l.search_at(40, 120));
+        assert!(l.body.hits[0].0.h >= 54);
+        let lines: String = l
+            .body
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.paint {
+                Paint::Text(t, 12, _, _) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, subtitle);
+    }
+    #[test]
     fn slots_tabs_and_title() {
         let mut v = GameHudView {
             expanded: true,
@@ -646,6 +1019,11 @@ mod tests {
             ..Default::default()
         };
         let l = make(&v);
+        assert!(l.needs_activation(6, 6));
+        assert!(l.needs_activation(28, 111));
+        for (x, y) in [(290, 16), (344, 16), (380, 16), (320, l.top - 20)] {
+            assert!(!l.needs_activation(x, y));
+        }
         assert_eq!(l.hit(263, 35), Some(Event::Moved));
         assert_eq!(l.hit(264, 35), Some(Event::ToggleExpand));
         assert_eq!(l.hit(395, 35), Some(Event::Hide));
@@ -656,7 +1034,13 @@ mod tests {
         partial.held.pop();
         let smaller = make(&partial);
         assert_eq!(l.top, smaller.top);
-        assert!(smaller.fixed.hits.iter().any(|(_, e)| *e == Event::OpenAddSlot));
+        assert!(
+            smaller
+                .fixed
+                .hits
+                .iter()
+                .any(|(_, e)| *e == Event::OpenAddSlot)
+        );
         assert_eq!(
             l.hit(320, l.top - 20),
             Some(Event::SelectHudTab(HudTabKind::Synergy))
@@ -702,7 +1086,7 @@ mod tests {
         let l = make(&v);
         assert_eq!(l.hit(30, l.top + 3), Some(Event::SearchPick(0)));
         assert_eq!(l.height - l.top, 463);
-        l.wheel(-92);
+        l.wheel(-116);
         assert_eq!(l.hit(30, l.top + 3), Some(Event::SearchPick(1)));
         assert_eq!(l.hit(30, l.top - 15), Some(Event::SearchTier(0)));
         l.wheel(-30000);
@@ -741,12 +1125,12 @@ mod tests {
         assert_eq!(old.hit(360, 120), Some(Event::SearchBack));
         assert_eq!(old.hit(40, 157), None);
         old.wheel(-120);
-        let new = make(&v);
+        let mut new = make(&v);
         new.restore_scroll(&old, &v, &v);
         assert_eq!(new.scroll.get(), 60);
         let prev = v.clone();
         v.search.as_mut().unwrap().query = "wu".into();
-        let new = make(&v);
+        let mut new = make(&v);
         new.restore_scroll(&old, &prev, &v);
         assert_eq!(new.scroll.get(), 0);
         let fold = Layout::new(&v, 1920, 1080, 96, true);

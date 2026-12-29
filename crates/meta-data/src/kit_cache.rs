@@ -38,6 +38,13 @@ fn parse_manifest(bytes: &[u8]) -> Result<Release, String> {
         serde_json::from_slice(bytes).map_err(|e| format!("清单格式错误（第 {} 行）", e.line()))?;
     let mut current = m.versions.into_iter().filter(|r| r.version == m.latest);
     let r = current.next().ok_or("清单缺少最新版本")?;
+    if current.next().is_some() {
+        return Err("清单版本重复".into());
+    }
+    validate_release(r)
+}
+
+fn validate_release(r: Release) -> Result<Release, String> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let build = |s: &str| {
         !s.is_empty()
@@ -50,8 +57,7 @@ fn parse_manifest(bytes: &[u8]) -> Result<Release, String> {
     let date = r.data_date.replace('-', "");
     let data = format!("data/{}-{date}-", r.version);
     let resources = format!("resources/{}-", r.version);
-    if current.next().is_some()
-        || !(2..=3).contains(&parts.len())
+    if !(2..=3).contains(&parts.len())
         || !parts.iter().all(|p| digits(p))
         || date.len() != 8
         || !digits(&date)
@@ -106,7 +112,7 @@ impl Mirrors {
 pub(crate) struct KitCache {
     root: PathBuf,
     release: Release,
-    mirrors: Mirrors,
+    mirrors: Option<Mirrors>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
@@ -140,7 +146,22 @@ impl KitCache {
         Ok(Self {
             root,
             release,
-            mirrors,
+            mirrors: Some(mirrors),
+            locks: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn offline(root: &Path, active: (&str, &str, &str, &str)) -> Result<Self, String> {
+        let release = validate_release(Release {
+            version: active.0.into(),
+            data_date: active.1.into(),
+            data_path: active.2.into(),
+            resource_path: active.3.into(),
+        })?;
+        Ok(Self {
+            root: root.join("objects-v1"),
+            release,
+            mirrors: None,
             locks: Mutex::default(),
         })
     }
@@ -195,9 +216,8 @@ impl KitCache {
             return Ok(bytes);
         }
         let part = path.with_extension("part");
-        let (bytes, compressed) = self
-            .mirrors
-            .fetch(relative, |url| download(&self.mirrors.client, url, &part))?;
+        let mirrors = self.mirrors.as_ref().ok_or_else(|| format!("本地缓存缺失或损坏：{relative}"))?;
+        let (bytes, compressed) = mirrors.fetch(relative, |url| download(&mirrors.client, url, &part))?;
         save(&path, &compressed).map_err(|e| format!("写入缓存 {relative} 失败：{e}"))?;
         let _ = fs::remove_file(part);
         Ok(bytes)

@@ -81,3 +81,23 @@ fn diagnose(event: DiagEvent) {
 
 #[cfg(any(windows, test))]
 mod capture;
+
+#[cfg(windows)]
+static GAME_WINDOWS: std::sync::Mutex<(isize, isize)> = std::sync::Mutex::new((0, 0));
+#[cfg(windows)]
+pub fn game_foreground() -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let front = GetForegroundWindow() as isize;
+        let (hud, game) = *GAME_WINDOWS.lock().unwrap();
+        if front == 0 || front != hud {
+            return front;
+        }
+        let h = game as _;
+        if IsWindow(h) != 0 && IsWindowVisible(h) != 0 && IsIconic(h) == 0 {
+            game
+        } else {
+            0
+        }
+    }
+}

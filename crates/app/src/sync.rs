@@ -319,6 +319,7 @@ impl Dashboard {
             self.meta.kit.sync_date().to_owned(),
             self.meta.kit.data_path.clone(),
             self.meta.kit.resource_path.clone(),
+            self.meta.kit.skills_ready,
         );
         let path = self.path.clone();
         std::thread::spawn(move || {
@@ -349,6 +350,7 @@ impl Dashboard {
                     &root,
                     &network,
                     (&active.0, &active.1, &active.2, &active.3),
+                    active.4,
                     |meta| save_statistics(&db, meta).map_err(|_| "统计写入本地数据库失败".into()),
                     |stage| { let _ = tx.send(Event::Progress(stage)); },
                 )
@@ -920,10 +922,17 @@ fn statistics_guard_reload() -> Result<()> {
     assert_eq!(app.meta.kit.sync_date(), "");
     for hero in stats.kit.bands.get_mut("high").unwrap().values_mut() {
         hero.special_items = Some(Vec::new());
+        hero.skills.push(core_model::KitSkillOrder {
+            order: "W>E>Q".into(),
+            ..Default::default()
+        });
     }
+    stats.kit.skills_ready = true;
     save_statistics(&app.db, &stats)?;
     let upgraded = app.db.load_latest_meta_snapshot("aramkit")?.unwrap();
-    assert_eq!(upgraded.kit.sync_date(), stats.kit.date);
+    assert!(upgraded.kit.skills_ready);
+    assert_eq!(upgraded.kit.refresh_date(), stats.kit.date);
+    assert_eq!(upgraded.kit.bands["high"][&stats.champions[0].id].skills[0].order, "W>E>Q");
     assert_eq!(upgraded.kit.data_path, app.meta.kit.data_path);
     stats.kit.data_path = "batch-b".into();
     stats.champions[0].win_rate = 45.;

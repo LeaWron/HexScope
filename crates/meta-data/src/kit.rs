@@ -21,7 +21,7 @@ pub fn refresh_aramkit_meta(
     active: (&str, &str, &str, &str),
     commit: impl FnOnce(&MetaSnapshot) -> Result<()>,
 ) -> Result<Option<MetaSnapshot>> {
-    refresh_aramkit_with_progress(root, network, active, commit, |_| {})
+    refresh_aramkit_with_progress(root, network, active, true, commit, |_| {})
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,10 +38,18 @@ pub fn refresh_aramkit_with_progress(
     root: &Path,
     network: &crate::DataNetwork,
     active: (&str, &str, &str, &str),
+    skills_ready: bool,
     commit: impl FnOnce(&MetaSnapshot) -> Result<()>,
     progress: impl FnMut(KitProgress),
 ) -> Result<Option<MetaSnapshot>> {
-    let cache = KitCache::open_with_network(root, network)?;
+    let cache = match KitCache::open_with_network(root, network) {
+        Ok(cache) => cache,
+        Err(error) if !skills_ready => KitCache::offline(root, active).map_err(|_| error)?,
+        Err(error) => return Err(error.into()),
+    };
+    if !skills_ready {
+        return from_cache(cache, Some((active.2, active.3)), commit, progress).map(Some);
+    }
     refresh_with_progress(cache, active, commit, progress)
 }
 
@@ -272,6 +280,7 @@ fn load_planned(
         errors.dedup();
         return Err(errors.join("；").into());
     }
+    out.kit.skills_ready = true;
     Ok(out)
 }
 
@@ -525,7 +534,8 @@ fn assemble(
     }
     if d.summoners.is_empty()
         || d.augment_combinations.is_empty()
-        || !d.augments.stages.keys().copied().eq(1..=4)
+        || !(1..=4).all(|n| d.augments.stages.contains_key(&n))
+        || d.augments.stages.contains_key(&0)
     {
         return Err("双召、组合或轮次缺失".into());
     }
@@ -811,46 +821,156 @@ mod tests {
         assert_eq!(err.to_string(), "ranking");
     }
 
-    #[test]
-    fn sync_one_band() -> Result<()> {
+    fn fixture_object(path: &str, skills: bool) -> serde_json::Value {
         let row = json!({"id":1,"rank":1,"tier":"S","sampleCount":10,"winRate":0.5,"pickRate":0.1});
         let with_stats = |mut obj: serde_json::Value| {
-            obj.as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+            obj.as_object_mut()
+                .unwrap()
+                .extend(row.as_object().unwrap().clone());
             obj
         };
         let detail = json!({
             "champion":{"id":1,"rank":1,"tier":"S","stats":row},
             "summoners":[with_stats(json!({"spells":[{"id":4},{"id":7}]}))],
-            "augments":{"all":[row],"stages":{"1":[row],"2":[row],"3":[row],"4":[row]}},
+            "augments":{"all":[row],"stages":{"1":[row],"2":[row],"3":[row],"4":[row],"5":[row]}},
             "augmentCombinations":[with_stats(json!({"augmentIds":[1,2]}))],
             "items":{"filtered":{"all":[row]}},
             "builds":{"filtered":{"archetypes":[{"profiles":[with_stats(json!({"itemSet":[{"id":1}],"routes":[]}))]}]}}
         });
+        if path.ends_with("single-augments.json") {
+            json!({"items":[],"builds":[]})
+        } else if path.ends_with("augments.json") {
+            json!({"1":{"name":"A","rarity":"gold"},"2":{"name":"B","rarity":"gold"}})
+        } else if path.ends_with("rankings.json") {
+            json!({"rows":[row]})
+        } else {
+            let mut body = detail;
+            if skills {
+                body["skills"] = json!([with_stats(json!({"order":"W>E>Q"}))]);
+            }
+            body
+        }
+    }
+
+    #[test]
+    fn cached_skill_upgrade() -> Result<()> {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let root =
+            std::env::temp_dir().join(format!("kit-skills-{}-{}", std::process::id(), addr.port()));
+        let server = std::thread::spawn(move || {
+            // One manifest, one dictionary and three objects per band.
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let request = lines.next().unwrap().unwrap();
+                let path = request.split_whitespace().nth(1).unwrap();
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let body=if path.ends_with("versions.json"){
+                    json!({"latest":"16.24","versions":[{"version":"16.24","dataDate":"2026-12-25","dataPath":"data/16.24-20261225-abc","resourcePath":"resources/16.24-abc"}]})
+                }else{fixture_object(path,true)}.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let open = || {
+            KitCache::connect(
+                &root,
+                crate::DataNetwork::Direct.client(Duration::from_secs(3))?,
+                [format!("http://{addr}"), format!("http://{addr}")],
+            )
+        };
+        let mut old = from_cache(open()?, None, |_| Ok(()), |_| {})?.kit;
+        old.bands
+            .get_mut("high")
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .skills
+            .clear();
+        assert_eq!(old.sync_date(), old.date);
+        let mut legacy = serde_json::to_value(old)?;
+        legacy.as_object_mut().unwrap().remove("skills_ready");
+        let old: KitStats = serde_json::from_value(legacy)?;
+        assert!(!old.skills_ready);
+        server.join().unwrap(); // No origin remains available for any object.
+        let mut saved = false;
+        let result = refresh_aramkit_with_progress(
+            &root,
+            &crate::DataNetwork::Http(addr.to_string()),
+            (
+                "16.24",
+                old.sync_date(),
+                &old.data_path,
+                &old.resource_path,
+            ),
+            old.skills_ready,
+            |m| {
+                assert!(m.kit.skills_ready);
+                assert!(m.kit.bands["high"][&1].stages.contains_key(&5));
+                assert_eq!(m.kit.bands["high"][&1].skills[0].order, "W>E>Q");
+                assert_eq!(m.kit.refresh_date(), old.date);
+                saved = true;
+                Ok(())
+            },
+            |_| {},
+        )?;
+        std::fs::remove_dir_all(root)?;
+        assert!(saved && result.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn sync_one_band() -> Result<()> {
         for missing in ["high", "all"] {
-            let kit = KitStats { date: "2026-12-25".into(), ..Default::default() };
-            let m = load("16.24", kit, |path| {
-                let body = if path.contains(&format!("/stats/{missing}/")) {
-                    return Err("HTTP 404".into());
-                } else if path.ends_with("single-augments.json") {
-                    json!({"items":[],"builds":[]})
-                } else if path.ends_with("augments.json") {
-                    json!({"1":{"name":"A","rarity":"gold"},"2":{"name":"B","rarity":"gold"}})
-                } else if path.ends_with("rankings.json") {
-                    json!({"rows":[row]})
-                } else {
-                    let mut body=detail.clone();
-                    if missing=="high" {body["skills"]=json!([with_stats(json!({"order":"W>E>Q"}))]);}
-                    body
-                };
-                Ok(serde_json::to_vec(&body).unwrap())
-            }, |_| {})?;
+            let kit = KitStats {
+                date: "2026-12-25".into(),
+                ..Default::default()
+            };
+            let m = load(
+                "16.24",
+                kit,
+                |path| {
+                    if path.contains(&format!("/stats/{missing}/")) {
+                        return Err("HTTP 404".into());
+                    }
+                    let body = fixture_object(path, missing == "high");
+                    Ok(serde_json::to_vec(&body).unwrap())
+                },
+                |_| {},
+            )?;
             assert_eq!(m.kit.sync_date(), "2026-12-25");
             assert!(!m.kit.bands.contains_key(missing));
             let skills = &m.kit.bands.values().next().unwrap()[&1].skills;
             if missing == "high" {
                 assert_eq!(skills[0].order, "W>E>Q");
+                assert_eq!(m.kit.refresh_date(), m.kit.date);
+                let mut old = m.kit.clone();
+                old.bands
+                    .get_mut("all")
+                    .unwrap()
+                    .get_mut(&1)
+                    .unwrap()
+                    .skills
+                    .clear();
+                assert_eq!(old.sync_date(), m.kit.date);
+                assert_eq!(old.refresh_date(), old.date);
             } else {
-                assert!(skills.is_empty())
+                assert!(skills.is_empty());
+                assert_eq!(m.kit.refresh_date(), m.kit.date);
             }
         }
         Ok(())

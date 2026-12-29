@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "app"
-version = "0.3.1-beta.3"
+version = "0.3.1-beta.4"
 dependencies = [
  "analysis",
  "chrono",
