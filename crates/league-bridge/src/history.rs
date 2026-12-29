@@ -10,21 +10,38 @@ impl std::fmt::Display for RetryAt {
 }
 impl std::error::Error for RetryAt {}
 pub(super) fn retry_at(response: &reqwest::blocking::Response) -> std::time::Instant {
-    let seconds = response
+    let value = response
         .headers()
         .get("retry-after")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.to_str().ok());
+    std::time::Instant::now() + retry_delay(value)
+}
+fn retry_delay(value: Option<&str>) -> Duration {
+    let seconds = value
         .and_then(|v| {
             v.parse::<u64>().ok().or_else(|| {
                 let date = chrono::DateTime::parse_from_rfc2822(v).ok()?;
                 Some((date.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
             })
         })
-        .unwrap_or(60)
-        .max(1);
-    let now = std::time::Instant::now();
-    now.checked_add(Duration::from_secs(seconds))
-        .unwrap_or_else(|| now + Duration::from_secs(3153600000))
+        .unwrap_or(5);
+    let delay = Duration::from_secs(seconds);
+    if std::time::Instant::now().checked_add(delay).is_none() {
+        return Duration::from_secs(5);
+    }
+    delay.min(Duration::from_secs(300))
+}
+
+#[test]
+fn retry_limits() {
+    for (value, seconds) in [
+        ("18446744073709551615", 5),
+        ("18446744073709551616", 5),
+        ("999999", 300),
+        ("Fri, 31 Dec 9999 23:59:59 GMT", 300),
+    ] {
+        assert_eq!(retry_delay(Some(value)), Duration::from_secs(seconds));
+    }
 }
 
 fn remaining(end: Option<std::time::Instant>) -> u64 {
@@ -48,6 +65,10 @@ impl BridgeWorker {
 pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
 pub(super) struct State {
+    pub fetches: std::collections::HashMap<(String, Option<std::time::Instant>), Fetch>,
+    pub sgp_until: i64,
+    // Never published directly. Only a newly authorized live job may consume these rows.
+    lobby_pages: std::collections::HashMap<String, LobbyPage>,
     pub privacy: privacy::Cache,
     pub live_ready: Option<Box<dyn FnOnce() + Send>>,
     pub profile_pending: bool,
@@ -79,6 +100,44 @@ pub(super) struct State {
     pub locked: bool,
     pub disabled: bool,
     pub error: Option<(&'static str, i64)>,
+}
+struct LobbyPage {
+    games: Arc<Vec<Arc<(MatchRecord, Details)>>>,
+    connection: u64,
+    owner: String,
+    region: String,
+    updated: i64,
+    expires: i64,
+    count: usize,
+    issued: std::time::Instant,
+}
+#[derive(Default)]
+pub(super) struct Fetch {
+    pub status: Option<PlayerFetchStatus>,
+    failures: u8,
+    retry_at: Option<i64>,
+}
+impl Fetch {
+    pub fn due(&self, t: i64) -> bool {
+        self.status.is_none() || self.retry_at.is_some_and(|at| t >= at)
+    }
+    pub fn start(&mut self) {
+        self.retry_at = None;
+        self.status = Some(PlayerFetchStatus::Loading);
+    }
+    pub fn finish(&mut self, success: bool, t: i64) {
+        self.status = Some(if success {
+            PlayerFetchStatus::Ready
+        } else {
+            self.failures += 1;
+            if self.failures <= 3 {
+                self.retry_at = Some(t + [1000, 3000, 5000][self.failures as usize - 1]);
+                PlayerFetchStatus::Retrying
+            } else {
+                PlayerFetchStatus::Failed
+            }
+        });
+    }
 }
 pub(super) type Shared = Arc<Mutex<State>>;
 impl State {
@@ -121,10 +180,17 @@ impl State {
     }
 
     pub fn reset(&mut self) {
+        self.reset_roster(false);
+    }
+    pub(super) fn reset_roster(&mut self, keep_lobby: bool) {
+        if !keep_lobby || self.history_paused || self.owner.is_none() {
+            self.lobby_pages.clear();
+        }
         self.pick_frame.store(u64::MAX, Ordering::Release);
         self.pick_frame = Default::default();
         if self.owner.is_none() {
             self.connection += 1;
+            self.sgp_until = 0;
             self.privacy.disconnect();
             self.denied.clear();
             self.expired.clear();
@@ -135,6 +201,7 @@ impl State {
         self.restricted_until.clear();
         self.enabling = false;
         self.generation += 1;
+        self.fetches.clear();
         self.profile_pending = false;
         self.sources.clear();
         self.games = Default::default();
@@ -146,6 +213,7 @@ impl State {
     }
     // The connection-level stop list outlives the short-lived UI indication.
     pub(super) fn deny(&mut self, player: &str, status: u16, expires: i64) {
+        self.lobby_pages.remove(player);
         self.denied.insert(player.to_owned());
         if status == 401 {
             self.expired.insert(player.into());
@@ -163,6 +231,8 @@ impl State {
         }
     }
     pub fn prune_games(&mut self) {
+        self.fetches
+            .retain(|(id, lease), _| lease.is_none() || self.privacy.history_lease(id) == *lease);
         let before = self.sources.len();
         self.sources.retain(|id, lease| {
             !self.denied.contains(id)
@@ -200,7 +270,7 @@ impl State {
         {
             self.summary_retry = self
                 .summary_retry
-                .max(Some(std::time::Instant::now() + Duration::from_secs(60)));
+                .max(Some(std::time::Instant::now() + Duration::from_secs(5)));
             return true;
         }
         false
@@ -259,6 +329,85 @@ pub(super) struct Job {
     pub persist: bool,
 }
 impl Job {
+    fn merge(&self, state: &mut State, record: MatchRecord, stats: Details) -> Result<()> {
+        state.sources.insert(self.player.clone(), self.lease);
+        let games = Arc::make_mut(&mut state.games);
+        if let Some(entry) = games
+            .iter_mut()
+            .find(|m| m.0.game_id == record.game_id && m.0.platform_id == record.platform_id)
+        {
+            if entry.0.game_creation != record.game_creation {
+                return Err("conflicting history match".into());
+            }
+            if !entry.0.participants.iter().any(|p| p.puuid == self.player) {
+                let (game, details) = Arc::make_mut(entry);
+                game.participants.extend(record.participants);
+                details.extend(stats);
+            }
+        } else {
+            games.push(Arc::new((record, stats)));
+        }
+
+        Ok(())
+    }
+    pub(super) fn remember_lobby(&self, state: &mut State) {
+        let Some(issued) = self.lease else { return };
+        if state.roster_view.is_some()
+            || state.history_paused
+            || state.scope.as_ref().is_none_or(|v| v.2 != 0)
+            || state.privacy.history_lease(&self.player) != Some(issued)
+            || state.denied.contains(&self.player)
+        {
+            return;
+        }
+        state.lobby_pages.insert(
+            self.player.clone(),
+            LobbyPage {
+                games: state.games.clone(),
+                connection: self.connection,
+                owner: self.session.puuid.clone(),
+                region: self.session.platform_id.clone(),
+                updated: self.session.updated_at,
+                expires: self.session.expires_at,
+                count: self.count,
+                issued,
+            },
+        );
+    }
+    // Caller has checked settings, owner, current DB session and the new roster lease.
+    fn reuse_lobby(&self, state: &mut State) -> bool {
+        if self.lease.is_none() || state.roster_view.is_none() {
+            return false;
+        }
+        let Some(page) = state.lobby_pages.remove(&self.player) else {
+            return false;
+        };
+        if page.connection != self.connection
+            || page.owner != self.session.puuid
+            || page.region != self.session.platform_id
+            || page.updated != self.session.updated_at
+            || page.expires != self.session.expires_at
+            || page.count < self.count
+            || state.privacy.revoked_since(&self.player, page.issued)
+        {
+            return false;
+        }
+        for entry in page.games.iter() {
+            let Some(p) = entry.0.participants.iter().find(|p| p.puuid == self.player) else {
+                continue;
+            };
+            let mut record = entry.0.clone();
+            record.participants = vec![p.clone()];
+            let mut stats = Details::new();
+            if let Some(row) = entry.1.get(&self.player) {
+                stats.insert(self.player.clone(), row.clone());
+            }
+            if self.merge(state, record, stats).is_err() {
+                return false;
+            }
+        }
+        true
+    }
     fn allowed(&self, state: &State, cfg: &AutomationConfig) -> bool {
         if self.connection != state.connection
             || state.denied.contains(&self.player)
@@ -268,7 +417,8 @@ impl Job {
         }
         match self.live {
             Some(g) => {
-                cfg.history
+                !state.history_paused
+                    && cfg.history
                     && state.generation == g
                     && state.owner.as_ref().is_some_and(|(id, r)| {
                         id == &self.session.puuid
@@ -308,10 +458,13 @@ impl Job {
     ) -> Result<Option<MatchRecord>> {
         // Read-only live jobs have independent connections. Decode outside both
         // locks, then revalidate settings, session and lease before publication.
-        let stats = (!self.persist).then(|| core_model::details(raw));
+
         let _guard = self.persist.then(|| COMMIT.lock().unwrap());
         let cfg = AutomationConfig::load(db)?;
         self.check_session(db)?;
+        let stats = (!self.persist || !cfg.archive)
+            .then(|| core_model::details(raw))
+            .transpose()?;
         let mut state = state.lock().unwrap();
         if !self.allowed(&state, &cfg) {
             return Ok(None);
@@ -319,7 +472,7 @@ impl Job {
         if self.live.is_some() && self.player == self.session.puuid {
             state.timeline.grant(&record, &self.player, raw);
         }
-        if !self.persist || !cfg.archive {
+        if let Some(mut stats) = stats {
             let mut record = record;
             record.participants.retain(|p| p.puuid == self.player);
             if record.participants.len() != 1
@@ -330,34 +483,22 @@ impl Job {
             {
                 return Err("invalid history player".into());
             }
-            let mut stats = stats.unwrap_or_else(|| core_model::details(raw))?;
+
             stats.retain(|id, _| id == &self.player);
             for row in stats.values_mut() {
                 row.retain(|k, _| {
-                    matches!(k.as_str(), "win" | "kills" | "deaths" | "assists" | "kda")
+                    matches!(
+                        k.as_str(),
+                        core_model::MATCH_RESULT | "win" | "kills" | "deaths" | "assists" | "kda"
+                    )
                 });
             }
             state.prune_games();
-            state.sources.insert(self.player.clone(), self.lease);
-            let games = Arc::make_mut(&mut state.games);
-            if let Some(entry) = games
-                .iter_mut()
-                .find(|m| m.0.game_id == record.game_id && m.0.platform_id == record.platform_id)
-            {
-                if entry.0.game_creation != record.game_creation {
-                    return Err("conflicting history match".into());
-                }
-                if !entry.0.participants.iter().any(|p| p.puuid == self.player) {
-                    let (game, details) = Arc::make_mut(entry);
-                    game.participants.extend(record.participants);
-                    details.extend(stats);
-                }
-            } else {
-                games.push(Arc::new((record, stats)));
-            }
+            self.merge(&mut state, record, stats)?;
             return Ok(None);
         }
-        if db.raw(&record.platform_id, record.game_id)?.is_some() {
+        drop(state);
+        if db.has_match(&format!("{}_{}", record.platform_id, record.game_id))? {
             return Ok(None);
         }
         db.upsert_match(&record, Some(raw))?;
@@ -399,8 +540,11 @@ impl Job {
             let cfg = AutomationConfig::load(db).map_err(|_| "无法读取同步设置")?;
             self.check_session(db)?;
             let cutoff = {
-                let st = state.lock().unwrap();
+                let mut st = state.lock().unwrap();
                 if !self.allowed(&st, &cfg) {
+                    return Ok(());
+                }
+                if offset == 0 && self.reuse_lobby(&mut st) {
                     return Ok(());
                 }
                 if st.cooling_down() {
@@ -628,7 +772,7 @@ fn queued_and_inflight_permissions() -> Result<()> {
         assert!(db.raw("TEST", 8)?.is_none());
     }
     let raw = |id| {
-        serde_json::json!({"gameId":id,"participants":[{"puuid":"p","teamId":100}]})
+        serde_json::json!({"gameId":id,"endOfGameResult":"Abort_Test","participants":[{"puuid":"p","teamId":100}]})
             .to_string()
             .into_bytes()
     };
@@ -637,6 +781,10 @@ fn queued_and_inflight_permissions() -> Result<()> {
     cfg.save(&db)?;
     assert!(job.consume(&mut db, &state, &raw(2))?.is_none());
     assert_eq!(state.lock().unwrap().games[0].0.game_id, 2);
+    assert_eq!(
+        state.lock().unwrap().games[0].1["p"][core_model::MATCH_RESULT],
+        core_model::ParticipantResult::Abort.code() as f64
+    );
     job.live = None;
     assert!(job.consume(&mut db, &state, &raw(3))?.is_none());
     assert!(db.raw("TEST", 1)?.is_some());
@@ -892,5 +1040,99 @@ fn live_roster_delta_replay() -> Result<()> {
     assert_ne!(Some(w.state.lock().unwrap().generation), job.live);
     fresh.consume(&mut db, &w.state, raw)?;
     assert!(w.state.lock().unwrap().games.is_empty());
+    Ok(())
+}
+
+#[test]
+fn due_retry_is_consumed_and_success_is_terminal() {
+    let mut f = Fetch::default();
+    for t in [0, 1000] {
+        assert!(f.due(t));
+        f.start();
+        assert!(!f.due(t));
+        f.finish(false, t);
+        assert_eq!(f.status, Some(PlayerFetchStatus::Retrying));
+        assert!(!f.due(t + 999));
+    }
+    assert!(f.due(4000));
+    f.start();
+    f.finish(true, 4000);
+    assert_eq!(f.status, Some(PlayerFetchStatus::Ready));
+    assert!(!f.due(i64::MAX));
+    let mut f = Fetch::default();
+    for _ in 0..4 {
+        f.start();
+        f.finish(false, 0);
+    }
+    assert_eq!(f.status, Some(PlayerFetchStatus::Failed));
+    assert!(!f.due(i64::MAX));
+}
+
+#[test]
+fn lobby_warmup_requires_new_public_lease() -> Result<()> {
+    use serde_json::json;
+    let (w, _) = older::tests::fixture();
+    let c = LcuClient::new(config("1", "fixture", "HN1").unwrap())?;
+    let s = SessionCache {
+        platform_id: "HN1".into(),
+        puuid: "owner".into(),
+        sgp_token: "synthetic".into(),
+        expires_at: now() + 60000,
+        ..Default::default()
+    };
+    let mut db = Storage::open(":memory:")?;
+    db.save_session_cache(&s)?;
+    let cfg = AutomationConfig {
+        history: true,
+        ..Default::default()
+    };
+    cfg.save(&db)?;
+    let me = json!({"puuid":"owner","gameName":"Owner"});
+    let members = json!([me,{"puuid":"peer","gameName":"Ally"}]);
+    let lobby = lobby_roster(&json!({"members":members,"localMember":me}), &me, "HN1").unwrap();
+    bind_phase(&w.state, "", "Lobby", "owner", "HN1", &c);
+    let (generation, connection) = {
+        let mut st = w.state.lock().unwrap();
+        st.scope = Some(scope("owner", &lobby));
+        st.privacy.roster(&lobby);
+        st.privacy.seed_visible("peer");
+        st.privacy.seed_public("peer");
+        (st.generation, st.connection)
+    };
+    let jobs = live_jobs(
+        &w.state, &cfg, &s, &lobby, &c.active, generation, connection,
+    );
+    let job = jobs.iter().find(|j| j.player == "peer").unwrap();
+    job.consume(&mut db,&w.state,br#"{"gameId":6,"gameCreation":6,"participants":[{"puuid":"peer","riotIdGameName":"Ally","win":true}]}"#)?;
+    job.remember_lobby(&mut w.state.lock().unwrap());
+    bind_phase(&w.state, "Lobby", "Matchmaking", "owner", "HN1", &c);
+    bind_phase(&w.state, "Matchmaking", "ChampSelect", "owner", "HN1", &c);
+    let game = json!({"myTeam":members,"gameId":8});
+    let (m, g, k, _, _) = live_tick(
+        &w.state,
+        &c,
+        &s,
+        &game,
+        &me,
+        "ChampSelect",
+        true,
+        &w.commands.picks,
+        &c.active,
+        std::time::Instant::now(),
+        None,
+    );
+    let eligible = || {
+        live_jobs(&w.state, &cfg, &s, &m, &c.active, g, k)
+            .into_iter()
+            .find(|j| j.player == "peer")
+    };
+    assert!(eligible().is_none());
+    assert!(w.state.lock().unwrap().games.is_empty());
+    w.state.lock().unwrap().privacy.seed_public("peer");
+    let fresh = eligible().unwrap();
+    assert_ne!(fresh.lease, job.lease);
+    fresh.run_streaming(&mut db, &w.state, |_| panic!())?;
+    assert_eq!(w.state.lock().unwrap().games[0].0.game_id, 6);
+    assert!(db.list_matches()?.is_empty());
     Ok(())
 }

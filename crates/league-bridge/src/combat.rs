@@ -84,21 +84,19 @@ pub(super) fn parse(v: &Value, me: &str) -> Option<Vec<Row>> {
         return None;
     }
     let rows = v["allPlayers"].as_array()?;
-    if rows.len() != 10 {
+    let mut labels = std::collections::HashMap::new();
+    if rows
+        .iter()
+        .filter(|p| game_names::claims_owner(p, me, line.is_none()))
+        .count()
+        != 1
+    {
         return None;
     }
-    let mut same = 0;
     let mut out = Vec::new();
     for p in rows {
-        let team = match p["team"].as_str() {
-            Some("ORDER") => 100,
-            Some("CHAOS") => 200,
-            _ => 0,
-        };
+        let team = i64::from(game_names::team_id(p, &mut labels).unwrap_or_default());
         let id = identity(p, false);
-        if id.is_some_and(|(n, _)| n.to_lowercase() == name.to_lowercase()) {
-            same += 1
-        }
         out.push(Row {
             team,
             hero: hero(p),
@@ -106,20 +104,12 @@ pub(super) fn parse(v: &Value, me: &str) -> Option<Vec<Row>> {
             stats: stats(p),
         });
     }
-    if (line.is_none() && same != 1)
-        || out.iter().filter(|p| p.owner).count() != 1
-        || out.iter().any(|p| p.owner && p.team == 0)
+    if out.iter().filter(|p| p.owner).count() != 1
+        || out
+            .iter()
+            .any(|p| p.owner && (p.team == 0 || matches!(p.stats, Err(CombatGap::Restricted))))
     {
         return None;
-    }
-    // A broken team list cannot support joins for other players. Only
-    // keep the explicitly identified local row with a complete active ID.
-    if [100, 200]
-        .iter()
-        .any(|team| out.iter().filter(|p| p.team == *team).count() != 5)
-    {
-        line?;
-        out.retain(|p| p.owner);
     }
     Some(out)
 }

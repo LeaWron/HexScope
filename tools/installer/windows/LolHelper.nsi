@@ -680,7 +680,7 @@ FunctionEnd
 !insertmacro decimalCompare "un."
 
 ; Validate both fields even if an earlier component decided the order.
-Function CompareRCField
+Function ComparePrereleaseField
   StrCmp $installedPart "0" invalid
   Call ComparePart
   StrCmp $comparison 2 invalid
@@ -711,6 +711,7 @@ checkVersion:
   StrCpy $R0 $oldVersion
   StrCpy $R1 "${VERSION_CORE}"
   StrCpy $R5 ""
+  StrCpy $R7 3 ; stable
   StrCpy $R2 0
   StrCpy $versionOrder 0
 
@@ -722,8 +723,22 @@ readOld:
   StrCmp $R3 "" oldEnd
   StrCmp $R3 "-" 0 normalDigit
   StrCpy $R5 $R0 4
-  StrCmpS $R5 "-rc." 0 reject
+  StrCmpS $R5 "-rc." 0 tryBeta
+  StrCpy $R7 2
   StrCpy $R5 $R0 "" 4
+  Goto suffix
+tryBeta:
+  StrCpy $R5 $R0 6
+  StrCmpS $R5 "-beta." 0 tryAlpha
+  StrCpy $R7 1
+  StrCpy $R5 $R0 "" 6
+  Goto suffix
+tryAlpha:
+  StrCpy $R5 $R0 7
+  StrCmpS $R5 "-alpha." 0 reject
+  StrCpy $R7 0
+  StrCpy $R5 $R0 "" 7
+suffix:
   StrCmp $R5 "" reject
   StrCmp $R5 "0" reject
   StrCpy $R3 ""
@@ -752,28 +767,30 @@ ordered:
   IntOp $R2 $R2 + 1
   IntCmp $R2 3 complete component reject
 complete:
-  ; Stable sorts above all RCs. Missing patch sorts as zero.
-  StrCpy $incomingPart "${VERSION_RC}"
-  StrCmp $R5 "" installedStable
+  StrCpy $installedPart $R7
+  StrCpy $incomingPart "${VERSION_STAGE}"
+  Call ComparePart
+  StrCmp $versionOrder 0 0 stageCompared
+  StrCpy $versionOrder $comparison
+stageCompared:
+  StrCmp $R7 3 decided
+  StrCpy $incomingPart "${VERSION_NUMBER}"
   StrCpy $installedPart ""
-splitRC:
+splitPrerelease:
   StrCpy $R6 $R5 1
-  StrCmp $R6 "" compareRC
+  StrCmp $R6 "" comparePrerelease
   StrCpy $R5 $R5 "" 1
-  StrCmp $R6 "." compareRC
+  StrCmp $R6 "." comparePrerelease
   StrCpy $installedPart "$installedPart$R6"
-  Goto splitRC
-compareRC:
-  Call CompareRCField
+  Goto splitPrerelease
+comparePrerelease:
+  Call ComparePrereleaseField
   IfErrors reject
   StrCmp $R6 "" decided
   StrCpy $installedPart $R5
   StrCpy $incomingPart "${VERSION_PATCH}"
-  Call CompareRCField
+  Call ComparePrereleaseField
   IfErrors reject decided
-installedStable:
-  StrCmp $versionOrder 0 0 decided
-  StrCmp $incomingPart "65535" accept reject
 decided:
   StrCmp $versionOrder 1 reject
 accept:

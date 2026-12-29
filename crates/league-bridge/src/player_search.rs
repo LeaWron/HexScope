@@ -100,8 +100,17 @@ pub struct Search {
 }
 type Metrics = std::collections::BTreeMap<i64, core_model::Details>;
 
-fn metrics(m: &MatchRecord, raw: &[u8]) -> core_model::Details {
-    let mut stats = core_model::history_metrics(raw).unwrap_or_default();
+fn metrics(m: &MatchRecord, raw: &Value) -> core_model::Details {
+    let mut stats = core_model::history_metrics_from_value(raw, |_| true);
+    let game = raw.get("json").or_else(|| raw.get("info")).unwrap_or(raw);
+    for p in game["participants"].as_array().into_iter().flatten() {
+        if let Some(id) = p["puuid"].as_str() {
+            let result = match_result(game, raw, p);
+            if result != core_model::ParticipantResult::Unknown {
+                result.write_to(&mut stats, id);
+            }
+        }
+    }
     stats.retain(|id, row| {
         row.retain(|k, _| {
             matches!(
@@ -111,6 +120,7 @@ fn metrics(m: &MatchRecord, raw: &[u8]) -> core_model::Details {
                     | "assists"
                     | "kda"
                     | "win"
+                    | core_model::MATCH_RESULT
                     | "gameEndedInEarlySurrender"
                     | "goldEarned"
                     | "totalDamageDealtToChampions"
@@ -392,7 +402,7 @@ pub(super) fn cn_region(raw: &str) -> Option<String> {
         .unwrap_or(&id);
     match code {
         "NJ100" | "GZ100" | "CQ100" | "TJ100" | "TJ101" | "HN1" | "HN10" | "HN2" | "BGP1"
-        | "BGP2" => Some(code.to_owned()),
+        | "BGP2" | "PBE" | "PREPBE" => Some(code.to_owned()),
         _ => None,
     }
 }
@@ -945,8 +955,6 @@ impl Session {
     }
     fn matches(&self, p: &Player, start: usize) -> Outcome<Batch> {
         self.allowed(&p.puuid)?;
-        self.verify_owner()?;
-        self.allowed(&p.puuid)?;
         let learned = self.live.is_none() && {
             let state = self.state.lock().unwrap();
             state
@@ -959,10 +967,16 @@ impl Session {
                         && client.ptr_eq(&Arc::downgrade(&self.client))
                 })
         };
-        let direct = (self.summary.load(Ordering::Acquire) || learned)
+        let warm = self.state.lock().unwrap().sgp_until > now()
+            && same_platform(&self.client.c.platform_id, &p.platform);
+        let direct = (warm || self.summary.load(Ordering::Acquire) || learned)
             && self.queue.upgrade().is_some()
             && sgp_base_url(&p.platform).is_some()
             && self.state.lock().unwrap().privacy.public(&p.puuid) == Some(true);
+        if !(warm && direct) {
+            self.verify_owner()?;
+            self.allowed(&p.puuid)?;
+        }
         let lcu = || {
             let result = self.read_route(
                 &format!(
@@ -1175,7 +1189,7 @@ impl Summary {
                 return Err(Malformed);
             }
             m.archived_at = 0;
-            stats.insert(m.game_id, metrics(&m, raw.get().as_bytes()));
+            stats.insert(m.game_id, metrics(&m, &body));
             records.push(m);
         }
         Ok(Batch {
@@ -1268,6 +1282,9 @@ impl History {
             .enumerate()
             .find_map(|(i, (_, job))| job.poll().map(|r| (i, r)))?;
         let (id, _) = self.details.swap_remove(i);
+        if matches!(reply, Err(Timeout | Unavailable | Busy | RateLimited)) {
+            self.attempted.remove(&id);
+        }
         Some((
             id,
             self.access().and(reply).and_then(|(game, stats)| {
@@ -1441,6 +1458,13 @@ fn disclosed(v: &Value) -> bool {
             .all(|k| v.get(*k).is_none_or(|x| x == "PUBLIC"))
         && v.get("isPrivate").is_none_or(|x| x == false)
 }
+fn valid_result(game: &Value, stats: &Value) -> bool {
+    stats["win"].is_boolean()
+        || matches!(
+            match_result(game, game, stats),
+            core_model::ParticipantResult::Abort | core_model::ParticipantResult::Remake
+        )
+}
 fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics)> {
     let mut measured = Metrics::new();
     if !same_region(data, &p.platform)
@@ -1503,7 +1527,7 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
             || !roster::consistent_ids(row, &p.puuid)
             || !roster::name_visible(&row["stats"])
             || row["stats"].get("puuid").is_some_and(|x| x != &p.puuid)
-            || !row["stats"]["win"].is_boolean()
+            || !valid_result(game, &row["stats"])
             || num(row, "championId") <= 0
             || num(game, "gameCreation") <= 0
             || num(game, "gameDuration") <= 0
@@ -1548,7 +1572,7 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
                 || !profile_source::visible(name)
                 || num(r, "teamId") <= 0
                 || num(r, "championId") <= 0
-                || !r["stats"]["win"].is_boolean()
+                || !valid_result(game, &r["stats"])
                 || [identity, peer, r, &r["stats"]].iter().any(|v| {
                     !disclosed(v)
                         || !profile_source::local_region(v, &p.platform)
@@ -1570,10 +1594,9 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
         raw["participants"] = Value::Array(members);
         raw.as_object_mut().unwrap().remove("json");
         raw.as_object_mut().unwrap().remove("info");
-        let bytes = serde_json::to_vec(&raw).map_err(|_| Unavailable)?;
-        let mut m = parse_sgp_match_json(&p.platform, &bytes).map_err(|_| Unavailable)?;
+        let mut m = parse_sgp_match(&p.platform, &raw, None, None).map_err(|_| Unavailable)?;
         measured.entry(m.game_id).or_insert_with(|| {
-            let mut values = metrics(&m, &bytes);
+            let mut values = metrics(&m, &raw);
             for row in values.values_mut() {
                 row.insert("historyCount".into(), rows.len() as f64);
             }
@@ -2538,6 +2561,68 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn warm_manual_summary_skips_lcu_history_and_rechecks_owner() -> Result<()> {
+        let (mut worker, _) = older::tests::fixture();
+        let (tx, rx) = mpsc::sync_channel(1);
+        worker.commands.pages = Some(Arc::new(tx));
+        worker.state = regional_server(
+            "HN1",
+            vec![me(), (ALIAS, 200, json!([other()])), me(), me()],
+        );
+        {
+            let mut st = worker.state.lock().unwrap();
+            st.sgp_until = now() + 60000;
+            st.privacy.seed_public("other");
+        }
+        let mut q = worker
+            .search_players("owner", "HN1", "New User", "00X")
+            .unwrap();
+        let p = wait(|| q.poll()).unwrap().players.remove(0);
+        let mut job = q.history(&p).unwrap();
+        let older::Work::Lookup(request) = rx.recv_timeout(Duration::from_secs(5))? else {
+            panic!()
+        };
+        assert_eq!(request.id, "other");
+        assert_eq!(worker.state.lock().unwrap().search.history_requests, 0);
+        assert!(
+            request
+                .tx
+                .send(Ok(Batch {
+                    stats: Default::default(),
+                    ids: vec![],
+                    rows: vec![],
+                    end: true
+                }))
+                .is_ok()
+        );
+        assert!(wait(|| job.poll()).unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_without_win() {
+        let p = Player {
+            puuid: "other".into(),
+            riot_name: "New User".into(),
+            platform: "HN1".into(),
+            source: Source::Name,
+        };
+        for (end, early, code) in [
+            ("Abort_Test", true, 4),
+            ("GameComplete", true, 3),
+            ("GameComplete", false, 0),
+        ] {
+            let game = json!({"gameId":7,"platformId":"HN1","gameDuration":300,"gameCreation":1000,"endOfGameResult":end,
+            "participantIdentities":[{"player":{"puuid":"other"},"participantId":2}],
+            "participants":[{"participantId":2,"championId":11,"teamId":100,"stats":{"gameEndedInEarlySurrender":early}}]});
+            let (rows, stats) = parse_matches(&json!({"games":{"games":[game]}}), &p).unwrap();
+            assert_eq!(rows.len(), usize::from(code != 0));
+            if code != 0 {
+                assert_eq!(stats[&7]["other"][core_model::MATCH_RESULT], code as f64);
+            }
+        }
+    }
+    #[test]
     fn participant_summary_first() -> Result<()> {
         let (mut worker, _) = older::tests::fixture();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -2723,6 +2808,8 @@ mod tests {
             me(),
             ("/lol-match-history/v1/games/9", 404, json!({})),
             me(),
+            ("/lol-match-history/v1/games/7", 503, json!({})),
+            me(),
             ("/lol-match-history/v1/games/7", 200, game.clone()),
             me(),
         ]);
@@ -2746,6 +2833,9 @@ mod tests {
         assert!(!h.needs_detail(8));
         assert_eq!(h.expand(8), Err(Invalid));
         h.expand(7).unwrap();
+        assert_eq!(wait(|| h.poll_detail(&mut rows)), Err(Unavailable));
+        assert!(h.needs_detail(7));
+        h.expand(7).unwrap();
         h.expand(7).unwrap();
         let (id, result) = wait(|| h.poll_game_detail(&mut rows).map(Ok)).unwrap();
         assert_eq!(id, 7);
@@ -2757,7 +2847,7 @@ mod tests {
         assert_eq!(h.stats()["3:LAB:7:peer"]["totalMinionsKilled"], 121.);
         assert!(!h.stats()["3:LAB:7:peer"].contains_key("kills"));
         h.expand(7).unwrap();
-        assert_eq!(s.lock().unwrap().search.history_requests, 3);
+        assert_eq!(s.lock().unwrap().search.history_requests, 4);
         s.lock().unwrap().denied.insert("peer".into());
         h.prune(&mut rows);
         assert_eq!(rows[0].participants.len(), 1);

@@ -102,33 +102,13 @@ impl Target {
     }
     // Fail closed if a higher window could cover the sampled client band.
     fn visible_band(self, x: i32, y: i32, w: i32, h: i32) -> bool {
-        unsafe {
-            let mut above = self.win as HWND;
-            for _ in 0..256 {
-                above = GetWindow(above, GW_HWNDPREV);
-                if above.is_null() {
-                    return self.check().is_ok();
-                }
-                if IsWindowVisible(above) == 0
-                    || IsIconic(above) != 0
-                    || crate::companion::own_layer(above)
-                {
-                    continue;
-                }
-                let mut r = zeroed();
-                if GetWindowRect(above, &mut r) == 0 {
-                    return false;
-                }
-                if r.left < self.x + x + w
-                    && r.right > self.x + x
-                    && r.top < self.y + y + h
-                    && r.bottom > self.y + y
-                {
-                    return false;
-                }
-            }
-            false
-        }
+        let band = crate::companion::Rect { x, y, w, h };
+        crate::companion::scan_above(
+            self.win as HWND,
+            (self.x, self.y),
+            |_| false,
+            |r| !band.intersects(r),
+        ) && self.check().is_ok()
     }
     fn uncovered(self) -> R<()> {
         self.check()?;
@@ -163,6 +143,7 @@ impl Drop for Bars {
         unsafe {
             for w in self.windows.drain(..) {
                 DestroyWindow(w);
+                crate::capture::drawn::remove(w);
             }
         }
     }
@@ -415,23 +396,49 @@ impl Drop for Screen {
 
 impl Target {
     fn region(self, [x, y, w, h]: [i32; 4]) -> R<Vec<u8>> {
-        let (a, b) = (w, h);
-        let len = super::rgba_len(a, b).ok_or(FAIL)?;
+        if x < 0
+            || y < 0
+            || w <= 0
+            || h <= 0
+            || x.checked_add(w).ok_or(FAIL)? > self.w
+            || y.checked_add(h).ok_or(FAIL)? > self.h
+        {
+            return Err(FAIL.into());
+        }
+        let sx = self.x.checked_add(x).ok_or(FAIL)?;
+        let sy = self.y.checked_add(y).ok_or(FAIL)?;
+        let area = crate::companion::Rect { x: sx, y: sy, w, h };
+        let len = super::rgba_len(w, h).ok_or(FAIL)?;
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(len).map_err(|_| FAIL)?;
         pixels.resize(len, 0u8);
+        let mut drawn = Vec::new();
         unsafe {
-            let win = self.win as HWND;
-            // Client DC + SRCCOPY deliberately excludes layered badge windows (no CAPTUREBLT).
-            let dc = GetDC(win);
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            if sx < left
+                || sy < top
+                || sx.checked_add(w).ok_or(FAIL)?
+                    > left
+                        .checked_add(GetSystemMetrics(SM_CXVIRTUALSCREEN))
+                        .ok_or(FAIL)?
+                || sy.checked_add(h).ok_or(FAIL)?
+                    > top
+                        .checked_add(GetSystemMetrics(SM_CYVIRTUALSCREEN))
+                        .ok_or(FAIL)?
+            {
+                return Err(FAIL.into());
+            }
+            crate::capture::drawn::snapshot(&mut drawn);
+            let dc = GetDC(null_mut());
             if dc.is_null() {
                 return Err(FAIL.into());
             }
             let mem = CreateCompatibleDC(dc);
             let mut info: BITMAPINFO = zeroed();
             info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = a;
-            info.bmiHeader.biHeight = -b;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
             info.bmiHeader.biPlanes = 1;
             info.bmiHeader.biBitCount = 32;
             let mut bits = null_mut();
@@ -440,7 +447,7 @@ impl Target {
                 let old = SelectObject(mem, bmp);
                 let success = !old.is_null()
                     && self.visible_band(x, y, w, h)
-                    && BitBlt(mem, 0, 0, a, b, dc, x, y, SRCCOPY) != 0
+                    && BitBlt(mem, 0, 0, w, h, dc, sx, sy, SRCCOPY) != 0
                     && GdiFlush() != 0
                     && self.visible_band(x, y, w, h);
                 if success {
@@ -457,12 +464,13 @@ impl Target {
             if !mem.is_null() {
                 DeleteDC(mem);
             }
-            ReleaseDC(win, dc);
+            ReleaseDC(null_mut(), dc);
             if !ok {
                 return Err(FAIL.into());
             }
         }
-        if !rgba(&mut pixels) {
+        crate::capture::drawn::snapshot(&mut drawn);
+        if !crate::capture::rgba(&mut pixels, area, &drawn) {
             return Err("游戏画面不可用".into());
         }
         self.check()?;

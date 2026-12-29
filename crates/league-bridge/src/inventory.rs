@@ -94,46 +94,18 @@ fn own_row<'a>(
     heroes: &[&str],
 ) -> std::result::Result<&'a Value, &'static str> {
     if identity(&v["activePlayer"]).as_deref() != Some(me)
-        || !v.as_object().is_some_and(|o| {
-            o.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "activePlayer" | "allPlayers" | "events" | "gameData"
-                )
-            })
-        })
-        || !v["gameData"].as_object().is_some_and(|o| {
-            o.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "gameTime" | "gameMode" | "mapName" | "mapNumber" | "mapTerrain"
-                )
-            })
-        })
+        || !v["gameData"].is_object()
+        || super::game_roster::restricted(v)
+        || super::game_roster::restricted(&v["gameData"])
     {
         return Err(ID);
     }
-    let rows = v["allPlayers"]
-        .as_array()
-        .filter(|r| r.len() == 10)
-        .ok_or(ID)?;
+    let rows = v["allPlayers"].as_array().ok_or(ID)?;
     let mut mine = None;
-    let key = me.to_lowercase();
     for row in rows {
         // Other seats need not have names. A conflicting or restricted row that
         // claims the active identity cannot be silently discarded.
-        let claims_me = ["riotId", "summonerName"]
-            .iter()
-            .any(|k| row[*k].as_str().is_some_and(|s| s.to_lowercase() == key))
-            || row["riotIdGameName"]
-                .as_str()
-                .zip(
-                    row["riotIdTagLine"]
-                        .as_str()
-                        .or_else(|| row["riotIdTagline"].as_str()),
-                )
-                .is_some_and(|(n, t)| format!("{n}#{t}").to_lowercase() == key);
-        if claims_me {
+        if super::game_names::claims_owner(row, me, false) {
             if mine.is_some() || identity(row).as_deref() != Some(me) {
                 return Err(ID);
             }
@@ -225,8 +197,11 @@ fn inventory_http() {
     use serde_json::json;
     use std::{io::Write, net::TcpListener};
     let me = "旅人#001";
-    let rows=(0..10).map(|i|json!({"riotId":format!("旅人#{:03}",i),"isBot":false,"championName":"安妮","level":3,"items":[{"slot":0,"itemID":1000+i}]})).collect::<Vec<_>>();
+    let rows=(0..16).map(|i|json!({"riotId":format!("旅人#{:03}",i),"isBot":false,"championName":"安妮","level":3,"items":[{"slot":0,"itemID":1000+i}]})).collect::<Vec<_>>();
     let mut v = json!({"gameData":{"gameTime":32.5},"activePlayer":{"riotId":me,"level":3},"allPlayers":rows});
+    v["newField"] = json!(true);
+    v["gameData"]["future"] = json!(1);
+    v["allPlayers"][2]["isBot"] = json!(true);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let body = v.to_string();

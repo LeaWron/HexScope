@@ -33,7 +33,7 @@ $run = [bigint]$env:GITHUB_RUN_NUMBER
 $attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
 if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
 $seq = [uint64]($run * 1000000 + $attempt)
-if ($seq -le 42000001) { throw "Sequence must exceed v0.3.0-rc.8 (42000001)" }
+if ($seq -le 47000001) { throw "Sequence must exceed v0.3.0-rc.9 (47000001)" }
 $env:LOLHELPER_GH_SEQUENCE = "$seq"
 $nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 if (!(Test-Path $nsis)) {
@@ -41,20 +41,30 @@ if (!(Test-Path $nsis)) {
 }
 if ((& $nsis /VERSION) -notmatch '^v3\.') { throw 'NSIS 3 required' }
 $setup = "$out/HexScope-Setup-x64.exe"
-function New-Installer([string]$Destination, [string]$PackageVersion, [uint64]$Sequence, [string]$Source, [switch]$Diagnostic) {
-    if ($PackageVersion -cnotmatch '\A((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.([1-9][0-9]*)(?:\.([1-9][0-9]*))?)?\z') {
+function Get-InstallerVersion([string]$PackageVersion) {
+    if ($PackageVersion -cnotmatch '\A((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-(alpha|beta|rc)\.([1-9][0-9]*)(?:\.([1-9][0-9]*))?)?\z') {
         throw 'Invalid installer version'
     }
     $core = $Matches[1]
-    $rc = $Matches[2]
-    $patch = [uint16]$Matches[3]
-    if ($patch -eq 65535) { throw 'RC patch overflow' }
-    # Each fixed resource field is a WORD. Reserve the highest revision for stable.
-    $revision = if ($rc) { [uint16]$rc } else { 65535 }
-    if ($rc -and $revision -eq 65535) { throw 'RC resource revision overflow' }
-    $fixed = [version]"$core.$revision"
+    $stage = if ($Matches[2]) { @{alpha=0; beta=1; rc=2}[$Matches[2]] } else { 3 }
+    $number = [uint16]$Matches[3]
+    $patch = [uint16]$Matches[4]
+    if ($number -eq 65535 -or $patch -eq 65535) { throw 'Prerelease component overflow' }
+
     foreach ($part in $core.Split('.')) { [void][uint16]$part }
-    $flags = @("/DVERSION_CORE=$core", "/DVERSION_RC=$revision", "/DVERSION_PATCH=$patch", "/DFIXED_VERSION=$fixed")
+    # Three bands of 21845 revisions. Stable owns the final WORD value.
+    $revision = if ($stage -eq 3) { 65535 } else { 21845 * $stage + [Math]::Min(21844, ([int]$number - 1)) }
+    [pscustomobject]@{
+        Core=$core; Stage=$stage; Number=$number; Patch=$patch
+        Fixed=[version]"$core.$revision"
+    }
+}
+
+function New-Installer([string]$Destination, [string]$PackageVersion, [uint64]$Sequence, [string]$Source, [switch]$Diagnostic) {
+    $parsed = Get-InstallerVersion $PackageVersion
+    $fixed = $parsed.Fixed
+    $flags = @("/DVERSION_CORE=$($parsed.Core)", "/DVERSION_STAGE=$($parsed.Stage)",
+        "/DVERSION_NUMBER=$($parsed.Number)", "/DVERSION_PATCH=$($parsed.Patch)", "/DFIXED_VERSION=$fixed")
     if ($Diagnostic) { $flags += "/DCI_DIAGNOSTIC" }
     & $nsis /V2 @flags /INPUTCHARSET UTF8 "/DOUTPUT_FILE=$Destination" "/DINPUT_DIR=$Source" "/DAPP_VERSION=$PackageVersion" "/DBUILD_SEQ=$Sequence" tools/installer/windows/LolHelper.nsi
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $Destination -PathType Leaf)) {
@@ -76,7 +86,7 @@ try {
     }
     New-Installer "$probe/previous setup.exe" '0.1.9' $oldSeq $probe -Diagnostic
     New-Installer "$probe/current setup.exe" '0.2.2' $seq $probe -Diagnostic
-    $cases = '0.2.7','0.2.8-rc.1','0.2.8-rc.2','0.2.8-rc.8','0.2.8-rc.8.1','0.2.8-rc.8.2',
+    $cases = '0.2.7','0.2.8-alpha.1','0.2.8-beta.1','0.2.8-alpha.65534','0.2.8-beta.2.1','0.2.8-beta.2','0.2.8-rc.1','0.2.8-rc.2','0.2.8-rc.8','0.2.8-rc.8.1','0.2.8-rc.8.2',
         '0.2.8-rc.8.1','0.2.8-rc.8.10','0.2.8-rc.8.2','0.2.8-rc.9','0.2.8-rc.10','0.2.8-rc.2','0.2.8','0.2.8-rc.10','0.2.8-rc.9','0.2.8'
     for ($i = 0; $i -lt $cases.Count; $i++) {
         New-Installer "$probe/order$i.exe" $cases[$i] (20000001 + $i) $probe -Diagnostic
@@ -99,17 +109,22 @@ Get-Command rc.exe -ErrorAction Stop | Out-Null
 foreach ($resource in 'crates/app/build.rs','tools/installer/windows/LolHelper.ico','tools/windows-launcher/github.rc','tools/windows-launcher/launcher.manifest') {
     if (!(Test-Path -LiteralPath $resource -PathType Leaf)) { throw "Missing Windows resource input $resource" }
 }
-$meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
-$app = $meta.packages | Where-Object name -eq app
-if ($app.version -ne '0.3.0-rc.9' -or $app.edition -ne '2024') { throw 'Review app version and edition' }
-$version = $env:LOLHELPER_GH_VERSION = $app.version
+$appPath = (Resolve-Path 'crates/app/Cargo.toml').Path
+$meta = cargo metadata --manifest-path $appPath --locked --no-deps --format-version 1 | ConvertFrom-Json
+$app = @($meta.packages | Where-Object { $_.name -ceq 'app' -and $_.manifest_path -eq $appPath })
+if ($app.Count -ne 1 -or $app[0].edition -ne '2024') { throw 'Expected app with edition 2024' }
+$version = $app[0].version
+$null = Get-InstallerVersion $version
+if (($env:LOLHELPER_GH_VERSION -and $env:LOLHELPER_GH_VERSION -cne $version) -or
+    ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version")) { throw 'App version mismatch' }
+$env:LOLHELPER_GH_VERSION = $version
 $common = @('--locked','--target',$target)
 $appTarget = @('--target-dir',"$base/build")
 $launcher = @('--target-dir',"$base/launcher",'--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')
-cargo test @common @launcher github:: | Tee-Object "$out/tests.txt"
+cargo test @common @launcher | Tee-Object "$out/tests.txt"
 if ($LASTEXITCODE -ne 0) { throw 'GitHub tests failed' }
 $results = Get-Content "$out/tests.txt"
-if (!($results -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) { throw 'Expected passing GitHub tests' }
+if (!($results -match '^test result: ok\. 31 passed; 0 failed; 0 ignored;')) { throw 'Expected passing GitHub tests' }
 foreach ($required in 'app_manifest_hint','launcher_layout','startup_limits','redirects','package','strict_arguments','handoff','consent','signed_transfer') {
     if ($results -cnotcontains "test github::tests::$required ... ok") { throw "Missing passing test $required" }
 }
@@ -136,6 +151,7 @@ if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -ne [IntPtr]::Zero) {
 } else {
     'SKIP draft_hwnd shell=true (Shell_TrayWnd unavailable)' | Tee-Object "$out/tests.txt" -Append
 }
+
 cargo build @common @appTarget --release -p app --bin app
 # Exercise the Windows file lock. Leave live transfers and fixture replays ignored.
 $cacheCases = @(
@@ -230,6 +246,9 @@ if ((Get-FileHash $setup).Hash -ne $hash) { throw 'Installer changed' }
     schema=1; product='lolhelper'; target='windows-x86_64'; version=$version
     sequence=$seq; size=$size; sha256=$hash
 } | ConvertTo-Json -Compress | Set-Content "$out/manifest.json" -Encoding utf8NoBOM -NoNewline
+$manifest = Get-Content -Raw "$out/manifest.json" | ConvertFrom-Json
+if ($manifest.version -cne $app[0].version -or $manifest.version -cne $env:LOLHELPER_GH_VERSION -or
+    $manifest.sequence -ne $seq) { throw 'Manifest does not match launcher build' }
 @(
     "commit=$env:GITHUB_SHA"
     "version=$version"

@@ -30,12 +30,30 @@ struct Pairs {
 }
 pub(super) fn version(v: &str, patch: &str) -> bool {
     let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    patch.split('.').count() == 2
-        && patch.split('.').all(|p| valid(p) && !p.starts_with('0'))
-        && (v == patch
-            || v.strip_prefix(patch)
-                .and_then(|r| r.strip_prefix('.'))
-                .is_some_and(|r| r.split('.').all(valid)))
+    let mut parts = patch.split('.');
+    let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if ![major, minor]
+        .into_iter()
+        .all(|p| valid(p) && !p.starts_with('0'))
+        || parts.next().is_some_and(|p| !valid(p))
+        || parts.next().is_some()
+    {
+        return false;
+    }
+    // Game builds can append several numeric components.
+    let mut build = v.split('.');
+    build.next() == Some(major) && build.next() == Some(minor) && build.all(valid)
+}
+
+#[test]
+fn patch_compatibility() {
+    assert!(version("16.24", "16.24.1"));
+    assert!(version("16.24.1", "16.24"));
+    assert!(version("16.24.2.123", "16.24.1"));
+    assert!(!version("16.25", "16.24.1"));
+    assert!(!version("16.24", "16.24.x"));
 }
 fn pair(a: i64, b: i64) -> (i64, i64) {
     (a.min(b), a.max(b))

@@ -446,7 +446,7 @@ impl Cache {
                 self.results.remove(&id);
                 let count = self.failures.get(&id).map_or(1, |v| v.1.saturating_add(1));
                 let until = if error == Failure::ProfileRetrying && count <= 2 {
-                    Some(now + Duration::from_secs(if count == 1 { 5 } else { 15 }))
+                    Some(now + Duration::from_secs(if count == 1 { 1 } else { 3 }))
                 } else {
                     if error == Failure::ProfileRetrying {
                         self.retryable.insert(id.clone());
@@ -938,6 +938,9 @@ pub(super) fn start(state: &history::Shared) {
                             st.profile_pending = true;
                             drop(st);
                             let _ = tx.send((generation, Command::ProfileReady));
+                        } else if !public {
+                            drop(st);
+                            notify_live(&state);
                         }
                     }
                 });
@@ -1917,7 +1920,7 @@ mod tests {
         let (w, c, _) = fixture();
         let mut st = w.state.lock().unwrap();
         st.owner = Some(("me".into(), "HN1".into()));
-        for delay in [5, 15, 0] {
+        for delay in [1, 3, 0] {
             st.reset();
             let cache = &mut st.privacy;
             cache.bind(&c);
@@ -2358,7 +2361,7 @@ mod tests {
             let listener = server.join().unwrap();
             listener.set_nonblocking(true)?;
             assert_eq!(cursor.poll().unwrap().1.err(), Some(error));
-            assert_eq!(w.history_cooldown_secs(), if code == 429 { 60 } else { 0 });
+            assert_eq!(w.history_cooldown_secs(), if code == 429 { 5 } else { 0 });
             for _ in 0..20 {
                 assert_eq!(cursor.request(2), Err(error));
                 assert_eq!(w.selected_history("me", &m, "p").err(), Some(error));

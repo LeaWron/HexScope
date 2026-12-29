@@ -27,7 +27,7 @@ fn current(v: &Value, game: i64) -> bool {
     let d = &v["gameData"];
     v["phase"] == "ChampSelect"
         && d["gameId"] == game
-        && automation::queue_id(&Value::Null, v) == Some(2400)
+        && automation::queue_id(&Value::Null, v).is_some_and(|q| core_model::is_hex_queue(q.into()))
         && v.get("gameId").is_none_or(|n| n == game)
 }
 fn mode(v: &Value) -> Result<u8> {

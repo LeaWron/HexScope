@@ -19,7 +19,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         1,
         "客户端",
-        "游戏大厅 连接 重新检测 重检 游戏目录 自动识别 手动粘贴 主窗口关闭策略 关闭行为 点击右上角 标题栏 × 关闭到系统托盘 最小化到托盘 直接退出 退出应用 每次询问",
+        "诊断日志 打开日志目录 游戏大厅 连接 重新检测 重检 游戏目录 自动识别 手动粘贴 主窗口关闭策略 关闭行为 点击右上角 标题栏 × 关闭到系统托盘 最小化到托盘 直接退出 退出应用 每次询问",
     ),
     (
         2,
@@ -139,14 +139,21 @@ impl Dashboard {
                                 self.sync_feedback(ui);
                                 for (name, version, date) in [
                                     ("英雄资料", &self.dict.patch_version, ""),
-                                    ("ARAMKit 统计", &self.meta.patch_version, self.meta.kit.date.as_str()),
+                                    (
+                                        "ARAMKit 统计",
+                                        &self.meta.patch_version,
+                                        self.meta.kit.date.as_str(),
+                                    ),
                                 ] {
                                     let value = if matches!(version.trim(), "" | "演示") {
                                         "待同步"
                                     } else {
                                         version.as_str()
                                     };
-                                    ui.text(format!("{name}  {value} {date}").trim_end().to_owned()).muted();
+                                    ui.text(
+                                        format!("{name}  {value} {date}").trim_end().to_owned(),
+                                    )
+                                    .muted();
                                 }
                             }
                             3 => {
@@ -177,6 +184,15 @@ impl Dashboard {
                                     ui.text(format!("{} · 会话剩余 {left}", region_label(region)));
                                 }
                                 if !self.path.is_empty() {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        let mut on = crate::diag::enabled();
+                                        if ui.switch(&mut on, "诊断日志").changed() {
+                                            crate::diag::enable(on);
+                                        }
+                                        if ui.button("打开日志目录").clicked() {
+                                            crate::diag::open(&self.path);
+                                        }
+                                    });
                                     if ui
                                         .button(if self.settings_nav.details {
                                             "收起数据库路径"

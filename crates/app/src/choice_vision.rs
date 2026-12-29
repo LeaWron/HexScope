@@ -211,8 +211,8 @@ fn valid_row(hits: &mut [Choice], scale: f32) -> bool {
     true
 }
 
-const CONFIRM_GAP: Duration = Duration::from_millis(1500);
-const TTL: Duration = Duration::from_millis(900);
+const CONFIRM_GAP: Duration = Duration::from_millis(2500);
+const TTL: Duration = overlay_ocr::CHOICE_TTL;
 #[derive(Default)]
 pub(crate) struct Tracker {
     last: Option<(Duration, Vec<Choice>)>,
@@ -493,7 +493,7 @@ mod tests {
         ] {
             assert_eq!(t.update(ms(at), m.detect(&r)).is_some(), ok);
         }
-        assert!(t.visible(ms(1890)).is_none());
+        assert!(t.visible(ms(1990)).is_some());
         t.update(ms(2000), m.detect(&r));
         for l in &mut r {
             l.y += 0.02;
@@ -512,11 +512,12 @@ mod tests {
         assert!(t.update(ms(0), f()).is_none());
         assert!(t.visible(ms(920)).is_none());
         assert!(t.update(ms(1000), f()).is_some());
-        assert!(t.visible(ms(1900)).is_none());
-        assert!(t.update(ms(2000), f()).is_some());
-        assert!(t.update(ms(3500), f()).is_none());
-        assert!(t.update(ms(3400), f()).is_none());
-        assert!(t.update(ms(3600), f()).is_none());
+        assert!(t.visible(ms(2999)).is_some());
+        assert!(t.visible(ms(3000)).is_none());
+        assert!(t.update(ms(3100), f()).is_some());
+        assert!(t.update(ms(5600), f()).is_none());
+        assert!(t.update(ms(5500), f()).is_none());
+        assert!(t.update(ms(5700), f()).is_none());
     }
 }
 

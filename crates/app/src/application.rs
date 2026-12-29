@@ -1,3 +1,4 @@
+mod diag;
 mod sidebar;
 mod skin;
 use skin::palette;
@@ -238,6 +239,7 @@ struct AugmentPager {
     page: usize,
     size_index: usize,
 }
+#[cfg(test)]
 impl AugmentPager {
     fn update(&mut self, hero: i64, band: usize, rarity: usize, size: usize) {
         let key = Some((hero, band, rarity, size));
@@ -538,6 +540,7 @@ fn main() -> Result<()> {
         .ok_or("无法定位数据目录")?
         .join(local_profile::DIRECTORY);
     std::fs::create_dir_all(&dir)?;
+    diag::install(&dir);
     let path = dir.join("history.db");
     let mut app = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
     app.release.startup();
@@ -551,7 +554,7 @@ fn main() -> Result<()> {
         Options::new(local_profile::TITLE)
             .themes(palette(false), palette(true))
             .size(1500, 920)
-            .min_size(1080, 640),
+            .min_size(920, 600),
         app,
     )?;
     Ok(())

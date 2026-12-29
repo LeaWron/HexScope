@@ -68,7 +68,7 @@ impl Dashboard {
             return;
         };
         let stats = if self.live.as_ref().is_some_and(|m| {
-            m.queue_id == 2400
+            core_model::is_hex_queue(m.queue_id)
                 && (m.game_version.is_empty()
                     || crate::pairs::version(&m.game_version, &self.meta.patch_version))
                 && self.login.as_ref().is_some_and(|(region, owner)| {

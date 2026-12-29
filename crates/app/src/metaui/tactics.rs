@@ -89,23 +89,37 @@ pub(crate) struct Context {
 }
 pub(crate) struct Advice {
     pub picks: Vec<Pick>,
+    pub order: Vec<usize>,
     pub equipment: Vec<Gear>,
 }
 pub(crate) struct Pick {
     pub id: i64,
     pub label: &'static str,
     pub cue: Cue,
+    pub rank: usize,
+    pub recommendation: &'static str,
     pub games: u64,
     pub reason: String,
 }
 impl Pick {
+    pub(crate) fn ranked_caption(&self, detail: bool) -> String {
+        if self.rank == 0 {
+            return self.label.into();
+        }
+        let text = if detail {
+            self.caption()
+        } else {
+            self.recommendation.into()
+        };
+        format!("第{}名 · {text}", self.rank)
+    }
     pub(crate) fn caption(&self) -> String {
-        match self.cue {
-            Cue::None => self.label.into(),
-            Cue::First if self.label == "可选" => "首选".into(),
-            Cue::Reroll if self.label == "可选" => "建议重随".into(),
-            Cue::First => format!("首选 · {}", self.label),
-            Cue::Reroll => format!("建议重随 · {}", self.label),
+        if self.rank == 0 {
+            self.label.into()
+        } else if self.label == "可选" {
+            self.recommendation.into()
+        } else {
+            format!("{} · {}", self.recommendation, self.label)
         }
     }
 }
@@ -296,7 +310,8 @@ fn affinity(name: &str, item: &str, summary: &str) -> Option<&'static str> {
 impl Context {
     /// Show a checkable figure when there is no distinct recommendation.
     pub(crate) fn hud_caption(&self, p: &Pick) -> String {
-        if p.cue == Cue::None
+        if p.rank == 0
+            && p.cue == Cue::None
             && p.label == "可选"
             && self.compatible
             && self.source == "aramkit"
@@ -314,7 +329,6 @@ impl Context {
     // Build once per snapshot/hero/band. Only retain this hero and relevant assets.
     pub fn new(h: &ChampionMeta, d: &MetaSnapshot, s: &MetaSnapshot) -> Self {
         let patch = &s.patch_version;
-        let parts = patch.split('.').collect::<Vec<_>>();
         let bands = std::iter::once(("", &s.champions))
             .chain(s.bands.iter().map(|(k, v)| (k.as_str(), v)))
             .filter(|(_, rows)| {
@@ -338,14 +352,8 @@ impl Context {
         let band = bands
             .max_by_key(|(_, rows)| rows.iter().any(|x| std::ptr::eq(x, h)))
             .map(|(k, _)| k);
-        let compatible = band.is_some()
-            && h.id > 0
-            && parts.len() == 2
-            && parts.iter().all(|p| p.parse::<u32>().is_ok())
-            && (d.patch_version == *patch
-                || d.patch_version
-                    .strip_prefix(&format!("{patch}."))
-                    .is_some_and(|rest| rest.split('.').all(|p| p.parse::<u32>().is_ok())));
+        let compatible =
+            band.is_some() && h.id > 0 && crate::pairs::version(&d.patch_version, patch);
         let data = band.and_then(|b| super::kit(s, b, h.id));
         let items = band
             .and_then(|b| super::equipment_rows(s, b, h.id))
@@ -378,9 +386,11 @@ impl Context {
         let data = data.filter(|_| compatible);
         let card_stats = data.map(|x| card_stats(h, d, s, x)).unwrap_or_default();
         Self {
-            pick_rates: h.augments.iter().filter_map(|a| {
-                Some((a.id, super::native_card(data?, a)?.pick_rate))
-            }).collect(),
+            pick_rates: h
+                .augments
+                .iter()
+                .filter_map(|a| Some((a.id, super::native_card(data?, a)?.pick_rate)))
+                .collect(),
             stages: data.map(|x| x.stages.clone()).unwrap_or_default(),
             combos: data.map(|x| x.combos.clone()).unwrap_or_default(),
             card_stats,
@@ -449,6 +459,8 @@ impl Context {
                 id,
                 label: score.label,
                 cue: Cue::None,
+                rank: 0,
+                recommendation: "",
                 games: 0,
 
                 reason: String::new(),
@@ -555,6 +567,10 @@ impl Context {
                     if let Some(n) = round
                         && let Some(row) = self.stage(n, id)
                     {
+                        if (0.0..=100.).contains(&row.win_rate) {
+                            let confidence = row.games as f64 / (row.games as f64 + 200.);
+                            evidence.round_delta = (row.win_rate - h.win_rate) * confidence;
+                        }
                         reasons.push(format!("第{n}轮 · {}", super::kit_line(row)));
                     }
                     for &(other, name) in &known {
@@ -580,7 +596,12 @@ impl Context {
         } else {
             vec![]
         };
-        Advice { picks, equipment }
+        let order = priority::rank(h, &mut picks, &signals, &self.pick_rates);
+        Advice {
+            picks,
+            order,
+            equipment,
+        }
     }
     fn gear(
         &self,
@@ -677,6 +698,18 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn simulation_order_preserves_input_slots() {
+        let c = context();
+        for ids in [&[1098, 1068, 1047][..], &[1098, 1068, 1047, 0][..]] {
+            let a = c.advise(ids, &[], None, None);
+            assert_eq!(a.picks.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
+            assert_eq!(&a.order[..3], &[1, 2, 0]);
+            assert!(a.picks[1].caption().starts_with("首选"));
+            assert_eq!(a.picks[2].recommendation, "次选");
+            assert_eq!(a.picks[0].recommendation, "建议重随");
+        }
+    }
     fn context() -> Context {
         let mut d = meta_data::dictionary();
         let mut s = meta_data::sample();

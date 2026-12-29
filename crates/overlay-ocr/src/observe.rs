@@ -325,6 +325,18 @@ mod strict {
 }
 #[cfg(any(windows, test))]
 use strict::*;
+#[test]
+fn line_rejects_malformed_inference_output() {
+    let mut inferred = false;
+    let result = line(&[255; 4 * 8 * 4], 8, 4, |input, width| {
+        inferred = true;
+        assert_eq!(input.len(), 3 * 48 * width);
+        Some(vec![1.0])
+    });
+    assert!(inferred);
+    assert_eq!(result, None);
+}
+
 #[cfg(test)]
 #[test]
 fn transitions() {

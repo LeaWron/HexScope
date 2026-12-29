@@ -882,6 +882,7 @@ fn player_paging_clicks() -> Result<()> {
     click!("加载更早战绩");
     let batch = |records, next_offset| {
         Ok(Batch {
+            details: Default::default(),
             records,
             next_offset,
             end: false,
@@ -929,6 +930,7 @@ fn player_paging_clicks() -> Result<()> {
     view.0.complete_batch(
         req.serial,
         Ok(Batch {
+            details: Default::default(),
             records: vec![],
             next_offset: 40,
             end: true,
@@ -1305,6 +1307,7 @@ fn login_landing() -> Result<()> {
     app.complete_batch(
         req.serial,
         Ok(Batch {
+            details: Default::default(),
             records: vec![game("HN1", 11, "fresh")],
             next_offset: 1,
             end: false,
@@ -1329,6 +1332,7 @@ fn login_landing() -> Result<()> {
     app.complete_batch(
         req.serial,
         Ok(Batch {
+            details: Default::default(),
             records: vec![game("HN1", 11, "another")],
             next_offset: 1,
             end: false,

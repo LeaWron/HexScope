@@ -266,7 +266,8 @@ impl Dashboard {
     #[cfg(any(windows, test))]
     pub(super) fn retry_draft_statistics(&mut self, game: i64, wake: cpui::Waker) {
         // A temporary feed revocation or a champion swap is still the same game.
-        if self.draft_sync_game.replace(game) == Some(game)
+        if self.draft_sync_game == Some(game)
+            || self.sync_rx.is_some()
             || !self.statistics_failed
             || !self.meta.champions.is_empty()
             || self.network.pending()
@@ -274,6 +275,9 @@ impl Dashboard {
             return;
         }
         self.start_sync(Trigger::Draft(wake));
+        if self.sync_rx.is_some() {
+            self.draft_sync_game = Some(game);
+        }
     }
 
     fn start_sync(&mut self, trigger: Trigger) {
@@ -1176,11 +1180,10 @@ fn draft_statistics_once_per_game() -> Result<()> {
     let saved = app.network.saved.take();
     app.retry_draft_statistics(2, wake.clone());
     assert!(app.sync_rx.is_none());
+    assert_eq!(app.draft_sync_game, None);
     app.network.saved = saved;
-    app.retry_draft_statistics(2, wake.clone());
-    assert!(app.sync_rx.is_none());
 
-    for game in [3, 4] {
+    for game in [2, 3, 4] {
         app.retry_draft_statistics(game, wake.clone());
         assert!(app.sync_rx.is_some());
         app.start_sync(Trigger::Manual);

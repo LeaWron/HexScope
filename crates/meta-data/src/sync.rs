@@ -427,11 +427,12 @@ fn validate_formulas(out: &MetaSnapshot) -> Result<()> {
     for kind in ["item/", "augment/"] {
         if !out.assets.iter().any(|a| {
             a.icon.starts_with(kind)
-                && a.description.contains("随等级成长")
-                && a.description.contains('~')
+                && a.id > 0
+                && !a.name.trim().is_empty()
+                && !a.description.trim().is_empty()
                 && !a.description.contains("待确认")
         }) {
-            return Err(format!("CDragon 字典校验：缺少等级公式 {kind}").into());
+            return Err(format!("CDragon 字典校验：缺少有效条目 {kind}").into());
         }
     }
     Ok(())
@@ -510,6 +511,12 @@ fn incomplete_dictionary() {
         price: None,
         rarity: None,
     });
+    let mut valid = m.clone();
+    valid.assets[0].description = "增加攻击力".into();
+    let mut item = valid.assets[0].clone();
+    item.icon = "item/test".into();
+    valid.assets.push(item);
+    validate_formulas(&valid).unwrap();
     assert_eq!(
         validate_examples(&m).unwrap_err().to_string(),
         "公式数据不完整 augment 3048"

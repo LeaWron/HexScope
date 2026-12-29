@@ -163,12 +163,35 @@ fn draft_target(bound: Option<Target>, draft: isize) -> Option<Target> {
             if bound.is_some_and(|t| client.pid != t.pid) {
                 return None;
             }
-            let browser = FindWindowExW(root, null_mut(), w!("CefBrowserWindow"), null_mut());
-            if !browser.is_null() && IsWindowVisible(browser) != 0 {
+            unsafe extern "system" fn find_browser(hwnd: HWND, data: LPARAM) -> i32 {
+                unsafe {
+                    if IsWindowVisible(hwnd) == 0 {
+                        return 1;
+                    }
+                    let mut class = [0; 64];
+                    let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+                    if class[..n as usize]
+                        .iter()
+                        .copied()
+                        .eq("CefBrowserWindow".encode_utf16())
+                    {
+                        *(data as *mut HWND) = hwnd;
+                        return 0;
+                    }
+                    1
+                }
+            }
+            let mut browser: HWND = null_mut();
+            EnumChildWindows(
+                root,
+                Some(find_browser),
+                (&mut browser as *mut HWND) as LPARAM,
+            );
+            if !browser.is_null() {
                 let mut r = zeroed();
                 let mut pt = zeroed();
                 if GetClientRect(browser, &mut r) == 0 || ClientToScreen(browser, &mut pt) == 0 {
-                    return None;
+                    return Some(client);
                 }
                 if (Rect {
                     x: client.x,
@@ -284,6 +307,7 @@ impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
             DestroyWindow(self.0);
+            crate::capture::drawn::remove(self.0);
         }
     }
 }
@@ -295,8 +319,6 @@ fn clear(ws: &mut Vec<Window>, drag: &mut Option<(i32, i32)>) {
     }
     ws.clear();
 }
-// The game capture uses SRCCOPY without CAPTUREBLT. Our own layered
-// non-activating tools are not in its bitmap, even after a drag across the band.
 pub(crate) fn own_layer(hwnd: HWND) -> bool {
     unsafe {
         let mut pid = 0;
@@ -324,48 +346,98 @@ fn visible(t: Target, plan: &Plan, ws: &[Window], protected: &[Rect]) -> bool {
         }) {
             return false;
         }
-        unobstructed(t, ws, true, |b| {
+        unobstructed(t, ws, |b| {
             !plan.tiles.iter().any(|a| a.rect.intersects(b))
                 && !protected.iter().any(|a| a.intersects(b))
         }) && GetForegroundWindow() == t.win
     }
 }
-fn unobstructed(
-    t: Target,
-    ws: &[Window],
-    skip_own: bool,
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmGetWindowAttribute(hwnd: HWND, attr: u32, value: *mut u32, size: u32) -> i32;
+}
+
+fn blocks(hwnd: HWND) -> bool {
+    unsafe {
+        const DWMWA_CLOAKED: u32 = 14;
+        let mut cloak = 0;
+        let cloaked = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloak, 4) >= 0 && cloak != 0;
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let layered = style & WS_EX_LAYERED != 0;
+        let mut alpha = 0;
+        let mut flags = 0;
+        let known = layered
+            && GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) != 0
+            && flags & LWA_ALPHA != 0;
+        crate::capture::Layer {
+            cloaked,
+            alpha: known.then_some(alpha),
+            layered,
+            transparent: style & WS_EX_TRANSPARENT != 0,
+            tool_or_noactivate: style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0,
+        }
+        .blocks()
+    }
+}
+
+pub(crate) fn scan_above(
+    win: HWND,
+    origin: (i32, i32),
+    own: impl Fn(HWND) -> bool,
     mut accept: impl FnMut(Rect) -> bool,
 ) -> bool {
+    let mut skipped = 0;
+    let mut clear = false;
     unsafe {
-        let mut above = t.win;
-        for _ in 0..256 {
+        let mut above = win;
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(above) {
             above = GetWindow(above, GW_HWNDPREV);
             if above.is_null() {
-                return true;
+                clear = true;
+                break;
             }
-            if ws.iter().any(|w| w.0 == above)
-                || (skip_own && own_layer(above))
+            if IsWindowVisible(above) == 0
                 || IsIconic(above) != 0
-                || IsWindowVisible(above) == 0
+                || own(above)
+                || own_layer(above)
+                || !blocks(above)
             {
+                skipped += 1;
                 continue;
             }
             let mut r = zeroed();
             if GetWindowRect(above, &mut r) == 0 {
-                return false;
+                break;
             }
-            let b = Rect {
-                x: r.left - t.x,
-                y: r.top - t.y,
+            if r.right <= r.left || r.bottom <= r.top {
+                skipped += 1;
+                continue;
+            }
+            if !accept(Rect {
+                x: r.left - origin.0,
+                y: r.top - origin.1,
                 w: r.right - r.left,
                 h: r.bottom - r.top,
-            };
-            if !accept(b) {
-                return false;
+            }) {
+                break;
             }
         }
-        false
     }
+    crate::diagnose(crate::DiagEvent::Occlusion {
+        skipped,
+        blocked: u32::from(!clear),
+    });
+    clear
+}
+
+fn unobstructed(t: Target, ws: &[Window], accept: impl FnMut(Rect) -> bool) -> bool {
+    scan_above(
+        t.win,
+        (t.x, t.y),
+        |hwnd| ws.iter().any(|w| w.0 == hwnd),
+        accept,
+    )
 }
 fn draft_on_screen(t: Target, r: Rect) -> bool {
     unsafe {
@@ -622,7 +694,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         bound = Some(t);
                         let mut plan = draft_plan(&f.draft, t.w, t.h)?;
                         let mut above = Vec::new();
-                        if !unobstructed(t, &ws, false, |r| {
+                        if !unobstructed(t, &ws, |r| {
                             above.push(r);
                             true
                         }) || resolve(bound) != Some(t)
@@ -933,7 +1005,18 @@ fn paint(
             });
         DeleteDC(dc);
         DeleteObject(bmp);
-        ok && SetWindowPos(
+        if !ok {
+            return false;
+        }
+        crate::capture::drawn::publish(
+            hwnd,
+            Rect {
+                x: origin.0 + r.x,
+                y: origin.1 + r.y,
+                ..r
+            },
+        );
+        SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             0,

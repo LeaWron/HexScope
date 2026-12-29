@@ -1,4 +1,6 @@
 use core_model::OverlayState;
+pub const CHOICE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub struct Region {
     pub x: i32,
     pub y: i32,
@@ -38,3 +40,38 @@ pub fn game_active(screen: &screen::Screen, hwnd: usize) -> bool {
 
 #[cfg(test)]
 mod installed_smoke;
+
+#[derive(Clone, Copy, Debug)]
+pub enum DiagEvent {
+    Capture {
+        width: i32,
+        height: i32,
+        mean_rgb: Option<[u8; 3]>,
+        masks: usize,
+        bright: bool,
+    },
+    Draft {
+        blocked_tiles: usize,
+    },
+    Occlusion {
+        skipped: u32,
+        blocked: u32,
+    },
+}
+
+static DIAG: std::sync::OnceLock<fn(DiagEvent)> = std::sync::OnceLock::new();
+
+/// Called synchronously on the observing thread. Returns false if already installed.
+pub fn set_diag_hook(hook: fn(DiagEvent)) -> bool {
+    DIAG.set(hook).is_ok()
+}
+
+#[cfg(any(windows, test))]
+fn diagnose(event: DiagEvent) {
+    if let Some(hook) = DIAG.get() {
+        let _ = std::panic::catch_unwind(|| hook(event));
+    }
+}
+
+#[cfg(any(windows, test))]
+mod capture;

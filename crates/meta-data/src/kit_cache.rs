@@ -73,6 +73,7 @@ impl Mirrors {
     ) -> Result<T, String> {
         let first = self.preferred.load(Relaxed);
         let mut errors = Vec::new();
+        let mut missing = true;
         for i in [first, 1 - first] {
             let url = format!("{}/{path}", self.origins[i]);
             match read(&url) {
@@ -80,8 +81,14 @@ impl Mirrors {
                     self.preferred.store(i, Relaxed);
                     return Ok(value);
                 }
-                Err(e) => errors.push(format!("{}：{e}", SIDES[i])),
+                Err(e) => {
+                    missing &= e == "HTTP 404";
+                    errors.push(format!("{}：{e}", SIDES[i]));
+                }
             }
+        }
+        if missing && path.ends_with("-single-augments.json") {
+            return Err("HTTP 404".into());
         }
         Err(format!(
             "ARAMKit {} {}，请重新同步",

@@ -265,7 +265,9 @@ impl Dashboard {
         if !public {
             return;
         }
-        if identity.clicked() { *public_player = Some(p.clone()); }
+        if identity.clicked() {
+            *public_player = Some(p.clone());
+        }
         let hist = player_games(games, &p.puuid, self.automation.count);
         if !self.automation.history || self.account.is_empty() {
             return;
@@ -276,7 +278,7 @@ impl Dashboard {
         };
         let h = hist.iter().map(|(_, q)| *q).collect::<Vec<_>>();
         let cache = history_stats(&hist, archive);
-        let records = Records(cache.borrow());
+        let records = Records::new(cache.borrow());
         let (wr, k) = records.stats(&h);
         let wins = |rows: &[&P]| rows.iter().filter(|q| records.win(q).is_some()).count();
         let mut summary = vec![format!("近 {} 场", h.len())];
@@ -294,7 +296,8 @@ impl Dashboard {
         ui.text(summary.join(" · "));
         let streak = h
             .iter()
-            .take_while(|q| records.win(q) == Some(true))
+            .filter_map(|q| records.win(q))
+            .take_while(|&win| win)
             .count();
         if streak >= 2 {
             ui.text(format!("{streak} 连胜")).font_semibold();
@@ -314,18 +317,15 @@ impl Dashboard {
             }
             ui.text(line).text_size(13).muted();
         }
-        if self.worker.is_none() && hist.iter().any(|(row, _)| row.temporary.is_none())
+        if self.worker.is_none()
+            && hist.iter().any(|(row, _)| row.temporary.is_none())
             && ui.button("玩家档案与战绩").clicked()
         {
             *public_player = Some(p.clone());
         }
         let mut recent = |ui: &mut Ui| {
             for &(i, q) in hist.iter().take(3) {
-                let outcome = match records.win(q) {
-                    Some(true) => "胜",
-                    Some(false) => "负",
-                    None => "—",
-                };
+                let outcome = records.compact_result(q);
                 let date = start_label(archive.start(i.game), true);
                 let key = (
                     "live_result",
@@ -338,7 +338,17 @@ impl Dashboard {
                 );
                 let preview = self.automation.history && !self.account.is_empty();
                 if preview && ui.is_dialog_open(key) {
-                    self.result_sheet(ui, key, p, i.game, q, &date, outcome, &records, public_player);
+                    self.result_sheet(
+                        ui,
+                        key,
+                        p,
+                        i.game,
+                        q,
+                        &date,
+                        outcome,
+                        &records,
+                        public_player,
+                    );
                 }
                 let label = format!(
                     "#{} · {outcome} · {} · {}",
@@ -378,7 +388,8 @@ impl Dashboard {
                 let mut ally = 0;
                 let mut vs = 0;
                 for &(i, q) in &hist {
-                    if let Some(r) = games.iter()
+                    if let Some(r) = games
+                        .iter()
                         .filter(|r| r.game.game_id == i.game.game_id)
                         .find_map(|r| history_player(r.game, &other.puuid))
                         && known_team(r).is_some()
@@ -416,7 +427,9 @@ impl Dashboard {
                         let (_, person) = ui.row().children_with_response(|ui| {
                             ui.text(&label).w(190).truncate().tooltip(&label);
                         });
-                        if person.clicked() { related_player = Some(other.clone()); }
+                        if person.clicked() {
+                            related_player = Some(other.clone());
+                        }
                     });
                 }
             }
@@ -433,7 +446,9 @@ impl Dashboard {
             recent(ui);
             relations(ui);
         }
-        if related_player.is_some() { *public_player = related_player; }
+        if related_player.is_some() {
+            *public_player = related_player;
+        }
     }
     fn result_sheet(
         &self,
@@ -461,7 +476,7 @@ impl Dashboard {
                 ui.row().items_center().gap(8).children(|ui| {
                     self.icon(ui, "champion", q.champion_id, 36);
                     ui.text(self.champion_name(q.champion_id));
-                    ui.heading(outcome);
+                    ui.heading(if outcome == "重" { "重开" } else { outcome });
                     ui.text(records.score(q));
                 });
             });
@@ -664,7 +679,9 @@ impl Dashboard {
                     });
                 });
             });
-            if public && identity.clicked() { *target = Some(p.clone()); }
+            if public && identity.clicked() {
+                *target = Some(p.clone());
+            }
             self.combat_line(ui, snapshot, index, false);
             if !public {
                 return;
@@ -682,11 +699,24 @@ impl Dashboard {
             }
             let hist = &form.hist;
             if hist.is_empty() {
+                if let Some(worker) = &self.worker {
+                    use league_bridge::PlayerFetchStatus::*;
+                    let status = match worker.player_fetch_status(&p.puuid) {
+                        Loading => "加载中",
+                        Retrying => "重试中",
+                        Failed => "查询失败",
+                        Hidden => "生涯隐藏",
+                        Ready => "暂无战绩",
+                    };
+                    if !form.tags.iter().any(|tag| tag.0 == status) {
+                        ui.text(status).muted().text_size(12);
+                    }
+                }
                 compact_tags(ui, &form.tags, width - 10, 0);
                 return;
             }
             let data = &form.data;
-            let stats = Records(data.borrow());
+            let stats = Records::new(data.borrow());
             let (wins, losses) = (form.wins, form.losses);
             let (wr, k) = &form.summary;
             if wins + losses > 0 || k != "—" {
@@ -725,24 +755,34 @@ impl Dashboard {
                         }
                     });
             }
-            let scope = ("live", &self.account, &live.platform_id, live.game_id, self.live_frame, &p.puuid);
+            let scope = (
+                "live",
+                &self.account,
+                &live.platform_id,
+                live.game_id,
+                self.live_frame,
+                &p.puuid,
+            );
             ui.key(scope, |ui| {
                 // Reserve page chrome, team heading, player summary and actual tag rows.
                 let header = 122 + lines as i32 * 16 - if ranked { 0 } else { 17 };
                 let height = roster_history_height(ui, 88, header, hist.len());
-                let result_key = |id| (
-                    "roster_result", &self.account, &live.platform_id, live.game_id,
-                    self.live_frame, &p.puuid, id,
-                );
+                let result_key = |id| {
+                    (
+                        "roster_result",
+                        &self.account,
+                        &live.platform_id,
+                        live.game_id,
+                        self.live_frame,
+                        &p.puuid,
+                        id,
+                    )
+                };
                 for (r, q) in hist {
                     let key = result_key(r.game.game_id);
                     if ui.is_dialog_open(key) {
                         let date = start_label(r.game.game_creation, true);
-                        let result = match stats.win(q) {
-                            Some(true) => "胜",
-                            Some(false) => "负",
-                            None => "—",
-                        };
+                        let result = stats.compact_result(q);
                         self.result_sheet(ui, key, p, r.game, q, &date, result, &stats, target);
                     }
                 }
@@ -759,7 +799,8 @@ impl Dashboard {
                             None => t.border,
                         };
                         let date = start_label(r.game.game_creation, true);
-                        let (_, row) = ui.row()
+                        let (_, row) = ui
+                            .row()
                             .w_fill()
                             .px(2)
                             .py(0)
@@ -769,9 +810,13 @@ impl Dashboard {
                             .hover(|s| s.bg(color.alpha(0.30)))
                             .items_center()
                             .children_with_response(|ui| {
+                                ui.text(stats.compact_result(q)).text_size(10);
                                 self.icon(ui, "champion", q.champion_id, 20);
                                 ui.column().gap(0).line_height(12).children(|ui| {
-                                    ui.text(match_mode(r.game)).text_size(10).w(63).truncate();
+                                    ui.text(core_model::queue_short_name(r.game.queue_id, None))
+                                        .text_size(10)
+                                        .w(63)
+                                        .truncate();
                                     if !date.is_empty() {
                                         ui.text(date).text_size(10).muted();
                                     }
@@ -926,7 +971,7 @@ impl Dashboard {
                     Self::records(&self.db, &self.games, &self.details)
                 } else {
                     self.prepare_roster(&live, &games);
-                    Records(std::cell::Ref::map(self.live_details.borrow(), |c| {
+                    Records::new(std::cell::Ref::map(self.live_details.borrow(), |c| {
                         &c.summary
                     }))
                 };
@@ -1034,7 +1079,7 @@ impl Dashboard {
                                 }
                                 let hist = player_games(&games, &p.puuid, self.automation.count);
                                 let data = history_stats(&hist, &records);
-                                let stats = Records(data.borrow());
+                                let stats = Records::new(data.borrow());
                                 let h = hist.iter().map(|(_, q)| *q).collect::<Vec<_>>();
                                 let mut wins = 0;
                                 let mut losses = 0;
@@ -1042,8 +1087,13 @@ impl Dashboard {
                                     if win { wins += 1 } else { losses += 1 }
                                 }
                                 let k = mean(h.iter().filter_map(|q| stats.ratio(q)));
-                                let w = (wins + losses > 0).then(|| wins as f64 / (wins + losses) as f64);
-                                rates.extend(w);
+                                let w = (wins + losses > 0)
+                                    .then(|| wins as f64 / (wins + losses) as f64);
+                                rates.extend(
+                                    h.iter()
+                                        .filter_map(|p| stats.win(p))
+                                        .map(|win| u8::from(win) as f64),
+                                );
                                 ratios.extend(k);
                                 let mut tags = Vec::new();
                                 if let Some(&badge) = badges.0.get(p.puuid.as_str()) {
@@ -1056,7 +1106,11 @@ impl Dashboard {
                                 if let Some(&text) = labels.met.get(&p.puuid) {
                                     tags.push((text.to_owned(), t.warning, None));
                                 }
-                                tags.extend(flash_tag(!self.automation.hide_flash_tag, hist.iter().map(|(r, q)| (r.game, *q)), &stats));
+                                tags.extend(flash_tag(
+                                    !self.automation.hide_flash_tag,
+                                    hist.iter().map(|(r, q)| (r.game, *q)),
+                                    &stats,
+                                ));
                                 tags.extend(form_tags(&h, &stats, &t));
                                 drop(stats);
                                 let rank = rank_text(snapshot.solo_rank(&p.puuid));
@@ -1353,7 +1407,10 @@ mod live_tests {
                     && !text.contains("仅有英雄")
                     && !text.contains("仅展示")
             );
-            assert!(text.contains("黑暗之女") && text.contains("狂战士"), "{text}");
+            assert!(
+                text.contains("黑暗之女") && text.contains("狂战士"),
+                "{text}"
+            );
             assert_eq!(text.matches("模拟队员").count(), 10, "{text}");
         }
         let mut ctx = cpui::Context::new(palette(false));

@@ -185,6 +185,11 @@ impl Lab {
             }
         };
         assert!(expected.next().is_none());
+        if matches!(stage, Stage::Phase | Stage::Identity) && wait == Duration::from_millis(250) {
+            assert_eq!(worker.control.lock().unwrap().stage, Stage::Ready);
+            assert!(worker.pending_events().next().is_none());
+            return wait;
+        }
         assert_eq!(worker.control.lock().unwrap().stage, stage);
         let mut events = worker
             .pending_events()
@@ -368,17 +373,22 @@ fn worker_loopback_lifecycle() -> Result<()> {
     assert!(current_command(old, epoch(), Command::Swap(1)).is_none());
     ready("A", New);
     let restored = epoch();
-    assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), fast);
+    let stale = Duration::from_millis(250);
+    let before = worker.state.lock().unwrap().connection;
+    assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), stale);
     assert!(current_command(restored, epoch(), Command::Swap(1)).is_none());
-    assert_eq!(step(Stage::Phase, &[(PHASE, r#"" ""#)], None), normal);
+    assert_eq!(step(Stage::Phase, &[(PHASE, r#"" ""#)], None), stale);
+    assert_eq!(worker.state.lock().unwrap().connection, before);
+    assert_eq!(step(Stage::Phase, &[(PHASE, r#"" ""#)], None), fast);
+    assert_eq!(worker.state.lock().unwrap().connection, before + 1);
     ready("A", New);
-    assert_eq!(step(Stage::Phase, &[(PHASE, r#"" ""#)], None), normal);
+    assert_eq!(step(Stage::Phase, &[(PHASE, r#"" ""#)], None), stale);
     assert!(current_command(old, epoch(), Command::Swap(1)).is_none());
     ready("B", New);
-    assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), normal);
+    assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), stale);
     worker.set_client_dir(Some(lab.root.clone()));
     ready("B", Reset);
-    assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), fast);
+    assert_eq!(step(Stage::Identity, &[lobby, (ME, "{}")], None), stale);
     let me = (ME, r#"{"puuid":"B","gameName":"B","tagLine":"00123"}"#);
     let generic = (REGION, r#"{"region":"TENCENT"}"#);
     let token = (TOKEN, r#""""#);
@@ -860,9 +870,7 @@ fn kiwi_polls(slow: bool) -> Result<()> {
                 ("GET",ME)=>json!({"puuid":"demo6","gameName":"demo","tagLine":"00123"}),
                 ("GET",REGION)=>json!({"region":"GZ100"}),
                 ("GET",TOKEN)=>{
-                    if slow && index == 9 {
-                        thread::sleep(PICK_TTL);
-                    }
+
                     json!("")
                 },
                 ("GET",SEARCH) if index==0=>json!({"queueId":2400,"searchState":"Searching"}),
@@ -880,8 +888,8 @@ fn kiwi_polls(slow: bool) -> Result<()> {
                     "timer":{"phase":"FINALIZATION"},"allowSubsetChampionPicks":false})},
                 ("GET",FLOW)=>{
                     reads += 1;
-                    if slow && index == 7 && reads == 1 {
-                        thread::sleep(PICK_TTL);
+                    if slow && matches!(index,7|9) && reads == 1 {
+                        thread::sleep(SLOW_POLL);
                     }
                     json!({"phase":phase,"map":{"gameMode":"KIWI"},"queueId":2400,
                     "gameData":{"gameId":91,"isCustomGame":false,"teamOne":team(0),"teamTwo":team(5),
@@ -908,7 +916,11 @@ fn kiwi_polls(slow: bool) -> Result<()> {
             assert_eq!(reads, if slow && index == 9 { 2 } else { 1 });
             eprintln!("slow={slow} index={index} phases={phases} games={reads}");
         }
-        let draft = drafts.try_iter().last().flatten();
+        let updates: Vec<_> = drafts.try_iter().collect();
+        if phase.is_empty() {
+            assert!(updates.is_empty());
+        }
+        let draft = updates.into_iter().last().flatten();
         let hero = worker
             .local_pick_key("demo6")
             .and_then(|m| worker.pick_lease("demo6", &m, 0))
@@ -933,7 +945,8 @@ fn kiwi_polls(slow: bool) -> Result<()> {
         }
         assert_eq!(
             hero,
-            (phase == "InProgress" && !(slow && index == 7)).then_some(777)
+            ((phase == "InProgress" || index == 8) && !(slow && matches!(index, 7 | 8)))
+                .then_some(777)
         );
     }
     Ok(())

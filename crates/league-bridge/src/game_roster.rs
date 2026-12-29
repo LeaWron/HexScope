@@ -233,11 +233,7 @@ pub(super) fn feed_key(
         || !player_search::same_region(me, &s.platform_id)
         || s.expires_at <= now()
         || s.sgp_token.trim().is_empty()
-        || seats.len() != 10
-        || m.participants.len() != 10
-        || [100, 200]
-            .iter()
-            .any(|team| m.participants.iter().filter(|p| p.team_id == *team).count() != 5)
+        || seats.len() != m.participants.len()
     {
         return None;
     }
@@ -810,9 +806,9 @@ mod tests {
             };
             let mut partial = v.clone();
             partial["allPlayers"][9] = json!({});
-            let only_me = update(&mut st, &partial);
-            assert_eq!(only_me.iter().flatten().count(), 1);
-            assert_eq!(only_me[5].as_ref().unwrap().kills, Some(5));
+            let available = update(&mut st, &partial);
+            assert_eq!(available.iter().flatten().count(), 9);
+            assert_eq!(available[5].as_ref().unwrap().kills, Some(5));
             v["allPlayers"][9]["privacy"] = json!("PRIVATE");
             v["allPlayers"][8]["scores"] = json!({"kills":-1});
             v["allPlayers"][8]["level"] = json!(0);
@@ -825,7 +821,16 @@ mod tests {
             assert_eq!(out[2], Err(CombatGap::MissingChampion));
             assert_eq!(out[3], Err(CombatGap::Ambiguous));
             assert!(out[4..].iter().all(|r| r.is_ok()));
-            assert!(snapshot(&st).is_empty());
+            let names = snapshot(&st);
+            assert!(names.iter().all(|p| !p.display_name.starts_with("青云0#")));
+            assert_eq!(
+                names.len(),
+                if st.panel.view.as_ref().unwrap().key.names {
+                    8
+                } else {
+                    0
+                }
+            );
             st.panel.view.as_mut().unwrap().result.as_mut().unwrap().0 -= LEASE;
             assert!(combat_snapshot(&st).iter().all(|r| r.is_err()));
             v["gameData"]["gameTime"] = json!(1);

@@ -7,24 +7,38 @@ struct HistoryCards {
     compare: Option<usize>,
 }
 
-// A list response may contain just the selected player.
-fn history_result(records: &Records, m: &MatchRecord, q: &P) -> (Option<bool>, bool) {
-    let row = records.0.get(&participant_key(q));
-    if row.is_some_and(|r| r.get("gameEndedInEarlySurrender") == Some(&1.)) {
-        return (None, true);
+fn neutral_result(result: core_model::ParticipantResult) -> &'static str {
+    match result {
+        core_model::ParticipantResult::Remake => "重开",
+        core_model::ParticipantResult::Abort => "中止",
+        _ => "未知",
     }
-    let outcome = if m.archived_at == 0 && row.is_some() {
-        records.win(q)
-    } else if m.participants.len() == 1
+}
+
+fn history_result(records: &Records, m: &MatchRecord, q: &P) -> (Option<bool>, bool) {
+    let result = records.result_of(q);
+    let key = participant_key(q);
+    if records.0.contains_key(&key)
+        || records.page_result(&key).is_some()
+        || core_model::is_arena_queue(m.queue_id)
+    {
+        return (
+            result.counted_win(),
+            result == core_model::ParticipantResult::Remake,
+        );
+    }
+    if m.participants.len() == 1
         && m.archived_at == 0
         && matches!(m.winning_team_id, 100 | 200)
         && matches!(q.team_id, 100 | 200)
     {
-        Some(m.winning_team_id == q.team_id)
-    } else {
-        records.outcome(m, q.team_id)
-    };
-    (outcome, false)
+        return (
+            core_model::compute_result(None, None, None, Some(m.winning_team_id == q.team_id))
+                .counted_win(),
+            false,
+        );
+    }
+    (records.outcome(m, q.team_id), false)
 }
 
 impl Dashboard {
@@ -66,13 +80,27 @@ impl Dashboard {
         let (label, color) = match outcome {
             Some(true) => ("胜利", Color::hex(0x428bff)),
             Some(false) => ("失败", t.danger),
-            None if remake => ("重开", t.accent),
-            None => ("未知", t.accent),
+            None if remake => ("重开", t.muted),
+            None => (neutral_result(records.result_of(q)), t.muted),
         };
         let width = width.max(384.);
         let small = width < 580.;
-        let roster = if !standard_sides(m) { 0 } else if width >= 720. { 196 } else if width >= 560. { 108 } else { 0 };
-        let metrics_width = if width >= 955. { 164 } else if width >= 820. { 92 } else { 0 };
+        let roster = if !standard_sides(m) {
+            0
+        } else if width >= 720. {
+            196
+        } else if width >= 560. {
+            108
+        } else {
+            0
+        };
+        let metrics_width = if width >= 955. {
+            164
+        } else if width >= 820. {
+            92
+        } else {
+            0
+        };
         let center = width as i32 - 186 - roster - metrics_width;
         let items = q.items.iter().filter(|&&id| id > 0).count() as i32 * 23;
         let tags = history_tags::tags(&records.0, m, q);
@@ -121,8 +149,7 @@ impl Dashboard {
                         if !small {
                             ui.column().gap(1).children(|ui| {
                                 if let Some(pct) = records.participation_pct(m, q) {
-                                    ui.text(format!("参团 {pct:.0}%"))
-                                        .text_size(12);
+                                    ui.text(format!("参团 {pct:.0}%")).text_size(12);
                                 } else {
                                     ui.text(self.champion_name(q.champion_id)).text_size(12);
                                 }
@@ -175,31 +202,34 @@ impl Dashboard {
                     for team in [100, 200] {
                         ui.column().w(90).gap(0).children(|ui| {
                             for p in m.participants.iter().filter(|p| p.team_id == team) {
-                                let (_, person) = ui.row().items_center().gap(3).children_with_response(|ui| {
-                                    self.history_portrait(ui, p, 16);
-                                    let label = if history_visible(m, p) {
-                                        name(p)
-                                    } else {
-                                        self.champion_name(p.champion_id)
-                                    };
-                                    let base =
-                                        label.split_once('#').map_or(label.as_str(), |r| r.0);
-                                    let mut short = base.chars().take(5).collect::<String>();
-                                    if short.len() < base.len() {
-                                        short.push('…');
-                                    }
-                                    let c = if p.puuid == q.puuid {
-                                        t.accent
-                                    } else {
-                                        t.foreground
-                                    };
-                                    ui.text(short)
-                                        .text_color(c)
-                                        .text_size(11)
-                                        .line_height(16)
-                                        .tooltip(label);
-                                });
-                                if person.clicked() { *target = participant_hit(m, p); }
+                                let (_, person) =
+                                    ui.row().items_center().gap(3).children_with_response(|ui| {
+                                        self.history_portrait(ui, p, 16);
+                                        let label = if history_visible(m, p) {
+                                            name(p)
+                                        } else {
+                                            self.champion_name(p.champion_id)
+                                        };
+                                        let base =
+                                            label.split_once('#').map_or(label.as_str(), |r| r.0);
+                                        let mut short = base.chars().take(5).collect::<String>();
+                                        if short.len() < base.len() {
+                                            short.push('…');
+                                        }
+                                        let c = if p.puuid == q.puuid {
+                                            t.accent
+                                        } else {
+                                            t.foreground
+                                        };
+                                        ui.text(short)
+                                            .text_color(c)
+                                            .text_size(11)
+                                            .line_height(16)
+                                            .tooltip(label);
+                                    });
+                                if person.clicked() {
+                                    *target = participant_hit(m, p);
+                                }
                             }
                         });
                     }
@@ -211,7 +241,9 @@ impl Dashboard {
                                     let (_, person) = ui.row().children_with_response(|ui| {
                                         self.history_portrait(ui, p, 18);
                                     });
-                                    if person.clicked() { *target = participant_hit(m, p); }
+                                    if person.clicked() {
+                                        *target = participant_hit(m, p);
+                                    }
                                 }
                             });
                         }
@@ -281,11 +313,14 @@ impl Dashboard {
                 let table = width - if side { panel as f32 + 24. } else { 12. };
                 let kp = table >= 570.;
                 let items = table >= 570.
-                    && m.participants.iter().any(|q| q.items.iter().any(|&id| id > 0));
+                    && m.participants
+                        .iter()
+                        .any(|q| q.items.iter().any(|&id| id > 0));
                 let taken = table >= 410.;
                 let gold = table >= 485.;
-                let metric = ((table - 218. - if kp { 52. } else { 0. }
-                    - if items { 144. } else { 0. }) / (1 + taken as i32 + gold as i32) as f32) as i32;
+                let metric =
+                    ((table - 218. - if kp { 52. } else { 0. } - if items { 144. } else { 0. })
+                        / (1 + taken as i32 + gold as i32) as f32) as i32;
                 ui.row().w_fill().items_center().gap(5).children(|ui| {
                     self.history_portrait(ui, p, 24);
                     ui.text(self.champion_name(p.champion_id)).font_bold();
@@ -298,12 +333,14 @@ impl Dashboard {
                     open = ui.button("完整复盘").clicked();
                 });
                 if !side {
-                    ui.dialog("history-radar").title(self.champion_name(p.champion_id).as_str()).children(|ui| {
-                        history_radar(ui, records, m, index, false);
-                        if ui.button("关闭").clicked() {
-                            ui.close_dialog("history-radar");
-                        }
-                    });
+                    ui.dialog("history-radar")
+                        .title(self.champion_name(p.champion_id).as_str())
+                        .children(|ui| {
+                            history_radar(ui, records, m, index, false);
+                            if ui.button("关闭").clicked() {
+                                ui.close_dialog("history-radar");
+                            }
+                        });
                 }
                 ui.row().gap(10).w_fill().children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
@@ -313,8 +350,11 @@ impl Dashboard {
                                 teams.push(p.team_id);
                             }
                         }
-                        let damage_peak = records.peak(m, "totalDamageDealtToChampions", |q| q.total_damage_dealt_to_champions);
-                        let taken_peak = records.peak(m, "totalDamageTaken", |q| q.total_damage_taken);
+                        let damage_peak = records.peak(m, "totalDamageDealtToChampions", |q| {
+                            q.total_damage_dealt_to_champions
+                        });
+                        let taken_peak =
+                            records.peak(m, "totalDamageTaken", |q| q.total_damage_taken);
                         let gold_peak = records.peak(m, "goldEarned", |q| q.gold_earned);
                         for team in teams {
                             let color = match team {
@@ -359,21 +399,30 @@ impl Dashboard {
                                     .bg(outcome_bg(&t, records.outcome(m, team), i == index))
                                     .hover(|s| s.bg(t.muted))
                                     .children_with_response(|ui| {
-                                        let (_, person) = ui.row().w(122).gap(2).items_center().children_with_response(|ui| {
-                                            self.history_portrait(ui, q, 23);
-                                            let label = if history_visible(m, q) {
-                                                name(q)
-                                            } else {
-                                                self.champion_name(q.champion_id)
-                                            };
-                                            ui.text(label.chars().take(7).collect::<String>())
-                                                .text_size(12)
-                                                .tooltip(label);
-                                        });
-                                        if person.clicked() { *target = participant_hit(m, q); }
+                                        let (_, person) = ui
+                                            .row()
+                                            .w(122)
+                                            .gap(2)
+                                            .items_center()
+                                            .children_with_response(|ui| {
+                                                self.history_portrait(ui, q, 23);
+                                                let label = if history_visible(m, q) {
+                                                    name(q)
+                                                } else {
+                                                    self.champion_name(q.champion_id)
+                                                };
+                                                ui.text(label.chars().take(7).collect::<String>())
+                                                    .text_size(12)
+                                                    .tooltip(label);
+                                            });
+                                        if person.clicked() {
+                                            *target = participant_hit(m, q);
+                                        }
                                         ui.text(records.score(q)).w(66).text_size(12);
                                         if kp {
-                                            ui.text(records.participation(m, q)).w(47).text_size(12);
+                                            ui.text(records.participation(m, q))
+                                                .w(47)
+                                                .text_size(12);
                                         }
                                         for (key, n, show, peak) in [
                                             (
@@ -382,25 +431,34 @@ impl Dashboard {
                                                 true,
                                                 damage_peak,
                                             ),
-                                            ("totalDamageTaken", q.total_damage_taken, taken, taken_peak),
+                                            (
+                                                "totalDamageTaken",
+                                                q.total_damage_taken,
+                                                taken,
+                                                taken_peak,
+                                            ),
                                             ("goldEarned", q.gold_earned, gold, gold_peak),
                                         ] {
                                             if show {
                                                 let value = records.value(q, key, n);
-                                                ui.row().w(metric).gap(3).items_center().children(|ui| {
-                                                    ui.text(value.map_or("—".into(), |v| format!("{v:.0}"))).w(46).text_size(12);
-                                                    if metric >= 114 && let Some(v) = value {
-                                                        track(ui, v, peak, color);
-                                                    }
-                                                });
+                                                ui.row().w(metric).gap(3).items_center().children(
+                                                    |ui| {
+                                                        ui.text(value.map_or("—".into(), |v| {
+                                                            format!("{v:.0}")
+                                                        }))
+                                                        .w(46)
+                                                        .text_size(12);
+                                                        if metric >= 114
+                                                            && let Some(v) = value
+                                                        {
+                                                            track(ui, v, peak, color);
+                                                        }
+                                                    },
+                                                );
                                             }
                                         }
                                         if items {
-                                            self.history_items(
-                                                ui,
-                                                q,
-                                                18,
-                                            );
+                                            self.history_items(ui, q, 18);
                                         }
                                     });
                                 if target.is_none() && r.clicked() {
@@ -412,7 +470,9 @@ impl Dashboard {
                     if side {
                         ui.column().w(panel).gap(5).children(|ui| {
                             history_radar(ui, records, m, index, stacked);
-                            if stacked { return; }
+                            if stacked {
+                                return;
+                            }
                             ui.row().items_center().gap(2).children(|ui| {
                                 for &spell in &p.spells {
                                     self.icon(ui, "spell", spell, 22);
@@ -476,67 +536,70 @@ fn history_radar(ui: &mut Ui, records: &Records, m: &MatchRecord, index: usize, 
         }
     }
     let t = ui.theme();
-    (if stacked { ui.column() } else { ui.row() }).items_center().gap(6).children(|ui| {
-        if axes.len() >= 3 {
-            ui.canvas(176, 160).paint(|p| {
-                let n = axes.len();
-                let point = |i: usize, r: f32| {
-                    let angle = std::f32::consts::TAU * i as f32 / n as f32;
-                    (88. + angle.sin() * r, 80. - angle.cos() * r)
-                };
-                for (i, axis) in axes.iter().enumerate() {
-                    p.line(point(i, 0.), point(i, 58.), 1., t.border);
-                    for r in [14., 29., 43., 58.] {
-                        p.line(point(i, r), point(i + 1, r), 1., t.border);
-                    }
-                    let (x, y) = point(i, 71.);
-                    let font = cpui::Font::new(cpui::FontKind::Ui, 11.);
-                    p.text(
-                        font,
-                        (x - p.measure(font, axis.0) / 2., y - 6.),
-                        axis.0,
-                        t.foreground,
-                    );
-                }
-                for (player, c) in [(false, t.accent), (true, t.danger)] {
-                    let at = |i: usize| {
-                        let (_, v, avg, max) = axes[i % n];
-                        point(i, 58. * (if player { v / max } else { avg / max }) as f32)
+    (if stacked { ui.column() } else { ui.row() })
+        .items_center()
+        .gap(6)
+        .children(|ui| {
+            if axes.len() >= 3 {
+                ui.canvas(176, 160).paint(|p| {
+                    let n = axes.len();
+                    let point = |i: usize, r: f32| {
+                        let angle = std::f32::consts::TAU * i as f32 / n as f32;
+                        (88. + angle.sin() * r, 80. - angle.cos() * r)
                     };
-                    let mut path = cpui::Path::default();
-                    path.move_to(at(0).0, at(0).1);
-                    for i in 0..n {
-                        let next = at(i + 1);
-                        path.line_to(next.0, next.1);
-                        p.line(at(i), next, 1.6, c);
+                    for (i, axis) in axes.iter().enumerate() {
+                        p.line(point(i, 0.), point(i, 58.), 1., t.border);
+                        for r in [14., 29., 43., 58.] {
+                            p.line(point(i, r), point(i + 1, r), 1., t.border);
+                        }
+                        let (x, y) = point(i, 71.);
+                        let font = cpui::Font::new(cpui::FontKind::Ui, 11.);
+                        p.text(
+                            font,
+                            (x - p.measure(font, axis.0) / 2., y - 6.),
+                            axis.0,
+                            t.foreground,
+                        );
                     }
-                    path.close();
-                    p.fill_path(&path, cpui::FillRule::NonZero, c.alpha(0.14));
-                }
-            });
-        }
-        ui.column().gap(1).children(|ui| {
-            ui.row().gap(4).children(|ui| {
-                ui.text("指标").w(48).muted().text_size(12);
-                ui.text("玩家").w(56).text_color(t.danger).text_size(12);
-                ui.text("队均").text_color(t.accent).text_size(12);
-            });
-            for &(label, v, avg, _) in &axes {
-                let fmt = |x: f64| {
-                    if label == "KDA" {
-                        format!("{x:.2}")
-                    } else {
-                        format!("{x:.0}")
+                    for (player, c) in [(false, t.accent), (true, t.danger)] {
+                        let at = |i: usize| {
+                            let (_, v, avg, max) = axes[i % n];
+                            point(i, 58. * (if player { v / max } else { avg / max }) as f32)
+                        };
+                        let mut path = cpui::Path::default();
+                        path.move_to(at(0).0, at(0).1);
+                        for i in 0..n {
+                            let next = at(i + 1);
+                            path.line_to(next.0, next.1);
+                            p.line(at(i), next, 1.6, c);
+                        }
+                        path.close();
+                        p.fill_path(&path, cpui::FillRule::NonZero, c.alpha(0.14));
                     }
-                };
-                ui.row().gap(4).children(|ui| {
-                    ui.text(label).w(48).text_size(12);
-                    ui.text(fmt(v)).w(56).text_size(12);
-                    ui.text(fmt(avg)).text_size(12);
                 });
             }
+            ui.column().gap(1).children(|ui| {
+                ui.row().gap(4).children(|ui| {
+                    ui.text("指标").w(48).muted().text_size(12);
+                    ui.text("玩家").w(56).text_color(t.danger).text_size(12);
+                    ui.text("队均").text_color(t.accent).text_size(12);
+                });
+                for &(label, v, avg, _) in &axes {
+                    let fmt = |x: f64| {
+                        if label == "KDA" {
+                            format!("{x:.2}")
+                        } else {
+                            format!("{x:.0}")
+                        }
+                    };
+                    ui.row().gap(4).children(|ui| {
+                        ui.text(label).w(48).text_size(12);
+                        ui.text(fmt(v)).w(56).text_size(12);
+                        ui.text(fmt(avg)).text_size(12);
+                    });
+                }
+            });
         });
-    });
 }
 
 impl Dashboard {
@@ -686,7 +749,11 @@ impl Dashboard {
         let mut review = None;
         let mut restore = self.players.home.restore;
         let empty = std::cell::RefCell::new(Details::new());
-        let records = Records(l.history.as_ref().map_or_else(|| empty.borrow(), lookup::History::stats));
+        let records = Records::new(
+            l.history
+                .as_ref()
+                .map_or_else(|| empty.borrow(), lookup::History::stats),
+        );
         let mut heroes = std::collections::BTreeSet::new();
         let mut modes = history_modes();
         let mut days = std::collections::BTreeSet::new();
@@ -712,16 +779,32 @@ impl Dashboard {
                 days.insert(day.to_string());
             }
             let f = &state.filters;
-            let starred = allowed && reviews.saved.get(&m.game_id).is_some_and(|r| r.starred)
-                && m.participants.iter().any(|p| p.puuid == self.account && history_visible(m, p));
+            let starred = allowed
+                && reviews.saved.get(&m.game_id).is_some_and(|r| r.starred)
+                && m.participants
+                    .iter()
+                    .any(|p| p.puuid == self.account && history_visible(m, p));
             let candidate = f.accepts_day(&date)
                 && (f.hero.is_empty() || f.hero == hero)
                 && (f.mode.is_empty() || f.mode == mode);
-            if candidate && (!f.stars || starred) && f.accepts_result(outcome, remake) {
+            if candidate
+                && (!f.stars || starred)
+                && f.accepts_result(
+                    outcome,
+                    remake,
+                    records.result_of(q) == core_model::ParticipantResult::Abort,
+                )
+            {
                 rows.push((i, j, q, outcome));
             }
-            if candidate && (f.result != 0 && outcome.is_none() && !remake || f.stars && reviews.saved.get(&m.game_id).is_some_and(|r| r.starred))
-                && m.participants.len() == 1 && l.history.as_ref().is_some_and(|job| job.needs_detail(m.game_id)) {
+            if candidate
+                && (f.result != 0 && outcome.is_none() && !remake
+                    || f.stars && reviews.saved.get(&m.game_id).is_some_and(|r| r.starred))
+                && m.participants.len() == 1
+                && l.history
+                    .as_ref()
+                    .is_some_and(|job| job.needs_detail(m.game_id))
+            {
                 requests.push(m.game_id);
             }
             heroes.insert(hero);
@@ -736,14 +819,21 @@ impl Dashboard {
         let mut days = options("全部日期", days);
         days[1..].reverse();
         let data = HistoryData {
-            days, heroes: options("全部英雄", heroes), modes: options("全部模式", modes),
+            days,
+            heroes: options("全部英雄", heroes),
+            modes: options("全部模式", modes),
             ..Default::default()
         };
         let before = (state.filters.clone(), state.size);
         let more = l.history.as_ref().is_some_and(|job| !job.ended());
-        let ready = more && l.message.is_empty() && l.retry_after.is_none()
+        let ready = more
+            && l.message.is_empty()
+            && l.retry_after.is_none()
             && !l.history.as_ref().unwrap().pending()
-            && self.worker.as_ref().is_none_or(|w| w.search_cooldown_secs() == 0);
+            && self
+                .worker
+                .as_ref()
+                .is_none_or(|w| w.search_cooldown_secs() == 0);
         if state.advance && rows.len() > offset + state.size {
             offset += state.size;
             state.advance = false;
@@ -785,9 +875,14 @@ impl Dashboard {
                     self.icons.profile_icon(ui, icon, 42);
                 }
                 ui.column().gap(2).children(|ui| {
-                    if wide { ui.text(&h.label).font_bold(); }
-                    if let Some(rank) = header.as_ref().and_then(|r| rank_text(r.solo.clone()))
-                        .or_else(|| self.history_rank(&h.region, &h.id)) {
+                    if wide {
+                        ui.text(&h.label).font_bold();
+                    }
+                    if let Some(rank) = header
+                        .as_ref()
+                        .and_then(|r| rank_text(r.solo.clone()))
+                        .or_else(|| self.history_rank(&h.region, &h.id))
+                    {
                         ui.text(format!("单 / 双排  {rank}")).text_size(12);
                     }
                     if let Some(rank) = header.as_ref().and_then(|r| rank_text(r.flex.clone())) {
@@ -797,15 +892,29 @@ impl Dashboard {
             });
         };
         if !wide {
-            if header.is_some() { identity(ui); }
-            self.history_filter_controls(ui, &mut state.filters, &mut state.filters_open, &data, allowed);
+            if header.is_some() {
+                identity(ui);
+            }
+            self.history_filter_controls(
+                ui,
+                &mut state.filters,
+                &mut state.filters_open,
+                &data,
+                allowed,
+            );
             navigation(ui, &mut state, &mut offset);
         }
         ui.row().fill().gap(10).children(|ui| {
             if wide {
                 ui.scroll().w(248).h_fill().gap(6).children(|ui| {
                     identity(ui);
-                    self.history_filter_controls(ui, &mut state.filters, &mut state.filters_open, &data, allowed);
+                    self.history_filter_controls(
+                        ui,
+                        &mut state.filters,
+                        &mut state.filters_open,
+                        &data,
+                        allowed,
+                    );
                     navigation(ui, &mut state, &mut offset);
                     if !rows.is_empty() {
                         let (wins, known) = rows
@@ -824,7 +933,11 @@ impl Dashboard {
                         ui.text(if more {
                             format!("第 {page_no} 页 · 已加载 {} 场", rows.len())
                         } else {
-                            format!("第 {page_no} / {} 页 · {} 场", rows.len().div_ceil(state.size), rows.len())
+                            format!(
+                                "第 {page_no} / {} 页 · {} 场",
+                                rows.len().div_ceil(state.size),
+                                rows.len()
+                            )
                         })
                         .muted();
                         let page: Vec<_> = rows
@@ -834,7 +947,11 @@ impl Dashboard {
                             .map(|r| (r.2, r.3))
                             .collect();
                         if let Some(hero) = self.history_summary(ui, &records, &page) {
-                            state.filters.hero = if state.filters.hero == hero { String::new() } else { hero };
+                            state.filters.hero = if state.filters.hero == hero {
+                                String::new()
+                            } else {
+                                hero
+                            };
                         }
                     }
                 });
@@ -860,8 +977,10 @@ impl Dashboard {
                         if rows.is_empty() {
                             ui.heading(if !more {
                                 "没有符合筛选的战绩"
-                            } else if l.message.is_empty() || l.retry_after.is_some()
-                                || l.history.as_ref().is_some_and(|job| job.pending()) {
+                            } else if l.message.is_empty()
+                                || l.retry_after.is_some()
+                                || l.history.as_ref().is_some_and(|job| job.pending())
+                            {
                                 "正在筛选…"
                             } else {
                                 "已加载的战绩中暂无匹配"
@@ -869,7 +988,11 @@ impl Dashboard {
                         }
                         for &(i, j, q, _) in rows.iter().skip(offset).take(state.size) {
                             let m = &l.records[i];
-                            if m.participants.len() == 1 && l.history.as_ref().is_some_and(|job| job.needs_detail(m.game_id)) {
+                            if m.participants.len() == 1
+                                && l.history
+                                    .as_ref()
+                                    .is_some_and(|job| job.needs_detail(m.game_id))
+                            {
                                 requests.push(m.game_id);
                             }
                             if self.history_card(
@@ -887,8 +1010,9 @@ impl Dashboard {
                                 state.compared_id = None;
                             }
                             if expanded == Some(i) {
-                                state.compare = state.compared_id.as_ref().and_then(|id|
-                                    m.participants.iter().position(|p| &p.puuid == id));
+                                state.compare = state.compared_id.as_ref().and_then(|id| {
+                                    m.participants.iter().position(|p| &p.puuid == id)
+                                });
                                 if self.history_breakdown(
                                     ui,
                                     &records,
@@ -901,7 +1025,8 @@ impl Dashboard {
                                 ) {
                                     review = Some((m.platform_id.clone(), m.game_id));
                                 }
-                                state.compared_id = state.compare.map(|k| m.participants[k].puuid.clone());
+                                state.compared_id =
+                                    state.compare.map(|k| m.participants[k].puuid.clone());
                             }
                         }
                     });
@@ -931,13 +1056,18 @@ impl Dashboard {
             requests.dedup();
             for id in requests {
                 if let Err(e) = job.expand(id) {
-                    self.players.lookup.detail_errors.insert(id, lookup_error(e));
+                    self.players
+                        .lookup
+                        .detail_errors
+                        .insert(id, lookup_error(e));
                 }
             }
         }
         self.players.lookup.expanded = expanded;
         self.players.lookup.offset = offset;
-        if let Some(hit) = player_target { self.open_hit(hit); }
+        if let Some(hit) = player_target {
+            self.open_hit(hit);
+        }
         if let Some(key) = review {
             self.show_game(key, h.id.clone(), true);
         }

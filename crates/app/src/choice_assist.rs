@@ -465,7 +465,7 @@ impl Work {
                     Some(bars) => {
                         let valid = |screen: &Screen| {
                             sample.get().is_some_and(|(at, w, r)| {
-                                at.elapsed() < Duration::from_millis(640)
+                                at.elapsed() < overlay_ocr::CHOICE_TTL
                                     && session::foreground(screen) == Some(w)
                                     && self.session.lock().unwrap().revision == r
                             })
@@ -493,10 +493,11 @@ impl Work {
                         if !job.current() {
                             return;
                         }
-                        session.live = sample
+                        let next_offer = sample
                             .get()
                             .filter(|(_, _, r)| active.get() && *r == session.revision)
                             .map(|(t, w, _)| (t, w, view.last_ids.clone()));
+                        session.update_offer(next_offer);
                         if self.context.compatible {
                             session.evidence(&self.dict, sample.get(), &view.evidence);
                             session.snapshot(&self.dict);
@@ -819,7 +820,7 @@ impl Dashboard {
                     && !session
                         .live
                         .as_ref()
-                        .is_some_and(|(t, _, _)| t.elapsed() < Duration::from_millis(640))
+                        .is_some_and(|(t, _, _)| t.elapsed() < overlay_ocr::CHOICE_TTL)
                 {
                     view.last_ids.clear();
                     view.status = "等待新画面";
@@ -908,15 +909,17 @@ impl Dashboard {
         if let Some(i) = index {
             if !view.last_ids.is_empty() {
                 let h = &self.band_rows()[i];
-                let scores = self.choice_advice(h, &view.last_ids, true).picks;
+                let scores = self.choice_advice(h, &view.last_ids, true);
                 ui.text("当前候选").muted();
-                for (n, (&id, s)) in view.last_ids.iter().zip(scores).enumerate() {
+                for &n in &scores.order {
+                    let s = &scores.picks[n];
+                    let id = s.id;
                     if id == 0 {
                         ui.text(format!("{}  未识别", n + 1));
                         continue;
                     }
                     let label = s.caption();
-                    let effect = s.reason;
+                    let effect = &s.reason;
                     ui.text(format!(
                         "{}  {}  {label}  {effect}",
                         n + 1,
@@ -1144,11 +1147,11 @@ mod tests {
             ctx.frame(&mut buf, &mut panel);
         }
         let text = labels(&ctx);
-        for expected in ["导入上次候选", "已识别", "低样本", "白雪  可选"] {
+        for expected in ["导入上次候选", "已识别", "低样本", "白雪", "首选"] {
             assert!(text.contains(expected), "{text}");
         }
         let mut app = panel.0;
-        for (ids, expected) in [(&[][..], "1 · 可选"), (&view.last_ids[..], "3 · 可选")] {
+        for (ids, expected) in [(&[][..], "第1名 · 首选"), (&view.last_ids[..], "第3名")] {
             app.edit_choices(0, ids);
             for _ in 0..3 {
                 ctx.frame(&mut buf, &mut app);
@@ -1352,7 +1355,10 @@ mod tests {
                         .unwrap()
                 });
                 check_panels(&h, &d, &history.0[1]).unwrap();
-                assert_eq!(history.1[1].as_ref().unwrap(), &["低样本", "可选", "可选"]);
+                assert_eq!(
+                    history.1[1].as_ref().unwrap(),
+                    &["第3名 · 可选 · 低样本", "第2名 · 次选", "第1名 · 首选"]
+                );
                 h.augments[0].low_sample = false;
                 assert_eq!(history.0.len(), 8);
                 assert!(history.0[7].last_ids.is_empty());
@@ -1365,17 +1371,17 @@ mod tests {
             let bars = hints(&h, &d, &cards);
             assert_eq!(bars.len(), n);
             assert!(bars.windows(2).all(|p| p[0].x < p[1].x));
-            assert!(bars.iter().all(|b| !b.preferred));
+            assert_eq!(bars.iter().filter(|b| b.preferred).count(), 1);
             h.augments[0].low_sample = true;
             let mixed = hints(&h, &d, &cards);
-            assert_eq!(mixed[0].text, "低样本");
-            assert!(mixed.iter().all(|b| !b.preferred));
+            assert!(mixed[0].text.ends_with("低样本"));
+            assert_eq!(mixed.iter().filter(|b| b.preferred).count(), 1);
             let mut uncertain = h.clone();
             for a in &mut uncertain.augments {
                 a.win_rate = 100. - a.win_rate;
             }
             uncertain.augments.reverse();
-            assert_eq!(
+            assert_ne!(
                 hints(&uncertain, &d, &cards)
                     .iter()
                     .map(|b| &b.text)
@@ -1383,13 +1389,25 @@ mod tests {
                 mixed.iter().map(|b| &b.text).collect::<Vec<_>>()
             );
             uncertain.augments.reverse();
-            assert!(hints(&uncertain, &d, &cards).iter().all(|b| !b.preferred));
+            assert_eq!(
+                hints(&uncertain, &d, &cards)
+                    .iter()
+                    .filter(|b| b.preferred)
+                    .count(),
+                1
+            );
             for a in &mut uncertain.augments[1..n] {
                 a.low_sample = true;
             }
             for reliable in [false, true] {
                 uncertain.augments[0].low_sample = !reliable;
-                assert!(hints(&uncertain, &d, &cards).iter().all(|b| !b.preferred));
+                assert_eq!(
+                    hints(&uncertain, &d, &cards)
+                        .iter()
+                        .filter(|b| b.preferred)
+                        .count(),
+                    1
+                );
             }
             uncertain.augments.remove(0);
             assert_eq!(hints(&uncertain, &d, &cards)[0].text, "暂无数据");
@@ -1413,7 +1431,7 @@ mod tests {
                     }
                     let bars = hints(&h, &d, row);
                     assert_eq!(bars[gap].text, "未识别");
-                    assert!(bars.iter().all(|b| !b.preferred));
+                    assert_eq!(bars.iter().filter(|b| b.preferred).count(), 1);
                     assert!(matches!(r.view.evidence, session::pick::Evidence::Invalid));
                 }
             }
@@ -1502,7 +1520,7 @@ fn kit_card_replay() -> crate::Result<()> {
     let low_ctx = metaui::tactics::Context::new(&low.champions[0], &d, &low);
     let pick = &low_ctx.advise(&[1038], &[], None, None).picks[0];
     assert!(!low_ctx.card_stats.contains_key(&1038));
-    assert_eq!(low_ctx.hud_caption(pick), "低样本");
+    assert_eq!(low_ctx.hud_caption(pick), "首选 · 低样本");
     println!("1038 {}", low_ctx.hud_caption(pick));
     let ids = [1388, 1038, 1030, 2132];
     let cards = ids.map(|id| Choice {

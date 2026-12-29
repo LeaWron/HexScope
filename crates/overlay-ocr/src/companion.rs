@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub(crate) use win::{badge, own_layer};
+pub(crate) use win::{badge, scan_above};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -210,7 +210,7 @@ pub(crate) mod layout {
         }
     }
     pub fn live(age: std::time::Duration, revoked: bool) -> bool {
-        !revoked && age < std::time::Duration::from_millis(900)
+        !revoked && age < crate::CHOICE_TTL
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Space {
@@ -622,8 +622,16 @@ pub(crate) mod layout {
         })
     }
     pub fn trim_draft(plan: &mut Plan, mut on_screen: impl FnMut(Rect) -> bool, above: &[Rect]) {
-        plan.tiles
-            .retain(|tile| on_screen(tile.rect) && !above.iter().any(|r| tile.rect.intersects(*r)));
+        let mut blocked_tiles = 0;
+        plan.tiles.retain(|tile| {
+            if !on_screen(tile.rect) {
+                return false;
+            }
+            let blocked = above.iter().any(|r| tile.rect.intersects(*r));
+            blocked_tiles += usize::from(blocked);
+            !blocked
+        });
+        crate::diagnose(crate::DiagEvent::Draft { blocked_tiles });
     }
     #[test]
     fn draft_scale_replay() {
@@ -1161,8 +1169,8 @@ mod tests {
         assert!(plan(&f, &p, 1600, 900, 96).is_none());
         use std::time::Duration as D;
         assert!(!live(D::ZERO, true));
-        assert!(!live(D::from_millis(900), false));
-        assert!(live(D::from_millis(899), false));
+        assert!(!live(D::from_millis(2000), false));
+        assert!(live(D::from_millis(1999), false));
     }
 }
 

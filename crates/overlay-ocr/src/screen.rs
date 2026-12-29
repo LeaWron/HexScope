@@ -171,7 +171,7 @@ mod tests {
 }
 
 #[cfg(any(windows, test))]
-const LIFETIME: std::time::Duration = std::time::Duration::from_millis(850);
+const LIFETIME: std::time::Duration = crate::CHOICE_TTL;
 
 #[cfg(any(windows, test))]
 fn layout(w: i32, h: i32, hints: &[Hint], i: usize) -> Option<(i32, i32)> {
@@ -494,8 +494,8 @@ fn remaining(age: std::time::Duration) -> Option<std::time::Duration> {
 fn independent_expiry() {
     use std::time::Duration as D;
     let ms = D::from_millis;
-    assert_eq!(remaining(ms(849)), Some(ms(1)));
-    assert_eq!(remaining(ms(850)), None);
+    assert_eq!(remaining(ms(1999)), Some(ms(1)));
+    assert_eq!(remaining(ms(2000)), None);
     assert_eq!(remaining(ms(3000)), None);
     assert_eq!(remaining(D::ZERO), Some(LIFETIME));
 }
@@ -538,20 +538,18 @@ impl Pipeline {
     }
 }
 
-#[cfg(any(windows, test))]
-fn rgba(pixels: &mut [u8]) -> bool {
-    let mut bright = false;
-    for p in pixels.chunks_exact_mut(4) {
-        bright |= (p[0] as u16 + 2 * p[1] as u16 + p[2] as u16) / 4 > 30;
-        p.swap(0, 2);
-        p[3] = 255;
-    }
-    bright
-}
 #[test]
 fn original_color_and_order() {
     let mut p = [10, 20, 160, 0, 1, 2, 3, 0];
-    assert!(rgba(&mut p));
+    assert!(crate::capture::rgba(
+        &mut p,
+        crate::companion::Rect {
+            w: 2,
+            h: 1,
+            ..Default::default()
+        },
+        &[],
+    ));
     assert_eq!(p, [160, 20, 10, 255, 3, 2, 1, 255]);
     let mut pipe = Pipeline::default();
     pipe.set_titles(&[]);

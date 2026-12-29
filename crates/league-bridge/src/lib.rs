@@ -171,6 +171,7 @@ fn detection_command_exit_status() {
     }
 }
 
+#[derive(Clone)]
 pub struct LcuClient {
     http: Client,
     c: LcuConfig,
@@ -197,7 +198,12 @@ fn replay_routes() {
 fn connection_platform(raw: &str, get: impl FnMut(&str) -> Option<Value>) -> String {
     let id = raw.trim().to_ascii_uppercase();
     if id == "TENCENT" {
-        return player_search::cn_region(&resolve_platform(get)).unwrap_or(id);
+        let region = resolve_platform(get);
+        // A bare PBE from generic login metadata does not identify Tencent PBE.
+        if region.eq_ignore_ascii_case("PBE") {
+            return id;
+        }
+        return player_search::cn_region(&region).unwrap_or(id);
     }
     let resolved = if id.is_empty() {
         resolve_platform(get)
@@ -299,7 +305,34 @@ fn platform_fallback_order() {
     }
 }
 
-const LCU_TIMEOUT: Duration = Duration::from_secs(5);
+const LCU_TIMEOUT: Duration = Duration::from_secs(15);
+mod diag;
+pub use diag::*;
+fn keep_online(failures: &mut u8, online: bool, stage: Stage) -> bool {
+    if !online || matches!(stage, Stage::Ready | Stage::Refused) {
+        *failures = 0;
+        return false;
+    }
+    *failures += 1;
+    *failures < 3
+}
+
+fn queue_names(v: &Value) -> impl Iterator<Item = (i64, &str)> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .chain(v.as_object().into_iter().flat_map(|o| o.values()))
+        .filter_map(|row| {
+            Some((
+                pick::number(&row["id"]).filter(|id| *id > 0)?,
+                row["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && *name != "—")?,
+            ))
+        })
+}
+
 impl LcuClient {
     pub fn new(c: LcuConfig) -> Result<Self> {
         Ok(Self {
@@ -408,8 +441,8 @@ pub fn sgp_base_url(platform_id: &str) -> Option<String> {
         .unwrap_or(platform_id)
         .to_ascii_lowercase();
     let suffix = match id.as_str() {
-        "hn1" | "hn2" | "hn10" | "bgp2" => "-k8s",
-        "tj100" | "tj101" | "nj100" | "gz100" | "cq100" | "pbe" => "",
+        "hn1" | "hn10" | "bgp2" => "-k8s",
+        "tj100" | "tj101" | "nj100" | "gz100" | "cq100" | "pbe" | "prepbe" => "",
         _ => return None,
     };
     Some(format!("https://{id}{suffix}-sgp.lol.qq.com:21019"))
@@ -418,15 +451,29 @@ fn num(v: &Value, k: &str) -> i64 {
     v[k].as_i64().unwrap_or_default()
 }
 pub fn parse_sgp_match_json(platform_id: &str, raw: &[u8]) -> Result<MatchRecord> {
-    parse_sgp_match(platform_id, &serde_json::from_slice(raw)?, None)
+    parse_sgp_match(platform_id, &serde_json::from_slice(raw)?, None, None)
 }
-fn parse_sgp_match(platform_id: &str, root: &Value, only: Option<&str>) -> Result<MatchRecord> {
+fn match_result(game: &Value, root: &Value, p: &Value) -> core_model::ParticipantResult {
+    core_model::compute_result(
+        game["endOfGameResult"]
+            .as_str()
+            .or_else(|| root["endOfGameResult"].as_str()),
+        p["gameEndedInEarlySurrender"].as_bool(),
+        p["teamEarlySurrendered"].as_bool(),
+        p["win"].as_bool(),
+    )
+}
+fn parse_sgp_match(
+    platform_id: &str,
+    root: &Value,
+    only: Option<&str>,
+    mut details: Option<&mut core_model::Details>,
+) -> Result<MatchRecord> {
     let v = root
         .get("json")
         .or_else(|| root.get("info"))
         .unwrap_or(root);
-    let game_id = v["gameId"]
-        .as_i64()
+    let game_id = pick::number(&v["gameId"])
         .filter(|i| *i > 0)
         .ok_or("missing gameId")?;
     let mut participants = vec![];
@@ -436,15 +483,18 @@ fn parse_sgp_match(platform_id: &str, root: &Value, only: Option<&str>) -> Resul
         .filter(|v| !v.is_empty())
         .ok_or("missing participants")?
     {
-        let uid = p["puuid"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("missing puuid")?;
-        if winner.is_none() && p["win"] == true {
+        let Some(uid) = p["puuid"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let result = match_result(v, root, p);
+        if winner.is_none() && result == core_model::ParticipantResult::Win {
             winner = Some(num(p, "teamId"));
         }
         if only.is_some_and(|id| id != uid) {
             continue;
+        }
+        if let Some(rows) = details.as_deref_mut() {
+            result.write_to(rows, uid);
         }
         let (name, tag) = if roster::name_visible(p)
             && p["unnamed"] != true
@@ -462,7 +512,7 @@ fn parse_sgp_match(platform_id: &str, root: &Value, only: Option<&str>) -> Resul
             puuid: uid.into(),
             riot_name: name.into(),
             riot_tag: tag.into(),
-            win: p["win"].as_bool().unwrap_or_default(),
+            win: result.counted_win().unwrap_or_default(),
             premade_group_id: p["premadeGroupId"].as_str().map(str::to_owned),
             items: (0..7).map(|i| num(p, &format!("item{i}"))).collect(),
             augments: (1..=6)
@@ -527,6 +577,9 @@ fn parse_sgp_match(platform_id: &str, root: &Value, only: Option<&str>) -> Resul
             total_units_healed: num(p, "totalUnitsHealed"),
         });
     }
+    if participants.is_empty() {
+        return Err("missing participants".into());
+    }
     Ok(MatchRecord {
         game_id,
         platform_id: platform_id.into(),
@@ -589,54 +642,56 @@ impl SgpClient {
         start: usize,
         count: usize,
     ) -> Result<(Vec<Box<serde_json::value::RawValue>>, bool)> {
-        let s = &self.session;
-        if now() >= s.expires_at
-            || puuid.is_empty()
-            || !puuid
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err("invalid session or puuid".into());
-        }
-        #[cfg(not(test))]
-        let base = sgp_base_url(&s.platform_id).ok_or("unsupported platform")?;
-        #[cfg(test)]
-        let base = {
-            let port = SUMMARY_PORT.get();
-            if port == 0 {
-                return Err("no loopback summary server".into());
-            }
-            format!("http://127.0.0.1:{port}")
-        };
-        #[derive(serde::Deserialize)]
-        struct History {
-            #[serde(flatten)]
-            meta: PageMeta,
-            games: Vec<Box<serde_json::value::RawValue>>,
-        }
-        let url = format!("{base}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY");
-        let response = self
-            .http
-            .get(url)
-            .query(&older::params(start, count))
-            .bearer_auth(&s.sgp_token)
-            .send()?;
-        if response.status().as_u16() == 429 {
-            return Err(history::RetryAt(history::retry_at(&response)).into());
-        }
-        if response.status().as_u16() == 404 {
-            let status = response.error_for_status_ref().unwrap_err();
-            if response
-                .json::<Value>()
-                .is_ok_and(|v| v["errorCode"] == "ROUTE_NOT_FOUND")
+        diag::measure(DiagRequest::History, || {
+            let s = &self.session;
+            if now() >= s.expires_at
+                || puuid.is_empty()
+                || !puuid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             {
-                return Err(MissingSummaryRoute.into());
+                return Err("invalid session or puuid".into());
             }
-            return Err(status.into());
-        }
-        let history = response.error_for_status()?.json::<History>()?;
-        let end = history.meta.ended(start, history.games.len());
-        Ok((history.games, end))
+            #[cfg(not(test))]
+            let base = sgp_base_url(&s.platform_id).ok_or("unsupported platform")?;
+            #[cfg(test)]
+            let base = {
+                let port = SUMMARY_PORT.get();
+                if port == 0 {
+                    return Err("no loopback summary server".into());
+                }
+                format!("http://127.0.0.1:{port}")
+            };
+            #[derive(serde::Deserialize)]
+            struct History {
+                #[serde(flatten)]
+                meta: PageMeta,
+                games: Vec<Box<serde_json::value::RawValue>>,
+            }
+            let url = format!("{base}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY");
+            let response = self
+                .http
+                .get(url)
+                .query(&older::params(start, count))
+                .bearer_auth(&s.sgp_token)
+                .send()?;
+            if response.status().as_u16() == 429 {
+                return Err(history::RetryAt(history::retry_at(&response)).into());
+            }
+            if response.status().as_u16() == 404 {
+                let status = response.error_for_status_ref().unwrap_err();
+                if response
+                    .json::<Value>()
+                    .is_ok_and(|v| v["errorCode"] == "ROUTE_NOT_FOUND")
+                {
+                    return Err(MissingSummaryRoute.into());
+                }
+                return Err(status.into());
+            }
+            let history = response.error_for_status()?.json::<History>()?;
+            let end = history.meta.ended(start, history.games.len());
+            Ok((history.games, end))
+        })
     }
 }
 mod timeline;
@@ -743,6 +798,27 @@ fn notify_live(state: &history::Shared) {
     }
 }
 
+fn lobby_roster(v: &Value, me: &Value, region: &str) -> Option<MatchRecord> {
+    let id = me["puuid"].as_str()?;
+    if !roster::profile_allowed(&v["localMember"])
+        || v["localMember"]["puuid"] != id
+        || !roster::profile_allowed(v)
+        || !player_search::same_region(v, region)
+        || !profile_source::local_region(&v["localMember"], region)
+        || !roster::consistent_ids(&v["localMember"], id)
+    {
+        return None;
+    }
+    let members = v["members"].as_array()?;
+    let data = serde_json::json!({"gameData":{"teamOne":members,"teamTwo":[]}});
+    let (mut live, _) = roster::parse_live(region, &data, false, Some(me));
+    if !live.participants.iter().any(|p| p.puuid == id) {
+        return None;
+    }
+    live.source = "lobby".into();
+    Some(live)
+}
+
 fn live_jobs(
     shared: &history::Shared,
     cfg: &AutomationConfig,
@@ -838,6 +914,7 @@ pub type DraftListener = Arc<dyn Fn(Option<Draft>) + Send + Sync>;
 type DraftFeed = Arc<std::sync::Mutex<Option<DraftListener>>>;
 
 fn verified_draft(
+    cached: Option<Value>,
     s: &Value,
     me: &str,
     mut get: impl FnMut(&str) -> Option<Value>,
@@ -858,16 +935,18 @@ fn verified_draft(
     {
         return None;
     }
-    let flow = get("/lol-gameflow/v1/session")?;
+    let flow = cached.or_else(|| get("/lol-gameflow/v1/session"))?;
+    let queue = automation::queue_id(s, &flow)?;
+    diag::emit(DiagEvent::Queue(queue.into()));
     if flow["phase"] != "ChampSelect"
-        || !automation::same_game(s, &flow)
-        || automation::queue_id(s, &flow) != Some(2400)
+        || !core_model::is_hex_queue(queue.into())
+        || s["queue"]
+            .get("id")
+            .is_some_and(|v| !v.is_null() && pick::number(v) != Some(queue.into()))
     {
         return None;
     }
-    let game = [&s["gameId"], &flow["gameData"]["gameId"]]
-        .into_iter()
-        .find_map(|id| pick::number(id).filter(|n| *n > 0))?;
+    let game = automation::game_id(s, &flow)??;
     let inline = &s["inventoryDraft"]["subsetChampionIds"];
     let list = if s["allowSubsetChampionPicks"] == false || s["timer"]["phase"] == "FINALIZATION" {
         Value::Null
@@ -1080,6 +1159,44 @@ fn match_stage_transitions() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerFetchStatus {
+    Loading,
+    Retrying,
+    Failed,
+    Hidden,
+    Ready,
+}
+impl BridgeWorker {
+    pub fn player_fetch_status(&self, puuid: &str) -> PlayerFetchStatus {
+        use PlayerFetchStatus::*;
+        let st = self.state.lock().unwrap();
+        let own = st.owner.as_ref().is_some_and(|o| o.0 == puuid);
+        if puuid.is_empty() {
+            return Hidden;
+        }
+        if !own {
+            match st.privacy.access(puuid) {
+                Err(older::Error::Hidden) => return Hidden,
+                Err(older::Error::ProfileRetrying | older::Error::RateLimited) => return Retrying,
+                Err(older::Error::Busy | older::Error::Unavailable) | Ok(()) => (),
+                Err(_) => return Failed,
+            }
+        }
+        if st.denied.contains(puuid) {
+            return Failed;
+        }
+        let lease = if own {
+            None
+        } else {
+            st.privacy.history_lease(puuid)
+        };
+        st.fetches
+            .get(&(puuid.to_owned(), lease))
+            .and_then(|f| f.status)
+            .unwrap_or(if st.cooling_down() { Retrying } else { Loading })
+    }
+}
 pub struct BridgeWorker {
     control: SharedControl,
     state: history::Shared,
@@ -1109,7 +1226,8 @@ pub struct PickLease {
     frame: Arc<AtomicU64>,
     state: history::Shared,
 }
-const PICK_TTL: Duration = Duration::from_secs(3);
+const SLOW_POLL: Duration = Duration::from_secs(3);
+const PICK_TTL: Duration = Duration::from_secs(20);
 
 fn matches_pick_frame(state: &history::State, frame: u64) -> bool {
     match &state.roster_view {
@@ -1119,14 +1237,14 @@ fn matches_pick_frame(state: &history::State, frame: u64) -> bool {
 }
 // Retry short collisions only. Never wait for the history worker or reuse a stale answer.
 fn pick_guard<T>(lock: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
-    for _ in 0..16 {
-        match lock.try_lock() {
-            Ok(g) => return Some(g),
-            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
-            Err(_) => return None,
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            std::thread::sleep(Duration::from_millis(1));
+            lock.try_lock().ok()
         }
+        Err(_) => None,
     }
-    None
 }
 impl PickLease {
     /// A reader change may reuse an accumulator only within one uninterrupted
@@ -1242,7 +1360,8 @@ fn live_tick(
             || (state.scope.as_ref().is_some_and(|v| v.3.contains(id))
                 && !slots.iter().any(|(_, uid, _)| uid == id))
         {
-            state.reset();
+            let first_roster = state.scope.is_none() && history_enabled;
+            state.reset_roster(first_roster);
             reset = true;
         } else if state.privacy.raw_slots != slots
             || !state.privacy.same_sources(&candidates, &numbers)
@@ -1280,7 +1399,7 @@ fn live_tick(
                 binding.as_ref().map_or(live.game_id, |b| b.game),
             ),
             frame,
-            Some(&live),
+            (live.game_id, live.queue_id),
             binding.map(|b| b.hero),
         );
         if let Some(f) = feed.as_mut()
@@ -1308,7 +1427,7 @@ fn publish_pick(
     pick_at: std::time::Instant,
     (connection, generation, game_id): (u64, u64, i64),
     frame: u64,
-    roster: Option<&MatchRecord>,
+    roster_ids: (i64, i64),
     hero: Option<(i64, bool)>,
 ) {
     *feed = hero.map(|(hero, unique)| {
@@ -1316,13 +1435,16 @@ fn publish_pick(
         let epoch = feed
             .as_ref()
             .filter(|old| {
-                old.key == key && old.at.elapsed() < PICK_TTL && Arc::ptr_eq(&old.active, active)
+                old.key == key
+                    && old.roster_ids == roster_ids
+                    && old.at.elapsed() < PICK_TTL
+                    && Arc::ptr_eq(&old.active, active)
             })
             .map(|old| old.epoch.clone())
             .unwrap_or_default();
         PickFrame {
             projection: None,
-            roster_ids: roster.map_or((game_id, 2400), |m| (m.game_id, m.queue_id)),
+            roster_ids,
             epoch,
             key,
             frame,
@@ -1333,12 +1455,14 @@ fn publish_pick(
 }
 
 struct LocalPick {
+    queue: i64,
     region: String,
     game: i64,
     hero: (i64, bool),
 }
 fn local_pick(phase: &str, game: &Value, me: &Value, region: &str) -> Option<LocalPick> {
     Some(LocalPick {
+        queue: automation::queue_id(&Value::Null, game)?.into(),
         hero: checked_pick(phase, game, me, region)?,
         game: pick::number(&game["gameData"]["gameId"])?,
         region: region.into(),
@@ -1370,7 +1494,7 @@ fn local_frame(
             at,
             (state.connection, state.generation, m.game),
             0,
-            None,
+            (m.game, m.queue),
             Some(m.hero),
         );
     } else {
@@ -1466,7 +1590,7 @@ fn pick_lease_revocation() {
     let second = issue();
     assert!(!first.same_binding(&second));
     assert!(!first.current());
-    worker.commands.picks.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(4);
+    worker.commands.picks.lock().unwrap().as_mut().unwrap().at -= PICK_TTL;
     assert!(!second.current());
     let third = issue();
     worker
@@ -1576,7 +1700,10 @@ fn local_pick_without_session() {
     let (_, n) = emit(pick(&g));
     let m = worker.local_pick_key("me").unwrap();
     let last = worker.pick_lease("me", &m, n).unwrap();
-    worker.commands.picks.lock().unwrap().as_mut().unwrap().at -= PICK_TTL;
+    assert_eq!(PICK_TTL, Duration::from_secs(20));
+    worker.commands.picks.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(16);
+    assert!(last.current());
+    worker.commands.picks.lock().unwrap().as_mut().unwrap().at -= Duration::from_secs(4);
     assert!(!last.current());
     assert!(worker.local_pick_key("me").is_none());
     assert_eq!(worker.pick_status(), "对局同步超时，正在重试");
@@ -1643,7 +1770,12 @@ fn bind_phase(
     let mut state = shared.lock().unwrap();
     let reset = !state.handoff(last, phase, id, region);
     if reset {
-        state.reset();
+        let keep_lobby = matches!(last, "Lobby" | "Matchmaking" | "ReadyCheck")
+            && matches!(
+                phase,
+                "Matchmaking" | "ReadyCheck" | "ChampSelect" | "InProgress"
+            );
+        state.reset_roster(keep_lobby);
     }
     state.owner = Some((id.to_owned(), region.to_owned()));
     state.privacy.bind(client);
@@ -1666,7 +1798,7 @@ impl BridgeWorker {
             .then(|| MatchRecord {
                 platform_id: region.clone(),
                 game_id: f.key.2,
-                queue_id: 2400,
+                queue_id: f.roster_ids.1,
                 ..Default::default()
             })
     }
@@ -1694,7 +1826,7 @@ impl BridgeWorker {
                 if owner != account
                     || record != m
                     || f.frame != frame
-                    || !matches!(m.queue_id, 0 | 2400)
+                    || (m.queue_id != 0 && !core_model::is_hex_queue(m.queue_id))
                     || (m.game_id != 0 && m.game_id != f.key.2)
                 {
                     return None;
@@ -1720,7 +1852,7 @@ impl BridgeWorker {
         if (state.connection, state.generation) != (f.key.0, f.key.1)
             || f.frame != frame
             || f.roster_ids != (m.game_id, m.queue_id)
-            || !matches!(m.queue_id, 0 | 2400)
+            || (m.queue_id != 0 && !core_model::is_hex_queue(m.queue_id))
             || (m.game_id != 0 && m.game_id != f.key.2)
             || !matches_pick_frame(&state, frame)
             || state
@@ -1908,13 +2040,13 @@ impl BridgeWorker {
         state.lock().unwrap().recent = Some(older::Recent::new(&path));
         let cache = state.clone();
         let updates = tx.clone();
-        let (failed, retries) = mpsc::channel();
+
         #[cfg(all(test, not(windows)))]
         let simulated = driver.is_some();
         let _archive_thread = thread::spawn(move || {
             for work in queue {
                 let cache = cache.clone();
-                let failed = failed.clone();
+
                 let updates = updates.clone();
                 let path = path.clone();
                 thread::spawn(move || {
@@ -1946,25 +2078,28 @@ impl BridgeWorker {
                             let _ = updates.send((job.active.clone(), event));
                         })
                     });
-                    notify_live(&cache);
-                    if let Err(msg) = result
-                        && job.active.load(Ordering::Acquire)
                     {
                         let mut state = cache.lock().unwrap();
-                        if state.connection != job.connection
-                            || job.live.is_some_and(|g| g != state.generation)
-                            || job.lease.is_some()
-                                && state.privacy.history_lease(&job.player) != job.lease
+                        if job.active.load(Ordering::Acquire)
+                            && state.connection == job.connection
+                            && job.live.is_none_or(|g| g == state.generation)
+                            && (job.lease.is_none()
+                                || state.privacy.history_lease(&job.player) == job.lease)
                         {
-                            return;
-                        }
-                        state.warn(msg);
-                        if let Some(g) = job.live
-                            && !state.denied.contains(&job.player)
-                        {
-                            let _ = failed.send((g, (job.player, job.lease)));
+                            if let Err(msg) = result {
+                                state.warn(msg);
+                            }
+                            if job.live.is_some() && result.is_ok() {
+                                job.remember_lobby(&mut state);
+                            }
+                            if job.live.is_some()
+                                && let Some(fetch) = state.fetches.get_mut(&(job.player, job.lease))
+                            {
+                                fetch.finish(result.is_ok(), now());
+                            }
                         }
                     }
+                    notify_live(&cache);
                 });
             }
         });
@@ -1983,9 +2118,7 @@ impl BridgeWorker {
             if let Some(d) = &driver {
                 d.install(&cfg);
             }
-            let mut retry_at = std::collections::HashMap::new();
             let mut flow = automation::Flow::default();
-            let mut seen = std::collections::HashSet::new();
             let mut client: Option<LcuClient> = None;
             let mut launch_platform = String::new();
             let mut active = settings.lock().unwrap().active.clone();
@@ -2001,14 +2134,9 @@ impl BridgeWorker {
             let mut platform = String::new();
             let mut replay_job = None;
             let mut events = None;
+            let mut misses = 0;
             let mut reconnect = Reconnect::default();
             loop {
-                for (g, uid) in retries.try_iter() {
-                    if shared.lock().unwrap().generation == g && !retry_at.contains_key(&uid) {
-                        seen.remove(&uid);
-                        retry_at.insert(uid, now() + 15000);
-                    }
-                }
                 let emit_for = |token: &Arc<std::sync::atomic::AtomicBool>, event| {
                     let _ = tx.send((token.clone(), event));
                 };
@@ -2031,8 +2159,6 @@ impl BridgeWorker {
                         sync = 0;
                         swap = None;
                         flow = Default::default();
-                        seen.clear();
-                        retry_at.clear();
                         context.epoch += 1;
                         shared.lock().unwrap().reset();
                         emit_for(&active, BridgeEvent::Mode(AppMode::Offline));
@@ -2046,7 +2172,7 @@ impl BridgeWorker {
                 };
                 let emit = |event| emit_for(&active, event);
                 let was_ready = client.is_some();
-                let (pool, initial) = if let Some(c) = client.take() {
+                let (pool, initial) = if let Some(c) = client.clone() {
                     (vec![c], Stage::Connection)
                 } else {
                     let (configs, stage) = discovery::candidates(dir.as_deref(), None);
@@ -2075,6 +2201,35 @@ impl BridgeWorker {
                         .map_err(|e| discovery::failure(e, Stage::Identity))?;
                     Ok((phase, me))
                 });
+                let stale = keep_online(&mut misses, was_ready, stage);
+                diag::probe(
+                    stage,
+                    poll_at.elapsed(),
+                    was_ready && ready.is_none() && !stale,
+                );
+                if stale {
+                    // Keep the read-only projection. No actions or pending writes
+                    // are allowed through an unverified poll.
+                    swap = None;
+                    if let Some((_, Command::Replay(_, reply))) = replay_job.take() {
+                        let _ = reply.send(replay::State::Offline);
+                    }
+                    context.previous = None;
+                    context.epoch += 1;
+                    published.store(context.epoch, Ordering::Release);
+                    let wait = Duration::from_millis(250);
+                    #[cfg(all(test, not(windows)))]
+                    if let Some(d) = &driver {
+                        if d.advance(wait) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if active.load(Ordering::Acquire) {
+                        thread::sleep(wait);
+                    }
+                    continue;
+                }
                 let incomplete = _incomplete.is_some();
                 #[cfg(windows)]
                 let pending = _incomplete.filter(|_| !was_ready);
@@ -2100,35 +2255,35 @@ impl BridgeWorker {
                 }
                 let mut next = vec![];
                 let mut live_request = None;
-                let mut dispatch =
-                    |c: &LcuClient,
-                     s: &SessionCache,
-                     live: &MatchRecord,
-                     generation,
-                     connection,
-                     sync: &mut i64,
-                     seen: &mut std::collections::HashSet<_>,
-                     retry_at: &std::collections::HashMap<_, _>| {
+                let mut dispatch = |c: &LcuClient,
+                                    s: &SessionCache,
+                                    live: &MatchRecord,
+                                    generation,
+                                    connection,
+                                    sync: &mut i64| {
+                    if live.source != "lobby" {
                         ranks.tick(c, &shared, generation, live);
-                        for job in
-                            live_jobs(&shared, &cfg, s, live, &active, generation, connection)
-                        {
-                            // This live request also covers the periodic owner archive page.
-                            let archives_page =
-                                job.persist && job.count >= 20 && job.player == s.puuid;
-                            let uid = (job.player.clone(), job.lease);
-                            if !seen.contains(&uid)
-                                && retry_at.get(&uid).is_none_or(|t| now() >= *t)
-                                && !shared.lock().unwrap().cooling_down()
-                                && jobs.try_send(older::Work::Auto(job)).is_ok()
-                            {
-                                if archives_page {
-                                    *sync = now() + 60000;
-                                }
-                                seen.insert(uid);
+                    }
+                    for job in live_jobs(&shared, &cfg, s, live, &active, generation, connection) {
+                        if live.source == "lobby" && job.player == s.puuid {
+                            continue;
+                        }
+                        // This live request also covers the periodic owner archive page.
+                        let archives_page = job.persist && job.count >= 20 && job.player == s.puuid;
+                        let uid = (job.player.clone(), job.lease);
+                        let mut state = shared.lock().unwrap();
+                        if state.generation != generation || state.cooling_down() {
+                            continue;
+                        }
+                        let fetch = state.fetches.entry(uid).or_default();
+                        if fetch.due(now()) && jobs.try_send(older::Work::Auto(job)).is_ok() {
+                            fetch.start();
+                            if archives_page {
+                                *sync = now() + 60000;
                             }
                         }
-                    };
+                    }
+                };
                 if ready.is_none() {
                     events = None;
                 }
@@ -2150,6 +2305,19 @@ impl BridgeWorker {
                         *pick_status.lock().unwrap() = "正在同步本局英雄";
                     }
                     discovery::clear_ready();
+                    if !was_ready && !cfg!(test) {
+                        let source = connected.clone();
+                        thread::spawn(move || {
+                            if let Ok(v) = source.read("/lol-game-data/assets/v1/queues.json")
+                                && source.ensure_active().is_ok()
+                            {
+                                let names = queue_names(&v).collect::<Vec<_>>();
+                                if !names.is_empty() {
+                                    core_model::register_dynamic_queues(names);
+                                }
+                            }
+                        });
+                    }
                     if !cfg!(test) {
                         events::Feed::refresh(&mut events, &connected.c, event_tx.clone());
                     }
@@ -2160,6 +2328,10 @@ impl BridgeWorker {
                     // Revoke old work before platform discovery can block on LCU.
                     let changed = change_account(&mut account, &id, &mut bench, &mut swap);
                     if changed {
+                        diag::emit(DiagEvent::Reset {
+                            reason: ResetReason::Account,
+                            changed_connection: true,
+                        });
                         if let Some(cb) = &listener {
                             cb(None);
                         }
@@ -2199,9 +2371,14 @@ impl BridgeWorker {
                         discovery::remember_connected(&c.c);
                     }
                     c.c.platform_id = region.clone();
+                    diag::emit(DiagEvent::Phase(MatchStage::from_phase(&phase)));
                     if changed || platform != region || !was_ready {
                         picks.lock().unwrap().take();
                         if !changed && platform != region {
+                            diag::emit(DiagEvent::Reset {
+                                reason: ResetReason::Region,
+                                changed_connection: true,
+                            });
                             let mut old = shared.lock().unwrap();
                             old.owner = None;
                             old.reset();
@@ -2235,8 +2412,10 @@ impl BridgeWorker {
                         }
                         flow.enter(&phase, now());
                         if bind_phase(&shared, &last, &phase, &id, &region, c) {
-                            retry_at.clear();
-                            seen.clear();
+                            diag::emit(DiagEvent::Reset {
+                                reason: ResetReason::Phase,
+                                changed_connection: false,
+                            });
                         }
                         emit(BridgeEvent::Live(Default::default()));
                         last = phase.clone();
@@ -2245,6 +2424,8 @@ impl BridgeWorker {
                     }
 
                     let bench_read = std::time::Instant::now();
+                    flow.lobby = None;
+                    flow.draft_flow = None;
                     flow.watch_draft = listener.is_some() || cfg.borderless;
                     flow.draft_session = None;
                     let previous_selection = flow.selection.clone();
@@ -2309,14 +2490,20 @@ impl BridgeWorker {
                                     .as_ref()
                                     .is_some_and(|v| Arc::ptr_eq(v, cb))
                         };
-                        let data =
-                            flow.draft_session.take().and_then(|s| {
-                                verified_draft(&s, &id, |path| {
-                                    if valid() { c.read(path).ok() } else { None }
-                                })
-                            });
+                        let data = flow.draft_session.take().and_then(|s| {
+                            verified_draft(flow.draft_flow.take(), &s, &id, |path| {
+                                if valid() { c.read(path).ok() } else { None }
+                            })
+                        });
                         let data = data.filter(|_| valid());
                         draft_live = data.is_some();
+                        if let Some(d) = &data {
+                            diag::emit(DiagEvent::Draft {
+                                team: d.team.len(),
+                                bench: d.bench.len(),
+                                cards: d.cards.len(),
+                            });
+                        }
                         cb(data);
                     }
                     flow.draft_session = None;
@@ -2352,6 +2539,41 @@ impl BridgeWorker {
                             .flatten()
                             .filter(|s| s.puuid == id && s.platform_id == region)
                     };
+                    if phase == "Lobby"
+                        && cfg.history
+                        && !shared.lock().unwrap().history_paused
+                        && let Some(s) = cached_session().filter(|s| {
+                            !s.sgp_token.trim().is_empty() && sgp_base_url(&s.platform_id).is_some()
+                        })
+                    {
+                        let lobby = flow
+                            .lobby
+                            .take()
+                            .or_else(|| c.read("/lol-lobby/v2/lobby").ok());
+                        let live = lobby
+                            .as_ref()
+                            .and_then(|v| lobby_roster(v, &me, &region))
+                            .unwrap_or_default();
+                        let mut st = shared.lock().unwrap();
+                        let scope = scope(&id, &live);
+                        if st.scope.as_ref() != Some(&scope) {
+                            st.reset();
+                            st.privacy.bind(c);
+                            st.scope = Some(scope);
+                        }
+                        let cooling = st.cooling_down();
+                        let history::State {
+                            privacy, denied, ..
+                        } = &mut *st;
+                        privacy.expires_at = s.expires_at;
+                        privacy.history_enabled = true;
+                        privacy.roster(&live);
+                        privacy.sustain(&live, denied, cooling);
+                        let (generation, connection) = (st.generation, st.connection);
+                        drop(st);
+                        dispatch(c, &s, &live, generation, connection, &mut sync);
+                        live_request = Some((s, generation, connection, live));
+                    }
                     let live_phase = select || phase == "InProgress";
                     let mut session = live_phase.then(cached_session).flatten();
                     // On first login a token obtained this tick must be usable
@@ -2376,7 +2598,7 @@ impl BridgeWorker {
                     // whole proof, never the timestamp of a cached response.
                     let mut pick_at = poll_at;
                     let mut me = me;
-                    if phase == "InProgress" && game.is_some() && poll_at.elapsed() >= PICK_TTL {
+                    if phase == "InProgress" && game.is_some() && poll_at.elapsed() >= SLOW_POLL {
                         pick_at = std::time::Instant::now();
                         let fresh = c
                             .gameflow_phase()
@@ -2390,6 +2612,12 @@ impl BridgeWorker {
                         } else {
                             game = None;
                         }
+                    }
+                    if let Some(q) = game
+                        .as_ref()
+                        .and_then(|g| automation::queue_id(&Value::Null, g))
+                    {
+                        diag::emit(DiagEvent::Queue(q.into()));
                     }
                     let binding = game
                         .as_ref()
@@ -2420,14 +2648,13 @@ impl BridgeWorker {
                             next.clear();
                         }
                         if reset {
-                            seen.clear();
-                            retry_at.clear();
+                            diag::emit(DiagEvent::Reset {
+                                reason: ResetReason::Roster,
+                                changed_connection: false,
+                            });
                         }
                         if cfg.history {
-                            dispatch(
-                                c, &s, &live, generation, connection, &mut sync, &mut seen,
-                                &retry_at,
-                            );
+                            dispatch(c, &s, &live, generation, connection, &mut sync);
                             live_request = Some((s, generation, connection, live.clone()));
                         }
                         emit(BridgeEvent::Live((live, frame)));
@@ -2444,8 +2671,6 @@ impl BridgeWorker {
                             &id,
                             binding,
                         );
-                        seen.clear();
-                        retry_at.clear();
                         shared
                             .lock()
                             .unwrap()
@@ -2505,7 +2730,17 @@ impl BridgeWorker {
                     bench = next;
                     emit(BridgeEvent::Bench(bench.clone()));
                 }
-                if let Ok(Some(s)) = db.load_valid_session_cache(now()) {
+                let cached = db.load_valid_session_cache(now()).ok().flatten();
+                shared.lock().unwrap().sgp_until = cached
+                    .as_ref()
+                    .filter(|s| {
+                        online
+                            && account == s.puuid
+                            && platform == s.platform_id
+                            && !s.sgp_token.trim().is_empty()
+                    })
+                    .map_or(0, |s| s.expires_at);
+                if let Some(s) = cached {
                     emit(BridgeEvent::Cached(s.platform_id.clone(), s.expires_at));
                     if cfg.archive
                         && online
@@ -2584,23 +2819,18 @@ impl BridgeWorker {
                                     .current()
                                     .is_some_and(|bound| Arc::ptr_eq(&bound.active, &c.active))
                             {
-                                let changed = privacy::publish_names(&mut st, s, live, &picks);
+                                let changed = if live.source == "lobby" {
+                                    None
+                                } else {
+                                    privacy::publish_names(&mut st, s, live, &picks)
+                                };
                                 drop(st);
                                 if let Some(frame) = changed {
                                     emit(BridgeEvent::Live((live.clone(), frame)));
                                     notified_frame = Some(frame);
                                     notify_live(&shared);
                                 }
-                                dispatch(
-                                    c,
-                                    s,
-                                    live,
-                                    generation,
-                                    *connection,
-                                    &mut sync,
-                                    &mut seen,
-                                    &retry_at,
-                                );
+                                dispatch(c, s, live, generation, *connection, &mut sync);
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout)
@@ -2628,7 +2858,7 @@ impl BridgeWorker {
                             if (cfg.history, cfg.archive) == (v.history, v.archive) {
                                 // Resizing the sample does not revoke the roster or the loaded rows.
                                 if v.history && v.count > cfg.count {
-                                    seen.clear();
+                                    shared.lock().unwrap().fetches.clear();
                                 }
                             } else {
                                 let mut state = shared.lock().unwrap();
@@ -2648,8 +2878,6 @@ impl BridgeWorker {
                                 };
                                 state.history_paused = !v.history;
                                 drop(state);
-                                seen.clear();
-                                retry_at.clear();
                                 sync = 0;
                                 emit(BridgeEvent::Live(event));
                             }
@@ -2771,10 +2999,20 @@ mod tests {
             sgp_base_url("TJ100").unwrap(),
             "https://tj100-sgp.lol.qq.com:21019"
         );
-        for region in ["HN2", "TJ101", "NJ100", "GZ100", "CQ100", "BGP2"] {
+        for region in [
+            "TENCENT_PREPBE",
+            "CN_PBE",
+            "TJ101",
+            "NJ100",
+            "GZ100",
+            "CQ100",
+            "BGP2",
+        ] {
             assert!(sgp_base_url(region).is_some());
         }
-        assert!(sgp_base_url("unknown").is_none());
+        for id in ["unknown", "BGP1", "HN2", "TJ102"] {
+            assert!(sgp_base_url(id).is_none());
+        }
     }
     #[test]
     fn sgp_sqlite_roundtrip() -> Result<()> {
@@ -3083,13 +3321,13 @@ fn draft_decimal_fields_are_display_only() {
     use serde_json::json;
     let s = json!({"localPlayerCellId":"0","gameId":"91","myTeam":[{"cellId":"0","puuid":"me","championId":"67"}],"benchChampions":[{"championId":"3"},null],"inventoryDraft":{"subsetChampionIds":["7","9"]}});
     let game = json!({"phase":"ChampSelect","gameData":{"gameId":"91","queueId":"2400"}});
-    let d = verified_draft(&s, "me", |_| Some(game.clone())).unwrap();
+    let d = verified_draft(None, &s, "me", |_| Some(game.clone())).unwrap();
     assert_eq!(
         (d.game, d.current, d.bench, d.cards),
         (91, 67, vec![3, 0], vec![7, 9])
     );
     assert_eq!(automation::bench_slots(&s), [0, 0]);
-    assert!(verified_draft(&s, "other", |_| Some(game.clone())).is_none());
+    assert!(verified_draft(None, &s, "other", |_| Some(game.clone())).is_none());
 }
 
 #[test]
@@ -3097,7 +3335,7 @@ fn draft_sources_and_revocation() {
     use serde_json::json;
     let mut s = json!({"localPlayerCellId":0,"gameId":91,"myTeam":[{"cellId":0,"puuid":"me","championId":11}],"benchChampions":[{"championId":3},null,{"championId":3}]});
     let flow = json!({"phase":"ChampSelect","gameData":{"gameId":91,"queue":{"id":2400}}});
-    let d = verified_draft(&s, "me", |p| match p {
+    let d = verified_draft(None, &s, "me", |p| match p {
         "/lol-gameflow/v1/session" => Some(flow.clone()),
         "/lol-lobby-team-builder/champ-select/v1/subset-champion-list" => Some(json!([8, 9])),
         _ => panic!(),
@@ -3109,7 +3347,7 @@ fn draft_sources_and_revocation() {
     );
     s["inventoryDraft"] = json!({"subsetChampionIds":[5,7,9]});
     assert_eq!(
-        verified_draft(&s, "me", |p| {
+        verified_draft(None, &s, "me", |p| {
             assert_eq!(p, "/lol-gameflow/v1/session");
             Some(flow.clone())
         })
@@ -3117,7 +3355,7 @@ fn draft_sources_and_revocation() {
         .cards,
         [5, 7, 9]
     );
-    assert!(verified_draft(&s, "other", |_| panic!()).is_none());
+    assert!(verified_draft(None, &s, "other", |_| panic!()).is_none());
     for (key, val) in [
         ("/phase", json!("InProgress")),
         ("/gameData/gameId", json!(92)),
@@ -3125,9 +3363,9 @@ fn draft_sources_and_revocation() {
     ] {
         let mut invalid = flow.clone();
         *invalid.pointer_mut(key).unwrap() = val;
-        assert!(verified_draft(&s, "me", |_| Some(invalid.clone())).is_none());
+        assert!(verified_draft(None, &s, "me", |_| Some(invalid.clone())).is_none());
     }
-    assert!(verified_draft(&s, "me", |_| None).is_none());
+    assert!(verified_draft(None, &s, "me", |_| None).is_none());
 }
 
 #[test]
@@ -3135,7 +3373,7 @@ fn draft_preserves_team_slots_across_swaps() {
     use serde_json::json;
     let mut s = json!({"localPlayerCellId":7,"gameId":19,"myTeam":[{"cellId":5,"championId":9},null,{"cellId":7,"puuid":"me","championId":9},{"cellId":8,"championId":12},{"cellId":9}],"benchChampions":[null,{"championId":14}]});
     let read = |s: &Value| {
-        verified_draft(s, "me", |_| {
+        verified_draft(None, s, "me", |_| {
             Some(json!({"phase":"ChampSelect","gameData":{"gameId":19,"queueId":2400}}))
         })
     };
@@ -3162,10 +3400,10 @@ fn final_draft_local_cell_zero_and_current_champion() {
         "/lol-champ-select/v1/current-champion" => Some(json!(777)),
         _ => panic!("unexpected {path}"),
     };
-    let d = verified_draft(&s, "me", get).unwrap();
+    let d = verified_draft(None, &s, "me", get).unwrap();
     assert_eq!((d.current, d.team), (777, vec![(777, true)]));
     s["myTeam"][0]["puuid"] = json!("other");
-    assert!(verified_draft(&s, "me", get).is_none());
+    assert!(verified_draft(None, &s, "me", get).is_none());
 }
 
 #[test]
@@ -3183,11 +3421,65 @@ fn draft_side_tracks_local_slot_and_late_fields() {
     ] {
         s["benchEnabled"] = json!(bench);
         s["myTeam"][1]["team"] = json!(team);
-        let d = verified_draft(&s, "me", |path| {
+        let d = verified_draft(None, &s, "me", |path| {
             assert_eq!(path, "/lol-gameflow/v1/session");
             Some(json!({"phase":"ChampSelect","map":{"gameMode":mode},"queueId":2400}))
         })
         .unwrap();
         assert_eq!(d.side, expected);
     }
+}
+
+#[test]
+fn probe_grace_is_consecutive_and_never_masks_refusal() {
+    let mut misses = 0;
+    assert!(!keep_online(&mut misses, false, Stage::Timeout));
+    for _ in 0..2 {
+        assert!(keep_online(&mut misses, true, Stage::Timeout));
+    }
+    assert!(!keep_online(&mut misses, true, Stage::Ready));
+    for _ in 0..2 {
+        assert!(keep_online(&mut misses, true, Stage::Timeout));
+    }
+    assert!(!keep_online(&mut misses, true, Stage::Timeout));
+    assert!(!keep_online(&mut misses, true, Stage::Refused));
+    assert_eq!(LCU_TIMEOUT, Duration::from_secs(15));
+}
+
+#[test]
+fn hex_draft_and_local_binding_keep_raw_queue() {
+    use serde_json::json;
+    for q in [2400, 2401, 2403, 2405, 2402, 2404, 450] {
+        let s = json!({"localPlayerCellId":0,"queueId":q,"myTeam":[{"cellId":0,"puuid":"own","championId":7}],"allowSubsetChampionPicks":false});
+        let flow = json!({"phase":"ChampSelect","gameId":"91","queueId":q});
+        let expected = matches!(q, 2400 | 2401 | 2403 | 2405);
+        assert_eq!(
+            verified_draft(Some(flow), &s, "own", |_| panic!()).map(|d| d.game),
+            expected.then_some(91)
+        );
+        let conflict =
+            json!({"phase":"ChampSelect","gameId":91,"queueId":if q==2400 {2401}else{2400}});
+        assert!(verified_draft(Some(conflict), &s, "own", |_| panic!()).is_none());
+        let mut g = json!({"phase":"InProgress","gameData":{"gameId":91,"queueId":q,"teamOne":[{"puuid":"own","championId":7}],"teamTwo":[]}});
+        let me = json!({"puuid":"own"});
+        assert_eq!(
+            local_pick("InProgress", &g, &me, "HN1").map(|b| b.queue),
+            expected.then_some(q)
+        );
+        g["gameData"]["teamOne"][0]["queueId"] = json!(if q == 2400 { 2401 } else { 2400 });
+        assert!(local_pick("InProgress", &g, &me, "HN1").is_none());
+    }
+}
+
+#[test]
+fn dictionary_and_private_lobby_members() {
+    use serde_json::json;
+    let names = json!([{"id":"2405","name":" 模式 "},{"id":0,"name":"x"},{"id":5,"name":" "}]);
+    assert_eq!(queue_names(&names).collect::<Vec<_>>(), [(2405, "模式")]);
+    let me = json!({"puuid":"own","gameName":"Owner"});
+    let mut v = json!({"localMember":me,"members":[me,{"puuid":"peer","summonerName":"Ally"},{"puuid":"secret","gameName":"Hidden","isPrivate":true},{"puuid":"away","gameName":"Away","platformId":"NA1"}]});
+    let m = lobby_roster(&v, &me, "HN1").unwrap();
+    assert_eq!(scope("own", &m).3, ["own", "peer"]);
+    v["localMember"]["puuid"] = json!("peer");
+    assert!(lobby_roster(&v, &me, "HN1").is_none());
 }

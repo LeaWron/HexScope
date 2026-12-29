@@ -159,7 +159,7 @@ impl Dashboard {
         if !region.is_empty() {
             for m in &self.games {
                 if m.source != "sgp"
-                    || m.queue_id != 2400
+                    || !core_model::is_hex_queue(m.queue_id)
                     || m.game_id <= 0
                     || m.archived_at <= 0
                     || m.game_creation <= 0
@@ -178,7 +178,8 @@ impl Dashboard {
                     && p.game_id == m.game_id
                     && matches!(m.winning_team_id, 100 | 200)
                     && matches!(p.team_id, 100 | 200)
-                    && p.win == (p.team_id == m.winning_team_id)
+                    && core_model::participant_result(p, None).counted_win()
+                        == Some(p.team_id == m.winning_team_id)
                     && league_bridge::public_identity(&p.puuid, &p.riot_name))
                 .then_some((m, p));
                 loaded
@@ -451,14 +452,17 @@ impl Stats {
             .iter()
             .filter(|v| v["puuid"] == p.puuid);
         let v = mine.next()?;
+        let details =
+            core_model::history_metrics_from_value(&root, |k| k == core_model::MATCH_RESULT);
+        let win = core_model::participant_result(p, Some(&details)).counted_win()?;
         if mine.next().is_some()
             || g["gameId"] != m.game_id
             || g["gameCreation"] != m.game_creation
-            || g["queueId"] != 2400
+            || g["queueId"] != m.queue_id
             || g["gameVersion"] != m.game_version
             || v["championId"] != p.champion_id
             || v["teamId"] != p.team_id
-            || v["win"].as_bool()? != p.win
+            || v["win"].as_bool()? != win
             || core_model::excluded_from_analysis(g, v)
         {
             return None;
@@ -482,7 +486,7 @@ impl Stats {
             let mut seen = BTreeSet::new();
             self.records.push(Settlement {
                 time: m.game_creation,
-                win: p.win,
+                win,
                 cards: p
                     .augments
                     .iter()
@@ -500,10 +504,10 @@ impl Stats {
         }
         for &a in &cards {
             for &item in &items {
-                self.gear.entry((a, item)).or_default().add(p.win);
+                self.gear.entry((a, item)).or_default().add(win);
             }
             for &b in cards.range(..a) {
-                self.cards.entry((b, a)).or_default().add(p.win)
+                self.cards.entry((b, a)).or_default().add(win)
             }
         }
         Some(())

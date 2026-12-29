@@ -267,7 +267,7 @@ impl Updates {
                     "正在检查…"
                 });
             } else if let Some(v) = &self.available {
-                let kind = if v.contains("-rc.") {
+                let kind = if v.contains('-') {
                     "测试版"
                 } else {
                     "新版"

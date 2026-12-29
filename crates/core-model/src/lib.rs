@@ -1,3 +1,7 @@
+pub mod queues;
+pub use queues::*;
+mod outcome;
+pub use outcome::*;
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize, Debug)]
 pub struct MatchRecord {
@@ -396,6 +400,20 @@ fn extract_value(
                 if let Some(n) = v.as_f64().or_else(|| v.as_bool().map(|b| b as u8 as f64)) {
                     row.insert(k.clone(), n);
                 }
+            }
+        }
+        if keep(MATCH_RESULT) && !row.contains_key(MATCH_RESULT) {
+            let stats = p.get("stats").unwrap_or(p);
+            let result = compute_result(
+                game["endOfGameResult"]
+                    .as_str()
+                    .or_else(|| root["endOfGameResult"].as_str()),
+                stats["gameEndedInEarlySurrender"].as_bool(),
+                stats["teamEarlySurrendered"].as_bool(),
+                stats["win"].as_bool(),
+            );
+            if result != ParticipantResult::Unknown {
+                row.insert(MATCH_RESULT.into(), result.code() as f64);
             }
         }
         if let Some(seconds) = game["gameDuration"].as_f64().filter(|n| *n > 0.) {

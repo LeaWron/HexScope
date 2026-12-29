@@ -38,10 +38,8 @@ fn sid(r: &Value) -> Option<Option<i64>> {
 pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Option<i64> {
     let d = &game["gameData"];
     let gid = number(&d["gameId"])?;
-    if gid == 0
-        || automation::queue_id(&Value::Null, game) != Some(2400)
-        || !roster::ordinary_id(id)
-    {
+    let queue_id = i64::from(automation::queue_id(&Value::Null, game)?);
+    if gid == 0 || !core_model::is_hex_queue(queue_id) || !roster::ordinary_id(id) {
         return None;
     }
     for obj in [game, d] {
@@ -132,8 +130,9 @@ pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Optio
             || r.get("gameId").is_some_and(|v| number(v) != Some(gid))
             || r["queue"]
                 .get("id")
-                .is_some_and(|v| number(v) != Some(2400))
-            || r.get("queueId").is_some_and(|v| number(v) != Some(2400))
+                .is_some_and(|v| number(v) != Some(queue_id))
+            || r.get("queueId")
+                .is_some_and(|v| number(v) != Some(queue_id))
             || r.get("phase").is_some_and(|v| v != "InProgress")
         {
             return None;
@@ -158,8 +157,10 @@ pub(super) fn status(phase: &str, game: Option<&Value>, bound: bool) -> &'static
     match (phase, game) {
         ("InProgress", None) => "对局读取失败，正在重试",
         ("InProgress", Some(g)) => match automation::queue_id(&Value::Null, g) {
-            Some(2400) if !bound => "已进入对局，等待确认本人英雄",
-            Some(2400) => "正在同步本局英雄",
+            Some(q) if core_model::is_hex_queue(q.into()) && !bound => {
+                "已进入对局，等待确认本人英雄"
+            }
+            Some(q) if core_model::is_hex_queue(q.into()) => "正在同步本局英雄",
             Some(_) => "本局不是海克斯大乱斗",
             None => "正在同步本局模式",
         },
@@ -258,7 +259,7 @@ fn roster_binding() {
                     std::time::Instant::now() - Duration::from_secs(age),
                     (0, 0, b.game),
                     frame,
-                    Some(&m),
+                    (m.game_id, m.queue_id),
                     hero,
                 )
             };
@@ -273,7 +274,7 @@ fn roster_binding() {
             assert!(worker.pick_lease("own", &m, frame).is_none());
             drop(guard);
             assert!(lease.current());
-            publish(3, Some(b.hero));
+            publish(PICK_TTL.as_secs(), Some(b.hero));
             assert!(worker.pick_status().contains("超时"));
             assert!(!lease.current());
             publish(0, Some(b.hero));

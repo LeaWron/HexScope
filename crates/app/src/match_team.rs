@@ -4,7 +4,12 @@ fn objective_key(m: &MatchRecord, team: i64) -> String {
     format!("team:{team}:{}", record_key(&m.platform_id, m.game_id, ""))
 }
 
-fn cache_objectives(summary: &mut Details, m: &MatchRecord, bytes: &[u8], root: &serde_json::Value) {
+fn cache_objectives(
+    summary: &mut Details,
+    m: &MatchRecord,
+    bytes: &[u8],
+    root: &serde_json::Value,
+) {
     let objectives = core_model::timeline::archive_objectives(bytes, root);
     for (team, values) in [100, 200].into_iter().zip(objectives) {
         for (name, n) in OBJECTIVE_NAMES.into_iter().zip(values) {
@@ -160,10 +165,10 @@ fn team_summary_cases() {
         .or_default()
         .insert("goldEarned".into(), 1.);
     let cell = std::cell::RefCell::new(data);
-    assert_eq!(Records(cell.borrow()).conversion(&p), None);
+    assert_eq!(Records::new(cell.borrow()).conversion(&p), None);
     cell.borrow_mut()
         .get_mut(&participant_key(&p))
         .unwrap()
         .insert("totalDamageDealtToChampions".into(), 0.);
-    assert_eq!(Records(cell.borrow()).conversion(&p), Some(0.));
+    assert_eq!(Records::new(cell.borrow()).conversion(&p), Some(0.));
 }

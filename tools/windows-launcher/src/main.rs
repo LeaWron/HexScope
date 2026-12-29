@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(all(windows, packed)), allow(dead_code))]
-use reqwest::{blocking::Client, redirect::Policy, Url};
+use reqwest::{Url, blocking::Client, redirect::Policy};
 use ring::{digest, signature};
 use std::{
     fs,
@@ -34,21 +34,47 @@ struct Manifest {
     size: u64,
     sha256: String,
 }
-#[cfg(feature = "github")]
-use github::version;
-#[cfg(not(feature = "github"))]
-fn version(s: &str) -> Option<[u64; 3]> {
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Alpha(u16, u16),
+    Beta(u16, u16),
+    Rc(u16, u16),
+    Stable,
+}
+fn version(s: &str) -> Option<([u64; 3], Stage)> {
+    let (s, stage) = match s.split_once('-') {
+        Some((base, suffix)) => {
+            let (channel, suffix) = suffix.split_once('.')?;
+            let number = |part: &str| {
+                let n = part.parse::<u16>().ok()?;
+                ((1..=65534).contains(&n) && n.to_string() == part).then_some(n)
+            };
+            let (n, revision) = match suffix.split_once('.') {
+                Some((n, m)) => (number(n)?, number(m)?),
+                None => (number(suffix)?, 0),
+            };
+            let stage = match channel {
+                "alpha" => Stage::Alpha(n, revision),
+                "beta" => Stage::Beta(n, revision),
+                "rc" => Stage::Rc(n, revision),
+                _ => return None,
+            };
+            (base, stage)
+        }
+        None => (s, Stage::Stable),
+    };
     let mut parts = s.split('.');
     let mut result = [0; 3];
     for n in &mut result {
         let part = parts.next()?;
         *n = part.parse().ok()?;
-        if n.to_string() != part {
+        if *n > 65535 || n.to_string() != part {
             return None;
         }
     }
-    parts.next().is_none().then_some(result)
+    parts.next().is_none().then_some((result, stage))
 }
+
 impl Manifest {
     fn advances(&self, old: &Self) -> bool {
         self.sequence > old.sequence
@@ -354,11 +380,7 @@ fn first_offer<T>(results: impl Iterator<Item = Option<Probe<T>>>) -> Option<Pro
             _ => {}
         }
     }
-    if failed {
-        None
-    } else {
-        result
-    }
+    if failed { None } else { result }
 }
 
 fn resolve<T>(
@@ -631,11 +653,10 @@ mod tests {
         assert!(update(4, b"b").is_none());
         fs::remove_file(new.join("user")).unwrap();
         assert_eq!(update(4, b"b").unwrap(), new);
-        assert!(fs::read_dir(&root).unwrap().flatten().any(|e| e
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".damaged-4-")
-            && fs::read(e.path().join("app.exe")).unwrap() == b"c"));
+        assert!(fs::read_dir(&root).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with(".damaged-4-")
+                && fs::read(e.path().join("app.exe")).unwrap() == b"c"
+        }));
         assert!(update(4, b"b").is_none());
         fs::remove_file(new.join("manifest.sig")).unwrap();
         assert!(update(4, b"b").is_some());

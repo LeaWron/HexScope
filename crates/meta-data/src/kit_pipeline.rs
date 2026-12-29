@@ -34,7 +34,9 @@ pub(super) fn run<T>(
                             break;
                         }
                         let result = cache.read_object(&job.path, job.retry);
-                        if let Err(e) = &result {
+                        if let Err(e) = &result
+                            && !super::missing_single(&job.path, e)
+                        {
                             failure.lock().unwrap().get_or_insert_with(|| e.clone());
                         }
                         let _ = job.reply.send(result);

@@ -22,8 +22,11 @@ pub(super) fn valid_version(v: &str, include_rc: bool) -> bool {
         s.parse::<u16>()
             .is_ok_and(|n| (1..=65534).contains(&n) && n.to_string() == s)
     };
-    let core = match v.split_once("-rc.") {
+    let core = match v.split_once('-') {
         Some((core, suffix)) if include_rc => {
+            let Some(("alpha" | "beta" | "rc", suffix)) = suffix.split_once('.') else {
+                return false;
+            };
             let valid = match suffix.split_once('.') {
                 Some((n, m)) => valid_rc(n) && valid_rc(m),
                 None => valid_rc(suffix),
@@ -36,7 +39,24 @@ pub(super) fn valid_version(v: &str, include_rc: bool) -> bool {
         Some(_) => return false,
         None => v,
     };
-    core.split('.').count() == 3 && core.split('.').all(canonical)
+    core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|p| canonical(p) && p.parse::<u16>().is_ok())
+}
+
+#[test]
+fn prerelease_channels() {
+    for channel in ["alpha", "beta", "rc"] {
+        for suffix in ["1", "2.3"] {
+            let v = format!("1.2.3-{channel}.{suffix}");
+            assert!(valid_version(&v, true));
+            assert!(!valid_version(&v, false));
+        }
+    }
+    assert!(valid_version("65535.2.3", true));
+    assert!(!valid_version("65536.2.3", true));
+    assert!(!valid_version("1.2.3-preview.1", true));
 }
 
 fn hex(bytes: &[u8]) -> String {

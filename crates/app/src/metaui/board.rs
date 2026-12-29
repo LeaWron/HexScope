@@ -729,3 +729,7 @@ fn board_rank_filter_and_scroll() -> Result<()> {
     assert_eq!(app.comparison.board.sort, 2);
     Ok(())
 }
+
+pub(super) fn recommendation(p: &super::tactics::Pick) -> String {
+    p.ranked_caption(true)
+}

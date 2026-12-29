@@ -63,6 +63,7 @@ pub enum Error {
 }
 #[derive(Debug)]
 pub struct Page {
+    pub details: std::collections::BTreeMap<i64, core_model::Details>,
     pub records: Vec<MatchRecord>,
     pub next_offset: usize,
     pub end: bool,
@@ -481,6 +482,15 @@ pub(super) fn checked_rows(
     raw: &[u8],
     summary: bool,
 ) -> Outcome<MatchRecord> {
+    checked_rows_with_results(region, player, raw, summary, None)
+}
+fn checked_rows_with_results(
+    region: &str,
+    player: &str,
+    raw: &[u8],
+    summary: bool,
+    details: Option<&mut core_model::Details>,
+) -> Outcome<MatchRecord> {
     let v: Value = serde_json::from_slice(raw).map_err(|_| Error::Invalid)?;
     for info in [&v, &v["json"], &v["info"], &v["metadata"]] {
         for field in [
@@ -499,7 +509,8 @@ pub(super) fn checked_rows(
             }
         }
     }
-    let m = parse_sgp_match(region, &v, summary.then_some(player)).map_err(|_| Error::Invalid)?;
+    let m = parse_sgp_match(region, &v, summary.then_some(player), details)
+        .map_err(|_| Error::Invalid)?;
     if !m.participants.iter().any(|p| p.puuid == player) {
         return Err(Error::Invalid);
     }
@@ -560,18 +571,35 @@ impl Request {
         Ok((s, cfg.archive && self.target.owner == self.target.player))
     }
     fn decode(&self, games: &[Raw], archived: bool, end: bool) -> Outcome<Page> {
+        self.decode_with_raw(games, archived, end)
+            .map(|(page, _)| page)
+    }
+    fn decode_with_raw<'a>(
+        &self,
+        games: &'a [Raw],
+        archived: bool,
+        end: bool,
+    ) -> Outcome<(Page, Vec<&'a Raw>)> {
+        let mut accepted = Vec::new();
         if games.len() > self.count {
             return Err(Error::Invalid);
         }
         let mut records = Vec::new();
+        let mut details = std::collections::BTreeMap::new();
         for game in games {
             let raw = game.get().as_bytes();
-            let m = checked_rows(
+            let mut results = core_model::Details::new();
+            let m = match checked_rows_with_results(
                 &self.target.region,
                 &self.target.player,
                 raw,
                 self.target.visible && !self.target.manual,
-            )?;
+                Some(&mut results),
+            ) {
+                Ok(m) => m,
+                Err(Error::Invalid) => continue,
+                Err(e) => return Err(e),
+            };
             if self.target.visible {
                 let mut rows = m
                     .participants
@@ -582,17 +610,23 @@ impl Request {
                         && profile_source::visible(riot_id_parts(&p.riot_name, "").0)
                 }) || rows.next().is_some()
                 {
-                    return Err(Error::Invalid);
+                    continue;
                 }
             }
+            details.insert(m.game_id, results);
             records.push(m);
+            accepted.push(game);
         }
-        Ok(Page {
-            records,
-            next_offset: self.offset.checked_add(games.len()).ok_or(Error::Invalid)?,
-            end,
-            archived,
-        })
+        Ok((
+            Page {
+                details,
+                records,
+                next_offset: self.offset.checked_add(games.len()).ok_or(Error::Invalid)?,
+                end,
+                archived,
+            },
+            accepted,
+        ))
     }
     fn execute(&self, db: &mut Storage, state: &history::Shared) -> Outcome<Page> {
         let (s, archive) = self.session(db, state)?;
@@ -663,23 +697,23 @@ impl Request {
             }
         }
         let (games, end) = response?;
-        let page = self.decode(&games, archive, end)?;
+        let (page, accepted) = self.decode_with_raw(&games, archive, end)?;
         let (current, archive_now) = self.session(db, state)?;
         if archive_now != archive || (self.target.visible && current != client.session) {
             return Err(Error::Stale);
         }
         if archive {
-            for (m, raw) in page.records.iter().zip(&games) {
+            for (m, raw) in page.records.iter().zip(&accepted) {
                 let _guard = history::COMMIT.lock().unwrap();
                 if !self.session(db, state)?.1 {
                     return Err(Error::Stale);
                 }
                 let lock = state.lock().unwrap();
                 self.target.check(&lock)?;
-                if db
-                    .raw(&m.platform_id, m.game_id)
+                drop(lock);
+                if !db
+                    .has_match(&format!("{}_{}", m.platform_id, m.game_id))
                     .map_err(|_| Error::Storage)?
-                    .is_none()
                 {
                     db.upsert_match(m, Some(raw.get().as_bytes()))
                         .map_err(|_| Error::Storage)?;
@@ -689,7 +723,7 @@ impl Request {
         let mut st = state.lock().unwrap();
         self.target.check(&st)?;
         if !self.target.visible {
-            for (game, raw) in page.records.iter().zip(&games) {
+            for (game, raw) in page.records.iter().zip(&accepted) {
                 st.timeline
                     .grant(game, &self.target.player, raw.get().as_bytes());
             }
@@ -1463,14 +1497,16 @@ pub(crate) mod tests {
                 .len(),
             1
         );
+        let mixed = serde_json::json!([alias, {"gameId":"bad"}, {"gameId":"3","participants":[{},{"puuid":"p"}]}]);
+        let raw: Vec<Raw> = serde_json::from_value(mixed)?;
+        let (page, accepted) = req.decode_with_raw(&raw, false, false).unwrap();
+        assert_eq!(accepted[1].get(), raw[2].get());
+        assert_eq!(page.records.len(), 2);
+        assert_eq!(page.next_offset, req.offset + 3);
         for (row, expected) in [
             (
                 serde_json::json!({"platformId":"CN_HN2"}),
                 Error::CrossRegion,
-            ),
-            (
-                serde_json::json!({"gameId":2,"participants":[{"puuid":"other"}]}),
-                Error::Invalid,
             ),
             (serde_json::json!({"platformId":"HN2"}), Error::CrossRegion),
         ] {
@@ -1482,4 +1518,14 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn summary_keeps_only_requested_result() {
+    let raw=br#"{"json":{"gameId":5,"participants":[{"puuid":"p","teamId":100,"gameEndedInEarlySurrender":true,"win":true},{"puuid":"other","win":false}]}}"#;
+    let mut results = core_model::Details::new();
+    let m = checked_rows_with_results("HN1", "p", raw, true, Some(&mut results)).unwrap();
+    assert_eq!(m.winning_team_id, 0);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results["p"][core_model::MATCH_RESULT], 3.);
 }

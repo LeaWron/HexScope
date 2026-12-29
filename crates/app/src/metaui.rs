@@ -453,12 +453,13 @@ impl Comparison {
 
     pub(super) fn summary(&mut self, app: &Dashboard, ui: &mut Ui, h: &ChampionMeta) {
         if !self.ids.is_empty() {
-            let scores = app.choice_advice(h, &self.ids, true).picks;
-            for (i, (id, score)) in self.ids.clone().into_iter().zip(scores).enumerate() {
+            let scores = app.choice_advice(h, &self.ids, true);
+            for &i in &scores.order {
+                let score = &scores.picks[i];
+                let id = score.id;
                 if let Some(a) = h.augments.iter().find(|a| a.id == id) {
                     ui.row().w_fill().items_center().gap(6).children(|ui| {
-                        ui.text(format!("{} · {}", i + 1, score.caption()))
-                            .font_bold();
+                        ui.text(board::recommendation(score)).font_bold();
 
                         let label = title(app.cards(), id)
                             .map(str::to_owned)
@@ -1302,7 +1303,7 @@ mod comparison_tests {
         draw!();
         click!("覆盖本轮");
         assert_eq!(app.comparison.ids, [900003, 900002, 900001]);
-        assert!(labels!().contains("3 · 可选"));
+        assert!(labels!().contains("第1名 · 首选"));
         click!("粘贴整轮");
         app.comparison.paste = "900003，900002，测试甲，900004".into();
         draw!();
@@ -1314,7 +1315,7 @@ mod comparison_tests {
         app.comparison.picks = "900011".into();
         draw!();
         click!("换入");
-        assert_eq!(app.comparison.ids, [900011, 900002, 900001, 900004]);
+        assert_eq!(app.comparison.ids, [900003, 900002, 900011, 900004]);
         click!("清空本轮");
         for _ in 0..3 {
             click!("加入本轮");

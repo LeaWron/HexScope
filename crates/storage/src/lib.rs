@@ -3,6 +3,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Storage(Connection);
+const RESULT_FIELDS: [&str; 3] = [
+    MATCH_RESULT,
+    "gameEndedInEarlySurrender",
+    "teamEarlySurrendered",
+];
 fn kit_complete(m: &MetaSnapshot) -> bool {
     let Some(high) = m.bands.get("high") else {
         return false;
@@ -17,8 +22,9 @@ fn kit_complete(m: &MetaSnapshot) -> bool {
             .all(|&(key, rows)| {
                 !rows.is_empty()
                     && m.kit.bands.get(key).is_some_and(|details| {
-                        rows.len() == details.len()
-                            && rows.iter().all(|h| details.contains_key(&h.id))
+                        let ids: std::collections::BTreeSet<_> =
+                            rows.iter().map(|h| h.id).collect();
+                        ids.len() == rows.len() && ids.into_iter().eq(details.keys().copied())
                     })
             })
 }
@@ -50,14 +56,35 @@ fn decode_snapshot(blob: &[u8]) -> Option<MetaSnapshot> {
 
 impl Storage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        use std::collections::HashSet;
+        use std::sync::{LazyLock, Mutex};
+        static READY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+        let path = path.as_ref();
         let c = Connection::open(path)?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+        // Private memory and temporary databases never share schema state.
+        if let Ok(key) = path.canonicalize() {
+            let mut ready = READY.lock().unwrap();
+            if !ready.contains(&key) || path.metadata()?.len() == 0 {
+                Self::initialize(&c)?;
+                ready.insert(key);
+            }
+        } else {
+            Self::initialize(&c)?;
+        }
+        Ok(Self(c))
+    }
+
+    fn initialize(c: &Connection) -> Result<()> {
         c.execute_batch(include_str!("schema.sql"))?;
         if !c.column_exists(None, "match_participants", "deep_json")? {
             c.execute_batch(
                 "ALTER TABLE match_participants ADD COLUMN deep_json TEXT NOT NULL DEFAULT '{}'",
             )?;
         }
-        Ok(Self(c))
+        Ok(())
     }
 
     fn read_match_participants(r: &rusqlite::Row) -> rusqlite::Result<ParticipantRecord> {
@@ -158,15 +185,41 @@ impl Storage {
         })
     }
     pub fn upsert_match(&mut self, v: &MatchRecord, raw: Option<&[u8]>) -> Result<()> {
+        let results = raw
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .map(|root| history_metrics_from_value(&root, |key| RESULT_FIELDS.contains(&key)));
+        self.upsert_match_with_details(v, raw, results.as_ref())
+    }
+
+    pub fn upsert_match_with_details(
+        &mut self,
+        v: &MatchRecord,
+        raw: Option<&[u8]>,
+        details: Option<&Details>,
+    ) -> Result<()> {
         let compressed = raw.map(|b| zstd::encode_all(b, 3)).transpose()?;
         let tx = self.0.transaction()?;
         tx.execute("insert into matches(game_id,platform_id,queue_id,game_version,game_creation,game_duration,winning_team_id,source,archived_at,raw_zstd) values(?,?,?,?,?,?,?,?,?,?) on conflict(platform_id,game_id) do update set queue_id=excluded.queue_id,game_version=excluded.game_version,game_creation=excluded.game_creation,game_duration=excluded.game_duration,winning_team_id=excluded.winning_team_id,source=excluded.source,archived_at=excluded.archived_at,raw_zstd=coalesce(excluded.raw_zstd,matches.raw_zstd)",params![v.game_id,v.platform_id,v.queue_id,v.game_version,v.game_creation,v.game_duration,v.winning_team_id,v.source,v.archived_at,compressed])?;
+        // A summary-only refresh keeps both the original raw blob and its result.
+        let mut previous = Details::new();
+        if raw.is_none() && details.is_none() {
+            Self::read_results(&tx, v, &mut previous)?;
+        }
+        let details = details.unwrap_or(&previous);
         tx.execute(
             "delete from match_participants where platform_id=? and game_id=?",
             params![v.platform_id, v.game_id],
         )?;
         for p in &v.participants {
-            tx.execute("insert or replace into match_participants(platform_id,game_id,puuid,riot_name,riot_tag,team_id,win,champion_id,champion_level,kills,deaths,assists,largest_multi_kill,largest_killing_spree,gold_earned,total_time_spent_dead,time_ccing_others,damage_dealt_to_turrets,total_damage_dealt_to_champions,physical_damage_dealt_to_champions,magic_damage_dealt_to_champions,true_damage_dealt_to_champions,total_damage_taken,physical_damage_taken,magic_damage_taken,true_damage_taken,damage_self_mitigated,total_heal,total_heals_on_teammates,total_damage_shielded_on_teammates,total_units_healed,items_json,augments_json,spells_json,premade_group_id,deep_json) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![v.platform_id,v.game_id,p.puuid,p.riot_name,p.riot_tag,p.team_id,p.win,p.champion_id,p.champion_level,p.kills,p.deaths,p.assists,p.largest_multi_kill,p.largest_killing_spree,p.gold_earned,p.total_time_spent_dead,p.time_ccing_others,p.damage_dealt_to_turrets,p.total_damage_dealt_to_champions,p.physical_damage_dealt_to_champions,p.magic_damage_dealt_to_champions,p.true_damage_dealt_to_champions,p.total_damage_taken,p.physical_damage_taken,p.magic_damage_taken,p.true_damage_taken,p.damage_self_mitigated,p.total_heal,p.total_heals_on_teammates,p.total_damage_shielded_on_teammates,p.total_units_healed,serde_json::to_string(&p.items)?,serde_json::to_string(&p.augments)?,serde_json::to_string(&p.spells)?,p.premade_group_id,serde_json::json!({"excluded_from_analysis":p.excluded_from_analysis,"solo_kills":p.solo_kills,"double_kills":p.double_kills,"triple_kills":p.triple_kills,"quadra_kills":p.quadra_kills,"penta_kills":p.penta_kills,"largest_critical_strike":p.largest_critical_strike,"snowballs_hit":p.snowballs_hit,"turret_kills":p.turret_kills,"kills_near_enemy_turret":p.kills_near_enemy_turret,"kills_under_own_turret":p.kills_under_own_turret,"spell1_casts":p.spell1_casts,"spell2_casts":p.spell2_casts,"spell3_casts":p.spell3_casts,"spell4_casts":p.spell4_casts,"effective_heal_and_shielding":p.effective_heal_and_shielding}).to_string()])?;
+            let mut deep = serde_json::json!({"excluded_from_analysis":p.excluded_from_analysis,"solo_kills":p.solo_kills,"double_kills":p.double_kills,"triple_kills":p.triple_kills,"quadra_kills":p.quadra_kills,"penta_kills":p.penta_kills,"largest_critical_strike":p.largest_critical_strike,"snowballs_hit":p.snowballs_hit,"turret_kills":p.turret_kills,"kills_near_enemy_turret":p.kills_near_enemy_turret,"kills_under_own_turret":p.kills_under_own_turret,"spell1_casts":p.spell1_casts,"spell2_casts":p.spell2_casts,"spell3_casts":p.spell3_casts,"spell4_casts":p.spell4_casts,"effective_heal_and_shielding":p.effective_heal_and_shielding});
+            if let Some(row) = details.get(&p.puuid) {
+                for key in RESULT_FIELDS {
+                    if let Some(value) = row.get(key) {
+                        deep[key] = (*value).into();
+                    }
+                }
+            }
+            tx.execute("insert or replace into match_participants(platform_id,game_id,puuid,riot_name,riot_tag,team_id,win,champion_id,champion_level,kills,deaths,assists,largest_multi_kill,largest_killing_spree,gold_earned,total_time_spent_dead,time_ccing_others,damage_dealt_to_turrets,total_damage_dealt_to_champions,physical_damage_dealt_to_champions,magic_damage_dealt_to_champions,true_damage_dealt_to_champions,total_damage_taken,physical_damage_taken,magic_damage_taken,true_damage_taken,damage_self_mitigated,total_heal,total_heals_on_teammates,total_damage_shielded_on_teammates,total_units_healed,items_json,augments_json,spells_json,premade_group_id,deep_json) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![v.platform_id,v.game_id,p.puuid,p.riot_name,p.riot_tag,p.team_id,p.win,p.champion_id,p.champion_level,p.kills,p.deaths,p.assists,p.largest_multi_kill,p.largest_killing_spree,p.gold_earned,p.total_time_spent_dead,p.time_ccing_others,p.damage_dealt_to_turrets,p.total_damage_dealt_to_champions,p.physical_damage_dealt_to_champions,p.magic_damage_dealt_to_champions,p.true_damage_dealt_to_champions,p.total_damage_taken,p.physical_damage_taken,p.magic_damage_taken,p.true_damage_taken,p.damage_self_mitigated,p.total_heal,p.total_heals_on_teammates,p.total_damage_shielded_on_teammates,p.total_units_healed,serde_json::to_string(&p.items)?,serde_json::to_string(&p.augments)?,serde_json::to_string(&p.spells)?,p.premade_group_id,deep.to_string()])?;
         }
         tx.commit()?;
         Ok(())
@@ -226,6 +279,24 @@ impl Storage {
         let version = self.0.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         Ok((self.0.total_changes(), version))
     }
+    /// Riot match ID, e.g. HN1_7.
+    pub fn has_match(&self, match_id: &str) -> Result<bool> {
+        let Some((platform, id)) = match_id.rsplit_once('_') else {
+            return Ok(false);
+        };
+        let Ok(id) = id.parse::<i64>() else {
+            return Ok(false);
+        };
+        self.has_match_key(platform, id)
+    }
+
+    pub fn has_match_key(&self, platform: &str, id: i64) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT 1 FROM matches WHERE platform_id=?1 AND game_id=?2 LIMIT 1")?
+            .exists((platform, id))?)
+    }
+
     pub fn raw(&self, platform: &str, id: i64) -> Result<Option<Vec<u8>>> {
         let b: Option<Vec<u8>> = self
             .0
@@ -539,6 +610,11 @@ fn disk_wal_and_platform_isolation() -> Result<()> {
     }
     drop(db);
     let db = Storage::open(&file)?;
+    assert_eq!(
+        db.0.query_row("pragma foreign_keys", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert!(db.0.query_row("pragma busy_timeout", [], |r| r.get::<_, i64>(0))? > 0);
     assert_eq!(db.db_stats()?.0, 2);
     assert_eq!(db.raw("B", 77)?.unwrap(), b"B");
     drop(db);
@@ -547,10 +623,34 @@ fn disk_wal_and_platform_isolation() -> Result<()> {
 }
 impl Storage {
     pub fn details(&self, m: &MatchRecord) -> Result<Details> {
-        Ok(match self.raw(&m.platform_id, m.game_id)? {
+        let mut details = match self.raw(&m.platform_id, m.game_id)? {
             Some(raw) => core_model::details(&raw)?,
             None => Details::new(),
-        })
+        };
+        Self::read_results(&self.0, m, &mut details)?;
+        Ok(details)
+    }
+
+    fn read_results(c: &Connection, m: &MatchRecord, details: &mut Details) -> Result<()> {
+        let mut stmt = c.prepare_cached(
+            "SELECT puuid, deep_json FROM match_participants WHERE platform_id=? AND game_id=?",
+        )?;
+        let mut rows = stmt.query((&m.platform_id, m.game_id))?;
+        while let Some(row) = rows.next()? {
+            let deep: serde_json::Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            for key in RESULT_FIELDS {
+                if let Some(n) = deep[key]
+                    .as_f64()
+                    .or_else(|| deep[key].as_bool().map(u8::from).map(f64::from))
+                {
+                    details
+                        .entry(row.get(0)?)
+                        .or_default()
+                        .insert(key.into(), n);
+                }
+            }
+        }
+        Ok(())
     }
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self
@@ -623,6 +723,19 @@ fn kit_fixture() -> Result<MetaSnapshot> {
     high.ids = vec![4, 32];
     m.bands.get_mut("high").unwrap()[0].spells.push(high);
     Ok(m)
+}
+
+#[test]
+fn independent_kit_bands() -> Result<()> {
+    let mut m = kit_fixture()?;
+    m.bands.get_mut("high").unwrap()[0].id = 69;
+    let high = m.kit.bands.get_mut("high").unwrap();
+    high.clear();
+    high.insert(69, Default::default());
+    let db = Storage::open(":memory:")?;
+    db.save_meta_snapshot(&m)?;
+    assert!(kit_complete(&m));
+    Ok(())
 }
 
 #[test]
@@ -841,5 +954,44 @@ fn review_archive_boundary() -> Result<()> {
     assert!(db.reviews("HN1", "owner").is_err());
     db.0.execute_batch(include_str!("schema.sql"))?;
     assert!(db.reviews("HN1", "owner").is_ok());
+    Ok(())
+}
+
+#[test]
+fn stored_results_and_presence() -> Result<()> {
+    let mut db = Storage::open(":memory:")?;
+    let m = MatchRecord {
+        platform_id: "HN1".into(),
+        game_id: 7,
+        participants: vec![ParticipantRecord {
+            puuid: "p".into(),
+            win: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!db.has_match("HN1_7")?);
+    db.upsert_match(&m, None)?;
+    assert!(db.has_match("HN1_7")?);
+    assert!(!db.has_match("HN2_7")?);
+    let result = |db: &Storage| -> Result<ParticipantResult> {
+        Ok(participant_result(
+            &m.participants[0],
+            Some(&db.details(&m)?),
+        ))
+    };
+    assert_eq!(result(&db)?, ParticipantResult::Win);
+    let mut d = Details::new();
+    ParticipantResult::Remake.write_to(&mut d, "p");
+    db.upsert_match_with_details(&m, None, Some(&d))?;
+    db.upsert_match(&m, None)?;
+    assert_eq!(result(&db)?, ParticipantResult::Remake);
+    let raw = br#"{"endOfGameResult":"Abort_Test","participants":[{"puuid":"p","win":true}]}"#;
+    db.upsert_match(&m, Some(raw))?;
+    db.0.execute("UPDATE matches SET raw_zstd=NULL", [])?;
+    assert_eq!(result(&db)?, ParticipantResult::Abort);
+    db.0.execute("UPDATE matches SET raw_zstd=x'01'", [])?;
+    assert!(db.has_match("HN1_7")?);
+    assert!(db.raw("HN1", 7).is_err());
     Ok(())
 }

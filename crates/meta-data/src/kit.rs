@@ -123,14 +123,29 @@ fn complete(
     Ok(meta)
 }
 
+fn missing_single(path: &str, error: &str) -> bool {
+    path.ends_with("-single-augments.json") && error == "HTTP 404"
+}
+
 fn read_next<T: DeserializeOwned>(
     remaining: &mut &[String],
     fetch: &mut impl FnMut(&str, &[String]) -> ResultBytes,
 ) -> Result<T> {
     let (path, rest) = remaining.split_first().ok_or("ARAMKit 下载列表不完整")?;
-    let value = read(&mut |p| fetch(p, remaining), path.clone())?;
+    let value = read(&mut |p| fetch(p, remaining), path.clone());
     *remaining = rest;
-    Ok(value)
+    value
+}
+
+fn read_single(
+    remaining: &mut &[String],
+    fetch: &mut impl FnMut(&str, &[String]) -> ResultBytes,
+) -> Result<Single> {
+    let path = remaining.first().ok_or("ARAMKit 下载列表不完整")?;
+    match read_next(remaining, fetch) {
+        Err(e) if missing_single(path, &e.to_string()) => Ok(Single::default()),
+        result => result,
+    }
 }
 
 fn read<T: DeserializeOwned>(get: &mut impl FnMut(&str) -> ResultBytes, path: String) -> Result<T> {
@@ -175,10 +190,7 @@ fn load_planned(
         format!("{}/zh-CN/resources/augments.json", kit.resource_path),
     )?;
     for (&id, a) in &resources {
-        if id <= 0
-            || a.name.trim().is_empty()
-            || !matches!(a.rarity.as_str(), "silver" | "gold" | "prismatic")
-        {
+        if id <= 0 || a.name.trim().is_empty() || a.rarity.trim().is_empty() {
             return Err(format!("ARAMKit 海克斯 {id} 名称或品质无效").into());
         }
         out.assets.push(Asset {
@@ -204,11 +216,14 @@ fn load_planned(
         if rankings.rows.is_empty() || rankings.rows.iter().any(|h| !seen.insert(h.id)) {
             return Err(format!("ARAMKit {band} 英雄榜为空或 ID 重复").into());
         }
-        if band == "high" && !seen.iter().eq(out.equipment.keys()) {
-            return Err("ARAMKit 全分段与高分段英雄 ID 不一致".into());
-        }
-        // One resource, two rankings and four detail files per champion.
-        let total = 3 + rankings.rows.len() * 4;
+        // The second ranking supplies the final total for unequal bands.
+        let total = 3 + 2
+            * (rankings.rows.len()
+                + if band == "all" {
+                    rankings.rows.len()
+                } else {
+                    out.champions.len()
+                });
         let mut processed = || {
             done += 1;
             progress(KitProgress::Files { done, total });
@@ -228,7 +243,7 @@ fn load_planned(
             let id = row.id;
             let detail: Detail = read_next(&mut remaining, &mut fetch)?;
             processed();
-            let single = read_next(&mut remaining, &mut fetch)?;
+            let single = read_single(&mut remaining, &mut fetch)?;
             processed();
             let (hero, mut extra) = assemble(row, detail, single, &resources, band)
                 .map_err(|e| format!("ARAMKit {band} 英雄 {id}：{e}"))?;
@@ -376,7 +391,7 @@ struct Starter {
     #[serde(flatten)]
     stats: Stats,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Single {
     items: Vec<SingleItems>,
     builds: Vec<SingleBuilds>,
@@ -653,6 +668,31 @@ mod tests {
         let current: KitStats = serde_json::from_slice(&serde_json::to_vec(&restored)?)?;
         assert_eq!(current.sync_date(), kit.date);
         Ok(())
+    }
+
+    #[test]
+    fn optional_single_and_future_rarity() {
+        let paths = ["1-single-augments.json".to_string(), "2.json".into()];
+        assert!(read_single(&mut paths.as_slice(), &mut |_, _| Err("HTTP 503".into())).is_err());
+        let mut rest = paths.as_slice();
+        let single: Single = read_single(&mut rest, &mut |_, _| Err("HTTP 404".into())).unwrap();
+        assert!(single.items.is_empty() && single.builds.is_empty());
+        assert!(read_next::<Single>(&mut rest, &mut |_, _| Err("HTTP 404".into())).is_err());
+        let err = load(
+            "16.25",
+            KitStats::default(),
+            |p| {
+                if p.ends_with("augments.json") {
+                    Ok(br#"{"1":{"name":"New","rarity":"diamond"}}"#.to_vec())
+                } else {
+                    Err("ranking".into())
+                }
+            },
+            |_| {},
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), "ranking");
     }
 
     #[test]

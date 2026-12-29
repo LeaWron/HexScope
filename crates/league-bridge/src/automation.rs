@@ -129,7 +129,14 @@ fn pool_and_settings() -> Result<()> {
 }
 impl LcuClient {
     pub(super) fn read(&self, path: &str) -> Result<Value> {
-        Ok(self.request(path, false)?.json()?)
+        let kind = match path {
+            "/lol-game-data/assets/v1/queues.json" => DiagRequest::Queues,
+            "/lol-lobby/v2/lobby" => DiagRequest::Lobby,
+            "/lol-gameflow/v1/session" => DiagRequest::Flow,
+            "/lol-champ-select/v1/session" => DiagRequest::Draft,
+            _ => return Ok(self.request(path, false)?.json()?),
+        };
+        diag::measure(kind, || Ok(self.request(path, false)?.json()?))
     }
     fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
         #[cfg(all(test, not(windows)))]
@@ -320,6 +327,8 @@ impl Actions for Guarded<'_> {
 #[derive(Default)]
 pub(super) struct Flow {
     pub(super) watch_draft: bool,
+    pub(super) lobby: Option<Value>,
+    pub(super) draft_flow: Option<Value>,
     pub(super) draft_session: Option<Value>,
     pub(super) selection: Option<Selection>,
     pub(super) blocked: bool,
@@ -393,20 +402,22 @@ fn swappable(
     Ok(ids)
 }
 
-pub(super) fn same_game(s: &Value, flow: &Value) -> bool {
+// None rejects a malformed/conflicting proof. Some(None) is consistent but lacks a positive ID.
+pub(super) fn game_id(s: &Value, flow: &Value) -> Option<Option<i64>> {
     let mut game = None;
     for field in [&s["gameId"], &flow["gameData"]["gameId"], &flow["gameId"]] {
         if field.is_null() {
             continue;
         }
-        let Some(id) = pick::number(field) else {
-            return false;
-        };
+        let id = pick::number(field)?;
         if id > 0 && game.replace(id).is_some_and(|old| old != id) {
-            return false;
+            return None;
         }
     }
-    true
+    Some(game)
+}
+pub(super) fn same_game(s: &Value, flow: &Value) -> bool {
+    game_id(s, flow).is_some()
 }
 
 impl Selection {
@@ -553,6 +564,7 @@ impl Flow {
             }
             "Lobby" if cfg.honor || cfg.search => {
                 let lobby = c.read("/lol-lobby/v2/lobby")?;
+                self.lobby = Some(lobby.clone());
                 self.party = lobby["members"]
                     .as_array()
                     .into_iter()
@@ -692,13 +704,16 @@ impl Flow {
                 }
                 if cfg.spells && self.patched != Some(key) {
                     let q = c.read("/lol-gameflow/v1/session")?;
+                    if self.watch_draft {
+                        self.draft_flow = Some(q.clone());
+                    }
                     if q.get("phase").is_some_and(|p| p != "ChampSelect")
                         || !same_game(&session, &q)
                     {
                         return Ok(());
                     }
                     let queue = queue_id(&session, &q).ok_or("队列未知")?;
-                    if !matches!(ready::mode(queue), 450 | 2400) {
+                    if queue != 450 && !core_model::is_hex_queue(i64::from(queue)) {
                         return Ok(());
                     }
                     let ids = if cfg.spell_strategy == 1 {

@@ -1,4 +1,5 @@
 use super::*;
+const INVENTORY_TTL: Duration = Duration::from_secs(12);
 use league_bridge::inventory::{self, Snapshot};
 
 // championName can be localized as either the title or the personal name.
@@ -55,15 +56,12 @@ impl Inventory {
     }
     pub(super) fn current_skills(&self, win: Window) -> Option<inventory::Skills> {
         let (at, _) = self.observed.as_ref()?;
-        (self.window == Some(win) && self.error.is_none() && at.elapsed() < Duration::from_secs(4))
+        (self.window == Some(win) && self.error.is_none() && at.elapsed() < INVENTORY_TTL)
             .then_some(self.review?.1)
     }
     pub(super) fn signal(&self, win: Window) -> Option<(u8, bool, bool)> {
         let (at, v) = self.observed.as_ref()?;
-        if self.error.is_some()
-            || self.window != Some(win)
-            || at.elapsed() >= Duration::from_secs(4)
-        {
+        if self.error.is_some() || self.window != Some(win) || at.elapsed() >= INVENTORY_TTL {
             return None;
         }
         Some((v.level?, v.dead?, self.opening))
@@ -76,7 +74,7 @@ impl Inventory {
             return (None, "等待游戏前台".into());
         }
         if let Some((at, v)) = &self.observed
-            && at.elapsed() < Duration::from_secs(4)
+            && at.elapsed() < INVENTORY_TTL
         {
             return (
                 Some(&v.ids),
@@ -124,7 +122,7 @@ impl Inventory {
                 self.opening = v.level == Some(3)
                     && v.seconds <= 60.
                     && self.observed.as_ref().is_some_and(|(at, old)| {
-                        at.elapsed() < Duration::from_secs(4) && old.level == Some(3)
+                        at.elapsed() < INVENTORY_TTL && old.level == Some(3)
                     });
                 self.clock = Some(v.seconds);
                 self.level = v.level;
@@ -142,7 +140,7 @@ impl Inventory {
                     }
                 }
                 self.error = Some(e);
-                self.failures = (self.failures + 1).min(4);
+                self.failures = (self.failures + 1).min(2);
                 self.next = Some(Instant::now() + Duration::from_secs(1 << self.failures));
             }
         }
@@ -225,6 +223,12 @@ fn inventory_lifecycle() {
     i.finish(1, now, Err("局内连接中断"));
     assert_eq!(i.view(w).0, Some([1].as_slice()));
     i.observed.as_mut().unwrap().0 -= Duration::from_secs(5);
+    for _ in 0..3 {
+        i.finish(1, now, Err("局内连接中断"));
+        assert!(i.next.unwrap() <= Instant::now() + Duration::from_secs(4));
+        assert_eq!(i.view(w).0, Some([1].as_slice()));
+    }
+    i.observed.as_mut().unwrap().0 -= Duration::from_secs(7);
     assert!(i.view(w).0.is_none());
     i.finish(1, now, reply(1.));
     assert!(i.view(w).0.is_none());

@@ -110,7 +110,7 @@ impl Session {
             .clicks
             .pending
             .as_ref()
-            .is_some_and(|p| now.saturating_duration_since(p.at) < Duration::from_millis(1500))
+            .is_some_and(|p| now.saturating_duration_since(p.at) < overlay_ocr::CHOICE_TTL)
         {
             return;
         }
@@ -121,7 +121,7 @@ impl Session {
             && !self.shop_open(*w)
             && now
                 .checked_duration_since(*at)
-                .is_some_and(|age| age < Duration::from_millis(640))
+                .is_some_and(|age| age < overlay_ocr::CHOICE_TTL)
             && ids
                 .iter()
                 .copied()
@@ -153,7 +153,7 @@ impl Session {
                 && !self.paused
                 && !self.shop_open(*w)
                 && self.revision == *r
-                && t.elapsed() < Duration::from_millis(640)
+                && t.elapsed() < overlay_ocr::CHOICE_TTL
         }) else {
             self.clicks = Clicks::default();
             return;
@@ -199,7 +199,7 @@ impl Session {
             .clicks
             .pending
             .take()
-            .filter(|p| p.revision == r && p.at.elapsed() < Duration::from_millis(1500))
+            .filter(|p| p.revision == r && p.at.elapsed() < overlay_ocr::CHOICE_TTL)
         {
             let mut accept = false;
             let keep = match frame {
