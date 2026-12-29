@@ -57,7 +57,7 @@ pub(crate) fn public_row(app: &Dashboard, r: &Recommendation) -> bool {
     let Some(id) = r.augment.filter(|id| *id > 0) else {
         return false;
     };
-    app.meta.source == "aramkit"
+    crate::metaui::has_augment_stats(&app.meta)
         && app.dict.source == "cdragon"
         && pairs::version(&app.dict.patch_version, &app.meta.patch_version)
         && matching_title(app, id)
@@ -144,7 +144,7 @@ impl Dashboard {
     pub(crate) fn joint_stats(&self, hero: i64) -> Arc<Stats> {
         let mut cache = self.joint.0.borrow_mut();
         if hero <= 0
-            || self.meta.source != "aramkit"
+            || !crate::metaui::has_augment_stats(&self.meta)
             || self.dict.source != "cdragon"
             || !pairs::version(&self.dict.patch_version, &self.meta.patch_version)
         {
@@ -174,12 +174,11 @@ impl Dashboard {
                 let row = (mine.next().is_none()
                     && !p.excluded_from_analysis
                     && p.champion_id == hero
-                    && p.platform_id == m.platform_id
+                    && core_model::same_platform(&p.platform_id, &m.platform_id)
                     && p.game_id == m.game_id
-                    && matches!(m.winning_team_id, 100 | 200)
-                    && matches!(p.team_id, 100 | 200)
-                    && core_model::participant_result(p, None).counted_win()
-                        == Some(p.team_id == m.winning_team_id)
+                    && m.winning_team_id > 0
+                    && p.team_id > 0
+                    && core_model::participant_result(p, None).counted_win() == Some(p.team_id == m.winning_team_id)
                     && league_bridge::public_identity(&p.puuid, &p.riot_name))
                 .then_some((m, p));
                 loaded
@@ -426,7 +425,7 @@ impl Stats {
         let mut sides = BTreeSet::new();
         for row in g["participants"].as_array()? {
             let team = row["teamId"].as_i64()?;
-            if !matches!(team, 100 | 200)
+            if team <= 0
                 || row["win"]
                     .as_bool()
                     .is_some_and(|win| win != (team == m.winning_team_id))
@@ -435,7 +434,7 @@ impl Stats {
             }
             sides.insert(team);
         }
-        if sides.len() != 2 {
+        if sides.len() < 2 || !sides.contains(&m.winning_team_id) {
             return None;
         }
         if let Some(teams) = g["teams"].as_array() {
@@ -452,8 +451,7 @@ impl Stats {
             .iter()
             .filter(|v| v["puuid"] == p.puuid);
         let v = mine.next()?;
-        let details =
-            core_model::history_metrics_from_value(&root, |k| k == core_model::MATCH_RESULT);
+        let details = core_model::history_metrics_from_value(&root, |k| k == core_model::MATCH_RESULT);
         let win = core_model::participant_result(p, Some(&details)).counted_win()?;
         if mine.next().is_some()
             || g["gameId"] != m.game_id

@@ -87,7 +87,7 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
     if let Some(old) = old {
         let parts = old.patch_version.split('.').collect::<Vec<_>>();
         if old.source != "cdragon"
-            || parts.len() != 3
+            || !(2..=4).contains(&parts.len())
             || parts
                 .iter()
                 .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
@@ -141,12 +141,22 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
         "maps/modespecificdata/cherry",
         "data/maps/shipping/map30/map30",
     ] {
-        let data: serde_json::Value = get(&c, &format!("{cd}/game/{file}.bin.json"))?;
-        for aug in data
-            .as_object()
-            .ok_or_else(|| format!("CDragon {file}.bin.json 校验：缺少技能数据"))?
-            .values()
-        {
+        let data = match network::optional_formula(&c, &format!("{cd}/game/{file}.bin.json")) {
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                eprintln!("CDragon {file}.bin.json 缺失或格式无效");
+                continue;
+            }
+            Err(error) => {
+                eprintln!("CDragon {file}.bin.json 加载失败：{error}");
+                continue;
+            }
+        };
+        let Some(entries) = data.as_object() else {
+            eprintln!("CDragon {file}.bin.json 格式无效");
+            continue;
+        };
+        for aug in entries.values() {
             if let Some(id) = aug["AugmentPlatformId"].as_i64() {
                 spells
                     .entry(id)
@@ -415,23 +425,33 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
             });
         }
     }
-    if cd == CD && version(&c, &cd)? != out.patch_version {
+    if version(&c, &cd)? != out.patch_version {
         return Err("CDragon content-metadata.json 校验：同步期间版本变化".into());
     }
     validate_formulas(&out)?;
     Ok(out)
 }
 
-// Transport failures already propagate via get(). Also reject successful but incomplete feeds.
+// Validate the merged dictionary independently of optional pack availability.
 fn validate_formulas(out: &MetaSnapshot) -> Result<()> {
     for kind in ["item/", "augment/"] {
-        if !out.assets.iter().any(|a| {
-            a.icon.starts_with(kind)
-                && a.id > 0
-                && !a.name.trim().is_empty()
-                && !a.description.trim().is_empty()
-                && !a.description.contains("待确认")
-        }) {
+        let mut total = 0;
+        let mut usable = 0;
+        for asset in out.assets.iter().filter(|a| a.icon.starts_with(kind)) {
+            total += 1;
+            let desc = asset.description.trim();
+            if asset.id > 0
+                && !asset.name.trim().is_empty()
+                && !desc.is_empty()
+                && !desc.contains("{{")
+                && !desc.contains("}}")
+                && !desc.contains('@')
+            {
+                usable += 1;
+            }
+        }
+        // A few incomplete rows are tolerable, but a majority must be usable.
+        if usable * 2 <= total {
             return Err(format!("CDragon 字典校验：缺少有效条目 {kind}").into());
         }
     }
@@ -512,11 +532,15 @@ fn incomplete_dictionary() {
         rarity: None,
     });
     let mut valid = m.clone();
-    valid.assets[0].description = "增加攻击力".into();
+    valid.assets[0].description = "Damage 待确认".into();
     let mut item = valid.assets[0].clone();
     item.icon = "item/test".into();
     valid.assets.push(item);
     validate_formulas(&valid).unwrap();
+    valid.assets[1].description = "  ".into();
+    assert!(validate_formulas(&valid).is_err());
+    valid.assets[1].description = "Damage @Value@".into();
+    assert!(validate_formulas(&valid).is_err());
     assert_eq!(
         validate_examples(&m).unwrap_err().to_string(),
         "公式数据不完整 augment 3048"

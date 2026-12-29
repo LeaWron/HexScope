@@ -40,7 +40,7 @@ impl Drop for Assist {
 }
 struct Job {
     band: usize,
-    unique_hero: bool,
+
     me: String,
     patch: String,
     // Serialize our own lease probes: PickLease intentionally fails closed on contention.
@@ -54,7 +54,7 @@ impl Job {
     fn new(lease: PickLease, me: String, patch: String, band: usize) -> Arc<Self> {
         Arc::new(Self {
             band,
-            unique_hero: lease.unique_hero(),
+
             me,
             patch,
             lease,
@@ -153,27 +153,10 @@ impl Assist {
             .assets
             .iter()
             .filter(|a| a.id > 0 && a.icon.starts_with("augment/") && belongs(a.id, &a.name))
-            .take(4097)
-            .map(|a| core_model::Asset {
-                id: a.id,
-                name: a.name.clone(),
-                icon: "augment/".into(),
-                summary: String::new(),
-                description: String::new(),
-                price: None,
-                // Retain tiers only for unambiguous current-hero statistics.
-                rarity: a.rarity.clone().filter(|tier| {
-                    h.augments.iter().filter(|r| r.id == a.id).count() == 1
-                        && stats
-                            .assets
-                            .iter()
-                            .filter(|r| r.icon.starts_with("augment/") && r.id == a.id)
-                            .map(|r| (&r.name, r.rarity.as_ref()))
-                            .eq([(&a.name, Some(tier))])
-                }),
-            })
+            .cloned()
             .collect();
-        if names.assets.is_empty() || names.assets.len() > 4096 || h.augments.len() > 4096 {
+        job.session.lock().unwrap().prepare_search(&names, h);
+        if names.assets.is_empty() {
             self.status = "缺少可用词典或统计，请同步数据";
             return;
         }
@@ -386,9 +369,8 @@ fn local_titles<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     names
         .map(str::trim)
-        .filter(|s| s.chars().count() >= 2 && s.chars().any(|c| ('一'..='鿿').contains(&c)))
+        .filter(|s| !s.is_empty())
         .filter(|&s| seen.insert(s))
-        .take(1024)
         .map(str::to_owned)
         .collect()
 }
@@ -421,10 +403,10 @@ impl Work {
         let active = std::cell::Cell::new(false);
         std::thread::scope(|scope| {
             #[cfg(windows)]
-            if self.context.compatible {
-                scope.spawn(|| self.watch_clicks());
+            {
+                let hints = screen.hint_events();
+                scope.spawn(|| self.watch_clicks(hints));
             }
-            scope.spawn(|| self.observe());
             scope.spawn(|| self.heartbeat());
             screen.set_titles(&titles);
             poll(
@@ -440,11 +422,8 @@ impl Work {
                             session.transition(None);
                             sample.set(None);
                             return Err("未检测到前台游戏窗口".into());
-                        } else if win.is_some_and(|w| session.shop_open(w)) {
-                            // The empty frame resets the two-frame tracker and hides bars.
-                            sample.set(None);
-                            return Ok((Vec::new(), 1.));
                         }
+
                         session.revision
                     };
                     let previous = sample.replace(win.map(|w| (Instant::now(), w, rev)));
@@ -498,8 +477,8 @@ impl Work {
                             .filter(|(_, _, r)| active.get() && *r == session.revision)
                             .map(|(t, w, _)| (t, w, view.last_ids.clone()));
                         session.update_offer(next_offer);
+                        session.evidence(&self.dict, sample.get(), &view.evidence);
                         if self.context.compatible {
-                            session.evidence(&self.dict, sample.get(), &view.evidence);
                             session.snapshot(&self.dict);
                             session.remember();
                         }
@@ -848,9 +827,7 @@ impl Dashboard {
             if let Some(issue) = view.last_issue.filter(|&s| s != view.status) {
                 ui.text(format!("上次识别 · {issue}")).muted();
             }
-            self.assist
-                .controls
-                .panel(ui, j, self.network.saved.clone(), cards, &last);
+            self.assist.controls.panel(ui, j, cards, &last);
         }
         let (edit, import) = self.assist_results(ui, index, &view, &last);
         if let Some(i) = index {
@@ -1097,21 +1074,18 @@ mod tests {
     }
 
     #[test]
-    fn titles_are_bounded_and_context_local() {
+    fn titles_are_unbounded_and_context_local() {
         assert_eq!(
             local_titles([" 红叶 ", "红叶", "A2", "青云", "雪"].into_iter()),
-            ["红叶", "青云"]
+            ["红叶", "A2", "青云", "雪"]
         );
-        assert!(local_titles(["ABC"].into_iter()).is_empty());
+        assert_eq!(local_titles(["ABC"].into_iter()), ["ABC"]);
         assert_eq!(
             local_titles(["升级：耀光", "属性！", "123，木头人"].into_iter()),
             ["升级：耀光", "属性！", "123，木头人"]
         );
         let names: Vec<_> = ('一'..='鿿').take(1025).map(|c| format!("白{c}")).collect();
-        assert_eq!(
-            local_titles(names.iter().map(String::as_str)),
-            names[..1024]
-        );
+        assert_eq!(local_titles(names.iter().map(String::as_str)), names[..]);
     }
 
     fn check_panels(h: &ChampionMeta, d: &MetaSnapshot, view: &View) -> crate::Result<()> {

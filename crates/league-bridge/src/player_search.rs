@@ -203,7 +203,7 @@ impl Session {
             || !s
                 .owner
                 .as_ref()
-                .is_some_and(|(a, r)| a == &self.owner && r == &self.client.c.platform_id)
+                .is_some_and(|(a, r)| a == &self.owner && core_model::same_platform(r, &self.client.c.platform_id))
             || !s.privacy.current().is_some_and(|c| {
                 Arc::ptr_eq(c, &self.client)
                     || self.live.is_none()
@@ -393,26 +393,7 @@ impl<T> Job<T> {
         Some(result)
     }
 }
-// Keep aliases aligned with app::platform_code, restricted to named CN regions.
-pub(super) fn cn_region(raw: &str) -> Option<String> {
-    let id = raw.trim().to_ascii_uppercase();
-    let code = ["TENCENT_", "TENCENT-", "CN_", "CN-"]
-        .iter()
-        .find_map(|prefix| id.strip_prefix(prefix))
-        .unwrap_or(&id);
-    match code {
-        "NJ100" | "GZ100" | "CQ100" | "TJ100" | "TJ101" | "HN1" | "HN10" | "HN2" | "BGP1"
-        | "BGP2" | "PBE" | "PREPBE" => Some(code.to_owned()),
-        _ => None,
-    }
-}
-
-pub(super) fn same_platform(a: &str, b: &str) -> bool {
-    if a.eq_ignore_ascii_case(b) && a.bytes().all(|c| c.is_ascii_alphanumeric()) {
-        return !a.is_empty() && !a.eq_ignore_ascii_case("TENCENT");
-    }
-    cn_region(a).is_some_and(|code| cn_region(b).as_ref() == Some(&code))
-}
+pub(super) use core_model::{cn_region, same_platform};
 
 pub(super) fn same_region(v: &Value, r: &str) -> bool {
     same_platform(r, r)
@@ -421,7 +402,7 @@ pub(super) fn same_region(v: &Value, r: &str) -> bool {
                 x.as_str().is_some_and(|p| {
                     p.is_empty()
                         || same_platform(p, r)
-                        || (p.eq_ignore_ascii_case("TENCENT") && sgp_base_url(r).is_some())
+                        || (p.eq_ignore_ascii_case("TENCENT") && cn_region(r).is_some())
                 })
             })
         })
@@ -528,7 +509,7 @@ impl LiveTarget {
             .filter(|m| m.source == "sgp" && m.archived_at > 0)
             .map(|m| (m, None));
         for (m, values) in recent.chain(saved) {
-            if m.platform_id != platform
+            if !core_model::same_platform(&m.platform_id, &platform)
                 || m.game_id <= 0
                 || m.game_id == self.game
                 || m.game_creation <= 0
@@ -543,7 +524,7 @@ impl LiveTarget {
             let Some(q) = matches.next() else { continue };
             if matches.next().is_some()
                 || q.game_id != m.game_id
-                || q.platform_id != m.platform_id
+                || !core_model::same_platform(&q.platform_id, &m.platform_id)
                 || !public_identity(&self.id, &q.riot_name)
             {
                 continue;
@@ -616,7 +597,7 @@ impl BridgeWorker {
             same_platform(region, &c.c.platform_id)
                 && s.owner
                     .as_ref()
-                    .is_some_and(|(id, r)| id == account && r == &c.c.platform_id)
+                    .is_some_and(|(id, r)| id == account && core_model::same_platform(r, &c.c.platform_id))
         })
     }
 
@@ -779,7 +760,7 @@ fn submit(
     }
     let s = state.lock().unwrap();
     let client = s.privacy.current().ok_or(Unavailable)?.clone();
-    if client.c.platform_id != platform {
+    if !core_model::same_platform(&client.c.platform_id, &platform) {
         return Err(Stale);
     }
     let session = Session {
@@ -1117,7 +1098,7 @@ impl Summary {
             .load_valid_session_cache(now())
             .map_err(|_| Unavailable)?
             .ok_or(Unavailable)?;
-        if cache.puuid != ctx.owner || cache.platform_id != *region {
+        if cache.puuid != ctx.owner || !core_model::same_platform(&cache.platform_id, &region) {
             return Err(Stale);
         }
         let expiry = cache.expires_at;
@@ -1159,21 +1140,37 @@ impl Summary {
         }
         let mut records = Vec::new();
         let mut stats = Metrics::new();
+        let mut positions = Vec::with_capacity(games.len());
         for raw in &games {
-            let mut m = older::checked_match(region, &self.id, raw.get().as_bytes())
-                .map_err(|_| Malformed)?;
-            let mut ids = HashSet::new();
-            if !m.participants.iter().all(|q| ids.insert(q.puuid.clone())) {
-                return Err(Malformed);
-            }
             let body: Value = serde_json::from_str(raw.get()).map_err(|_| Malformed)?;
             let info = body
                 .get("json")
                 .or_else(|| body.get("info"))
                 .unwrap_or(&body);
-            let published = info["participants"].as_array().ok_or(Malformed)?;
-            if !disclosed(info) || !disclosed(&body) {
+            positions.push(pick::number(&info["gameId"]).unwrap_or_default());
+            if !disclosed(info) || !disclosed(&body) || !disclosed(&body["metadata"]) {
                 return Err(Hidden);
+            }
+            let published = info["participants"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for row in published.iter().filter(|p| p["puuid"] == self.id) {
+                if !disclosed(row) {
+                    return Err(Hidden);
+                }
+                if !same_region(row, region) {
+                    return Err(Stale);
+                }
+            }
+            let mut m = match older::checked_match(region, &self.id, raw.get().as_bytes()) {
+                Ok(m) => m,
+                Err(older::Error::Invalid) => continue,
+                Err(_) => return Err(Malformed),
+            };
+            let mut ids = HashSet::new();
+            if !m.participants.iter().all(|q| ids.insert(q.puuid.clone())) {
+                continue;
             }
             m.participants.retain(|q| {
                 public_identity(&q.puuid, &q.riot_name)
@@ -1186,7 +1183,7 @@ impl Summary {
                                 .any(|row| row["puuid"] == q.puuid && disclosed(row)))
             });
             if !m.participants.iter().any(|q| q.puuid == self.id) {
-                return Err(Malformed);
+                continue;
             }
             m.archived_at = 0;
             stats.insert(m.game_id, metrics(&m, &body));
@@ -1194,7 +1191,7 @@ impl Summary {
         }
         Ok(Batch {
             stats,
-            ids: records.iter().map(|m| m.game_id).collect(),
+            ids: positions,
             rows: records,
             end,
         })
@@ -1264,6 +1261,7 @@ impl History {
             if num(&raw, "gameId") != game {
                 return Err(Malformed);
             }
+            check_detail_access(&raw, &p.puuid, &p.platform)?;
             let data = serde_json::json!({"games":{"games":[raw]}});
             let (mut matches, stats) = parse_matches(&data, &p)?;
             Ok((matches.pop().ok_or(Malformed)?, stats))
@@ -1282,30 +1280,33 @@ impl History {
             .enumerate()
             .find_map(|(i, (_, job))| job.poll().map(|r| (i, r)))?;
         let (id, _) = self.details.swap_remove(i);
-        if matches!(reply, Err(Timeout | Unavailable | Busy | RateLimited)) {
+        let access = self.access();
+        let result = reply.and_then(|(game, stats)| {
+            access?;
+            let old = games
+                .iter_mut()
+                .find(|m| {
+                    m.game_id == game.game_id
+                        && core_model::same_platform(&m.platform_id, &game.platform_id)
+                        && m.game_creation == game.game_creation
+                })
+                .ok_or(Malformed)?;
+            if game.participants.len() <= 1 {
+                return Err(Malformed);
+            }
+            if game.participants.len() > old.participants.len() {
+                for (id, values) in stats {
+                    self.save_metrics(id, values);
+                }
+                *old = game;
+                self.prune(games);
+            }
+            Ok(())
+        });
+        if retry_detail(&result) && (access.is_ok() || retry_detail(&access)) {
             self.attempted.remove(&id);
         }
-        Some((
-            id,
-            self.access().and(reply).and_then(|(game, stats)| {
-                let old = games
-                    .iter_mut()
-                    .find(|m| {
-                        m.game_id == game.game_id
-                            && m.platform_id == game.platform_id
-                            && m.game_creation == game.game_creation
-                    })
-                    .ok_or(Malformed)?;
-                if game.participants.len() > old.participants.len() {
-                    for (id, values) in stats {
-                        self.save_metrics(id, values);
-                    }
-                    *old = game;
-                    self.prune(games);
-                }
-                Ok(())
-            }),
-        ))
+        Some((id, result))
     }
 
     // Data errors and confirmed account changes must never cause an automatic replay.
@@ -1315,7 +1316,7 @@ impl History {
         ctx.serial >= s.search.identity_floor
             && s.owner
                 .as_ref()
-                .is_some_and(|(a, r)| a == &ctx.owner && r == &ctx.client.c.platform_id)
+                .is_some_and(|(a, r)| a == &ctx.owner && core_model::same_platform(r, &ctx.client.c.platform_id))
             && (s.connection != ctx.connection
                 || !s.privacy.manual_current(ctx.attempt, &ctx.client)
                 || ctx.live.as_ref().is_some_and(|live| {
@@ -1346,12 +1347,12 @@ impl History {
         Arc::ptr_eq(&worker.state, &ctx.state)
             && ctx.owner == owner
             && self.id == id
-            && self.player.platform == game.platform_id
+            && core_model::same_platform(&self.player.platform, &game.platform_id)
             && live.game == game.game_id
             && rows.next().is_some_and(|p| {
                 p.riot_name == live.name
                     && p.riot_tag == live.tag
-                    && (p.platform_id.is_empty() || p.platform_id == game.platform_id)
+                    && (p.platform_id.is_empty() || core_model::same_platform(&p.platform_id, &game.platform_id))
             })
             && rows.next().is_none()
             && matches!(self.access(), Ok(()) | Err(RateLimited))
@@ -1451,7 +1452,8 @@ impl History {
     }
 }
 fn disclosed(v: &Value) -> bool {
-    roster::name_visible(v)
+    v.get("private").is_none_or(|x| x == false)
+        && roster::name_visible(v)
         && v.get("visibility").is_none_or(|x| x == "VISIBLE")
         && ["privacy", "profilePrivacy"]
             .iter()
@@ -1538,6 +1540,11 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
         for key in ["teamId", "championId", "spell1Id", "spell2Id"] {
             stats[key] = row[key].clone()
         }
+        for key in ["placement", "playerSubteamId", "subteamId", "subTeamId"] {
+            if let Some(value) = row.get(key) {
+                stats[key] = value.clone();
+            }
+        }
         stats["puuid"] = p.puuid.clone().into();
         let mut raw = game.clone();
         let ids = game["participantIdentities"].as_array().unwrap();
@@ -1585,6 +1592,11 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
             let mut member = r["stats"].clone();
             for key in ["teamId", "championId", "spell1Id", "spell2Id"] {
                 member[key] = r[key].clone();
+            }
+            for key in ["placement", "playerSubteamId", "subteamId", "subTeamId"] {
+                if let Some(value) = r.get(key) {
+                    member[key] = value.clone();
+                }
             }
             member["puuid"] = uid.into();
             member["riotIdGameName"] = name.into();
@@ -1637,6 +1649,26 @@ mod tests {
             200,
             json!({"puuid":"owner","gameName":"Local","tagLine":"001"}),
         )
+    }
+    #[test]
+    fn archived_header_alias_and_operator_boundary() {
+        let mut worker = BridgeWorker {
+            control: Arc::new(std::sync::Mutex::new(Control::new(None))),
+            state: regional_server("NA1", vec![me(), ("/lol-ranked/v1/ranked-stats/owner", 200, json!({})), me()]),
+            commands: CommandSender::channel().0,
+            events: mpsc::channel().1,
+        };
+        let mut game = MatchRecord {
+            platform_id: "NA".into(), game_id: 7,
+            participants: vec![core_model::ParticipantRecord {
+                puuid: "owner".into(), riot_name: "Local".into(), ..Default::default()
+            }], ..Default::default()
+        };
+        let mut req = worker.archived_header("owner", &game, "owner").unwrap();
+        wait(|| req.current().cloned().map(Ok)).unwrap();
+        worker.state = regional_server("PBE", vec![]);
+        game.platform_id = "TENCENT_PBE".into();
+        assert!(matches!(worker.archived_header("owner", &game, "owner"), Err(Hidden)));
     }
     #[test]
     fn concrete_platform_aliases() {
@@ -2542,7 +2574,11 @@ mod tests {
                     .unwrap()
                     .contains("/other/SUMMARY?startIndex=0&count=20")
             );
-            let body=json!({"hasMore":false,"games":[{"gameId":101,"participants":[{"puuid":"other","riotIdGameName":"New User"},{"puuid":"anyone"}]}]}).to_string();
+            let body=json!({"hasMore":false,"games":[
+                {"gameId":99,"participants":[{"bot":true}]},
+                {"gameId":"bad","participants":[{"puuid":"other"}]},
+                {"gameId":101,"participants":[{"puuid":"other","riotIdGameName":"New User"},{"puuid":"anyone"}]}
+            ]}).to_string();
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2557,6 +2593,7 @@ mod tests {
         assert_eq!(worker.state.lock().unwrap().search.history_requests, 1);
         assert!(rx.try_recv().is_err());
         assert_eq!(records[0].participants.len(), 1);
+        assert_eq!(job.offset, 3);
         assert!(db.list_matches()?.is_empty() && job.ended());
         Ok(())
     }
@@ -2782,6 +2819,7 @@ mod tests {
             "participants":[{"participantId":2,"championId":11,"teamId":100,"stats":{"kills":9,"win":true}}]});
         let mut failed = game.clone();
         failed["gameId"] = json!(9);
+        let single = game.clone();
         let page = json!({"games":{"games":[game, failed]}});
         for (seat, uid, visibility) in [(3, "peer", "VISIBLE"), (4, "masked", "HIDDEN")] {
             game["participantIdentities"].as_array_mut().unwrap().push(json!({
@@ -2810,6 +2848,9 @@ mod tests {
             me(),
             ("/lol-match-history/v1/games/7", 503, json!({})),
             me(),
+            ("/lol-match-history/v1/games/7", 200, single),
+            me(),
+            me(),
             ("/lol-match-history/v1/games/7", 200, game.clone()),
             me(),
         ]);
@@ -2828,12 +2869,16 @@ mod tests {
         h.expand(9).unwrap();
         let (failed_id, failure) = wait(|| h.poll_game_detail(&mut rows).map(Ok)).unwrap();
         assert_eq!((failed_id, failure), (9, Err(NotFound)));
-        assert!(!h.needs_detail(9));
+        assert!(h.needs_detail(9));
         assert!(h.needs_detail(7));
         assert!(!h.needs_detail(8));
         assert_eq!(h.expand(8), Err(Invalid));
         h.expand(7).unwrap();
         assert_eq!(wait(|| h.poll_detail(&mut rows)), Err(Unavailable));
+        assert!(h.needs_detail(7));
+        h.expand(7).unwrap();
+        assert_eq!(wait(|| h.poll_detail(&mut rows)), Err(Malformed));
+        assert_eq!(rows[0].participants.len(), 1);
         assert!(h.needs_detail(7));
         h.expand(7).unwrap();
         h.expand(7).unwrap();
@@ -2847,7 +2892,7 @@ mod tests {
         assert_eq!(h.stats()["3:LAB:7:peer"]["totalMinionsKilled"], 121.);
         assert!(!h.stats()["3:LAB:7:peer"].contains_key("kills"));
         h.expand(7).unwrap();
-        assert_eq!(s.lock().unwrap().search.history_requests, 4);
+        assert_eq!(s.lock().unwrap().search.history_requests, 5);
         s.lock().unwrap().denied.insert("peer".into());
         h.prune(&mut rows);
         assert_eq!(rows[0].participants.len(), 1);
@@ -3246,5 +3291,67 @@ mod tests {
             assert!(!h.valid());
             assert!(h.more().is_err());
         }
+    }
+}
+
+fn check_detail_access(game: &Value, puuid: &str, platform: &str) -> Outcome<()> {
+    let players = game["participantIdentities"].as_array().into_iter().flatten()
+        .map(|id| &id["player"]).filter(|player| player["puuid"] == puuid);
+    for raw in std::iter::once(game).chain(players) {
+        if !same_region(raw, platform) && ["platformId", "currentPlatformId"].iter()
+            .any(|k| raw[*k].as_str().is_some_and(|r| same_platform(r,r) && !same_platform(r,platform))) {
+            return Err(Forbidden);
+        }
+        if !roster::visibility_matches(raw, |key, v| {
+            if key.ends_with("Type") {
+                !matches!(v.as_str(), Some("HIDDEN" | "PRIVATE" | "MASKED"))
+            } else {
+                v != true
+            }
+        }) || raw["private"] == true || raw["isPrivate"] == true
+            || raw["visibility"] == "HIDDEN" || raw["privacy"] == "PRIVATE"
+            || raw["profilePrivacy"] == "PRIVATE" {
+            return Err(Hidden);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_detail_denials_keep_attempt() {
+    let mut game = serde_json::json!({"platformId":"NA1","participantIdentities":[
+        {"player":{"puuid":"other","platformId":"EUW1","nameVisibilityType":"HIDDEN"}},
+        {"player":{"puuid":"target","platformId":"NA1"}}
+    ]});
+    assert!(check_detail_access(&game, "target", "NA1").is_ok());
+    for (key, value, error) in [("platformId", "EUW1", Forbidden), ("nameVisibilityType", "HIDDEN", Hidden)] {
+        game["participantIdentities"][1]["player"][key] = value.into();
+        let result = check_detail_access(&game, "target", "NA1");
+        assert_eq!(result, Err(error));
+        assert!(!retry_detail(&result));
+        game["participantIdentities"][1]["player"]["platformId"] = "NA1".into();
+    }
+}
+
+fn retry_detail(result: &Outcome<()>) -> bool {
+    !matches!(result, Ok(()) | Err(Unauthorized | Forbidden | Hidden))
+}
+
+#[test]
+fn detail_retry_policy() {
+    for e in [
+        NotFound,
+        Malformed,
+        Timeout,
+        Busy,
+        Unavailable,
+        RateLimited,
+        Stale,
+        IdentityUnavailable,
+    ] {
+        assert!(retry_detail(&Err(e)));
+    }
+    for r in [Ok(()), Err(Unauthorized), Err(Forbidden), Err(Hidden)] {
+        assert!(!retry_detail(&r));
     }
 }

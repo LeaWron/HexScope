@@ -206,60 +206,71 @@ fn load_planned(
     out.kit = kit;
     progress(KitProgress::Rankings);
     let mut done = 1; // resource dictionary
+    let mut errors = Vec::new();
     for band in ["all", "high"] {
-        let base = format!("{}/stats/{band}", out.kit.data_path);
-        let mut rankings: Rankings = read(
-            &mut |p| fetch(p, &[]),
-            format!("{base}/champion-rankings.json"),
-        )?;
-        let mut seen = BTreeSet::new();
-        if rankings.rows.is_empty() || rankings.rows.iter().any(|h| !seen.insert(h.id)) {
-            return Err(format!("ARAMKit {band} 英雄榜为空或 ID 重复").into());
-        }
-        // The second ranking supplies the final total for unequal bands.
-        let total = 3 + 2
-            * (rankings.rows.len()
-                + if band == "all" {
-                    rankings.rows.len()
-                } else {
-                    out.champions.len()
-                });
-        let mut processed = || {
-            done += 1;
-            progress(KitProgress::Files { done, total });
-        };
-        processed();
-        rankings.rows.sort_by_key(|h| h.rank);
-        let mut heroes = Vec::new();
-        let mut extras = Map::new();
-        let mut paths = Vec::new();
-        for row in &rankings.rows {
-            let stem = format!("{base}/champion-details/{}", row.id);
-            paths.push(format!("{stem}.json"));
-            paths.push(format!("{stem}-single-augments.json"));
-        }
-        let mut remaining = paths.as_slice();
-        for row in rankings.rows {
-            let id = row.id;
-            let detail: Detail = read_next(&mut remaining, &mut fetch)?;
-            processed();
-            let single = read_single(&mut remaining, &mut fetch)?;
-            processed();
-            let (hero, mut extra) = assemble(row, detail, single, &resources, band)
-                .map_err(|e| format!("ARAMKit {band} 英雄 {id}：{e}"))?;
-            if band == "all" {
-                out.equipment
-                    .insert(id, std::mem::take(&mut extra.equipment));
+        let result = (|| -> Result<()> {
+            let base = format!("{}/stats/{band}", out.kit.data_path);
+            let mut rankings: Rankings = read(
+                &mut |p| fetch(p, &[]),
+                format!("{base}/champion-rankings.json"),
+            )?;
+            let mut seen = BTreeSet::new();
+            if rankings.rows.is_empty() || rankings.rows.iter().any(|h| !seen.insert(h.id)) {
+                return Err(format!("ARAMKit {band} 英雄榜为空或 ID 重复").into());
             }
-            heroes.push(hero);
-            extras.insert(id, extra);
+            // The second ranking supplies the final total for unequal bands.
+            let total = if band == "all" {
+                3 + 4 * rankings.rows.len()
+            } else {
+                done + 1 + 2 * rankings.rows.len()
+            };
+            let mut processed = || {
+                done += 1;
+                progress(KitProgress::Files { done, total });
+            };
+            processed();
+            rankings.rows.sort_by_key(|h| h.rank);
+            let mut equipment = Map::new();
+            let mut heroes = Vec::new();
+            let mut extras = Map::new();
+            let mut paths = Vec::new();
+            for row in &rankings.rows {
+                let stem = format!("{base}/champion-details/{}", row.id);
+                paths.push(format!("{stem}.json"));
+                paths.push(format!("{stem}-single-augments.json"));
+            }
+            let mut remaining = paths.as_slice();
+            for row in rankings.rows {
+                let id = row.id;
+                let detail: Detail = read_next(&mut remaining, &mut fetch)?;
+                processed();
+                let single = read_single(&mut remaining, &mut fetch)?;
+                processed();
+                let (hero, mut extra) = assemble(row, detail, single, &resources, band)
+                    .map_err(|e| format!("ARAMKit {band} 英雄 {id}：{e}"))?;
+                if band == "all" {
+                    equipment
+                        .insert(id, std::mem::take(&mut extra.equipment));
+                }
+                heroes.push(hero);
+                extras.insert(id, extra);
+            }
+            if band == "all" {
+                out.equipment = equipment;
+                out.champions = heroes;
+            } else {
+                out.bands.insert(band.into(), heroes);
+            }
+            out.kit.bands.insert(band.into(), extras);
+            Ok(())
+        })();
+        if let Err(e) = result {
+            errors.push(e.to_string());
         }
-        if band == "all" {
-            out.champions = heroes;
-        } else {
-            out.bands.insert(band.into(), heroes);
-        }
-        out.kit.bands.insert(band.into(), extras);
+    }
+    if out.kit.bands.is_empty() {
+        errors.dedup();
+        return Err(errors.join("；").into());
     }
     Ok(out)
 }
@@ -358,6 +369,10 @@ struct Items {
 #[derive(Deserialize)]
 struct Item {
     id: i64,
+    #[serde(default)]
+    name: serde_json::Value,
+    #[serde(default)]
+    tags: serde_json::Value,
     #[serde(flatten)]
     stats: Stats,
 }
@@ -578,6 +593,46 @@ fn assemble(
 }
 
 const SPECIAL: &str = "海克斯专属出装";
+fn equipment_group(name: &str, tags: &serde_json::Value) -> Option<&'static str> {
+    for tag in tags
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .chain(tags.as_str())
+    {
+        match tag.to_ascii_lowercase().as_str() {
+            "boots" | "鞋子" => return Some("鞋子"),
+            "starter" | "starting" | "lane" | "出门装" => return Some("出门装"),
+            _ => {}
+        }
+    }
+    let name = name.to_lowercase();
+    if name.contains(['鞋', '靴']) || name.contains("boots") || name.ends_with(" treads") {
+        Some("鞋子")
+    } else if name.starts_with("守护者")
+        || name.starts_with("guardian's ")
+        || name.starts_with("多兰")
+        || name.starts_with("doran's ")
+    {
+        Some("出门装")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn equipment_metadata() {
+    assert_eq!(
+        equipment_group("新靴", &serde_json::Value::Null),
+        Some("鞋子")
+    );
+    assert_eq!(
+        equipment_group("新靴", &serde_json::json!(["Starter"])),
+        Some("出门装")
+    );
+}
+
 fn items(
     out: &mut Vec<Recommendation>,
     items: Items,
@@ -588,12 +643,19 @@ fn items(
         return Err("装备为空".into());
     }
     for item in items.all {
-        let group = match item.id {
-            _ if aug.is_some() => SPECIAL,
-            2051 | 3112 | 3177 | 3184 => "出门装",
-            3006 | 3008 | 3009 | 3020 | 3047 | 3111 | 3158 => "鞋子",
-            id if core.contains(&id) => "核心装备",
-            _ => "热门装备",
+        let group = if aug.is_some() {
+            SPECIAL
+        } else if let Some(group) =
+            equipment_group(item.name.as_str().unwrap_or_default(), &item.tags)
+        {
+            group
+        } else {
+            match item.id {
+                2051 | 3112 | 3177 | 3184 => "出门装",
+                3006 | 3008 | 3009 | 3020 | 3047 | 3111 | 3158 => "鞋子",
+                id if core.contains(&id) => "核心装备",
+                _ => "热门装备",
+            }
         };
         out.push(item.stats.rec(group, vec![item.id], aug)?);
     }
@@ -693,6 +755,43 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(err.to_string(), "ranking");
+    }
+
+    #[test]
+    fn sync_one_band() -> Result<()> {
+        let row = json!({"id":1,"rank":1,"tier":"S","sampleCount":10,"winRate":0.5,"pickRate":0.1});
+        let with_stats = |mut obj: serde_json::Value| {
+            obj.as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+            obj
+        };
+        let detail = json!({
+            "champion":{"id":1,"rank":1,"tier":"S","stats":row},
+            "summoners":[with_stats(json!({"spells":[{"id":4},{"id":7}]}))],
+            "augments":{"all":[row],"stages":{"1":[row],"2":[row],"3":[row],"4":[row]}},
+            "augmentCombinations":[with_stats(json!({"augmentIds":[1,2]}))],
+            "items":{"filtered":{"all":[row]}},
+            "builds":{"filtered":{"archetypes":[{"profiles":[with_stats(json!({"itemSet":[{"id":1}],"routes":[]}))]}]}}
+        });
+        for missing in ["high", "all"] {
+            let kit = KitStats { date: "2026-12-25".into(), ..Default::default() };
+            let m = load("16.24", kit, |path| {
+                let body = if path.contains(&format!("/stats/{missing}/")) {
+                    return Err("HTTP 404".into());
+                } else if path.ends_with("single-augments.json") {
+                    json!({"items":[],"builds":[]})
+                } else if path.ends_with("augments.json") {
+                    json!({"1":{"name":"A","rarity":"gold"},"2":{"name":"B","rarity":"gold"}})
+                } else if path.ends_with("rankings.json") {
+                    json!({"rows":[row]})
+                } else {
+                    detail.clone()
+                };
+                Ok(serde_json::to_vec(&body).unwrap())
+            }, |_| {})?;
+            assert_eq!(m.kit.sync_date(), "2026-12-25");
+            assert!(!m.kit.bands.contains_key(missing));
+        }
+        Ok(())
     }
 
     #[test]

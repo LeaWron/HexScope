@@ -2,8 +2,20 @@ use super::*;
 use meta_data::KitProgress;
 use std::sync::mpsc;
 
+fn has_local_stats(meta: &MetaSnapshot) -> bool {
+    !meta.champions.is_empty() || meta.bands.values().any(|rows| !rows.is_empty())
+}
+
 // Bump when the dictionary parser changes independently of the game patch.
 const DICTIONARY_REVISION: u32 = 3;
+
+#[derive(Default)]
+pub(super) struct SyncState {
+    dictionary_updated: bool,
+    cleanup_failed: bool,
+    failure: Option<(String, String)>,
+    retry_after: Option<std::time::Instant>,
+}
 
 enum Trigger {
     Startup,
@@ -122,7 +134,7 @@ fn lost_effect(old: &str, new: &str, upgrade: bool) -> bool {
         }
     }
     // Match resolved formulas and mode branches in order.
-    let resolved = |s: &&str| !s.is_empty() && !s.contains("待确认");
+    let resolved = |s: &&str| !s.is_empty();
     let mut candidates = new.split(['\n', '。', '·']).map(str::trim).filter(resolved);
     old.split(['\n', '。', '·'])
         .map(str::trim)
@@ -197,7 +209,7 @@ fn refresh_dictionary(
 }
 
 fn save_statistics(db: &Storage, meta: &MetaSnapshot) -> Result<()> {
-    if meta.source != "aramkit" {
+    if !crate::metaui::has_augment_stats(meta) {
         return Err("ARAMKit 统计来源无效".into());
     }
     db.save_meta_snapshot(meta)
@@ -213,8 +225,7 @@ fn sync_reason(message: &str) -> String {
         }
         return "资料连接失败，请检查网络".into();
     }
-    message
-        .trim_end_matches("，请重新同步")
+    message.trim_end_matches("，请重新同步")
         .replace("，请检查网络或代理后重试", "")
         .replace("versions.json", "更新清单")
 }
@@ -266,10 +277,10 @@ impl Dashboard {
     #[cfg(any(windows, test))]
     pub(super) fn retry_draft_statistics(&mut self, game: i64, wake: cpui::Waker) {
         // A temporary feed revocation or a champion swap is still the same game.
-        if self.draft_sync_game == Some(game)
+        if (self.draft_sync_game == Some(game) && self.icons.sync.retry_after.is_some_and(|t| t > std::time::Instant::now()))
             || self.sync_rx.is_some()
             || !self.statistics_failed
-            || !self.meta.champions.is_empty()
+            || has_local_stats(&self.meta)
             || self.network.pending()
         {
             return;
@@ -290,6 +301,7 @@ impl Dashboard {
         let (tx, rx) = mpsc::channel();
         self.sync_rx = Some(rx);
         self.statistics_failed = false;
+        self.icons.sync = Default::default();
         let full = matches!(trigger, Trigger::Manual);
         let dictionary = match trigger {
             Trigger::Manual => true,
@@ -300,8 +312,7 @@ impl Dashboard {
             "正在更新 CDragon 中文字典…"
         } else {
             "正在检查 ARAMKit 更新…"
-        }
-        .into();
+        }.into();
         let active = (
             self.meta.patch_version.clone(),
             // Rebuild legacy batches once, retaining both cache path identities.
@@ -339,9 +350,7 @@ impl Dashboard {
                     &network,
                     (&active.0, &active.1, &active.2, &active.3),
                     |meta| save_statistics(&db, meta).map_err(|_| "统计写入本地数据库失败".into()),
-                    |stage| {
-                        let _ = tx.send(Event::Progress(stage));
-                    },
+                    |stage| { let _ = tx.send(Event::Progress(stage)); },
                 )
             };
             let result = run().map_err(|e| e.to_string());
@@ -358,11 +367,7 @@ impl Dashboard {
                 ui.text("请先在设置中保存资料网络");
             }
         } else if self.sync_rx.is_none() {
-            let label = if self.sync_status.contains("同步失败") {
-                "重试同步"
-            } else {
-                "同步最新数据"
-            };
+            let label = if self.statistics_failed { "重试同步" } else { "同步最新数据" };
             if ui.button(label).clicked() {
                 self.start_sync(Trigger::Manual);
             }
@@ -370,7 +375,7 @@ impl Dashboard {
     }
     pub(super) fn sync_feedback(&self, ui: &mut Ui) {
         if !self.sync_status.is_empty() {
-            if let Some((state, reason)) = self.sync_status.split_once(" · 同步失败 · ") {
+            if let Some((state, reason)) = &self.icons.sync.failure {
                 ui.text(format!("{state} · 同步失败"));
                 ui.text(reason);
             } else {
@@ -381,34 +386,32 @@ impl Dashboard {
 
     fn statistics_failed(&mut self, reason: &str) {
         self.statistics_failed = true;
-        let data = if self.meta.champions.is_empty() {
-            "暂无本地统计"
-        } else {
-            "统计沿用原数据"
-        };
-        let prefix = if self.sync_status.starts_with("中文字典已更新") {
+        let data = if !has_local_stats(&self.meta) { "暂无本地统计" } else { "统计沿用原数据" };
+        let prefix = if self.icons.sync.dictionary_updated {
             "字典已更新，"
         } else {
             ""
         };
-        self.sync_status = format!("{prefix}{data} · 同步失败 · {}", sync_reason(reason));
+        let reason = sync_reason(reason);
+        self.sync_status = format!("{prefix}{data} · 同步失败 · {reason}");
+        self.icons.sync.failure = Some((format!("{prefix}{data}"), reason));
+        self.icons.sync.retry_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
     }
 
     pub(super) fn poll_sync(&mut self) {
         while let Some(rx) = &self.sync_rx {
             match rx.try_recv() {
                 Ok(Event::Progress(stage)) => {
-                    let prefix = if self.sync_status.starts_with("中文字典已更新") {
+                    let prefix = if self.icons.sync.dictionary_updated {
                         "中文字典已更新 · "
                     } else {
                         ""
                     };
+                    self.icons.sync.cleanup_failed |= matches!(stage, KitProgress::CleanupFailed);
                     let status = match stage {
                         KitProgress::Resources => "正在读取海克斯资料".into(),
                         KitProgress::Rankings => "正在读取英雄榜".into(),
-                        KitProgress::Files { done, total } => {
-                            format!("正在处理统计文件 {done}/{total}")
-                        }
+                        KitProgress::Files { done, total } => format!("正在处理统计文件 {done}/{total}"),
                         KitProgress::Saving => "正在保存统计".into(),
                         KitProgress::Cleaning => "正在清理旧缓存".into(),
                         KitProgress::CleanupFailed => "旧缓存清理失败".into(),
@@ -427,6 +430,7 @@ impl Dashboard {
                     self.assist.reset();
                     self.dict = dict;
                     self.icons = Default::default();
+                    self.icons.sync.dictionary_updated = true;
                     self.details.take();
                     self.live_details.take();
                     self.sync_status = status.into();
@@ -437,15 +441,14 @@ impl Dashboard {
                         self.bytes = bytes;
                     }
                     match result {
-                        Ok(None) => {
-                            self.sync_status = match dictionary_error {
-                                Some(e) => format!("ARAMKit 已是最新 · {e}"),
-                                None => "ARAMKit 已是最新".into(),
-                            }
-                        }
+                        Ok(None) => self.sync_status = match dictionary_error {
+                            Some(e) => format!("ARAMKit 已是最新 · {e}"),
+                            None => "ARAMKit 已是最新".into(),
+                        },
                         Ok(Some(meta)) => {
-                            let cleanup_failed = self.sync_status.ends_with("旧缓存清理失败");
+                            let cleanup_failed = self.icons.sync.cleanup_failed;
                             let selected = self.band_rows().get(self.hero).map(|h| h.id);
+                            self.band = crate::available_band(&meta, self.band);
                             self.hero = crate::stats_rows(&meta, self.band)
                                 .iter()
                                 .position(|h| Some(h.id) == selected)
@@ -484,9 +487,7 @@ fn live_reload() -> Result<()> {
         &Storage::open(":memory:")?,
         meta_data::sync_cdragon_dictionary,
     )?;
-    let meta = meta_data::sync_aramkit_meta(&std::path::PathBuf::from(
-        std::env::var_os("HEXSCOPE_KIT_DIR").ok_or("missing HEXSCOPE_KIT_DIR")?,
-    ))?;
+    let meta = meta_data::sync_aramkit_meta(&std::path::PathBuf::from(std::env::var_os("HEXSCOPE_KIT_DIR").ok_or("missing HEXSCOPE_KIT_DIR")?))?;
     let path = std::env::temp_dir().join(format!(
         "lolhelper-live-{}-{}.db",
         std::process::id(),
@@ -810,6 +811,44 @@ pub(super) fn fixture() -> MetaSnapshot {
 }
 
 #[test]
+fn single_band_statistics_replace_missing_selection() -> Result<()> {
+    for initial in [0, 3] {
+        let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+        app.meta = fixture();
+        app.band = initial;
+        let mut stats = app.meta.clone();
+        if initial == 3 {
+            stats.bands.remove("high");
+            stats.kit.bands.remove("high");
+        } else {
+            stats.champions.clear();
+            stats.kit.bands.remove("all");
+        }
+        save_statistics(&app.db, &stats)?;
+        let (tx, rx) = mpsc::channel();
+        app.sync_rx = Some(rx);
+        tx.send(Event::Finished(None, Ok(Some(stats))))?;
+        app.poll_sync();
+        assert_eq!(app.band, 3 - initial);
+        app.statistics_failed("timeout");
+        assert!(app.sync_status.contains("统计沿用原数据"));
+        app.retry_draft_statistics(1, cpui::Waker::new(|| {}));
+        assert!(app.sync_rx.is_none());
+        assert!(!app.band_rows().is_empty());
+        app.page = 0;
+        let mut ctx = cpui::Context::new(palette(false));
+        let mut buf = cpui::Offscreen::new(960., 680., 1.)?;
+        ctx.frame(&mut buf, &mut app);
+        let tree = ctx.accessibility();
+        let labels: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value())).collect();
+        assert!(labels.contains(&"排名"));
+        assert!(!labels.contains(&"全分段") && !labels.contains(&"高分段") && !labels.contains(&"暂无英雄数据"));
+        assert!(app.db.load_latest_meta_snapshot("aramkit")?.is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn statistics_survive_partial_failure() -> Result<()> {
     let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
     let dict = app.dict.clone();
@@ -840,6 +879,7 @@ fn statistics_survive_partial_failure() -> Result<()> {
     let cached = app.db.load_latest_meta_snapshot("aramkit")?.unwrap();
     let mut partial = stats.clone();
     partial.champions.pop();
+    partial.bands.clear();
     assert!(save_statistics(&app.db, &partial).is_err());
     assert_eq!(app.db.load_latest_meta_snapshot("aramkit")?, Some(cached));
     Ok(())
@@ -872,6 +912,7 @@ fn statistics_guard_reload() -> Result<()> {
     let mut partial = stats.clone();
     partial.kit.data_path = "batch-b".into();
     partial.bands.get_mut("high").unwrap().pop();
+    partial.champions.clear();
     assert!(save_statistics(&old.db, &partial).is_err());
     drop(old);
     let app = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
@@ -920,11 +961,7 @@ fn startup_offline_does_not_block_archive_or_duplicate_sync() -> Result<()> {
     assert_eq!(app.db.db_stats()?.0, 8);
     // Closing the loopback proxy fails both mirrors without external traffic.
     drop(listener);
-    let event = app
-        .sync_rx
-        .as_ref()
-        .unwrap()
-        .recv_timeout(Duration::from_secs(10))?;
+    let event = app.sync_rx.as_ref().unwrap().recv_timeout(Duration::from_secs(10))?;
     assert!(matches!(event, Event::Finished(None, Err(_))));
     let old = app.meta.clone();
     drop(app);
@@ -979,6 +1016,7 @@ fn offline_public_restart() -> Result<()> {
             assert!(refresh_dictionary(&app.db, || Err("offline".into())).is_err());
             let mut partial = app.meta.clone();
             partial.bands.remove("high");
+            partial.champions.clear();
             assert!(save_statistics(&app.db, &partial).is_err());
         } else {
             assert_eq!(app.db.setting("fixture_setting")?.as_deref(), Some("kept"));
@@ -1109,10 +1147,7 @@ fn cleanup_failure_activates_saved_statistics() -> Result<()> {
     tx.send(Event::Finished(None, Ok(Some(stats.clone()))))?;
     app.poll_sync();
     assert_eq!(app.meta, stats);
-    assert_eq!(
-        app.meta.kit,
-        app.db.load_latest_meta_snapshot("aramkit")?.unwrap().kit
-    );
+    assert_eq!(app.meta.kit, app.db.load_latest_meta_snapshot("aramkit")?.unwrap().kit);
     assert!(app.sync_status.contains("已同步"));
     assert!(app.sync_status.contains("旧缓存清理失败"));
     Ok(())
@@ -1120,10 +1155,7 @@ fn cleanup_failure_activates_saved_statistics() -> Result<()> {
 
 #[test]
 fn progress_and_retry_offscreen() -> Result<()> {
-    assert_eq!(
-        sync_reason("https://name:token@host/private?key=1 timed out"),
-        "资料请求超时"
-    );
+    assert_eq!(sync_reason("https://name:token@host/private?key=1 timed out"), "资料请求超时");
     for page in [0, 4] {
         let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
         app.page = page;
@@ -1133,18 +1165,12 @@ fn progress_and_retry_offscreen() -> Result<()> {
         let mut buf = cpui::Offscreen::new(720., 680., 1.)?;
         let (tx, rx) = mpsc::channel();
         app.sync_rx = Some(rx);
-        tx.send(Event::Progress(KitProgress::Files {
-            done: 217,
-            total: 695,
-        }))?;
+        tx.send(Event::Progress(KitProgress::Files { done: 217, total: 695 }))?;
         for label in ["正在处理统计文件 217/695", "重试同步"] {
             for _ in 0..3 {
                 ctx.frame(&mut buf, &mut app);
             }
-            let bounds = ctx
-                .accessibility()
-                .nodes
-                .iter()
+            let bounds = ctx.accessibility().nodes.iter()
                 .find(|(_, n)| n.label().or(n.value()) == Some(label))
                 .and_then(|(_, n)| n.bounds())
                 .unwrap_or_else(|| panic!("page={page} missing {label}"));
@@ -1160,7 +1186,7 @@ fn progress_and_retry_offscreen() -> Result<()> {
 }
 
 #[test]
-fn draft_statistics_once_per_game() -> Result<()> {
+fn draft_statistics_retry_after_cooldown() -> Result<()> {
     use std::net::TcpListener;
     use std::time::Duration;
 
@@ -1183,7 +1209,7 @@ fn draft_statistics_once_per_game() -> Result<()> {
     assert_eq!(app.draft_sync_game, None);
     app.network.saved = saved;
 
-    for game in [2, 3, 4] {
+    for game in [2, 2, 3, 4] {
         app.retry_draft_statistics(game, wake.clone());
         assert!(app.sync_rx.is_some());
         app.start_sync(Trigger::Manual);
@@ -1192,6 +1218,7 @@ fn draft_statistics_once_per_game() -> Result<()> {
         assert!(app.statistics_failed && app.sync_rx.is_none());
         app.retry_draft_statistics(game, wake.clone());
         assert!(app.sync_rx.is_none());
+        app.icons.sync.retry_after = Some(std::time::Instant::now());
     }
     app.start_sync(Trigger::Manual);
     assert!(app.sync_status.contains("CDragon"));

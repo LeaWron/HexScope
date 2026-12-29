@@ -69,7 +69,7 @@ fn full(s: &str) -> bool {
 fn identity(row: &Value) -> Option<String> {
     let (n, t) = super::public_name(row, true);
     let id = format!("{n}#{t}");
-    if !full(&id) || !super::roster::name_visible(row) {
+    if !full(&id) || super::game_roster::restricted(row) {
         return None;
     }
     for (key, v) in row.as_object()? {
@@ -77,12 +77,12 @@ fn identity(row: &Value) -> Option<String> {
             "riotId" if v == &id => (),
             "riotIdGameName" if v == n => (),
             "riotIdTagline" | "riotIdTagLine" if v == t => (),
+            "gameName" | "displayName" if v == n || v == &id => (),
             "summonerName" if v.is_null() || v == "" || v == n || v == &id => (),
-            "abilities" | "championStats" | "currentGold" | "fullRunes" | "level"
-            | "championName" | "isBot" | "isDead" | "items" | "position" | "rawChampionName"
-            | "respawnTimer" | "runes" | "scores" | "skinID" | "skinName" | "rawSkinName"
-            | "summonerSpells" | "team" => (),
-            _ => return None,
+            "tagLine" if v == t => (),
+            "riotId" | "riotIdGameName" | "riotIdTagline" | "riotIdTagLine" | "tagLine"
+            | "summonerName" | "gameName" | "displayName" => return None,
+            _ => (),
         }
     }
     Some(id)
@@ -136,7 +136,7 @@ fn equipment(v: &Value, row: &Value) -> Result {
     let mut ids = vec![];
     let mut slots = HashSet::new();
     for item in row["items"].as_array().ok_or(DATA)? {
-        if !slots.insert(item["slot"].as_u64().filter(|n| *n <= 6).ok_or(DATA)?) {
+        if !slots.insert(item["slot"].as_u64().ok_or(DATA)?) {
             return Err(DATA);
         }
         ids.push(item["itemID"].as_i64().filter(|n| *n > 0).ok_or(DATA)?);
@@ -200,6 +200,15 @@ fn inventory_http() {
     let rows=(0..16).map(|i|json!({"riotId":format!("旅人#{:03}",i),"isBot":false,"championName":"安妮","level":3,"items":[{"slot":0,"itemID":1000+i}]})).collect::<Vec<_>>();
     let mut v = json!({"gameData":{"gameTime":32.5},"activePlayer":{"riotId":me,"level":3},"allPlayers":rows});
     v["newField"] = json!(true);
+    v["activePlayer"]["future"] = json!(1);
+    v["allPlayers"][1]["future"] = json!([]);
+    v["allPlayers"][1]["items"][0]["slot"] = json!(99);
+    let mut duplicate = v.clone();
+    duplicate["allPlayers"][1]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"slot":99,"itemID":1}));
+    assert_eq!(parse(&duplicate, me, &["安妮"]).unwrap_err(), DATA);
     v["gameData"]["future"] = json!(1);
     v["allPlayers"][2]["isBot"] = json!(true);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

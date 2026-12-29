@@ -97,16 +97,12 @@ fn identity(p: &V) -> Option<&str> {
         ))
     .then_some(s)
 }
-fn region(s: &str) -> String {
-    let s = s.to_ascii_uppercase();
-    s.strip_prefix("TENCENT_").unwrap_or(&s).to_owned()
-}
 fn check(v: &V, g: &MatchRecord, required: bool) -> Option<()> {
     let mut found = false;
     for part in [v, body(v), &v["metadata"]] {
         for key in ["platformId", "platform_id"] {
             if let Some(x) = part.get(key) {
-                if region(x.as_str()?) != region(&g.platform_id) {
+                if !crate::same_platform(x.as_str()?, &g.platform_id) {
                     return None;
                 }
             }
@@ -115,7 +111,7 @@ fn check(v: &V, g: &MatchRecord, required: bool) -> Option<()> {
             if let Some(x) = part.get(key) {
                 let id = if let Some(s) = x.as_str() {
                     let digits = if let Some((prefix, d)) = s.rsplit_once('_') {
-                        if region(prefix) != region(&g.platform_id) {
+                        if !crate::same_platform(prefix, &g.platform_id) {
                             return None;
                         }
                         d
@@ -167,7 +163,7 @@ fn mapping(v: &V) -> Option<BTreeMap<i64, String>> {
     Some(map)
 }
 fn decode(g: &MatchRecord, raw: &str, summary: Option<&str>) -> Option<Timeline> {
-    if g.game_id <= 0 || region(&g.platform_id).trim().is_empty() {
+    if g.game_id <= 0 || g.platform_id.trim().is_empty() {
         return None;
     }
     let root = read(raw)?;

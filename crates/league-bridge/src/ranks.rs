@@ -88,7 +88,7 @@ fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
     };
     if st.history_paused
         || st.generation != g
-        || region != &m.platform_id
+        || !core_model::same_platform(&region, &m.platform_id)
         || owner.is_empty()
         || frame != m
         || seats.len() != m.participants.len()
@@ -110,7 +110,7 @@ fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
     rows.next().is_none()
         && seat.identity == SeatIdentity::Public
         && public_identity(id, &p.riot_name)
-        && (p.platform_id.is_empty() || &p.platform_id == region)
+        && (p.platform_id.is_empty() || core_model::same_platform(&p.platform_id, &region))
         && st.privacy.live_current(region, id, &p.riot_name)
         && (owner == id || st.privacy.visible_public(id))
 }
@@ -259,7 +259,7 @@ impl Loader {
                             && st.roster_view.as_ref().is_some_and(|(_, live, _)| {
                                 live.game_id == m.game_id
                                     && live.queue_id == m.queue_id
-                                    && live.platform_id == m.platform_id
+                                    && core_model::same_platform(&live.platform_id, &m.platform_id)
                                     && live.participants.iter().find(|p| p.puuid == uid)
                                         == m.participants.iter().find(|p| p.puuid == uid)
                                     && allowed(st, g, live, &uid)

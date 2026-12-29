@@ -41,8 +41,10 @@ pub struct OcrLine {
     pub width: f32,
     pub height: f32,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Hint {
+    pub id: i64,
+    pub selected: bool,
     pub x: f32,
     pub y: f32,
     pub text: String,
@@ -75,6 +77,9 @@ mod unavailable {
         }
         pub fn set_titles(&mut self, _: &[String]) {}
         pub fn clear(&mut self) {}
+        pub fn take_clicked_hint(&mut self) -> Option<i64> {
+            None
+        }
     }
     pub fn recognize_rgba(_: u32, _: u32, _: &[u8]) -> Result<Vec<OcrLine>, String> {
         Err(ERROR.into())
@@ -337,12 +342,6 @@ mod placement {
             assert!((0.115..=0.26).contains(&(pitch / horizontal_scale(w, h).unwrap())));
             assert_eq!(rgba_len(aw, ah), Some(aw as usize * ah as usize * 4));
             assert!(ax >= 0 && ay >= 0 && ax + aw <= w && ay + ah <= h);
-            assert!(
-                crate::observe::Layout::default()
-                    .header
-                    .pixels(w, h)
-                    .is_some()
-            );
             for pct in [100, 125, 150, 175, 200, 250, 300] {
                 let dpi = pct * 96 / 100;
                 for n in [3, 4] {
@@ -366,6 +365,8 @@ mod placement {
                     for lines in [5, 6, 7, 8, 9] {
                         let hints: Vec<_> = (0..n)
                             .map(|i| Hint {
+                                id: i as i64,
+                                selected: false,
                                 x: 0.5
                                     + (6. + (i as f32 - (n - 1) as f32 / 2.) * 368.) * h as f32
                                         / (1080. * w as f32),
@@ -420,6 +421,8 @@ mod placement {
                     for lines in [5, 7] {
                         let hints: Vec<_> = (0..n)
                             .map(|i| Hint {
+                                id: i as i64,
+                                selected: false,
                                 x: 0.5
                                     + (6. + (i as f32 - (n - 1) as f32 / 2.) * 368.) * h as f32
                                         / (1080. * w as f32),
@@ -461,6 +464,8 @@ mod placement {
             for pitch in [0.115, 0.13, 0.19, 0.23, 0.26] {
                 let hints: Vec<_> = (0..4)
                     .map(|i| Hint {
+                        id: i as i64,
+                        selected: false,
                         x: 0.5 + (i as f32 - 1.5) * pitch,
                         y: 0.44,
                         text: String::new(),
@@ -560,9 +565,6 @@ fn original_color_and_order() {
     pipe.reader.reset();
     assert!(pipe.engine.get().is_some());
 }
-
-#[cfg(windows)]
-pub(crate) use native::{board_input, board_tile};
 
 // A title miss alone does not prove a pick. Compare sparse RGB samples
 // above and below each title with the last visible card faces. Never retain

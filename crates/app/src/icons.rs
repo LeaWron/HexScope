@@ -14,7 +14,7 @@ const ITEM_NAMES: &[(i64, &str)] = include!("item_names.rs");
 fn item_title(id: i64, current: Option<&str>) -> String {
     if let Some(name) = current
         .map(str::trim)
-        .filter(|s| !s.contains('<') && s.chars().any(|c| ('一'..='龥').contains(&c)))
+        .filter(|s| !s.contains('<') && !s.is_empty())
     {
         return name.to_owned();
     }
@@ -25,6 +25,18 @@ fn item_title(id: i64, current: Option<&str>) -> String {
 }
 
 impl Dashboard {
+    pub(super) fn hero_label(&self, id: i64) -> String {
+        self.dict
+            .assets
+            .iter()
+            .filter(|a| {
+                self.dict.source == "cdragon" && a.id == id && a.icon.starts_with("champion/")
+            })
+            .flat_map(|a| [a.description.trim(), a.name.trim()])
+            .find(|s| !s.is_empty() && !s.contains(['<', '\n']))
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.champion_name(id))
+    }
     pub(super) fn item_name(&self, id: i64) -> String {
         let asset = self
             .dict
@@ -78,36 +90,103 @@ fn cached(path: &Path, fetch: impl FnOnce() -> Option<Vec<u8>>) -> Option<Bitmap
     }
     Some(b)
 }
-fn latest(http: &reqwest::blocking::Client) -> String {
+fn latest(http: &reqwest::blocking::Client) -> Option<String> {
     http.get("https://ddragon.leagueoflegends.com/api/versions.json")
         .timeout(Duration::from_secs(4))
         .send()
         .and_then(|r| r.json::<Vec<String>>())
         .ok()
         .and_then(|v| v.into_iter().next())
-        .unwrap_or_else(|| "15.24.1".into())
+        .filter(|v| portrait_version(v).is_some())
+}
+#[derive(Default)]
+struct DragonVersion {
+    version: Option<String>,
+    retry_after: Option<std::time::Instant>,
+}
+impl DragonVersion {
+    fn resolve(
+        &mut self,
+        patch: Option<&str>,
+        probe: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if self.version.is_none()
+            && self
+                .retry_after
+                .is_none_or(|t| t <= std::time::Instant::now())
+        {
+            self.version = probe();
+            self.retry_after = Some(std::time::Instant::now() + Duration::from_secs(8));
+        }
+        self.version
+            .clone()
+            .or_else(|| patch.map(|v| format!("{v}.1")))
+    }
+}
+
+#[test]
+fn version_reprobes_after_failure() {
+    let mut v = DragonVersion::default();
+    assert_eq!(
+        v.resolve(Some("16.24"), || None).as_deref(),
+        Some("16.24.1")
+    );
+    assert_eq!(v.resolve(None, || panic!()), None);
+    v.retry_after = None;
+    assert_eq!(
+        v.resolve(None, || Some("16.25.1".into())).as_deref(),
+        Some("16.25.1")
+    );
 }
 type Job = (&'static str, i64, String, Option<String>);
 #[derive(Default)]
 pub(super) struct IconStore {
     lifetime: Arc<()>,
     images: HashMap<String, Bitmap>,
-    requested: RefCell<HashSet<String>>,
+    in_flight: RefCell<HashSet<String>>,
+    retry: RefCell<HashMap<String, std::time::Instant>>,
+    pub(super) sync: super::sync::SyncState,
     tx: Option<mpsc::Sender<Job>>,
     rx: Option<mpsc::Receiver<(String, Option<Bitmap>)>>,
 }
 impl IconStore {
+    fn failed(&self, key: String) {
+        self.in_flight.borrow_mut().remove(&key);
+        self.retry
+            .borrow_mut()
+            .insert(key, std::time::Instant::now() + Duration::from_secs(8));
+    }
+    fn enqueue(&self, ui: &mut Ui, job: Job) {
+        let Some(tx) = &self.tx else { return };
+        if let Some(until) = self.retry.borrow().get(&job.2)
+            && let Some(delay) = until.checked_duration_since(std::time::Instant::now())
+        {
+            ui.request_repaint_after(delay);
+            return;
+        }
+        self.retry.borrow_mut().remove(&job.2);
+        if !self.in_flight.borrow_mut().insert(job.2.clone()) {
+            return;
+        }
+        if let Err(e) = tx.send(job) {
+            self.failed(e.0.2);
+            ui.request_repaint_after(Duration::from_secs(8));
+        }
+    }
     #[cfg(test)]
     pub(super) fn seed_profile_icon(&mut self, id: i64, bytes: &[u8]) {
-        self.images.insert(format!("profileicon/{id}"), Bitmap::from_png(bytes).unwrap());
+        self.images.insert(
+            format!("profileicon/{id}"),
+            Bitmap::from_png(bytes).unwrap(),
+        );
     }
 
     pub(super) fn profile_icon(&self, ui: &mut Ui, id: i64, size: i32) {
         let key = format!("profileicon/{id}");
         if let Some(image) = self.images.get(&key) {
             ui.image(image).size(size, size);
-        } else if let Some(tx) = &self.tx && self.requested.borrow_mut().insert(key.clone()) {
-            let _ = tx.send(("profileicon", id, key, None));
+        } else {
+            self.enqueue(ui, ("profileicon", id, key, None));
         }
     }
 
@@ -123,12 +202,24 @@ impl IconStore {
 
     pub fn poll(&mut self, ui: &mut Ui, patch: &str, network: Option<meta_data::DataNetwork>) {
         if let Some(rx) = &self.rx {
-            while let Ok((key, image)) = rx.try_recv() {
+            loop {
+                let (key, image) = match rx.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        for key in self.in_flight.take() {
+                            self.failed(key);
+                        }
+                        break;
+                    }
+                };
                 if let Some(b) = image {
+                    self.in_flight.get_mut().remove(&key);
                     self.images.insert(key, b);
+                } else {
+                    self.failed(key);
                 }
             }
-            return;
         }
         let (tx, queue) = mpsc::channel::<Job>();
         let (done, rx) = mpsc::channel();
@@ -143,7 +234,7 @@ impl IconStore {
                 return;
             };
             let client = network.and_then(|n| n.client(Duration::from_secs(8)).ok());
-            let version = Arc::new(std::sync::OnceLock::<String>::new());
+            let version = Arc::new(Mutex::new(DragonVersion::default()));
             let queue = Arc::new(Mutex::new(queue));
             for _ in 0..5 {
                 let (queue, done, wake, client, version) = (
@@ -169,10 +260,16 @@ impl IconStore {
                         if active.upgrade().is_none() {
                             break;
                         }
+                        let resolve = |http: &reqwest::blocking::Client| {
+                            version
+                                .lock()
+                                .ok()?
+                                .resolve(portrait_version.as_deref(), || latest(http))
+                        };
                         let pinned = portrait_version.as_ref().filter(|_| kind == "champion");
                         let image = if kind == "profileicon" {
                             client.as_ref().and_then(|http| {
-                                let v = version.get_or_init(|| latest(http));
+                                let v = resolve(http)?;
                                 let url = format!("https://ddragon.leagueoflegends.com/cdn/{v}/img/profileicon/{id}.png");
                                 let bytes = http.get(url).send().ok()?.error_for_status().ok()?.bytes().ok()?;
                                 Bitmap::from_png(&bytes).ok()
@@ -187,16 +284,17 @@ impl IconStore {
                                 cached(&path, || {
                                     let client = client.as_ref()?;
                                     let link = if let Some(v) = pinned {
-                                        url("champion", id, "")?.replace("/latest/", &format!("/{v}/"))
+                                        url("champion", id, "")?
+                                            .replace("/latest/", &format!("/{v}/"))
                                     } else if let Some(link) = remote {
                                         link
                                     } else {
                                         let v = if matches!(kind, "item" | "spell") {
-                                            version.get_or_init(|| latest(client)).as_str()
+                                            resolve(client)?
                                         } else {
-                                            ""
+                                            String::new()
                                         };
-                                        url(kind, id, v)?
+                                        url(kind, id, &v)?
                                     };
                                     active.upgrade()?;
                                     Some(
@@ -249,7 +347,7 @@ impl Dashboard {
         let Some(hero) = hero else {
             return format!("{label} · 未指定英雄");
         };
-        let name = self.names("champion", &[hero]);
+        let name = self.hero_label(hero);
         match stats_rows(&self.meta, band)
             .iter()
             .find(|h| h.id == hero)
@@ -323,15 +421,13 @@ impl Dashboard {
             }
             if let Some(b) = self.icons.images.get(&key) {
                 ui.image(b).size(size - 2 * pad, size - 2 * pad);
-            } else if self.icons.requested.borrow_mut().insert(key.clone()) {
-                if let Some(tx) = &self.icons.tx {
-                    let remote = a
-                        .filter(|_| self.dict.patch_version != "演示")
-                        .and_then(|a| a.icon.split_once('/'))
-                        .filter(|(_, p)| !p.is_empty())
-                        .map(|(_, p)| format!("{CD}/{p}"));
-                    let _ = tx.send((kind, id, key, remote));
-                }
+            } else {
+                let remote = a
+                    .filter(|_| self.dict.patch_version != "演示")
+                    .and_then(|a| a.icon.split_once('/'))
+                    .filter(|(_, p)| !p.is_empty())
+                    .map(|(_, p)| format!("{CD}/{p}"));
+                self.icons.enqueue(ui, (kind, id, key, remote));
             }
         };
         if matches!(kind, "item" | "augment") && !dialog && id > 0 {
@@ -355,12 +451,13 @@ impl Dashboard {
 #[test]
 fn urls_and_cache() {
     assert_eq!(portrait_version("16.24.1").as_deref(), Some("16.24"));
-    for v in ["", "16.24", "16.24.", "16.24.1/..", "演示"] {
+    assert_eq!(portrait_version("16.24").as_deref(), Some("16.24"));
+    for v in ["", "16.24.", "16.24.1/..", "演示"] {
         assert!(portrait_version(v).is_none());
     }
     assert_eq!(
-        url("spell", 4, "15.24.1").unwrap(),
-        "https://ddragon.leagueoflegends.com/cdn/15.24.1/img/spell/SummonerFlash.png"
+        url("spell", 4, "16.24.1").unwrap(),
+        "https://ddragon.leagueoflegends.com/cdn/16.24.1/img/spell/SummonerFlash.png"
     );
     assert!(
         url("augment", 48, "")
@@ -377,7 +474,9 @@ fn urls_and_cache() {
     let portrait = dir.0.join("portrait/1.png");
     assert!(cached(&portrait, || Some(png.clone())).is_some());
     let mut store = IconStore::default();
-    store.images.insert("champion/1".into(), cached(&portrait, || panic!()).unwrap());
+    store
+        .images
+        .insert("champion/1".into(), cached(&portrait, || panic!()).unwrap());
     let (tx, rx) = mpsc::channel();
     store.tx = Some(tx);
     struct Preview(IconStore);
@@ -396,6 +495,21 @@ fn urls_and_cache() {
     }
     let jobs: Vec<_> = rx.try_iter().collect();
     assert_eq!(jobs, vec![("champion", 2, "champion/2".into(), None)]);
+    preview.0.failed("champion/2".into());
+    ctx.frame(&mut buf, &mut preview);
+    assert!(rx.try_recv().is_err());
+    preview
+        .0
+        .retry
+        .borrow_mut()
+        .insert("champion/2".into(), std::time::Instant::now());
+    ctx.frame(&mut buf, &mut preview);
+    assert_eq!(rx.try_recv().unwrap().2, "champion/2");
+    drop(rx);
+    preview.0.in_flight.get_mut().clear();
+    ctx.frame(&mut buf, &mut preview);
+    assert!(preview.0.in_flight.get_mut().is_empty());
+    assert!(preview.0.retry.get_mut().contains_key("champion/2"));
     assert!(cached(&path, || Some(png)).is_some());
     assert_eq!(cached(&path, || panic!()).unwrap().size(), (1, 1));
     fs::remove_dir_all(dir.0).unwrap();
@@ -685,115 +799,26 @@ fn match_build_dictionary_refresh() -> Result<()> {
     app.dict = updated;
     assert_eq!(app.item_name(1042), "同步后的短剑");
     app.dict.assets[0].name = "Item 1042".into();
-    assert_eq!(app.item_name(1042), "短剑");
+    assert_eq!(app.item_name(1042), "Item 1042");
+    app.dict.source = "cdragon".into();
+    let hero = &mut app.dict.assets[0];
+    hero.id = 1;
+    hero.icon = "champion/1.png".into();
+    hero.description = "Updated Title".into();
+    assert_eq!(app.hero_label(1), "Updated Title");
     Ok(())
 }
 
-// Same patch directory and PNG decoder as the gallery. Only explicit preparation
-// supplies a network client. Never derive a URL from captured or player data.
-pub(super) fn board_icons(
-    patch: &str,
-    assets: &[(i64, String)],
-    network: Option<meta_data::DataNetwork>,
-    active: impl Fn() -> bool,
-    mut progress: impl FnMut(usize, usize),
-) -> (overlay_ocr::scoreboard::Tracker, usize) {
-    let mut tracker = overlay_ocr::scoreboard::Tracker::default();
-    let parts = patch.split('.').collect::<Vec<_>>();
-    if parts.len() != 3
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return (tracker, 0);
-    }
-    let Some(root) = dirs::cache_dir() else {
-        return (tracker, 0);
-    };
-    let dir = AssetCacheDir(
-        root.join(crate::local_profile::DIRECTORY)
-            .join("icons")
-            .join(patch.replace('.', "_")),
-    );
-    let client = network.and_then(|n| n.client(Duration::from_secs(5)).ok());
-    let base = std::cell::OnceCell::new();
-    let mut count = 0;
-    for (i, (id, path)) in assets.iter().enumerate() {
-        if !active() {
-            break;
-        }
-        let Some(file) = dir.icon("augment", *id) else {
-            continue;
-        };
-        if let Some(b) = cached(&file, || {
-            let c = client.as_ref()?;
-            let path = path.strip_prefix("augment/")?;
-            if path.is_empty() || path.contains("..") || path.contains(['?', '#', '\\']) {
-                return None;
-            }
-            let cd = base
-                .get_or_init(|| {
-                    for version in [format!("{}.{}", parts[0], parts[1]), "latest".into()] {
-                        if !active() {
-                            break;
-                        }
-                        let root = format!("https://raw.communitydragon.org/{version}");
-                        let meta = c
-                            .get(format!("{root}/content-metadata.json"))
-                            .send()
-                            .and_then(|r| r.error_for_status()?.json::<serde_json::Value>())
-                            .ok();
-                        if meta
-                            .as_ref()
-                            .and_then(|m| m["version"].as_str())
-                            .and_then(|v| v.split('+').next())
-                            == Some(patch)
-                        {
-                            return Some(CD.replace("/latest/", &format!("/{version}/")));
-                        }
-                    }
-                    None
-                })
-                .as_ref()?;
-            if !active() {
-                return None;
-            }
-            let bytes = c
-                .get(format!("{cd}/{path}"))
-                .send()
-                .ok()?
-                .error_for_status()
-                .ok()?
-                .bytes()
-                .ok()?;
-            active().then(|| bytes.to_vec())
-        }) {
-            let (w, h) = b.size();
-            count += tracker.add_icon(*id, w, h, b.rgba()) as usize;
-        }
-        progress(i + 1, count);
-    }
-    (tracker, count)
-}
-
-// Gallery thumbnails are never trusted for scoreboard matching.
 fn portrait_version(patch: &str) -> Option<String> {
     let mut parts = patch.split('.');
-    let [a, b, c] = [parts.next()?, parts.next()?, parts.next()?];
+    let [a, b, c] = [parts.next()?, parts.next()?, parts.next().unwrap_or("1")];
     (parts.next().is_none()
         && [a, b, c]
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|v| v.is_ascii_digit())))
     .then(|| format!("{a}.{b}"))
 }
-pub(super) fn portrait(
-    patch: &str,
-    hero: u32,
-    network: Option<meta_data::DataNetwork>,
-    active: impl Fn() -> bool,
-) -> Option<Bitmap> {
-    portrait_from(&dirs::cache_dir()?, patch, hero, network, active)
-}
+#[cfg(test)]
 fn portrait_from(
     root: &Path,
     patch: &str,
@@ -817,6 +842,7 @@ fn portrait_from(
     })
 }
 
+#[cfg(test)]
 fn portrait_at(
     root: &Path,
     patch: &str,
@@ -1001,11 +1027,8 @@ impl IconStore {
             ui.image(image).size(size, size);
             return;
         }
-        if id > 0
-            && let Some(tx) = &self.tx
-            && self.requested.borrow_mut().insert(key.clone())
-        {
-            let _ = tx.send(("champion", id, key, None));
+        if id > 0 {
+            self.enqueue(ui, ("champion", id, key, None));
         }
         let t = ui.theme();
         ui.row()

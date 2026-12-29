@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(all(windows, packed)), allow(dead_code))]
-use reqwest::{Url, blocking::Client, redirect::Policy};
+use reqwest::{blocking::Client, redirect::Policy, Url};
 use ring::{digest, signature};
 use std::{
     fs,
@@ -380,7 +380,11 @@ fn first_offer<T>(results: impl Iterator<Item = Option<Probe<T>>>) -> Option<Pro
             _ => {}
         }
     }
-    if failed { None } else { result }
+    if failed {
+        None
+    } else {
+        result
+    }
 }
 
 fn resolve<T>(
@@ -653,10 +657,11 @@ mod tests {
         assert!(update(4, b"b").is_none());
         fs::remove_file(new.join("user")).unwrap();
         assert_eq!(update(4, b"b").unwrap(), new);
-        assert!(fs::read_dir(&root).unwrap().flatten().any(|e| {
-            e.file_name().to_string_lossy().starts_with(".damaged-4-")
-                && fs::read(e.path().join("app.exe")).unwrap() == b"c"
-        }));
+        assert!(fs::read_dir(&root).unwrap().flatten().any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".damaged-4-")
+            && fs::read(e.path().join("app.exe")).unwrap() == b"c"));
         assert!(update(4, b"b").is_none());
         fs::remove_file(new.join("manifest.sig")).unwrap();
         assert!(update(4, b"b").is_some());

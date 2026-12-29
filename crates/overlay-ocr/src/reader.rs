@@ -531,16 +531,13 @@ impl Reader {
                 }
                 // Preserve a located title's geometry without caching a guess.
                 gaps += 1;
-                hits.insert(
-                    i,
-                    Hit {
-                        area: boxes[i],
-                        text: String::new(),
-                        pixels: Vec::new(),
-                        confirmed: false,
-                        pass: Pass::Normal,
-                    },
-                );
+                hits.insert(i, Hit {
+                    area: boxes[i],
+                    text: String::new(),
+                    pixels: Vec::new(),
+                    confirmed: false,
+                    pass: Pass::Normal,
+                });
             }
             if gaps > 0 {
                 let mut known = hits.iter().filter(|h| !h.text.is_empty());

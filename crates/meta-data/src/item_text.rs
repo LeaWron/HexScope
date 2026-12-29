@@ -326,9 +326,22 @@ impl<'a> Templates<'a> {
             .into_owned();
         crate::sync::clean(&tip)
             .chars()
-            .any(|c| ('一'..='龥').contains(&c))
+            .any(is_han)
             .then_some(tip)
     }
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF |
+        0x20000..=0x2A6DF | 0x2A700..=0x2EE5F | 0x2F800..=0x2FA1F |
+        0x30000..=0x3347F)
+}
+
+#[test]
+fn extended_han() {
+    assert!("㐀龘𠀀𰀀".chars().all(is_han));
+    assert!(!is_han('X'));
 }
 
 #[test]

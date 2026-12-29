@@ -21,7 +21,6 @@ pub(super) fn run<T>(
 ) -> Result<T> {
     let (tx, rx) = mpsc::channel::<Job>();
     let jobs = Mutex::new(rx);
-    let failure = Mutex::new(None::<String>);
     thread::scope(|scope| {
         let tx = tx;
         for _ in 0..2 {
@@ -30,15 +29,7 @@ pub(super) fn run<T>(
                     loop {
                         let job = jobs.lock().unwrap().recv();
                         let Ok(job) = job else { break };
-                        if failure.lock().unwrap().is_some() {
-                            break;
-                        }
                         let result = cache.read_object(&job.path, job.retry);
-                        if let Err(e) = &result
-                            && !super::missing_single(&job.path, e)
-                        {
-                            failure.lock().unwrap().get_or_insert_with(|| e.clone());
-                        }
                         let _ = job.reply.send(result);
                     }
                 })
@@ -46,39 +37,24 @@ pub(super) fn run<T>(
         }
         let mut pending = VecDeque::new();
         let result = load(&mut |remaining, prepare| {
-            if let Some(e) = failure.lock().unwrap().clone() {
-                return Err(e);
+            // A failed band can leave prefetched replies for unrelated paths.
+            if pending.front().is_some_and(|(path, _): &(String, _)| remaining.first() != Some(path)) {
+                pending.clear();
             }
             for p in remaining.iter().take(4).skip(pending.len()) {
                 let retry = prepare(p)?;
                 let (reply, response) = mpsc::channel();
-                let guard = failure.lock().unwrap();
-                if let Some(e) = &*guard {
-                    return Err(e.clone());
-                }
                 tx.send(Job {
                     path: p.clone(),
                     retry,
                     reply,
                 })
                 .map_err(|e| e.to_string())?;
-                pending.push_back(response);
+                pending.push_back((p.clone(), response));
             }
-            pending.pop_front().unwrap().recv().map_err(|_| {
-                failure
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .unwrap_or_else(|| "ARAMKit 下载线程中断，请重新同步".into())
-            })?
+            pending.pop_front().unwrap().1.recv()
+                .map_err(|_| "ARAMKit 下载线程中断，请重新同步".to_string())?
         });
-        // Parsing or validation can fail while a later job is still queued.
-        if let Err(error) = &result {
-            failure
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| error.to_string());
-        }
         drop(tx);
         result
     })

@@ -125,7 +125,7 @@ pub(super) fn join(
     let i = seats.iter().position(|s| s.is_self)?;
     let me = &m.participants[i];
     if me.puuid != *owner
-        || me.team_id != mine.team
+        || (mine.team > 0 && me.team_id != mine.team)
         || mine.hero != Some(me.champion_id)
         || matches!(mine.stats, Err(CombatGap::Restricted))
     {
@@ -163,9 +163,22 @@ pub(super) fn join(
                 if p.champion_id <= 0 {
                     return Err(CombatGap::MissingChampion);
                 }
-                let mut hits = rows
-                    .iter()
-                    .filter(|r| !r.owner && r.team == p.team_id && r.hero == Some(p.champion_id));
+                let mut hits = rows.iter().filter(|r| {
+                    !r.owner
+                        && (r.team == p.team_id
+                            || (r.team < 0
+                                && m.participants
+                                    .iter()
+                                    .filter(|q| q.champion_id == p.champion_id)
+                                    .count()
+                                    == 1
+                                && rows
+                                    .iter()
+                                    .filter(|q| q.hero == Some(p.champion_id))
+                                    .count()
+                                    == 1))
+                        && r.hero == Some(p.champion_id)
+                });
                 let hit = hits.next().ok_or(CombatGap::MissingChampion)?;
                 if hits.next().is_some()
                     || m.participants

@@ -150,7 +150,10 @@ fn real_rollover() -> Result<()> {
                     .values()
                     .map(|h| h.special_items.as_ref().unwrap().len())
                     .sum();
-                let builds = high.values().flat_map(|h| &h.special_builds).count();
+                let builds = high
+                    .values()
+                    .flat_map(|h| &h.special_builds)
+                    .count();
                 println!(
                     "heroes={heroes} processed={processed} high_items={items} high_builds={builds} item_bytes={}",
                     items * std::mem::size_of::<KitItem>()
@@ -190,8 +193,9 @@ fn real_rollover() -> Result<()> {
                     let key: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
                     fs::remove_file(root.join("objects-v1").join(key))?;
                 }
-                assert_eq!(m.kit.sync_date(), "");
-                active_date = m.kit.sync_date().to_owned();
+                assert_eq!(m.kit.sync_date(), date);
+                // Explicitly force the legacy replay despite the usable all band.
+                active_date.clear();
                 active = m.kit.data_path;
                 continue;
             }

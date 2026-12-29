@@ -67,6 +67,7 @@ pub struct Frame {
     pub mode: Mode,
     pub context: u64,
     pub choice_ids: Vec<i64>,
+    pub search_results: Option<Vec<i64>>,
     pub title: String,
     pub rows: Vec<Row>,
     pub tabs: Vec<Tab>,
@@ -79,6 +80,8 @@ pub enum Event {
     Collapsed(bool),
     Page(usize),
     Tab(usize),
+    SearchKey(u8),
+    Replace(i64),
 }
 mod style;
 pub use style::GameStyle;
@@ -375,7 +378,7 @@ pub(crate) mod layout {
         pub limits: (i32, i32),
     }
     impl Plan {
-        // Only the existing header accepts input. The shop tabs use its lower half.
+        // The lower half of the header contains the active page tabs.
         pub fn tab_rect(&self, index: usize) -> Rect {
             let header = self.tiles[0].rect;
             let edge = |n: usize| (n * header.w as usize / self.tabs.len()) as i32;

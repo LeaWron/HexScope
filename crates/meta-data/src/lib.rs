@@ -1,5 +1,5 @@
 mod balance;
-pub use balance::mayhem_balance;
+pub use balance::{balance_sheet, load_mayhem_balance_for_patch, mayhem_balance};
 mod item_text;
 mod sync;
 pub mod text;

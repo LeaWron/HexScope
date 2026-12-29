@@ -10,8 +10,44 @@ fn cache_objectives(
     bytes: &[u8],
     root: &serde_json::Value,
 ) {
-    let objectives = core_model::timeline::archive_objectives(bytes, root);
-    for (team, values) in [100, 200].into_iter().zip(objectives) {
+    // Preserve the archive parser's input limits for arbitrary team IDs.
+    if bytes.len() > 8 * 1024 * 1024
+        || bytes
+            .iter()
+            .filter(|&&b| matches!(b, b',' | b'[' | b'{'))
+            .take(500001)
+            .count()
+            > 500000
+    {
+        return;
+    }
+    let body = root
+        .get("json")
+        .or_else(|| root.get("info"))
+        .unwrap_or(root);
+    let mut teams = std::collections::BTreeMap::new();
+    for row in body["teams"].as_array().into_iter().flatten() {
+        if let Some(id) = row["teamId"].as_i64().filter(|&id| id > 0) {
+            teams
+                .entry(id)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(row));
+        }
+    }
+    for (team, row) in teams {
+        let Some(row) = row else { continue };
+        let values = [
+            "tower",
+            "inhibitor",
+            "dragon",
+            "baron",
+            "horde",
+            "riftHerald",
+        ]
+        .map(|k| {
+            let count = |v: &serde_json::Value| v.as_i64().filter(|&n| n >= 0);
+            count(&row["objectives"][k]["kills"]).or_else(|| count(&row[format!("{k}Kills")]))
+        });
         for (name, n) in OBJECTIVE_NAMES.into_iter().zip(values) {
             if let Some(n) = n {
                 summary
@@ -148,12 +184,13 @@ fn team_summary_cases() {
     assert_eq!(efficiency(1., -1.), None);
     let m = MatchRecord::default();
     let mut data = Details::new();
-    let raw = br#"{"info":{"teams":[{"teamId":200,"towerKills":0},{"teamId":100,"towerKills":1,"inhibitorKills":2,"dragonKills":3,"baronKills":4,"hordeKills":5,"riftHeraldKills":6}]}}"#;
+    let raw = br#"{"info":{"teams":[{"teamId":7,"towerKills":3},{"teamId":200,"towerKills":0},{"teamId":100,"towerKills":1,"inhibitorKills":2,"dragonKills":3,"baronKills":4,"hordeKills":5,"riftHeraldKills":6}]}}"#;
     cache_objectives(&mut data, &m, raw, &serde_json::from_slice(raw).unwrap());
     assert_eq!(
         OBJECTIVE_NAMES.map(|k| data[&objective_key(&m, 100)][k]),
         [1., 2., 3., 4., 5., 6.]
     );
+    assert_eq!(data[&objective_key(&m, 7)]["防御塔"], 3.);
     let red = &data[&objective_key(&m, 200)];
     assert_eq!(red["防御塔"], 0.);
     assert!(!red.contains_key("男爵"));

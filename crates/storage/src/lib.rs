@@ -9,17 +9,15 @@ const RESULT_FIELDS: [&str; 3] = [
     "teamEarlySurrendered",
 ];
 fn kit_complete(m: &MetaSnapshot) -> bool {
-    let Some(high) = m.bands.get("high") else {
-        return false;
-    };
+    let high = m.bands.get("high").map(Vec::as_slice).unwrap_or_default();
     !m.patch_version.trim().is_empty()
         && m.patch_version != "演示"
         && !m.kit.date.trim().is_empty()
         && !m.kit.data_path.trim().is_empty()
         && !m.kit.resource_path.trim().is_empty()
-        && [("all", &m.champions), ("high", high)]
+        && [("all", m.champions.as_slice()), ("high", high)]
             .iter()
-            .all(|&(key, rows)| {
+            .any(|&(key, rows)| {
                 !rows.is_empty()
                     && m.kit.bands.get(key).is_some_and(|details| {
                         let ids: std::collections::BTreeSet<_> =
@@ -32,7 +30,11 @@ fn kit_complete(m: &MetaSnapshot) -> bool {
 type SpellPairs = [std::collections::BTreeMap<i64, Vec<i64>>; 2];
 
 fn spell_pairs(m: &MetaSnapshot) -> SpellPairs {
-    [&m.champions, &m.bands["high"]].map(|rows| {
+    [
+        m.champions.as_slice(),
+        m.bands.get("high").map(Vec::as_slice).unwrap_or_default(),
+    ]
+    .map(|rows| {
         rows.iter()
             .filter_map(|h| {
                 let best = h.spells.iter().max_by_key(|r| r.games)?;
@@ -56,38 +58,56 @@ fn decode_snapshot(blob: &[u8]) -> Option<MetaSnapshot> {
 
 impl Storage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        use std::collections::HashSet;
-        use std::sync::{LazyLock, Mutex};
-        static READY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
-
-        let path = path.as_ref();
-        let c = Connection::open(path)?;
+        let mut c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
-        c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
-        // Private memory and temporary databases never share schema state.
-        if let Ok(key) = path.canonicalize() {
-            let mut ready = READY.lock().unwrap();
-            if !ready.contains(&key) || path.metadata()?.len() == 0 {
-                Self::initialize(&c)?;
-                ready.insert(key);
-            }
-        } else {
-            Self::initialize(&c)?;
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
+        )?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !(0..=2).contains(&version) {
+            return Err(format!("unsupported database version {version}").into());
         }
-        Ok(Self(c))
-    }
-
-    fn initialize(c: &Connection) -> Result<()> {
-        c.execute_batch(include_str!("schema.sql"))?;
-        if !c.column_exists(None, "match_participants", "deep_json")? {
-            c.execute_batch(
+        // Check the opened database itself, including imports with a stale version stamp.
+        let mut baseline = version >= 1;
+        if baseline {
+            for table in [
+                "matches",
+                "match_participants",
+                "players",
+                "meta_snapshots",
+                "session_cache",
+                "app_settings",
+                "match_reviews",
+                "kit_spells",
+                "kit_previous",
+                "kit_current",
+            ] {
+                if !tx.table_exists(None, table)? {
+                    baseline = false;
+                    break;
+                }
+            }
+        }
+        if !baseline {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            if version == 0 {
+                tx.pragma_update(None, "user_version", 1)?;
+            }
+        }
+        if !tx.column_exists(None, "match_participants", "deep_json")? {
+            tx.execute_batch(
                 "ALTER TABLE match_participants ADD COLUMN deep_json TEXT NOT NULL DEFAULT '{}'",
             )?;
         }
-        Ok(())
+        if version < 2 {
+            tx.pragma_update(None, "user_version", 2)?;
+        }
+        tx.commit()?;
+        Ok(Self(c))
     }
 
-    fn read_match_participants(r: &rusqlite::Row) -> rusqlite::Result<ParticipantRecord> {
+    fn read_match_participants(r: &rusqlite::Row, missing: &mut bool) -> rusqlite::Result<ParticipantRecord> {
         let deep: serde_json::Value = serde_json::from_str(&r.get::<_, String>("deep_json")?)
             .map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -96,8 +116,12 @@ impl Storage {
                     Box::new(e),
                 )
             })?;
+        *missing |= deep[MATCH_RESULT].is_null();
         Ok(ParticipantRecord {
-            excluded_from_analysis: deep["excluded_from_analysis"].as_bool().unwrap_or_default(),
+            placement: deep["placement"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok()),
+            excluded_from_analysis: deep["excluded_from_analysis"].as_bool().unwrap_or_default() || interrupted_result(&deep).is_some(),
             solo_kills: deep["solo_kills"].as_i64().unwrap_or_default(),
             double_kills: deep["double_kills"].as_i64().unwrap_or_default(),
             triple_kills: deep["triple_kills"].as_i64().unwrap_or_default(),
@@ -185,10 +209,7 @@ impl Storage {
         })
     }
     pub fn upsert_match(&mut self, v: &MatchRecord, raw: Option<&[u8]>) -> Result<()> {
-        let results = raw
-            .and_then(|bytes| serde_json::from_slice(bytes).ok())
-            .map(|root| history_metrics_from_value(&root, |key| RESULT_FIELDS.contains(&key)));
-        self.upsert_match_with_details(v, raw, results.as_ref())
+        self.upsert_match_with_details(v, raw, None)
     }
 
     pub fn upsert_match_with_details(
@@ -202,22 +223,33 @@ impl Storage {
         tx.execute("insert into matches(game_id,platform_id,queue_id,game_version,game_creation,game_duration,winning_team_id,source,archived_at,raw_zstd) values(?,?,?,?,?,?,?,?,?,?) on conflict(platform_id,game_id) do update set queue_id=excluded.queue_id,game_version=excluded.game_version,game_creation=excluded.game_creation,game_duration=excluded.game_duration,winning_team_id=excluded.winning_team_id,source=excluded.source,archived_at=excluded.archived_at,raw_zstd=coalesce(excluded.raw_zstd,matches.raw_zstd)",params![v.game_id,v.platform_id,v.queue_id,v.game_version,v.game_creation,v.game_duration,v.winning_team_id,v.source,v.archived_at,compressed])?;
         // A summary-only refresh keeps both the original raw blob and its result.
         let mut previous = Details::new();
-        if raw.is_none() && details.is_none() {
-            Self::read_results(&tx, v, &mut previous)?;
+        if let Some(root) = raw.and_then(|bytes| serde_json::from_slice(bytes).ok()) {
+            previous = Self::raw_results(v, &root);
+        } else if raw.is_none() {
+            if Self::read_results(&tx, v, &mut previous)? {
+                Self::recover_results(&tx, v, &mut previous)?;
+            }
         }
-        let details = details.unwrap_or(&previous);
+
         tx.execute(
             "delete from match_participants where platform_id=? and game_id=?",
             params![v.platform_id, v.game_id],
         )?;
         for p in &v.participants {
-            let mut deep = serde_json::json!({"excluded_from_analysis":p.excluded_from_analysis,"solo_kills":p.solo_kills,"double_kills":p.double_kills,"triple_kills":p.triple_kills,"quadra_kills":p.quadra_kills,"penta_kills":p.penta_kills,"largest_critical_strike":p.largest_critical_strike,"snowballs_hit":p.snowballs_hit,"turret_kills":p.turret_kills,"kills_near_enemy_turret":p.kills_near_enemy_turret,"kills_under_own_turret":p.kills_under_own_turret,"spell1_casts":p.spell1_casts,"spell2_casts":p.spell2_casts,"spell3_casts":p.spell3_casts,"spell4_casts":p.spell4_casts,"effective_heal_and_shielding":p.effective_heal_and_shielding});
-            if let Some(row) = details.get(&p.puuid) {
+            let mut deep = serde_json::json!({"placement":p.placement,"excluded_from_analysis":p.excluded_from_analysis,"solo_kills":p.solo_kills,"double_kills":p.double_kills,"triple_kills":p.triple_kills,"quadra_kills":p.quadra_kills,"penta_kills":p.penta_kills,"largest_critical_strike":p.largest_critical_strike,"snowballs_hit":p.snowballs_hit,"turret_kills":p.turret_kills,"kills_near_enemy_turret":p.kills_near_enemy_turret,"kills_under_own_turret":p.kills_under_own_turret,"spell1_casts":p.spell1_casts,"spell2_casts":p.spell2_casts,"spell3_casts":p.spell3_casts,"spell4_casts":p.spell4_casts,"effective_heal_and_shielding":p.effective_heal_and_shielding});
+            let mut interrupted = None;
+            for row in [previous.get(&p.puuid), details.and_then(|d| d.get(&p.puuid))].into_iter().flatten() {
                 for key in RESULT_FIELDS {
                     if let Some(value) = row.get(key) {
                         deep[key] = (*value).into();
                     }
                 }
+                interrupted = [interrupted, interrupted_result(&deep)].into_iter()
+                    .flatten().max_by_key(|r| r.code());
+            }
+            if let Some(result) = interrupted {
+                deep[MATCH_RESULT] = result.code().into();
+                deep["excluded_from_analysis"] = true.into();
             }
             tx.execute("insert or replace into match_participants(platform_id,game_id,puuid,riot_name,riot_tag,team_id,win,champion_id,champion_level,kills,deaths,assists,largest_multi_kill,largest_killing_spree,gold_earned,total_time_spent_dead,time_ccing_others,damage_dealt_to_turrets,total_damage_dealt_to_champions,physical_damage_dealt_to_champions,magic_damage_dealt_to_champions,true_damage_dealt_to_champions,total_damage_taken,physical_damage_taken,magic_damage_taken,true_damage_taken,damage_self_mitigated,total_heal,total_heals_on_teammates,total_damage_shielded_on_teammates,total_units_healed,items_json,augments_json,spells_json,premade_group_id,deep_json) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![v.platform_id,v.game_id,p.puuid,p.riot_name,p.riot_tag,p.team_id,p.win,p.champion_id,p.champion_level,p.kills,p.deaths,p.assists,p.largest_multi_kill,p.largest_killing_spree,p.gold_earned,p.total_time_spent_dead,p.time_ccing_others,p.damage_dealt_to_turrets,p.total_damage_dealt_to_champions,p.physical_damage_dealt_to_champions,p.magic_damage_dealt_to_champions,p.true_damage_dealt_to_champions,p.total_damage_taken,p.physical_damage_taken,p.magic_damage_taken,p.true_damage_taken,p.damage_self_mitigated,p.total_heal,p.total_heals_on_teammates,p.total_damage_shielded_on_teammates,p.total_units_healed,serde_json::to_string(&p.items)?,serde_json::to_string(&p.augments)?,serde_json::to_string(&p.spells)?,p.premade_group_id,deep.to_string()])?;
         }
@@ -270,7 +302,20 @@ impl Storage {
             )
             .optional()?;
         if let Some(v) = &mut m {
-            v.participants=self.0.prepare("select * from match_participants where platform_id=? and game_id=? order by team_id,puuid")?.query_map((platform,id),Self::read_match_participants)?.collect::<rusqlite::Result<_>>()?;
+            let mut missing = false;
+            v.participants = self.0.prepare("select * from match_participants where platform_id=? and game_id=? order by team_id,puuid")?
+                .query_map((platform, id), |row| Self::read_match_participants(row, &mut missing))?
+                .collect::<rusqlite::Result<_>>()?;
+            if missing {
+                let mut results = Details::new();
+                Self::recover_results(&self.0, v, &mut results)?;
+                for player in &mut v.participants {
+                    player.excluded_from_analysis |= matches!(
+                        participant_result(player, Some(&results)),
+                        ParticipantResult::Abort | ParticipantResult::Remake
+                    );
+                }
+            }
         }
         Ok(m)
     }
@@ -298,13 +343,16 @@ impl Storage {
     }
 
     pub fn raw(&self, platform: &str, id: i64) -> Result<Option<Vec<u8>>> {
-        let b: Option<Vec<u8>> = self
-            .0
+        Ok(Self::compressed_raw(&self.0, platform, id)?
+            .map(|v| zstd::decode_all(&v[..])).transpose()?)
+    }
+    fn compressed_raw(c: &Connection, platform: &str, id: i64) -> Result<Option<Vec<u8>>> {
+        let b: Option<Vec<u8>> = c
             .prepare_cached("select raw_zstd from matches where platform_id=? and game_id=?")?
             .query_row((platform, id), |r| r.get(0))
             .optional()?
             .flatten();
-        Ok(b.map(|v| zstd::decode_all(&v[..])).transpose()?)
+        Ok(b)
     }
     pub fn get_player(&self, id: &str) -> Result<Option<PlayerProfile>> {
         Ok(self
@@ -631,13 +679,44 @@ impl Storage {
         Ok(details)
     }
 
-    fn read_results(c: &Connection, m: &MatchRecord, details: &mut Details) -> Result<()> {
+    fn raw_results(m: &MatchRecord, root: &serde_json::Value) -> Details {
+        let mut previous = history_metrics_from_value(root, |key| RESULT_FIELDS.contains(&key));
+        if let Some(result) = [root, &root["info"], &root["json"]].into_iter()
+            .filter_map(interrupted_result).max_by_key(|r| r.code()) {
+            for player in &m.participants {
+                result.write_to(&mut previous, &player.puuid);
+            }
+        }
+        previous
+    }
+
+    fn recover_results(c: &Connection, m: &MatchRecord, details: &mut Details) -> Result<()> {
+        if let Some(bytes) = Self::compressed_raw(c, &m.platform_id, m.game_id)?
+            .and_then(|v| zstd::decode_all(&v[..]).ok())
+            && let Ok(root) = serde_json::from_slice(&bytes)
+        {
+            let raw = Self::raw_results(m, &root);
+            for p in &m.participants {
+                let result = participant_result(p, Some(&raw));
+                if matches!(result, ParticipantResult::Abort | ParticipantResult::Remake)
+                    && result.code() > participant_result(p, Some(details)).code()
+                {
+                    result.write_to(details, &p.puuid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_results(c: &Connection, m: &MatchRecord, details: &mut Details) -> Result<bool> {
+        let mut missing = false;
         let mut stmt = c.prepare_cached(
             "SELECT puuid, deep_json FROM match_participants WHERE platform_id=? AND game_id=?",
         )?;
         let mut rows = stmt.query((&m.platform_id, m.game_id))?;
         while let Some(row) = rows.next()? {
             let deep: serde_json::Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            missing |= deep[MATCH_RESULT].is_null();
             for key in RESULT_FIELDS {
                 if let Some(n) = deep[key]
                     .as_f64()
@@ -649,8 +728,11 @@ impl Storage {
                         .insert(key.into(), n);
                 }
             }
+            if let Some(result) = interrupted_result(&deep) {
+                result.write_to(details, row.get_ref(0)?.as_str()?);
+            }
         }
-        Ok(())
+        Ok(missing)
     }
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self
@@ -986,12 +1068,85 @@ fn stored_results_and_presence() -> Result<()> {
     db.upsert_match_with_details(&m, None, Some(&d))?;
     db.upsert_match(&m, None)?;
     assert_eq!(result(&db)?, ParticipantResult::Remake);
+    for (status, expected) in [("Abort_Test", ParticipantResult::Abort), ("REMAKE", ParticipantResult::Remake)] {
+        let mut old = m.clone();
+        let mut peer = old.participants[0].clone();
+        peer.puuid = "peer".into();
+        old.participants.push(peer);
+        let raw = serde_json::json!({"endOfGameResult":status,"participants":[{"puuid":"p","win":true}]});
+        db.upsert_match(&old, Some(raw.to_string().as_bytes()))?;
+        db.0.execute("UPDATE match_participants SET deep_json='{}'", [])?;
+        assert!(db.get_match_detail("HN1", 7)?.unwrap().excluded_from_analysis());
+        db.upsert_match(&old, None)?;
+        db.0.execute("UPDATE matches SET raw_zstd=NULL", [])?;
+        assert!(db.get_match_detail("HN1", 7)?.unwrap().excluded_from_analysis());
+        assert_eq!(result(&db)?, expected);
+    }
     let raw = br#"{"endOfGameResult":"Abort_Test","participants":[{"puuid":"p","win":true}]}"#;
     db.upsert_match(&m, Some(raw))?;
+    db.upsert_match(&m, None)?;
+    assert!(db.get_match_detail("HN1", 7)?.unwrap().excluded_from_analysis());
+    db.0.execute("UPDATE match_participants SET deep_json=json_remove(deep_json,'$.excluded_from_analysis')", [])?;
+    assert!(db.get_match_detail("HN1", 7)?.unwrap().excluded_from_analysis());
     db.0.execute("UPDATE matches SET raw_zstd=NULL", [])?;
     assert_eq!(result(&db)?, ParticipantResult::Abort);
     db.0.execute("UPDATE matches SET raw_zstd=x'01'", [])?;
     assert!(db.has_match("HN1_7")?);
     assert!(db.raw("HN1", 7).is_err());
+    db.0.execute("UPDATE match_participants SET deep_json='{}'", [])?;
+    assert!(db.get_match_detail("HN1", 7)?.is_some());
+    db.0.execute("UPDATE matches SET raw_zstd=?", [zstd::encode_all(&b"invalid"[..], 1)?])?;
+    assert!(db.get_match_detail("HN1", 7)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn reopen_and_replace_database() -> Result<()> {
+    let path = std::env::temp_dir().join(format!(
+        "hexscope-reopen-{}-{:?}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    for i in 0..3 {
+        if i == 2 {
+            std::fs::remove_file(&path)?;
+            Connection::open(&path)?
+                .execute_batch("CREATE TABLE replacement(id); PRAGMA user_version=2;")?;
+        }
+        let db = Storage::open(&path)?;
+        assert_eq!(
+            db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        assert!(db.0.column_exists(None, "match_participants", "deep_json")?);
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn single_band_roundtrip() -> Result<()> {
+    for band in ["all", "high"] {
+        let db = Storage::open(":memory:")?;
+        let mut m = kit_fixture()?;
+        if band == "all" {
+            m.bands.clear();
+        } else {
+            m.champions.clear();
+        }
+        m.kit.bands.retain(|k, _| k == band);
+        m.kit
+            .bands
+            .get_mut(band)
+            .unwrap()
+            .get_mut(&68)
+            .unwrap()
+            .special_items = Some(vec![]);
+        db.save_meta_snapshot(&m)?;
+        let saved = db.load_latest_meta_snapshot("aramkit")?.unwrap();
+        assert_eq!(saved.kit.sync_date(), m.kit.date);
+    }
     Ok(())
 }

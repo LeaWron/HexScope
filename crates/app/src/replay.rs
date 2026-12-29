@@ -3,7 +3,7 @@ use league_bridge::replay::{Action, Request, State};
 use std::{collections::HashMap, sync::mpsc};
 type Key = (String, i64);
 fn key(m: &MatchRecord) -> Key {
-    (m.platform_id.clone(), m.game_id)
+    (crate::platform_code(&m.platform_id), m.game_id)
 }
 #[derive(Default)]
 pub(super) struct Panel {
@@ -31,7 +31,7 @@ impl Panel {
         self.pending.clear()
     }
     pub fn connect(&mut self, r: &str) {
-        if self.region != r {
+        if !core_model::same_platform(&self.region, &r) {
             self.clear();
             self.region = r.into()
         }
@@ -79,7 +79,7 @@ impl Panel {
             "本局无法回放"
         } else if self.region.is_empty() {
             "请连接游戏客户端"
-        } else if self.region != m.platform_id {
+        } else if !core_model::same_platform(&self.region, &m.platform_id) {
             "跨区对局不可回放"
         } else if self.pending.contains_key(&k) {
             "回放请求中…"

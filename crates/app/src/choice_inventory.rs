@@ -15,7 +15,56 @@ fn live_names(id: i64, fallback: &str) -> Vec<&str> {
     names
 }
 
-type Reply = Result<Snapshot, &'static str>;
+#[derive(Debug)]
+pub(super) enum Failure {
+    Offline,
+    Stalled,
+    Rewind,
+    Invalid(&'static str),
+}
+type Reply = Result<Snapshot, Failure>;
+// The bridge exposes transport errors only as display strings. Keep the
+// transport boundary typed here and delegate identity and equipment to parse.
+use reqwest::{Certificate, blocking::Client, redirect::Policy};
+use std::io::Read;
+const URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
+const LIMIT: u64 = 2 * 1024 * 1024;
+
+fn client() -> Option<Client> {
+    let ca = Certificate::from_pem(include_bytes!("../../league-bridge/src/riotgames.pem")).ok()?;
+    Client::builder()
+        .https_only(true)
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .no_proxy()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(1500))
+        .build()
+        .ok()
+}
+
+fn fetch(http: Option<&Client>, me: &str, names: &[&str]) -> Reply {
+    let mut r = http
+        .ok_or(Failure::Offline)?
+        .get(URL)
+        .send()
+        .map_err(|_| Failure::Offline)?;
+    if r.status() != reqwest::StatusCode::OK {
+        return Err(Failure::Offline);
+    }
+    let mut bytes = Vec::new();
+    (&mut r)
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::Offline)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(Failure::Invalid("装备数据不完整"));
+    }
+    let value = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid("装备数据不完整"))?;
+    inventory::parse(&value, me, names).map_err(Failure::Invalid)
+}
+
 #[derive(Default)]
 pub(super) struct Inventory {
     pub(super) level: Option<u8>,
@@ -107,12 +156,12 @@ impl Inventory {
         }
         let result = result.and_then(|v| {
             if self.clock.is_some_and(|t| v.seconds < t) {
-                return Err("游戏时间回退");
+                return Err(Failure::Rewind);
             }
             if start.elapsed() > Duration::from_secs(2)
                 || self.clock.is_some_and(|t| v.seconds <= t)
             {
-                Err("游戏时间未更新")
+                Err(Failure::Stalled)
             } else {
                 Ok(v)
             }
@@ -132,14 +181,16 @@ impl Inventory {
                 self.failures = 0;
             }
             Err(e) => {
-                if e != "局内连接中断" && e != "游戏时间未更新" {
+                if matches!(e, Failure::Rewind | Failure::Invalid(_)) {
                     self.observed = None;
-                    if matches!(e, "本人身份未核实" | "本人英雄未核实" | "游戏时间回退")
-                    {
-                        self.revoke();
-                    }
+                    self.revoke();
                 }
-                self.error = Some(e);
+                self.error = Some(match e {
+                    Failure::Offline => "局内连接中断",
+                    Failure::Rewind => "游戏时间回退",
+                    Failure::Stalled => "游戏时间未更新",
+                    Failure::Invalid(msg) => msg,
+                });
                 self.failures = (self.failures + 1).min(2);
                 self.next = Some(Instant::now() + Duration::from_secs(1 << self.failures));
             }
@@ -149,7 +200,7 @@ impl Inventory {
 #[derive(Default)]
 pub(super) struct Poll {
     pending: Option<(u64, Instant, mpsc::Receiver<Reply>)>,
-    reader: Option<inventory::Reader>,
+    reader: Option<Client>,
 }
 impl Poll {
     pub(super) fn tick(&mut self, job: &Weak<Job>, title: &str, w: Option<Window>) {
@@ -163,7 +214,7 @@ impl Poll {
             let result = match rx.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(_) => Err("局内连接中断"),
+                Err(_) => Err(Failure::Offline),
             };
             inv.finish(*epoch, *start, result);
             self.pending = None;
@@ -180,10 +231,10 @@ impl Poll {
         let weak = job.clone();
         let hero = title.to_owned();
         drop(s);
-        let reader = self
-            .reader
-            .get_or_insert_with(inventory::Reader::connect)
-            .clone();
+        if self.reader.is_none() {
+            self.reader = client();
+        }
+        let reader = self.reader.clone();
         let _ = std::thread::Builder::new()
             .name("inventory".into())
             .spawn(move || {
@@ -196,7 +247,7 @@ impl Poll {
                     return;
                 }
                 let names = live_names(job.lease.hero(), &hero);
-                let result = reader.fetch(&job.me, &names);
+                let result = fetch(reader.as_ref(), &job.me, &names);
                 if foreground(&Screen::new()) == Some(win) && job.current() {
                     let _ = tx.send(result);
                 }
@@ -220,11 +271,11 @@ fn inventory_lifecycle() {
     let now = Instant::now();
     i.focus(w);
     i.finish(1, now, reply(2.));
-    i.finish(1, now, Err("局内连接中断"));
+    i.finish(1, now, Err(Failure::Offline));
     assert_eq!(i.view(w).0, Some([1].as_slice()));
     i.observed.as_mut().unwrap().0 -= Duration::from_secs(5);
     for _ in 0..3 {
-        i.finish(1, now, Err("局内连接中断"));
+        i.finish(1, now, Err(Failure::Offline));
         assert!(i.next.unwrap() <= Instant::now() + Duration::from_secs(4));
         assert_eq!(i.view(w).0, Some([1].as_slice()));
     }

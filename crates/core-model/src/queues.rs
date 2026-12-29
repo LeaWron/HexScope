@@ -15,8 +15,20 @@ pub fn register_dynamic_queues<S: AsRef<str>>(iter: impl IntoIterator<Item = (i6
         .collect();
     *CLIENT.write().unwrap() = names;
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HexCapability {
+    Automatic,
+    DisplayOnly,
+}
+pub fn hex_capability(id: i64) -> Option<HexCapability> {
+    match id {
+        2400 | 2401 | 2403 | 2405 => Some(HexCapability::Automatic),
+        3240 | 3270 | 3280 => Some(HexCapability::DisplayOnly),
+        _ => None,
+    }
+}
 pub fn is_hex_queue(id: i64) -> bool {
-    matches!(id, 2400 | 2401 | 2403 | 2405)
+    hex_capability(id) == Some(HexCapability::Automatic)
 }
 pub fn is_arena_queue(id: i64) -> bool {
     matches!(id, 1700 | 1710 | 1750)
@@ -172,7 +184,7 @@ fn builtin(id: i64) -> Option<&'static str> {
         2303 => "神木之门 3v3",
         2304 => "神木之门 4v4",
         2305 => "神木之门 1v0",
-        2400 | 2401 | 2403 | 2405 | 3240 | 3270 => "海克斯大乱斗",
+        id if id != 3280 && hex_capability(id).is_some() => "海克斯大乱斗",
         2410 => "巅峰赛",
         2450 => "经典模式版",
         3000 => "云顶之弈 常规 自定义",
@@ -334,6 +346,10 @@ mod tests {
         ] {
             assert_eq!(queue_name(id, Some("CLASSIC")), name);
             assert_eq!(is_arena_queue(id), id < 1800 && id >= 1700);
+            assert!(!is_hex_queue(id));
+        }
+        for id in [3240, 3270, 3280] {
+            assert_eq!(hex_capability(id), Some(HexCapability::DisplayOnly));
             assert!(!is_hex_queue(id));
         }
         for id in 2400..=2405 {

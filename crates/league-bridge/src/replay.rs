@@ -95,11 +95,11 @@ impl Request {
         {
             return Err(State::Invalid);
         }
-        if region != m.platform_id {
+        if !core_model::same_platform(&region, &m.platform_id) {
             return Err(State::Region);
         }
         let saved = db
-            .get_match_detail(region, m.game_id)
+            .get_match_detail(&m.platform_id, m.game_id)
             .map_err(|_| State::Failed)?
             .ok_or(State::Invalid)?;
         if saved.source != m.source
@@ -126,7 +126,7 @@ impl Request {
     }
     fn evaluate(&self, region: &str, api: &impl Api) -> std::result::Result<State, State> {
         use State::*;
-        if region != self.platform {
+        if !core_model::same_platform(&region, &self.platform) {
             return Ok(Region);
         }
         let cfg = api.call("/lol-replays/v1/configuration", None)?;

@@ -398,3 +398,12 @@ fn stalled_body_preserves_prefix() {
     });
     fs::remove_file(part).unwrap();
 }
+
+#[test]
+fn manifest_build_ids() {
+    let raw = manifest(DATA, "resources/16.24-rc_1.2+Z").replace("16.24", "16.24.1");
+    assert!(parse_manifest(raw.as_bytes()).is_ok());
+    for bad in ["../x", r"..\x", "%2f", "a/b", "a?b", ".."] {
+        assert!(parse_manifest(raw.replace("rc_1.2+Z", bad).as_bytes()).is_err());
+    }
+}

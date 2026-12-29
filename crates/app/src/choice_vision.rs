@@ -150,9 +150,7 @@ impl Matcher {
                 }
                 // Empty boxes are explicit gaps from the title detector. Do not
                 // promote arbitrary nonmatching text to the same kind of evidence.
-                match self
-                    .names
-                    .get(&s)
+                match self.names.get(&s)
                     .or_else(|| s.strip_suffix('!').and_then(|bare| self.names.get(bare)))
                 {
                     Some(&Some(id)) => {
@@ -416,8 +414,7 @@ mod tests {
         // Whitespace, width and commas still collapse onto one spelling.
         for extra in [(2, "红 叶"), (2, "红 叶，"), (9, "金光")] {
             let cards = Matcher::new(DATA.into_iter().chain([extra]))
-                .detect(&row(3, 0.2))
-                .unwrap();
+                .detect(&row(3, 0.2)).unwrap();
             assert_eq!(cards.iter().map(|c| c.id).collect::<Vec<_>>(), [0, 3, 7]);
             assert!(hit(&cards, cards[0].cx(), cards[0].cy()).is_none());
         }

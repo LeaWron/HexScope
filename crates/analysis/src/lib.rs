@@ -28,69 +28,57 @@ impl UnionFind {
 }
 impl TeamUpGraph {
     pub fn add(&mut self, m: &MatchRecord) {
-        for p in &m.participants {
+        if m.excluded_from_analysis() {
+            return;
+        }
+        let key = core_model::canonical_platform_key(&m.platform_id);
+        for p in m.participants.iter().filter(|p| !p.puuid.is_empty()) {
             self.0
-                .entry((m.platform_id.clone(), m.game_id, p.team_id))
+                .entry((key.clone(), m.game_id, p.team_id))
                 .or_default()
                 .insert(p.puuid.clone());
         }
     }
-    fn cluster(&self, platform: &str, ids: &[String], min: usize) -> Vec<Group> {
-        if ids.len() > 5 {
-            return vec![];
-        }
-        let mut groups = vec![];
-        for mask in 0usize..1 << ids.len() {
-            if mask.count_ones() < 2 {
-                continue;
-            }
-            let g: Group = ids
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, s)| s.clone())
-                .collect();
-            if self
-                .0
-                .iter()
-                .filter(|((region, _, _), team)| region == platform && g.is_subset(team))
-                .count()
-                >= min.max(1)
-            {
-                groups.push(g)
-            }
-        }
-        remove_subsets(&mut groups);
+    fn cluster(&self, key: &str, ids: &Group, min: usize) -> Vec<Group> {
+        let ids: Vec<_> = ids.iter().collect();
         let mut uf = UnionFind((0..ids.len()).collect());
-        for g in groups {
-            let mut indices = (0..ids.len()).filter(|&i| g.contains(&ids[i]));
-            if let Some(first) = indices.next() {
-                for i in indices {
-                    uf.join(first, i)
+        for (i, a) in ids.iter().enumerate() {
+            for (j, b) in ids.iter().enumerate().skip(i + 1) {
+                let shared = self
+                    .0
+                    .iter()
+                    .filter(|((region, _, _), team)| {
+                        region == key && team.contains(*a) && team.contains(*b)
+                    })
+                    .take(min.max(1))
+                    .count();
+                if shared >= min.max(1) {
+                    uf.join(i, j);
                 }
             }
         }
         let mut result = BTreeMap::<usize, Group>::new();
-        for (i, s) in ids.iter().enumerate() {
+        for (i, s) in ids.into_iter().enumerate() {
             result.entry(uf.root(i)).or_default().insert(s.clone());
         }
         result.into_values().filter(|g| g.len() > 1).collect()
     }
     pub fn infer(&self, m: &mut MatchRecord, min: usize) -> Vec<CrossTeamEncounter> {
+        let key = core_model::canonical_platform_key(&m.platform_id);
+        let mut teams = BTreeMap::<_, Group>::new();
         for p in &mut m.participants {
-            p.premade_group_id = None
+            p.premade_group_id = None;
+            teams.entry(p.team_id).or_default().insert(p.puuid.clone());
         }
-        let [blue, red] = [100, 200].map(|team| {
-            m.participants
-                .iter()
-                .filter(|p| p.team_id == team)
-                .map(|p| p.puuid.clone())
-                .collect::<Vec<_>>()
-        });
-        for (side, ids) in [("蓝", &blue), ("红", &red)] {
-            for (i, g) in self.cluster(&m.platform_id, ids, min).iter().enumerate() {
+        for (&team, ids) in &teams {
+            let side = match team {
+                100 => "蓝".to_owned(),
+                200 => "红".to_owned(),
+                _ => format!("队{team}-"),
+            };
+            for (i, g) in self.cluster(&key, ids, min).iter().enumerate() {
                 for p in &mut m.participants {
-                    if g.contains(&p.puuid) {
+                    if p.team_id == team && g.contains(&p.puuid) {
                         p.premade_group_id = Some(format!("{side}{}", i + 1))
                     }
                 }
@@ -98,7 +86,7 @@ impl TeamUpGraph {
         }
         let mut games = BTreeMap::<_, Group>::new();
         for ((platform, id, _), team) in &self.0 {
-            if platform != &m.platform_id {
+            if platform != &key {
                 continue;
             }
             games
@@ -107,18 +95,25 @@ impl TeamUpGraph {
                 .extend(team.iter().cloned())
         }
         let mut cross = vec![];
-        for a in &blue {
-            for b in &red {
-                let count = games
-                    .values()
-                    .filter(|g| g.contains(a) && g.contains(b))
-                    .count();
-                if count >= min.max(1) {
-                    cross.push(CrossTeamEncounter {
-                        blue: a.clone(),
-                        red: b.clone(),
-                        games: count,
-                    })
+        for (i, blue) in teams.values().enumerate() {
+            for red in teams.values().skip(i + 1) {
+                for a in blue {
+                    for b in red {
+                        if a == b {
+                            continue;
+                        }
+                        let count = games
+                            .values()
+                            .filter(|g| g.contains(a) && g.contains(b))
+                            .count();
+                        if count >= min.max(1) {
+                            cross.push(CrossTeamEncounter {
+                                blue: a.clone(),
+                                red: b.clone(),
+                                games: count,
+                            })
+                        }
+                    }
                 }
             }
         }
@@ -145,6 +140,14 @@ mod tests {
         m
     }
     #[test]
+    fn interrupted_game_contributes_no_pairs() {
+        let mut g = TeamUpGraph::default();
+        let mut m = game(1, "AB", "CD");
+        m.participants[0].excluded_from_analysis = true;
+        g.add(&m);
+        assert!(g.0.is_empty());
+    }
+    #[test]
     fn both_teams_and_duplicates() {
         let mut g = TeamUpGraph::default();
         for i in 1..=2 {
@@ -163,6 +166,32 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["蓝1", "蓝1", "蓝1", "蓝2", "蓝2"]
         )
+    }
+    #[test]
+    fn large_and_multiple_teams() {
+        let mut graph = TeamUpGraph::default();
+        let mut m = game(1, "AABCDEF", "GHIIJ");
+        for p in &mut m.participants {
+            if matches!(p.puuid.as_str(), "I" | "J") {
+                p.team_id = 300;
+            }
+        }
+        graph.add(&m);
+        assert!(graph.infer(&mut m, 2).is_empty());
+        assert!(m.participants.iter().all(|p| p.premade_group_id.is_none()));
+        let cross = graph.infer(&mut m, 0);
+        assert_eq!(cross.len(), 6 * 2 + 6 * 2 + 2 * 2);
+        assert!(cross.iter().all(|c| c.games == 1));
+        for p in &m.participants {
+            assert_eq!(
+                p.premade_group_id.as_deref(),
+                Some(match p.team_id {
+                    100 => "蓝1",
+                    200 => "红1",
+                    _ => "队300-1",
+                })
+            );
+        }
     }
     #[test]
     fn overlap() {

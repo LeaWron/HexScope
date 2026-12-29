@@ -166,7 +166,7 @@ impl State {
         ) || !self
             .scope
             .as_ref()
-            .is_some_and(|(o, r, g, _)| o == id && r == region && *g > 0)
+            .is_some_and(|(o, r, g, _)| o == id && core_model::same_platform(r, &region) && *g > 0)
         {
             return false;
         }
@@ -297,9 +297,9 @@ impl BridgeWorker {
         };
         st.owner
             .as_ref()
-            .is_some_and(|(a, r)| a == account && r == platform)
+            .is_some_and(|(a, r)| a == account && core_model::same_platform(r, &platform))
             && st.scope.as_ref().is_some_and(|(a, r, _, ids)| {
-                a == account && r == platform && ids.iter().any(|id| id == puuid)
+                a == account && core_model::same_platform(r, &platform) && ids.iter().any(|id| id == puuid)
             })
             && st.privacy.live_current(platform, puuid, name)
             && st
@@ -334,7 +334,7 @@ impl Job {
         let games = Arc::make_mut(&mut state.games);
         if let Some(entry) = games
             .iter_mut()
-            .find(|m| m.0.game_id == record.game_id && m.0.platform_id == record.platform_id)
+            .find(|m| m.0.game_id == record.game_id && core_model::same_platform(&m.0.platform_id, &record.platform_id))
         {
             if entry.0.game_creation != record.game_creation {
                 return Err("conflicting history match".into());
@@ -384,7 +384,7 @@ impl Job {
         };
         if page.connection != self.connection
             || page.owner != self.session.puuid
-            || page.region != self.session.platform_id
+            || !core_model::same_platform(&page.region, &self.session.platform_id)
             || page.updated != self.session.updated_at
             || page.expires != self.session.expires_at
             || page.count < self.count
@@ -422,7 +422,7 @@ impl Job {
                     && state.generation == g
                     && state.owner.as_ref().is_some_and(|(id, r)| {
                         id == &self.session.puuid
-                            && r == &self.session.platform_id
+                            && core_model::same_platform(r, &self.session.platform_id)
                             && (id == &self.player
                                 || !self.persist
                                     && self.session.expires_at > now()
@@ -438,7 +438,7 @@ impl Job {
                     && self.player == self.session.puuid
                     && self.persist
                     && state.owner.as_ref().is_some_and(|(id, region)| {
-                        *id == self.session.puuid && *region == self.session.platform_id
+                        *id == self.session.puuid && core_model::same_platform(&region, &self.session.platform_id)
                     })
             }
         }

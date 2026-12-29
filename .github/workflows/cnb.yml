@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (vX.Y.Z or vX.Y.Z-rc.N)
+        description: Release tag (vX.Y.Z or vX.Y.Z-{alpha,beta,rc}.N[.revision])
         required: true
         type: string
       write:

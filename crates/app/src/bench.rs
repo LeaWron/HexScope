@@ -37,6 +37,7 @@ impl Dashboard {
             .font_semibold();
         let mut requested_tip = None;
         let mut pin = self.pinned;
+        let sheet = self.balance_sheet();
         let rows = self.band_rows();
         let stat = |id: i64| {
             rows.iter().find(|h| {
@@ -135,7 +136,7 @@ impl Dashboard {
                                 }
                                 ui.text(info.join(" · ")).text_size(12).muted();
                                 let balance =
-                                    meta_data::mayhem_balance(&self.meta, &self.dict, h.id);
+                                    sheet.get(&h.id).map_or("", String::as_str);
                                 if let Some(summary) = balance.lines().next() {
                                     ui.text(summary)
                                         .w(card_width - 16)

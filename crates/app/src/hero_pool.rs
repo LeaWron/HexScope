@@ -14,6 +14,7 @@ struct Hero<'a> {
     title: &'a str,
     name: &'a str,
     keys: &'a str,
+    snapshot: Option<&'a Asset>,
 }
 impl Hero<'_> {
     fn label(&self) -> &str {
@@ -26,6 +27,9 @@ impl Hero<'_> {
     fn rank(&self, q: &str) -> Option<u8> {
         if q.is_empty() || (q == "js" && self.id == 11) || self.id.to_string() == q {
             return Some(0);
+        }
+        if let Some(rank) = self.snapshot.and_then(|a| snapshot_rank(a, q)) {
+            return Some(rank);
         }
         let name = normalize(self.name);
         let title = normalize(self.title);
@@ -43,6 +47,16 @@ impl Hero<'_> {
     }
 }
 
+fn snapshot_rank(a: &Asset, q: &str) -> Option<u8> {
+    [&a.name, &a.description]
+        .into_iter()
+        .filter(|s| !["英雄", "未知", "占位"].iter().any(|p| s.trim().starts_with(p)))
+        .map(|s| normalize(s))
+        .filter(|s| s.contains(q))
+        .map(|s| if s == q { 0 } else { 3 })
+        .min()
+}
+
 fn indexed_hero(id: i64) -> Option<Hero<'static>> {
     let (id, title, name, keys) = known(id)?;
     Some(Hero {
@@ -50,12 +64,18 @@ fn indexed_hero(id: i64) -> Option<Hero<'static>> {
         title,
         name,
         keys,
+        snapshot: None,
     })
 }
 
 impl Dashboard {
-    pub(crate) fn hero_search(id: i64, query: &str) -> bool {
-        indexed_hero(id).is_some_and(|h| h.rank(&normalize(query)).is_some())
+    pub(crate) fn hero_search(assets: &[Asset], id: i64, query: &str) -> bool {
+        let q = normalize(query);
+        q.is_empty()
+            || assets.iter().any(|a| {
+                a.id == id && a.icon.starts_with("champion/") && snapshot_rank(a, &q).is_some()
+            })
+            || indexed_hero(id).is_some_and(|h| h.rank(&q).is_some())
     }
 
     // The public in-game roster supplies only a localized name, without an ID.
@@ -83,8 +103,7 @@ fn known(id: i64) -> Option<(i64, &'static str, &'static str, &'static str)> {
 
 impl Dashboard {
     pub(crate) fn champion_matches(&self, id: i64, query: &str) -> bool {
-        self.champion(id)
-            .is_some_and(|h| h.rank(&normalize(query)).is_some())
+        Self::hero_search(&self.dict.assets, id, query)
             || id.to_string() == query
     }
 
@@ -118,7 +137,7 @@ impl Dashboard {
 // The synchronized CDragon snapshot stores the personal name in name and title in description.
 fn asset_hero(a: &Asset) -> Option<Hero<'_>> {
     let valid = |s: &str| {
-        s.chars().any(|c| ('一'..='龥').contains(&c))
+        s.chars().any(char::is_alphabetic)
             && !["英雄", "未知", "占位"]
                 .iter()
                 .any(|prefix| s.starts_with(prefix))
@@ -146,6 +165,7 @@ fn asset_hero(a: &Asset) -> Option<Hero<'_>> {
         title,
         name,
         keys: "",
+        snapshot: None,
     })
 }
 
@@ -159,7 +179,7 @@ fn roster(assets: &[Asset]) -> Vec<Hero<'_>> {
     {
         let id = a.id;
         let hero = if let Some(h) = indexed_hero(id) {
-            h
+            Hero { snapshot: Some(a), ..h }
         } else {
             let Some(h) = asset_hero(a) else { continue };
             // Legacy mode entries can carry an older name (e.g. 努努, ID 60020).
@@ -183,6 +203,7 @@ fn roster(assets: &[Asset]) -> Vec<Hero<'_>> {
                 title,
                 name,
                 keys,
+                snapshot: None,
             })
         }
     }
@@ -296,6 +317,13 @@ fn hero_display_names() -> Result<()> {
         app.dict.assets = vec![asset.clone()];
         assert_eq!(app.names("champion", &[1]), "黑暗之女");
     }
+    asset.name = "新版安妮".into();
+    asset.description = "新称号".into();
+    app.dict.assets = vec![asset.clone()];
+    assert!(app.champion_matches(1, "新版 安妮"));
+    assert!(app.champion_matches(1, "新称号"));
+    assert!(app.champion_matches(1, "火女"));
+    assert_eq!(roster(&app.dict.assets)[0].rank("新版安妮"), Some(0));
     asset.name = "黑暗之女".into();
     app.dict.assets.push(asset.clone());
     assert_eq!(app.names("champion", &[1]), "黑暗之女");
@@ -320,11 +348,11 @@ fn hero_display_names() -> Result<()> {
 #[test]
 fn hero_lookup() {
     for &(id, title, name, keys) in INDEX {
-        assert!(Dashboard::hero_search(id, name));
-        assert!(Dashboard::hero_search(id, title));
+        assert!(Dashboard::hero_search(&[], id, name));
+        assert!(Dashboard::hero_search(&[], id, title));
         assert!(
             keys.split_whitespace()
-                .all(|q| Dashboard::hero_search(id, q))
+                .all(|q| Dashboard::hero_search(&[], id, q))
         );
     }
     assert!(INDEX.windows(2).all(|w| w[0].0 < w[1].0));
@@ -335,6 +363,12 @@ fn hero_lookup() {
         .find(|a| a.id == 157 && a.icon.starts_with("champion"))
         .unwrap()
         .clone();
+    for name in ["𠀀", "Aatrox", "아리"] {
+        let mut localized = form.clone();
+        localized.name = name.into();
+        localized.description.clear();
+        assert_eq!(asset_hero(&localized).unwrap().name, name);
+    }
     let mut swapped = form.clone();
     std::mem::swap(&mut swapped.name, &mut swapped.description);
     dict.assets.insert(0, swapped);

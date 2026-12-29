@@ -1,7 +1,3 @@
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA synchronous = NORMAL;
-
 -- 1. 对局主表
 CREATE TABLE IF NOT EXISTS matches (
     game_id         INTEGER NOT NULL,
@@ -10,7 +6,7 @@ CREATE TABLE IF NOT EXISTS matches (
     game_version    TEXT    NOT NULL,
     game_creation   INTEGER NOT NULL, -- Unix 毫秒时间戳
     game_duration   INTEGER NOT NULL, -- 秒
-    winning_team_id INTEGER NOT NULL, -- 100 蓝方 / 200 红方
+    winning_team_id INTEGER NOT NULL, -- 原始队伍或子队编号
     source          TEXT    NOT NULL, -- 'sgp' | 'lcu' | 'import'
     archived_at     INTEGER NOT NULL, -- Unix 毫秒时间戳
     raw_zstd        BLOB,             -- 可选：zstd 压缩的原始对局 JSON
@@ -29,7 +25,7 @@ CREATE TABLE IF NOT EXISTS match_participants (
     puuid                               TEXT    NOT NULL,
     riot_name                           TEXT    NOT NULL DEFAULT '',
     riot_tag                            TEXT    NOT NULL DEFAULT '',
-    team_id                             INTEGER NOT NULL, -- 100 蓝方 / 200 红方
+    team_id                             INTEGER NOT NULL, -- 原始队伍或子队编号
     win                                 INTEGER NOT NULL, -- 0 负 / 1 胜
     champion_id                         INTEGER NOT NULL,
     champion_level                      INTEGER NOT NULL DEFAULT 1,

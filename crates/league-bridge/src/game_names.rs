@@ -18,6 +18,7 @@ pub struct InGamePlayer {
 pub(crate) struct GameNames {
     pub(super) combat: Vec<super::combat::Row>,
     pub(crate) players: Vec<InGamePlayer>,
+    pub(super) game_id: Option<i64>,
     pub(crate) game_time: f64,
 }
 
@@ -60,7 +61,18 @@ pub(super) fn decode_feed(input: impl Read, me: &str, include_names: bool) -> Op
     if names.is_none() && combat.is_none() {
         return None;
     }
+    let mut game_id = None;
+    for value in [v.get("gameId"), v["gameData"].get("gameId")]
+        .into_iter()
+        .flatten()
+    {
+        let id = super::pick::number(value)?;
+        if game_id.replace(id).is_some_and(|prev| prev != id) {
+            return None;
+        }
+    }
     Some(GameNames {
+        game_id,
         game_time,
         combat: combat.unwrap_or_default(),
         players: names.map(|x| x.players).unwrap_or_default(),
@@ -144,6 +156,19 @@ pub(super) fn full_id(s: &str) -> Option<(&str, &str)> {
 
 // Nonstandard labels are local to this frame and must never match an LCU team by accident.
 pub(super) fn team_id<'a>(row: &'a Value, labels: &mut HashMap<&'a str, i32>) -> Option<i32> {
+    if let Some(key) = super::pick::team_key(row) {
+        if let Some(id) = super::pick::number(&row["teamId"]) {
+            let label = match row["team"].as_str() {
+                Some("ORDER") => Some(100),
+                Some("CHAOS") => Some(200),
+                _ => super::pick::number(&row["team"]),
+            };
+            if label.is_some_and(|n| n != id) {
+                return None;
+            }
+        }
+        return i32::try_from(key).ok();
+    }
     let team = &row["team"];
     if let Some(id) = super::pick::number(team) {
         return i32::try_from(id).ok().filter(|n| *n > 0);
@@ -166,27 +191,36 @@ pub(super) fn claims_owner(row: &Value, me: &str, name_only: bool) -> bool {
     let name = name.to_lowercase();
     let full = me.to_lowercase();
     let tag = tag.to_lowercase();
-    ["riotId", "summonerName", "riotIdGameName"]
-        .iter()
-        .any(|k| {
-            let Some(value) = row[*k].as_str() else {
-                return false;
-            };
-            let value = value.to_lowercase();
-            value == full
-                || (name_only && value.split('#').next() == Some(name.as_str()))
-                || (value == name
-                    && ["riotIdTagLine", "riotIdTagline", "tagLine"]
-                        .iter()
-                        .any(|field| {
-                            row[*field]
-                                .as_str()
-                                .is_some_and(|t| t.to_lowercase() == tag)
-                        }))
-        })
+    [
+        "riotId",
+        "summonerName",
+        "riotIdGameName",
+        "gameName",
+        "displayName",
+    ]
+    .iter()
+    .any(|k| {
+        let Some(value) = row[*k].as_str() else {
+            return false;
+        };
+        let value = value.to_lowercase();
+        value == full
+            || (name_only && value.split('#').next() == Some(name.as_str()))
+            || (value == name
+                && ["riotIdTagLine", "riotIdTagline", "tagLine"]
+                    .iter()
+                    .any(|field| {
+                        row[*field]
+                            .as_str()
+                            .is_some_and(|t| t.to_lowercase() == tag)
+                    }))
+    })
 }
 
-pub(super) fn identity(v: &Value, active: bool) -> Option<(&str, Option<&str>)> {
+pub(super) fn identity(v: &Value, _active: bool) -> Option<(&str, Option<&str>)> {
+    if super::game_roster::restricted(v) {
+        return None;
+    }
     let mut name = None;
     let mut tag = None;
     let mut empty_legacy_name = false;
@@ -200,11 +234,13 @@ pub(super) fn identity(v: &Value, active: bool) -> Option<(&str, Option<&str>)> 
                 empty_legacy_name = true;
                 continue;
             }
-            "summonerName" if value.as_str()?.contains('#') => {
+            "summonerName" | "gameName" | "displayName" if value.as_str()?.contains('#') => {
                 let (n, t) = full_id(value.as_str()?)?;
                 (Some(n), Some(t))
             }
-            "summonerName" | "riotIdGameName" => (Some(label(value.as_str()?)?), None),
+            "summonerName" | "riotIdGameName" | "gameName" | "displayName" => {
+                (Some(label(value.as_str()?)?), None)
+            }
             "riotIdTagLine" | "riotIdTagline" | "tagLine" => {
                 if value.is_null() || value.as_str()?.trim().is_empty() {
                     continue;
@@ -215,17 +251,7 @@ pub(super) fn identity(v: &Value, active: bool) -> Option<(&str, Option<&str>)> 
                 }
                 (None, Some(t))
             }
-            "abilities" | "championStats" | "currentGold" | "fullRunes" | "level" if active => {
-                continue;
-            }
-            "championName" | "isBot" | "isDead" | "items" | "level" | "position"
-            | "rawChampionName" | "respawnTimer" | "runes" | "scores" | "skinID" | "skinName"
-            | "rawSkinName" | "summonerSpells" | "team"
-                if !active =>
-            {
-                continue;
-            }
-            _ => return None,
+            _ => continue,
         };
         if let Some(n) = n
             && name.replace(n).is_some_and(|old| old != n)
@@ -301,6 +327,7 @@ fn parse(frame: &Value, me: &str) -> Option<GameNames> {
         return None;
     }
     Some(GameNames {
+        game_id: None,
         players,
         game_time,
         combat: Vec::new(),
@@ -507,6 +534,8 @@ mod tests {
     fn arena_with_bot() {
         let mut v = frame();
         v["future"] = json!({});
+        v["activePlayer"]["future"] = json!({"field":1});
+        v["allPlayers"][0]["future"] = json!(42);
         v["gameData"]["future"] = json!(1);
         for i in 10..16 {
             v["allPlayers"].as_array_mut().unwrap().push(json!({"riotId":format!("旅人{i}#A"),"isBot":false,"championName":"安妮","team":format!("TEAM{i}")}));

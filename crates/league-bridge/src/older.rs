@@ -198,8 +198,7 @@ impl BridgeWorker {
     ) -> Result<Option<(MatchRecord, u64)>> {
         let mut state = self.state.lock().unwrap();
         let enabled = next.history;
-        self.commands
-            .send(Command::Configure(next))
+        self.commands.send(Command::Configure(next))
             .map_err(|_| "设置已保存，自动化服务已停止，请重启应用")?;
         if !before.history && enabled {
             state.enabling = true;
@@ -530,7 +529,7 @@ impl Flight {
             && t.connection == st.connection
             && a.generation == t.generation
             && a.owner == t.owner
-            && a.region == t.region
+            && core_model::same_platform(&a.region, &t.region)
             && a.player == t.player
             && Arc::ptr_eq(&a.active, &t.active)
             && a.same_client(st)
@@ -1054,14 +1053,9 @@ pub(crate) mod tests {
         let missing = |cursor: &mut Cursor| {
             cursor.request_recent(10, || {}).unwrap();
             assert!(!cursor.retryable());
-            let Work::Page(req) = rx.try_recv().unwrap() else {
-                panic!()
-            };
+            let Work::Page(req) = rx.try_recv().unwrap() else { panic!() };
             req.finish(Err(Error::SessionMissing), &w.state);
-            assert!(matches!(
-                cursor.poll(),
-                Some((_, Err(Error::SessionMissing)))
-            ));
+            assert!(matches!(cursor.poll(), Some((_, Err(Error::SessionMissing)))));
         };
         missing(&mut cursor);
         assert!(cursor.retryable() && !cursor.session_updated());
@@ -1308,10 +1302,7 @@ pub(crate) mod tests {
         w.commands = commands;
         drop(rx);
         let before = AutomationConfig::default();
-        let next = AutomationConfig {
-            history: true,
-            ..before.clone()
-        };
+        let next = AutomationConfig { history: true, ..before.clone() };
         assert!(w.configure_history(&before, next).is_err());
         assert!(w.recent_ready());
     }

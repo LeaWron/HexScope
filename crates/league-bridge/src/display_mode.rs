@@ -94,7 +94,7 @@ impl Switch {
             || state
                 .last
                 .as_ref()
-                .is_some_and(|(g, m, r, _)| *g == game && m == me && r == region)
+                .is_some_and(|(g, m, r, _)| *g == game && m == me && core_model::same_platform(r, &region))
         {
             return None;
         }

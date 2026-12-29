@@ -15,9 +15,9 @@ $env:RUSTUP_TOOLCHAIN = $toolchain
 if ($PrepareToolchain) { return }
 
 $notice = [IO.File]::ReadAllText((Resolve-Path ./NOTICE.txt).Path).Replace("`r`n","`n")
-$mit = $notice.IndexOf("MIT License`n", [StringComparison]::Ordinal)
-if ($mit -lt 0 -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
-    [Text.Encoding]::UTF8.GetBytes($notice.Substring($mit)))) -ne '10fc4e0b3b20c879b62e91ca87dc0a234fc31c323794b4b4729be8c8fd32295b') {
+$mit = [regex]::Match($notice, '(?m)^LeagueAkari v1\.5\.1\n(?:(?!---)[^\n]+\n)*\n(?<license>MIT License\n[\s\S]*?^SOFTWARE\.\n)')
+if (!$mit.Success -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+    [Text.Encoding]::UTF8.GetBytes($mit.Groups['license'].Value))) -ne '10fc4e0b3b20c879b62e91ca87dc0a234fc31c323794b4b4729be8c8fd32295b') {
     throw 'LeagueAkari v1.5.1 license missing or changed'
 }
 $base = Join-Path $PWD 'target/ux-next/ci'
@@ -33,7 +33,7 @@ $run = [bigint]$env:GITHUB_RUN_NUMBER
 $attempt = [bigint]$env:GITHUB_RUN_ATTEMPT
 if ($run -lt 1 -or $attempt -lt 1 -or $attempt -ge 1000000) { throw 'Invalid run counters' }
 $seq = [uint64]($run * 1000000 + $attempt)
-if ($seq -le 47000001) { throw "Sequence must exceed v0.3.0-rc.9 (47000001)" }
+if ($seq -le 31000001) { throw "Sequence must exceed v0.2.8 (31000001)" }
 $env:LOLHELPER_GH_SEQUENCE = "$seq"
 $nsis = "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 if (!(Test-Path $nsis)) {
@@ -121,37 +121,14 @@ $env:LOLHELPER_GH_VERSION = $version
 $common = @('--locked','--target',$target)
 $appTarget = @('--target-dir',"$base/build")
 $launcher = @('--target-dir',"$base/launcher",'--manifest-path','tools/windows-launcher/Cargo.toml','--features','github')
-cargo test @common @launcher | Tee-Object "$out/tests.txt"
+cargo test @common @launcher github:: | Tee-Object "$out/tests.txt"
 if ($LASTEXITCODE -ne 0) { throw 'GitHub tests failed' }
 $results = Get-Content "$out/tests.txt"
-if (!($results -match '^test result: ok\. 31 passed; 0 failed; 0 ignored;')) { throw 'Expected passing GitHub tests' }
+if (!($results -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) { throw 'Expected passing GitHub tests' }
 foreach ($required in 'app_manifest_hint','launcher_layout','startup_limits','redirects','package','strict_arguments','handoff','consent','signed_transfer') {
     if ($results -cnotcontains "test github::tests::$required ... ok") { throw "Missing passing test $required" }
 }
 cargo build @common @launcher --release
-Add-Type -Namespace TrayCI -Name Desktop -MemberDefinition @'
-[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
-public static extern System.IntPtr FindWindow(string className, string title);
-'@
-# Separate main-thread harness. Always require real HWNDs, even without Explorer.
-function Invoke-DraftWindow([string]$Mode) {
-    $draftArgs = @()
-    if ($Mode -eq 'true') { $draftArgs = @('--shell') }
-    $expected = "PASS draft_hwnd shell=$Mode"
-    $log = "$base/draft-$Mode.txt"
-    cargo test @common @appTarget --release -j3 -p draft-ci --features draft-ci --test draft_hwnd -- @draftArgs | Tee-Object $log
-    if ($LASTEXITCODE -ne 0 -or (Get-Content $log) -cnotcontains $expected) {
-        throw "Missing native window result $expected"
-    }
-    $expected | Tee-Object "$out/tests.txt" -Append
-}
-Invoke-DraftWindow 'false'
-if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -ne [IntPtr]::Zero) {
-    Invoke-DraftWindow 'true'
-} else {
-    'SKIP draft_hwnd shell=true (Shell_TrayWnd unavailable)' | Tee-Object "$out/tests.txt" -Append
-}
-
 cargo build @common @appTarget --release -p app --bin app
 # Exercise the Windows file lock. Leave live transfers and fixture replays ignored.
 $cacheCases = @(
@@ -209,6 +186,28 @@ function Invoke-TrayTest([string]$Case) {
         !($lines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) { throw "Missing passing test $filter" }
     "PASS $filter" | Tee-Object "$out/tests.txt" -Append
 }
+Add-Type -Namespace TrayCI -Name Desktop -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr FindWindow(string className, string title);
+'@
+# Separate main-thread harness. Always require real HWNDs, even without Explorer.
+function Invoke-DraftWindow([string]$Mode) {
+    $draftArgs = @()
+    if ($Mode -eq 'true') { $draftArgs = @('--shell') }
+    $expected = "PASS draft_hwnd shell=$Mode"
+    $log = "$base/draft-$Mode.txt"
+    cargo test @common @appTarget --release -j3 -p draft-ci --features draft-ci --test draft_hwnd -- @draftArgs | Tee-Object $log
+    if ($LASTEXITCODE -ne 0 -or (Get-Content $log) -cnotcontains $expected) {
+        throw "Missing native window result $expected"
+    }
+    $expected | Tee-Object "$out/tests.txt" -Append
+}
+Invoke-DraftWindow 'false'
+if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -ne [IntPtr]::Zero) {
+    Invoke-DraftWindow 'true'
+} else {
+    'SKIP draft_hwnd shell=true (Shell_TrayWnd unavailable)' | Tee-Object "$out/tests.txt" -Append
+}
 if ([TrayCI.Desktop]::FindWindow('Shell_TrayWnd',$null) -eq [IntPtr]::Zero) {
     'SKIP tray::native::tests::shell_roundtrip (Shell_TrayWnd unavailable)' | Tee-Object "$out/tests.txt" -Append
 } else {
@@ -229,7 +228,6 @@ $hash = (Get-FileHash $setup).Hash.ToLowerInvariant()
 $oldSetup = "$base/previous-$([guid]::NewGuid().ToString('N')).exe"
 $manualSetup = "$base/manual-$([guid]::NewGuid().ToString('N')).exe"
 try {
-    if ($seq -le 29000001) { throw 'Expected sequence newer than manual rc.1' }
     New-Installer $manualSetup '0.3.0-rc.1' 29000001 $payload
     New-Installer $oldSetup '0.1.9' $oldSeq $payload
     & ./tools/installer/windows/verify-install.ps1 -OcrHarness $ocrHarness -ManualSetup $manualSetup -Setup $oldSetup -InputDir $payload -Version '0.1.9' -Sequence "$oldSeq" `

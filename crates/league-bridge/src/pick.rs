@@ -53,7 +53,8 @@ pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Optio
         None | Some(Value::Null) => Some(&[][..]),
         Some(v) => v.as_array().map(Vec::as_slice),
     };
-    let team = rows("teamOne")?.iter().chain(rows("teamTwo")?);
+    let sides = sides(d).into_iter().map(rows).collect::<Option<Vec<_>>>()?;
+    let team = sides.iter().flat_map(|side| side.iter());
     let selections = rows("playerChampionSelections")?;
     let direct = |r: &Value| {
         ["puuid", "summonerPuuid", "playerPuuid", "obfuscatedPuuid"]
@@ -350,4 +351,47 @@ fn conflicting_own_sources() {
     g["gameData"]["playerChampionSelections"] =
         json!([{"riotIdGameName":"Local","riotIdTagline":"TEST","championId":245}]);
     assert_eq!(check(&g), Some((245, false)));
+}
+
+pub(super) fn team_key(p: &Value) -> Option<i64> {
+    [
+        "playerSubteamId",
+        "subteamId",
+        "subTeamId",
+        "teamId",
+        "team",
+    ]
+    .into_iter()
+    .find_map(|k| number(&p[k]).filter(|n| *n > 0))
+}
+
+pub(super) fn sides(d: &Value) -> Vec<&str> {
+    let mut keys = vec!["teamOne", "teamTwo"];
+    if let Some(obj) = d.as_object() {
+        keys.extend(obj.keys().map(String::as_str).filter(|k| {
+            k.strip_prefix("team").is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "Three" | "Four" | "Five" | "Six" | "Seven" | "Eight"
+                ) || suffix.parse::<u32>().is_ok()
+            })
+        }));
+    }
+    keys
+}
+pub(super) fn consistent_team(row: &Value, team: i64) -> bool {
+    for fields in [
+        &["playerSubteamId", "subteamId", "subTeamId"][..],
+        &["teamId", "team"][..],
+    ] {
+        let mut values = fields
+            .iter()
+            .filter_map(|key| row.get(*key))
+            .filter(|v| !v.is_null() && **v != 0)
+            .peekable();
+        if values.peek().is_some() {
+            return values.all(|v| number(v) == Some(team));
+        }
+    }
+    true
 }

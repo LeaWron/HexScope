@@ -35,7 +35,8 @@ class Prepare(unittest.TestCase):
             p.download(self.release["tag_name"], self.folder)
 
     def test_rc_revision(self):
-        suffixes = ("-rc.7", "-rc.8", "-rc.8.1", "-rc.8.2", "-rc.8.10", "-rc.9",
+        suffixes = ("-alpha.1", "-alpha.65534.65534", "-beta.1", "-beta.2.1",
+                    "-rc.7", "-rc.8", "-rc.8.1", "-rc.8.2", "-rc.8.10", "-rc.9",
                     "-rc.65534.65534", "")
         keys = [p.version("v0.2.8" + s) for s in suffixes]
         self.assertLess(p.version("v0.2.7"), keys[0])
@@ -47,6 +48,11 @@ class Prepare(unittest.TestCase):
             self.assertRaises(ValueError, p.version, "v0.2.8-rc." + bad)
 
     def test_windows_versions(self):
+        for stage, channel in enumerate(("alpha", "beta", "rc")):
+            prefix = "v1.2.3-" + channel + "."
+            self.assertEqual(p.version(prefix + "1"), (1, 2, 3, stage, 1, 0))
+            for bad in ("0", "01", "65535", "1.0", "1.01", "1.65535", "1.2.3"):
+                self.assertRaises(ValueError, p.version, prefix + bad)
         self.assertLess(p.version("v65535.65535.65535-rc.65534"), p.version("v65535.65535.65535"))
         for tag in ("v65536.0.0", "v0.65536.0", "v0.0.65536", "v0.0.0-rc.65535",
                     "v0.0.0-rc.0", "v0.0.0-rc.01", "v0.00.0"):
@@ -82,6 +88,12 @@ class Prepare(unittest.TestCase):
             with self.assertRaises(ValueError):
                 redirect(req, None, 302, "", {}, host + "/github-production-release-asset/1510948945/x")
 
+    def test_alpha(self):
+        self.check_rc("v0.2.8-alpha.1")
+
+    def test_beta(self):
+        self.check_rc("v0.2.8-beta.1.2")
+
     def test_rc(self):
         self.check_rc("v0.2.8-rc.1")
 
@@ -102,7 +114,7 @@ class Prepare(unittest.TestCase):
             self.download()
 
     def test_tags(self):
-        for suffix in ("-rc.0", "-rc.01", "-RC.1", "-beta.1", "-rc.1+x", "-rc.18446744073709551616"):
+        for suffix in ("-rc.0", "-rc.01", "-RC.1", "-Beta.1", "-rc.1+x", "-rc.18446744073709551616"):
             self.assertRaises(ValueError, p.version, TAG + suffix)
         for tag in ("v01.2.3", "v1.2.3-rc", "v1.2.3\n", "../main", "v1.2.3;id"):
             with self.assertRaises(ValueError):

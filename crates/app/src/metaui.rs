@@ -1,6 +1,13 @@
 use super::*;
 mod board;
 
+fn stats_source(source: &str) -> bool {
+    matches!(source, "aramkit")
+}
+pub(crate) fn has_augment_stats(meta: &MetaSnapshot) -> bool {
+    stats_source(&meta.source)
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(super) struct Preferences {
     tone: usize,
@@ -104,7 +111,7 @@ impl Dashboard {
     }
 }
 fn kit<'a>(s: &'a MetaSnapshot, band: &str, hero: i64) -> Option<&'a core_model::KitChampion> {
-    if s.source != "aramkit" {
+    if !has_augment_stats(s) {
         return None;
     }
     s.kit
@@ -121,11 +128,7 @@ pub(super) fn equipment_rows<'a>(
     use std::borrow::Cow;
     let all = band.is_empty() || band == "all";
     let data = kit(s, band, hero);
-    let general = if all {
-        s.equipment.get(&hero)?
-    } else {
-        &data?.equipment
-    };
+    let general = if all { s.equipment.get(&hero)? } else { &data?.equipment };
     let Some(data) = data.filter(|d| d.special_items.is_some()) else {
         return Some(Cow::Borrowed(general));
     };
@@ -168,11 +171,8 @@ fn detail_rows<'a>(
     app: &'a Dashboard,
     hero: i64,
 ) -> &'a [Recommendation] {
-    cache.get_or_init(|| {
-        equipment_rows(&app.meta, BANDS[app.band], hero)
-            .unwrap_or_default()
-            .into_owned()
-    })
+    cache.get_or_init(|| equipment_rows(&app.meta, BANDS[app.band], hero)
+        .unwrap_or_default().into_owned())
 }
 
 fn kit_line(a: &core_model::KitAugment) -> String {
@@ -292,11 +292,8 @@ fn wrapped_name(ui: &mut Ui, label: &str, width: usize) {
 
 // Kit's card assets belong to the loaded statistics batch. Never relabel
 // the CDragon snapshot or use its stale entries for a different patch.
-pub(super) fn card_dictionary<'a>(
-    stats: &'a MetaSnapshot,
-    dict: &'a MetaSnapshot,
-) -> &'a MetaSnapshot {
-    if stats.source == "aramkit"
+pub(super) fn card_dictionary<'a>(stats: &'a MetaSnapshot, dict: &'a MetaSnapshot) -> &'a MetaSnapshot {
+    if has_augment_stats(stats)
         && !stats.kit.resource_path.is_empty()
         && !pairs::version(&dict.patch_version, &stats.patch_version)
         && stats.assets.iter().any(|a| a.icon.starts_with("augment/"))
@@ -459,7 +456,8 @@ impl Comparison {
                 let id = score.id;
                 if let Some(a) = h.augments.iter().find(|a| a.id == id) {
                     ui.row().w_fill().items_center().gap(6).children(|ui| {
-                        ui.text(board::recommendation(score)).font_bold();
+                        ui.text(board::recommendation(score))
+                            .font_bold();
 
                         let label = title(app.cards(), id)
                             .map(str::to_owned)
@@ -656,10 +654,7 @@ impl Comparison {
                         }
                         if self.group.is_none() && group_rows.len() > count {
                             ui.spacer();
-                            if ui
-                                .button(format!("查看全部 {}", group_rows.len()))
-                                .clicked()
-                            {
+                            if ui.button(format!("查看全部 {}", group_rows.len())).clicked() {
                                 self.group = Some(group);
                                 self.equipment_page = 0;
                             }
@@ -771,13 +766,9 @@ mod tests {
         app.hero = 0;
         app.hero_detail = true;
         app.comparison.bind(68, 0);
-        assert!(
-            kit(&app.meta, "", 68)
-                .unwrap()
-                .combos
-                .iter()
-                .any(|r| { r.games == 23086 && r.win_rate == 64.36 && r.pick_rate == Some(0.72) })
-        );
+        assert!(kit(&app.meta, "", 68).unwrap().combos.iter().any(|r| {
+            r.games == 23086 && r.win_rate == 64.36 && r.pick_rate == Some(0.72)
+        }));
         app.comparison.group = Some(GROUPS[5]);
         app.comparison.query = "术士果汁盒".into();
         app.comparison.add(1388);
@@ -819,10 +810,7 @@ mod tests {
         app.comparison.equipment_page = 1;
         let text = render(&mut app, None)?;
         if let Some(dir) = std::env::var_os("JOINT_PREVIEW") {
-            std::fs::write(
-                std::path::Path::new(&dir).join("kit-detail-high.txt"),
-                &text,
-            )?;
+            std::fs::write(std::path::Path::new(&dir).join("kit-detail-high.txt"), &text)?;
         }
         assert!(text.contains("胜率 56.12%") && text.contains("6743场"));
         Ok(())
@@ -857,13 +845,7 @@ mod tests {
         }
         let h = &s.champions[0];
         let rows = ordered(h);
-        let data = s
-            .kit
-            .bands
-            .entry("all".into())
-            .or_default()
-            .entry(h.id)
-            .or_default();
+        let data = s.kit.bands.entry("all".into()).or_default().entry(h.id).or_default();
         for (a, rate) in [(rows[1], 0.), (rows[2], 4.06)] {
             data.augments.push(core_model::KitAugment {
                 id: a.id,
@@ -1039,36 +1021,21 @@ mod comparison_tests {
         app.band = 0;
         let mut next = app.meta.clone();
         for (s, games) in [(&mut app.meta, 19), (&mut next, 20)] {
-            let h = s
-                .kit
-                .bands
-                .entry("all".into())
-                .or_default()
-                .entry(id)
-                .or_default();
+            let h = s.kit.bands.entry("all".into()).or_default().entry(id).or_default();
             h.special_items = Some(vec![core_model::KitItem {
-                augment: 123,
-                item: 456,
-                games,
-                win_rate: 50.25,
+                augment: 123, item: 456, games, win_rate: 50.25,
             }]);
         }
         app.comparison.bind(id, 0);
         let rows = detail_rows(&app.comparison.rows, &app, id);
         assert!(rows.last().unwrap().low_sample);
-        assert_eq!(
-            rows.as_ptr(),
-            detail_rows(&app.comparison.rows, &app, id).as_ptr()
-        );
+        assert_eq!(rows.as_ptr(), detail_rows(&app.comparison.rows, &app, id).as_ptr());
         let (tx, rx) = std::sync::mpsc::channel();
         app.sync_rx = Some(rx);
         tx.send(sync::Event::Finished(None, Ok(Some(next))))?;
         app.poll_sync();
         let row = detail_rows(&app.comparison.rows, &app, id).last().unwrap();
-        assert_eq!(
-            (row.games, row.win_rate, row.low_sample),
-            (20, 50.25, false)
-        );
+        assert_eq!((row.games, row.win_rate, row.low_sample), (20, 50.25, false));
         Ok(())
     }
 
@@ -1393,17 +1360,8 @@ fn local_kit_cards_survive_missing_or_stale_dictionary() {
     stats.assets = meta_data::dictionary().assets;
     let mut dict = meta_data::dictionary();
     let hero = &stats.champions[0];
-    let ids = hero
-        .augments
-        .iter()
-        .take(3)
-        .map(|a| a.id)
-        .collect::<Vec<_>>();
-    let input = ids
-        .iter()
-        .map(|&id| title(&stats, id).unwrap())
-        .collect::<Vec<_>>()
-        .join(",");
+    let ids = hero.augments.iter().take(3).map(|a| a.id).collect::<Vec<_>>();
+    let input = ids.iter().map(|&id| title(&stats, id).unwrap()).collect::<Vec<_>>().join(",");
     for patch in ["", "演示", "16.2", "16.23", "16.240"] {
         dict.patch_version = patch.into();
         let cards = card_dictionary(&stats, &dict);

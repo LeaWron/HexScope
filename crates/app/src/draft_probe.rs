@@ -49,15 +49,9 @@ pub(crate) fn probe() -> crate::Result<()> {
     static CAPTURED: AtomicBool = AtomicBool::new(false);
     static CAPTION: AtomicBool = AtomicBool::new(false);
     unsafe extern "system" fn caption(
-        h: isize,
-        msg: u32,
-        w: usize,
-        l: isize,
-        _: usize,
-        _: usize,
+        h: isize, msg: u32, w: usize, l: isize, _: usize, _: usize,
     ) -> isize {
-        if msg == 0xa1 && w == 2 {
-            // WM_NCLBUTTONDOWN, HTCAPTION
+        if msg == 0xa1 && w == 2 { // WM_NCLBUTTONDOWN, HTCAPTION
             CAPTION.store(true, Relaxed);
             return 0;
         }
@@ -170,10 +164,7 @@ pub(crate) fn probe() -> crate::Result<()> {
                 self.helper = h;
                 self.app.draft_window(ui);
                 if self.step == 29 && CAPTURED.load(Relaxed) {
-                    assert!(
-                        ui.pointer()
-                            .is_some_and(|(x, y)| (x - 32.).abs() < 2. && (y - 22.).abs() < 2.)
-                    );
+                    assert!(ui.pointer().is_some_and(|(x, y)| (x - 32.).abs() < 2. && (y - 22.).abs() < 2.));
                     assert_ne!(unsafe { PostMessageW(h, 0x200, 1, point(h, 80, 112)) }, 0);
                     self.step = 30;
                 }

@@ -183,17 +183,13 @@ impl Dashboard {
                                         .collect::<String>(),
                                 )
                                 .text_size(10)
-                                .text_color(match team {
-                                    100 => t.accent,
-                                    200 => t.danger,
-                                    _ => t.foreground,
-                                });
+                                .text_color(team_color(&t, team));
                             });
                         ui.tooltip(
                             &r,
                             format!(
                                 "{} · {} · {}",
-                                if team == 100 { "蓝方" } else { "红方" },
+                                side_label(m, team),
                                 self.names("champion", &[p.champion_id]),
                                 if p.riot_name.trim().is_empty() {
                                     "匿名".into()

@@ -79,12 +79,7 @@ impl Session {
     pub(super) fn estimate(&self, win: Window, ids: &[i64]) -> Option<u8> {
         let a = &self.auto;
         if self.window != Some(win)
-            || self.provisional.is_some()
-                && self
-                    .current
-                    .held
-                    .last()
-                    .is_some_and(|id| matches!(id, 1237 | 1238 | 1243 | 12317))
+            || self.provisional.is_some() && self.current.transform_pending
             || a.blocked
             || a.consumed >= 4
             || ids.contains(&0)

@@ -56,8 +56,8 @@ impl Source {
             Self::RcHint if name == "Cargo.toml" => return Ok(HINT.replace("/main/", "/rc/")),
             Self::Api(page @ 1..=MAX_PAGES) if name == "releases" => {
                 return Ok(format!(
-                    "https://api.github.com/repos/LeaWron/HexScope/releases?per_page={PER_PAGE}&page={page}"
-                ));
+                "https://api.github.com/repos/LeaWron/HexScope/releases?per_page={PER_PAGE}&page={page}"
+            ))
             }
             _ => (),
         }
@@ -180,7 +180,11 @@ fn hint(data: &[u8]) -> Option<String> {
             _ => return None,
         }
     }
-    if app { v } else { None }
+    if app {
+        v
+    } else {
+        None
+    }
 }
 fn remaining(end: Instant) -> Outcome<Duration> {
     end.checked_duration_since(Instant::now())
@@ -199,6 +203,84 @@ trait Request: Clone + Send + 'static {
         end: Instant,
     ) -> Outcome<Response>;
 }
+#[cfg(any(windows, test))]
+fn https_proxy(server: &str) -> Option<&str> {
+    if !server.contains('=') {
+        return server.split_whitespace().next();
+    }
+    server
+        .split(';')
+        .filter_map(|s| s.split_once('='))
+        .find(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("https"))
+        .map(|(_, address)| address.trim())
+        .filter(|s| !s.is_empty())
+}
+
+// This launcher builds reqwest without its optional system-proxy feature.
+#[cfg(windows)]
+fn windows_proxy() -> Option<reqwest::Proxy> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    if ["HTTPS_PROXY", "ALL_PROXY"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return None;
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Config {
+        detect: i32,
+        pac: *mut u16,
+        server: *mut u16,
+        bypass: *mut u16,
+    }
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpGetIEProxyConfigForCurrentUser(config: *mut Config) -> i32;
+    }
+    let mut config = Config::default();
+    // WinHTTP returns three independently allocated, nul-terminated strings.
+    let (server, bypass) = unsafe {
+        if WinHttpGetIEProxyConfigForCurrentUser(&mut config) == 0 {
+            return None;
+        }
+        let [_, server, bypass] = [config.pac, config.server, config.bypass].map(|ptr| {
+            if ptr.is_null() {
+                return String::new();
+            }
+            let mut len = 0;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            GlobalFree(ptr.cast());
+            text
+        });
+        (server, bypass)
+    };
+    let mut bypass = bypass
+        .split(';')
+        .map(|s| s.trim().trim_start_matches("*."))
+        .collect::<Vec<_>>()
+        .join(",");
+    if let Ok(extra) = std::env::var("NO_PROXY") {
+        bypass.push(',');
+        bypass.push_str(&extra);
+    }
+    Some(
+        reqwest::Proxy::https(https_proxy(&server)?)
+            .ok()?
+            .no_proxy(reqwest::NoProxy::from_string(&bypass)),
+    )
+}
+
+#[test]
+fn system_proxy_selection() {
+    assert_eq!(https_proxy("http=a; HTTPS=b:80"), Some("b:80"));
+    assert_eq!(https_proxy("http=a"), None);
+    assert_eq!(https_proxy("localhost:7890"), Some("localhost:7890"));
+}
+
 impl Request for Http {
     fn fetch(
         &self,
@@ -209,10 +291,15 @@ impl Request for Http {
     ) -> Outcome<Response> {
         let url = source.url(name)?;
         let network = |e: reqwest::Error| if e.is_timeout() { "timeout" } else { "network" };
-        let client = Client::builder()
+        let builder = Client::builder();
+        #[cfg(windows)]
+        let builder = match windows_proxy() {
+            Some(proxy) => builder.proxy(proxy),
+            None => builder,
+        };
+        let client = builder
             .https_only(true)
             .user_agent("HexScope-Updater")
-            .no_proxy()
             .referer(false)
             .connect_timeout(Duration::from_secs(4).min(remaining(end)?))
             .redirect(Policy::none())
@@ -281,7 +368,13 @@ impl<F: Fn(Source, &'static str, u64, Instant) -> Outcome<Vec<u8>> + Clone + Sen
         limit: u64,
         end: Instant,
     ) -> Outcome<Response> {
-        self(source, name, limit, end).map(|data| (data, true))
+        let api = matches!(source, Source::Api(_));
+        self(source, name, limit, end).map(|data| {
+            let next = api
+                && serde_json::from_slice::<Vec<serde_json::Value>>(&data)
+                    .is_ok_and(|entries| entries.len() == PER_PAGE);
+            (data, next)
+        })
     }
 }
 
@@ -320,10 +413,15 @@ fn github_rc(request: impl Request, end: Instant) -> Outcome<String> {
             "releases",
             2 * 1024 * 1024,
             end,
-        )?;
-        let entries: Vec<serde_json::Value> =
-            serde_json::from_slice(&data).map_err(|_| "verify")?;
-        let count = entries.len();
+        )
+        .map_err(|e| if page > 1 { "incomplete" } else { e })?;
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&data).map_err(|_| {
+            if page > 1 {
+                "incomplete"
+            } else {
+                "verify"
+            }
+        })?;
         for value in entries {
             if !value.is_object() {
                 continue;
@@ -344,11 +442,11 @@ fn github_rc(request: impl Request, end: Instant) -> Outcome<String> {
                 }
             }
         }
-        if count < PER_PAGE || !next {
-            break;
+        if !next {
+            return best.ok_or("changed");
         }
     }
-    best.ok_or("changed")
+    Err("incomplete")
 }
 
 fn discover<R: Request>(
@@ -408,12 +506,16 @@ fn discover<R: Request>(
             let worker =
                 std::thread::Builder::new().spawn_scoped(scope, move || channel(true, other));
             let stable = channel(false, request);
-            let candidate = worker.ok().and_then(|w| w.join().ok()).and_then(Result::ok);
+            let candidate = worker
+                .ok()
+                .and_then(|w| w.join().ok())
+                .unwrap_or(Err("busy"));
             (stable, candidate)
         });
         match (stable, candidate) {
-            (Ok(a), Some(b)) if version(&b.manifest.version) > version(&a.manifest.version) => b,
-            (Err(_), Some(b)) => b,
+            (_, Err("incomplete")) => return Err("network"),
+            (Ok(a), Ok(b)) if version(&b.manifest.version) > version(&a.manifest.version) => b,
+            (Err(_), Ok(b)) => b,
             (a, _) => a?,
         }
     } else {
@@ -426,9 +528,8 @@ fn discover<R: Request>(
 }
 
 fn download(m: &Manifest, request: impl Request) -> Outcome<Vec<u8>> {
-    let start = Instant::now();
     let attempt = |source, budget| {
-        let (data, _) = bounded_fetch(request.clone(), source, SETUP, m.size, start + budget)?;
+        let (data, _) = bounded_fetch(request.clone(), source, SETUP, m.size, Instant::now() + budget)?;
         validate(m, &data).map_err(|_| "verify")?;
         Ok::<_, &'static str>(data)
     };
@@ -1600,11 +1701,11 @@ mod tests {
     #[test]
     fn rc_pages() {
         let entry = serde_json::json!({"draft":false,"prerelease":true,"tag_name":"v0.2.8-rc.2"});
-        let page = serde_json::to_vec(&vec![entry; 50]).unwrap();
+        let page = serde_json::to_vec(&vec![entry; PER_PAGE]).unwrap();
         let full = page.clone();
         assert_eq!(
             github_rc(move |_, _, _, _| Ok(full.clone()), Instant::now() + STARTUP),
-            Ok("0.2.8-rc.2".into())
+            Err("incomplete")
         );
         #[derive(Clone)]
         struct Pages(u8);
@@ -1620,7 +1721,22 @@ mod tests {
                 Ok((serde_json::to_vec(&entries).unwrap(), index < self.0))
             }
         }
-        for pages in [4, 5] {
+        assert_eq!(
+            github_rc(Pages(MAX_PAGES + 1), Instant::now() + STARTUP),
+            Err("incomplete")
+        );
+        let partial = page.clone();
+        assert_eq!(
+            github_rc(
+                move |src, _, _, _| match src {
+                    Source::Api(1) => Ok(partial.clone()),
+                    _ => Err("network"),
+                },
+                Instant::now() + STARTUP
+            ),
+            Err("incomplete")
+        );
+        for pages in [4, 5, MAX_PAGES] {
             let best = github_rc(Pages(pages), Instant::now() + STARTUP).unwrap();
             assert_eq!(best, format!("0.3.1-beta.{pages}.1"));
         }
@@ -1777,10 +1893,10 @@ mod tests {
                         Source::Hint => {
                             return Ok(
                                 format!("[package]\nname=\"app\"\nversion=\"{tag}\"").into_bytes()
-                            );
+                            )
                         }
                         Source::Cnb(_) if name == SIG && matches!(fault, "signature" | "split") => {
-                            return Ok(vec![0; 64]);
+                            return Ok(vec![0; 64])
                         }
                         Source::Cnb(_) => &c,
                         Source::Latest if fault == "split" && name == JSON => return Ok(vec![]),
@@ -1825,8 +1941,8 @@ mod tests {
         for (first, last) in [("abc", ""), ("ab", "abc"), ("bad", "abc"), ("bad", "bad")] {
             let trace = Arc::new(Mutex::new(Vec::new()));
             let log = trace.clone();
-            let result = download(&m, move |src: Source, name, limit, _| {
-                log.lock().unwrap().push((src.url(name)?, limit));
+            let result = download(&m, move |src: Source, name, limit, end: Instant| {
+                log.lock().unwrap().push((src.url(name)?, limit, end, Instant::now()));
                 Ok(if matches!(src, Source::Cnb(_)) {
                     first
                 } else {
@@ -1840,11 +1956,13 @@ mod tests {
             assert_eq!(log.len(), if first == "abc" { 1 } else { 2 });
             assert!(log[0].0.starts_with("https://cnb.cool/"));
             if log.len() == 2 {
-                assert!(log[1].0.starts_with("https://github.com/"))
+                assert!(log[1].0.starts_with("https://github.com/"));
+                assert!(log[1].2 >= log[0].3 + TRANSFER);
+                assert!(log[0].2 <= log[0].3 + Duration::from_secs(75));
             }
-            assert!(log.iter().all(|(url, n)| {
-                url.ends_with("/download/v0.2.8/HexScope-Setup-x64.exe") && *n == 3
-            }));
+            assert!(log.iter().all(|(url, n, ..)| url
+                .ends_with("/download/v0.2.8/HexScope-Setup-x64.exe")
+                && *n == 3));
         }
     }
     #[test]
@@ -2061,23 +2179,14 @@ mod tests {
         assert!(ok(
             "https://release-assets.githubusercontent.com/github-production-release-asset/1/id?q=x"
         ));
-        assert!(ok(
-            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/id?token=x"
-        ));
+        assert!(ok("https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/id?token=x"));
         assert!(!ok(
             "https://github.com/LeaWron/LolHelper/releases/download/v0.2.4/HexScope-Setup-x64.exe"
         ));
         assert!(!ok(
             "https://github.com/LeaWron/HexScope/releases/download/v0.2.4/LolHelper-Setup-x64.exe"
         ));
-        for bad in [
-            "http://release-assets.githubusercontent.com/github-production-release-asset/1/id",
-            "https://github.com/LeaWron/HexScope/releases/download/v1/app.exe",
-            "https://github.com/other/HexScope/releases/download/v1/HexScope-Setup-x64.exe",
-            "https://release-assets.githubusercontent.com.evil.test/github-production-release-asset/1/id",
-        ] {
-            assert!(!ok(bad))
-        }
+        for bad in ["http://release-assets.githubusercontent.com/github-production-release-asset/1/id","https://github.com/LeaWron/HexScope/releases/download/v1/app.exe","https://github.com/other/HexScope/releases/download/v1/HexScope-Setup-x64.exe","https://release-assets.githubusercontent.com.evil.test/github-production-release-asset/1/id"]{assert!(!ok(bad))}
     }
     #[test]
     fn package() {
@@ -2101,11 +2210,9 @@ mod tests {
         assert_eq!(applicable(&m, "0.2.0", 2), Status::Current);
         m.version = "0.2.8-rc.8.10".into();
         let data = download(&m, |source: Source, name, _, _| {
-            assert!(
-                source
-                    .url(name)?
-                    .ends_with("/download/v0.2.8-rc.8.10/HexScope-Setup-x64.exe")
-            );
+            assert!(source
+                .url(name)?
+                .ends_with("/download/v0.2.8-rc.8.10/HexScope-Setup-x64.exe"));
             Ok(if matches!(source, Source::Cnb(_)) {
                 b"bad"
             } else {

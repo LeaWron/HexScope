@@ -34,9 +34,7 @@ pub(super) fn version(v: &str, patch: &str) -> bool {
     let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
         return false;
     };
-    if ![major, minor]
-        .into_iter()
-        .all(|p| valid(p) && !p.starts_with('0'))
+    if ![major, minor].into_iter().all(|p| valid(p) && !p.starts_with('0'))
         || parts.next().is_some_and(|p| !valid(p))
         || parts.next().is_some()
     {
@@ -67,11 +65,11 @@ impl Pairs {
             .into_iter()
             .filter(|m| {
                 m.source == "sgp"
-                    && m.queue_id == 2400
+                    && core_model::is_hex_queue(m.queue_id)
                     && version(&m.game_version, &s.patch)
                     && concrete_platform(&m.platform_id).as_ref() == Some(&s.region)
             })
-            .map(|m| (m.platform_id, m.game_id, m.archived_at))
+            .map(|m| (crate::platform_code(&m.platform_id), m.game_id, m.archived_at))
             .collect();
         let mut out = Self::default();
         let mut seen = HashMap::new();
@@ -79,7 +77,7 @@ impl Pairs {
             if m.source != "sgp"
                 || m.game_id <= 0
                 || m.archived_at <= 0
-                || !archived.contains(&(m.platform_id.clone(), m.game_id, m.archived_at))
+                || !archived.contains(&(crate::platform_code(&m.platform_id), m.game_id, m.archived_at))
             {
                 continue;
             }
@@ -88,13 +86,13 @@ impl Pairs {
             let ids = (|| {
                 if mine.next().is_some()
                     || p.game_id != m.game_id
-                    || p.platform_id != m.platform_id
+                    || !core_model::same_platform(&p.platform_id, &m.platform_id)
                     || p.champion_id != s.hero
-                    || m.queue_id != 2400
+                    || !core_model::is_hex_queue(m.queue_id)
                     || m.game_duration <= 0
                     || m.game_creation <= 0
-                    || !matches!(m.winning_team_id, 100 | 200)
-                    || !matches!(p.team_id, 100 | 200)
+                    || m.winning_team_id <= 0 || !m.participants.iter().any(|q| q.team_id == m.winning_team_id)
+                    || p.team_id <= 0
                     || !version(&m.game_version, &s.patch)
                     || p.augments.len() > 6
                     || !p.augments.iter().any(|x| *x > 0)
@@ -151,7 +149,7 @@ impl Scope {
             && league_bridge::public_identity(owner, &card.name)
             && app.selected.as_ref().is_none_or(|id| id == owner)
             && concrete_platform(&card.region).as_ref() == Some(region)
-            && app.meta.source == "aramkit"
+            && crate::metaui::has_augment_stats(&app.meta)
             && app.dict.source == "cdragon"
             && version(&app.dict.patch_version, &app.meta.patch_version)
             && app.worker.as_ref()?.recent_ready())

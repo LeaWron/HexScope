@@ -51,8 +51,8 @@ impl Dashboard {
                     ui.row().gap(5).items_center().children(|ui| {
                         chip(
                             ui,
-                            if team == 100 { "蓝方" } else { "红方" },
-                            if team == 100 { t.accent } else { t.danger },
+                            side_label(m, team),
+                            team_color(&t, team),
                         );
                         for (i, p) in m
                             .participants
@@ -76,7 +76,7 @@ impl Dashboard {
                                 .hover(|s| s.bg(t.muted))
                                 .children_with_response(|ui| {
                                     self.icon(ui, "champion", p.champion_id, 30);
-                                    let label = self.names("champion", &[p.champion_id]);
+                                    let label = self.hero_label(p.champion_id);
                                     ui.text(label.chars().take(3).collect::<String>())
                                         .text_size(10)
                                         .text_color(if active { t.accent } else { t.foreground });
@@ -85,7 +85,7 @@ impl Dashboard {
                                 &r,
                                 format!(
                                     "{} · {}",
-                                    self.names("champion", &[p.champion_id]),
+                                    self.hero_label(p.champion_id),
                                     name(p)
                                 ),
                             );
@@ -100,7 +100,7 @@ impl Dashboard {
                 return;
             };
             ui.row().gap(10).items_center().children(|ui| {
-                ui.text(self.names("champion", &[p.champion_id]))
+                ui.text(self.hero_label(p.champion_id))
                     .font_bold()
                     .text_size(17);
                 let (_, person) = ui.row().children_with_response(|ui| {
@@ -138,7 +138,7 @@ impl Dashboard {
         });
         state.status(ui, self, m);
         let Some(data) = &state.data else { return };
-        let p = &m.participants[state.focus];
+        let Some(p) = m.participants.get(state.focus) else { return };
         let Some(id) = data.player_id(&p.puuid) else {
             ui.text("暂无该玩家的时间线").muted();
             return;

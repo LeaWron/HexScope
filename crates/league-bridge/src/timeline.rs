@@ -42,7 +42,7 @@ fn own_summary(game: &MatchRecord, account: &str) -> bool {
     let mut rows = game.participants.iter().filter(|p| p.puuid == account);
     account.len() <= 128
         && rows.next().is_some_and(|p| {
-            public_identity(account, &p.riot_name) && p.platform_id == game.platform_id
+            public_identity(account, &p.riot_name) && core_model::same_platform(&p.platform_id, &game.platform_id)
         })
         && rows.next().is_none()
 }
@@ -69,7 +69,7 @@ impl Ticket {
             || !st
                 .owner
                 .as_ref()
-                .is_some_and(|(o, r)| o == &self.owner && r == &self.region)
+                .is_some_and(|(o, r)| o == &self.owner && core_model::same_platform(r, &self.region))
         {
             return Err(Unavailable);
         }
@@ -78,7 +78,7 @@ impl Ticket {
             || st.denied.contains(&self.owner)
             || (self.player != self.owner
                 && !st.scope.as_ref().is_some_and(|(o, r, _, ids)| {
-                    o == &self.owner && r == &self.region && ids.contains(&self.player)
+                    o == &self.owner && core_model::same_platform(r, &self.region) && ids.contains(&self.player)
                 }))
         {
             return Err(Forbidden);
@@ -148,7 +148,7 @@ impl BridgeWorker {
         let active = self.control.try_lock().map_err(|_| Busy)?.active.clone();
         let mut st = self.state.try_lock().map_err(|_| Busy)?;
         let (owner, region) = st.owner.as_ref().ok_or(Unavailable)?;
-        if owner.is_empty() || owner != account || region != &game.platform_id {
+        if owner.is_empty() || owner != account || !core_model::same_platform(&region, &game.platform_id) {
             return Err(Forbidden);
         }
         if sgp_base_url(region).is_none() {
@@ -184,7 +184,8 @@ impl BridgeWorker {
             cancelled: AtomicBool::new(false),
         });
         ticket.check(&st)?;
-        if st.timeline.busy
+        if st.cooling_down()
+            || st.timeline.busy
             || st
                 .timeline
                 .last
@@ -222,14 +223,17 @@ impl Request {
     }
     pub(super) fn run_with_storage(self, db: Result<Storage>) {
         match db {
-            Ok(db) => self.run_with(&db, Self::get),
+            Ok(db) => {
+                let ticket = self.ticket.clone();
+                self.run_with(&db, |client, url| Self::get(client, url, &ticket))
+            }
             Err(_) => {
                 self.ticket.state.lock().unwrap().timeline.busy = false;
                 let _ = self.tx.send(Err(Unavailable));
             }
         }
     }
-    fn get(client: &SgpClient, url: &str) -> Out<(u16, Vec<u8>)> {
+    fn get(client: &SgpClient, url: &str, ticket: &Ticket) -> Out<(u16, Vec<u8>)> {
         let mut response = client
             .http
             .get(url)
@@ -238,6 +242,11 @@ impl Request {
             .send()
             .map_err(|_| Failed)?;
         let status = response.status().as_u16();
+        if status == 429 {
+            let mut state = ticket.state.lock().unwrap();
+            ticket.check(&state)?;
+            state.summary_retry = state.summary_retry.max(Some(history::retry_at(&response)));
+        }
         let mut bytes = Vec::new();
         if status == 200 {
             response
@@ -268,7 +277,7 @@ impl Request {
             db.load_valid_session_cache(now())
                 .map_err(|_| Unavailable)?
                 .filter(|s| {
-                    s.puuid == t.owner && s.platform_id == t.region && !s.sgp_token.is_empty()
+                    s.puuid == t.owner && core_model::same_platform(&s.platform_id, &t.region) && !s.sgp_token.is_empty()
                 })
                 .ok_or(Unavailable)
         };
@@ -304,7 +313,6 @@ impl Request {
             )?;
         }
         let client = SgpClient::new(s).map_err(|_| Unavailable)?;
-        // sgp_base_url accepts Tencent RSO IDs only (including Tencent PBE).
         let url = format!(
             "{}/match-history-query/v1/products/lol/{}_{}/DETAILS",
             sgp_base_url(&t.region).ok_or(Unavailable)?,
@@ -316,6 +324,9 @@ impl Request {
             t.check(&st)?;
             if self.queued.elapsed() > Duration::from_secs(5) {
                 return Err(Unavailable);
+            }
+            if st.cooling_down() {
+                return Err(Busy);
             }
             st.timeline.last = Some(Instant::now());
         }
@@ -368,7 +379,7 @@ impl Request {
     }
 }
 fn validate(root: &Value, region: &str, id: i64) -> Out<()> {
-    let key = format!("{}_{}", region, id);
+    let digits = id.to_string();
     let mut identified = false;
     for v in [root, &root["metadata"], &root["json"], &root["info"]] {
         if v["private"] == true || !roster::name_visible(v) {
@@ -376,7 +387,7 @@ fn validate(root: &Value, region: &str, id: i64) -> Out<()> {
         }
         for k in ["platformId", "platformID", "platform_id"] {
             if let Some(x) = v.get(k)
-                && !x.as_str().is_some_and(|p| p.eq_ignore_ascii_case(region))
+                && !x.as_str().is_some_and(|p| core_model::same_platform(p, region))
             {
                 return Err(Invalid);
             }
@@ -386,7 +397,9 @@ fn validate(root: &Value, region: &str, id: i64) -> Out<()> {
                 if x.as_i64() != Some(id)
                     && !x
                         .as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&key) || s == id.to_string())
+                        .is_some_and(|s| s == digits || s.rsplit_once('_').is_some_and(|(prefix, n)| {
+                            n == digits && core_model::same_platform(prefix, region)
+                        }))
                 {
                     return Err(Invalid);
                 }
@@ -442,7 +455,9 @@ mod tests {
         let mut q = w.match_timeline("me", &m).unwrap();
         assert!(q.poll().is_none());
         assert!(matches!(w.match_timeline("me", &m), Err(Busy)));
-        take(&rx).run_with(&db, |client, url| {
+        let req = take(&rx);
+        let ticket = req.ticket.clone();
+        req.run_with(&db, |client, url| {
             let path = "/match-history-query/v1/products/lol/HN1_7/DETAILS";
             assert_eq!(url, format!("https://hn1-k8s-sgp.lol.qq.com:21019{path}"));
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -467,12 +482,40 @@ mod tests {
                 session: client.session.clone(),
                 http: Client::builder().no_proxy().build().unwrap(),
             };
-            let result = Request::get(&local, &format!("http://{addr}{path}"));
+            let result = Request::get(&local, &format!("http://{addr}{path}"), &ticket);
             server.join().unwrap();
             result
         });
         assert_eq!(q.poll(), Some(Ok(GOOD.into())));
         assert!(q.valid() && q.poll().is_none());
+        assert!(matches!(w.match_timeline("me", &m), Err(Busy)));
+    }
+    #[test]
+    fn details_share_bounded_cooldown() {
+        use std::io::Write;
+        let (db, w, rx, m) = setup();
+        let mut query = w.match_timeline("me", &m).unwrap();
+        let req = take(&rx);
+        let ticket = req.ticket.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut data = [0; 2048];
+            assert!(stream.read(&mut data).unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 429 Limited\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        req.run_with(&db, |client, _| {
+            let local = SgpClient {
+                session: client.session.clone(),
+                http: Client::builder().no_proxy().build().unwrap(),
+            };
+            Request::get(&local, &format!("http://{addr}/"), &ticket)
+        });
+        server.join().unwrap();
+        assert_eq!(query.poll(), Some(Err(Busy)));
+        assert!((299..=300).contains(&w.history_cooldown_secs()));
+        w.state.lock().unwrap().timeline.last = None;
         assert!(matches!(w.match_timeline("me", &m), Err(Busy)));
     }
     #[test]

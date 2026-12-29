@@ -53,18 +53,7 @@ pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
     assert_eq!(port, bound);
     assert!(matches!(
         path,
-        PHASE
-            | ME
-            | REGION
-            | TOKEN
-            | CONFIG
-            | SESSION
-            | SEARCH
-            | CHECK
-            | ACCEPT
-            | FLOW
-            | SELECT
-            | SPELLS
+        PHASE | ME | REGION | TOKEN | CONFIG | SESSION | SEARCH | CHECK | ACCEPT | FLOW | SELECT | SPELLS
     ));
     assert_eq!(post, path == ACCEPT);
     format!("http://127.0.0.1:{bound}{path}")
@@ -165,7 +154,7 @@ impl Lab {
                     stream
                         .set_write_timeout(Some(Duration::from_secs(1)))
                         .unwrap();
-                    let status = if path == ACCEPT && body == "503" {
+                    let status = if matches!(path, ACCEPT | CONFIG) && body == "503" {
                         "503 Service Unavailable"
                     } else if stage == Stage::Refused {
                         "403 Forbidden"
@@ -427,21 +416,23 @@ fn worker_loopback_lifecycle() -> Result<()> {
     assert_ne!(connection(), first);
     assert!(current_command(gz, epoch(), Command::Swap(1)).is_none());
     let hn = epoch();
-    step(
-        Stage::Ready,
-        &[lobby, me, generic, (CONFIG, "null"), (SESSION, "{}"), token],
-        Some(("B", Generic)),
-    );
+    let generation = connection();
+    assert_eq!(step(
+        Stage::Identity,
+        &[lobby, me, generic, (CONFIG, "503"), (SESSION, "{}")],
+        None,
+    ), stale);
     assert_ne!(epoch(), hn);
+    assert_eq!(connection(), generation);
     assert_eq!(
         worker.state.lock().unwrap().owner,
-        Some(("B".into(), "TENCENT".into()))
+        Some(("B".into(), "HN1".into()))
     );
     step(Stage::Identity, &[lobby, (ME, "{}")], None);
     step(
         Stage::Ready,
-        &[lobby, me, (REGION, r#"{"region":"Tencent_HN1"}"#), token],
-        Some(("B", Switched)),
+        &[lobby, me, (REGION, r#"{"region":"Tencent_GZ100"}"#), token],
+        Some(("B", Concrete)),
     );
     assert!(current_command(old, epoch(), Command::Swap(1)).is_none());
     Ok(())
@@ -739,15 +730,20 @@ fn check_live_profile(case: ProfileCase) -> Result<()> {
 // Shape from Akari's champ-select-handoff fixture + LCU schema. All identities synthetic.
 #[test]
 fn kiwi_loopback() -> Result<()> {
-    kiwi_polls(false)
+    kiwi_polls(false, false)
 }
 
 #[test]
 fn slow_session_loopback() -> Result<()> {
-    kiwi_polls(true)
+    kiwi_polls(true, false)
 }
 
-fn kiwi_polls(slow: bool) -> Result<()> {
+#[test]
+fn selection_reread_timeout_keeps_roster_and_bench() -> Result<()> {
+    kiwi_polls(false, true)
+}
+
+fn kiwi_polls(slow: bool, verify: bool) -> Result<()> {
     // The platform resolver's test endpoint is registered process-wide.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -778,6 +774,12 @@ fn kiwi_polls(slow: bool) -> Result<()> {
         lab.root.join("lockfile"),
         format!("LeagueClient:1:{port}:synthetic:https"),
     )?;
+    if verify {
+        Storage::open(&db)?.save_session_cache(&SessionCache {
+            platform_id: "GZ100".into(), puuid: "demo6".into(),
+            expires_at: now() + 60000, ..Default::default()
+        })?;
+    }
     let (done, rx) = mpsc::channel();
     let worker = BridgeWorker::start_inner(
         db,
@@ -817,6 +819,8 @@ fn kiwi_polls(slow: bool) -> Result<()> {
         "InProgress",
         "",
         "InProgress",
+        "InProgress",
+        "InProgress",
         "Lobby",
     ]
     .into_iter()
@@ -825,6 +829,7 @@ fn kiwi_polls(slow: bool) -> Result<()> {
         if index > 0 {
             lab.next.as_ref().unwrap().send(())?;
         }
+        let mut selections = 0;
         let mut phases = 0;
         let mut reads = 0;
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
@@ -867,6 +872,7 @@ fn kiwi_polls(slow: bool) -> Result<()> {
                     phases += 1;
                     if slow && index == 7 && phases == 2 { json!("Lobby") } else { json!(phase) }
                 },
+                ("GET",ME) if slow && index == 11 && phases == 2 => json!({"puuid":"other"}),
                 ("GET",ME)=>json!({"puuid":"demo6","gameName":"demo","tagLine":"00123"}),
                 ("GET",REGION)=>json!({"region":"GZ100"}),
                 ("GET",TOKEN)=>{
@@ -877,7 +883,15 @@ fn kiwi_polls(slow: bool) -> Result<()> {
                 ("GET",SEARCH)=>json!({"queueId":2400,"searchState":"Found","readyCheck":check}),
                 ("GET",CHECK)=>{status="404 Not Found";Value::Null},
                 ("POST",ACCEPT)=>{assert_eq!(index,1);posts+=1;Value::Null},
+                ("GET",SELECT) if index == 3 && !slow && !verify => { status="503 Service Unavailable"; Value::Null },
+                ("GET",FLOW) if index == 3 && slow => { status="503 Service Unavailable"; Value::Null },
+                ("GET",SELECT) if verify && index == 3 && selections == 1 => {
+                    selections += 1;
+                    status = "408 Request Timeout";
+                    Value::Null
+                },
                 ("GET",SELECT)=>{
+                    selections += 1;
                     let mut allies=team(5);
                     if index==5 {
                         allies[1]["spell2Id"]=json!(32);
@@ -888,9 +902,10 @@ fn kiwi_polls(slow: bool) -> Result<()> {
                     "timer":{"phase":"FINALIZATION"},"allowSubsetChampionPicks":false})},
                 ("GET",FLOW)=>{
                     reads += 1;
-                    if slow && matches!(index,7|9) && reads == 1 {
+                    if slow && matches!(index,7|9|10|11) && reads == 1 {
                         thread::sleep(SLOW_POLL);
                     }
+                    if slow && index == 10 && reads == 2 { status = "408 Request Timeout"; }
                     json!({"phase":phase,"map":{"gameMode":"KIWI"},"queueId":2400,
                     "gameData":{"gameId":91,"isCustomGame":false,"teamOne":team(0),"teamTwo":team(5),
                     "playerChampionSelections":[{"championId":777,"puuid":"demo6"}]}})},
@@ -913,12 +928,26 @@ fn kiwi_polls(slow: bool) -> Result<()> {
         }
         if phase == "InProgress" {
             assert_eq!(phases, if slow { 2 } else { 1 });
-            assert_eq!(reads, if slow && index == 9 { 2 } else { 1 });
+            assert_eq!(reads, if slow && matches!(index, 9 | 10) { 2 } else { 1 });
             eprintln!("slow={slow} index={index} phases={phases} games={reads}");
         }
+        if verify {
+            let events: Vec<_> = worker.pending_events().collect();
+            if index == 2 {
+                assert!(events.iter().any(|e| matches!(e, BridgeEvent::Bench(v) if !v.is_empty())));
+                assert!(worker.state.lock().unwrap().roster_view.is_some());
+            }
+            if index == 3 {
+                assert_eq!(selections, 2);
+                assert!(!events.iter().any(|e| matches!(e, BridgeEvent::Live(_) | BridgeEvent::Bench(_))));
+                assert!(worker.state.lock().unwrap().roster_view.is_some());
+                assert!(drafts.try_iter().next().is_none());
+                return Ok(());
+            }
+        }
         let updates: Vec<_> = drafts.try_iter().collect();
-        if phase.is_empty() {
-            assert!(updates.is_empty());
+        if phase.is_empty() || index == 3 {
+            assert!(updates.is_empty(), "temporary read must not clear the listener");
         }
         let draft = updates.into_iter().last().flatten();
         let hero = worker
@@ -933,7 +962,7 @@ fn kiwi_polls(slow: bool) -> Result<()> {
     }
     assert_eq!((posts, patches), (1, 1));
     for (index, (phase, draft, hero)) in observed.into_iter().enumerate() {
-        if phase == "ChampSelect" {
+        if phase == "ChampSelect" && index != 3 {
             let d = draft.expect("missing draft");
             assert_eq!(d.side, Some(DraftSide::Red));
             assert_eq!(
@@ -945,7 +974,7 @@ fn kiwi_polls(slow: bool) -> Result<()> {
         }
         assert_eq!(
             hero,
-            ((phase == "InProgress" || index == 8) && !(slow && matches!(index, 7 | 8)))
+            ((phase == "InProgress" || index == 8) && !(slow && matches!(index, 7 | 8 | 11)))
                 .then_some(777)
         );
     }

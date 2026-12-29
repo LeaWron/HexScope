@@ -21,8 +21,9 @@ impl Comparison {
     ) -> bool {
         let mut trial = false;
         let accent = ui.theme().accent;
+        let sheet = app.balance_sheet();
         let raw = if h.games > 0 {
-            meta_data::mayhem_balance(&app.meta, &app.dict, h.id)
+            sheet.get(&h.id).map_or("", String::as_str)
         } else {
             &h.balance
         };
@@ -33,7 +34,7 @@ impl Comparison {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 app.icon(ui, "champion", h.id, 40);
                 ui.column().w_fill().gap(1).children(|ui| {
-                    ui.text(app.names("champion", &[h.id]))
+                    ui.text(app.hero_label(h.id))
                         .font_bold()
                         .w_fill()
                         .truncate();

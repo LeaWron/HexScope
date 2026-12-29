@@ -195,6 +195,25 @@ fn replay_routes() {
     assert_eq!(replay_path(42, false), "/lol-replays/v1/rofls/42/download");
     assert_eq!(replay_path(42, true), "/lol-replays/v1/rofls/42/watch");
 }
+fn lost_platform(previous: &str, current: &str) -> bool {
+    let confirmed = |id: &str| sgp_base_url(id).is_some() || matches!(id, "EUN1" | "ME1");
+    previous != current && confirmed(previous) && !confirmed(current)
+}
+
+#[test]
+fn route_continuity() {
+    for id in ["ME", "ME1", "EUN1", "EUNE"] { assert!(sgp_base_url(id).is_none()); }
+    for (short, full) in [("EUW","EUW1"),("NA","NA1"),("JP","JP1"),("OC","OC1"),
+        ("BR","BR1"),("TR","TR1"),("KR","KR"),("RU","RU")] {
+        assert_eq!(connection_platform(short, |_| panic!()), full);
+        assert_eq!(sgp_base_url(short), sgp_base_url(full));
+        assert!(player_search::same_platform(short, full));
+    }
+    let missing = connection_platform("TENCENT", |_| None);
+    assert!(lost_platform("GZ100", &missing));
+    assert!(!lost_platform("GZ100", "HN1"));
+}
+
 fn connection_platform(raw: &str, get: impl FnMut(&str) -> Option<Value>) -> String {
     let id = raw.trim().to_ascii_uppercase();
     if id == "TENCENT" {
@@ -210,7 +229,7 @@ fn connection_platform(raw: &str, get: impl FnMut(&str) -> Option<Value>) -> Str
     } else {
         id
     };
-    player_search::cn_region(&resolved).unwrap_or(resolved)
+    player_search::cn_region(&resolved).unwrap_or_else(|| riot_code(&resolved).to_owned())
 }
 
 #[test]
@@ -436,9 +455,21 @@ pub fn decode_jwt_exp_ms(jwt: &str) -> Option<i64> {
         .checked_mul(1000)
 }
 pub fn sgp_base_url(platform_id: &str) -> Option<String> {
-    let id = player_search::cn_region(platform_id)
-        .as_deref()
-        .unwrap_or(platform_id)
+    // Match-history clusters, distinct from the per-platform common API.
+    let cluster = match riot_code(&platform_id.trim().to_ascii_uppercase()) {
+        "NA1" | "BR1" | "LA1" | "LA2" | "PBE1" => "usw2",
+        "EUW1" | "TR1" | "RU" => "euc1",
+        "KR" | "JP1" => "apne1",
+        "OC1" | "PH2" | "SG2" | "TH2" | "TW2" | "VN2" => "apse1",
+        _ => "",
+    };
+    if !cluster.is_empty() {
+        return Some(format!("https://{cluster}-red.pp.sgp.pvp.net"));
+    }
+    let region = player_search::cn_region(platform_id)?;
+    let id = region
+        .strip_prefix("TENCENT_")
+        .unwrap_or(&region)
         .to_ascii_lowercase();
     let suffix = match id.as_str() {
         "hn1" | "hn10" | "bgp2" => "-k8s",
@@ -477,19 +508,20 @@ fn parse_sgp_match(
         .filter(|i| *i > 0)
         .ok_or("missing gameId")?;
     let mut participants = vec![];
-    let mut winner = None;
+    let mut winners = std::collections::BTreeSet::new();
     for p in v["participants"]
         .as_array()
         .filter(|v| !v.is_empty())
         .ok_or("missing participants")?
     {
+        let result = match_result(v, root, p);
+        let team_id = pick::team_key(p).unwrap_or_default();
+        if result == core_model::ParticipantResult::Win {
+            winners.insert(team_id);
+        }
         let Some(uid) = p["puuid"].as_str().filter(|s| !s.trim().is_empty()) else {
             continue;
         };
-        let result = match_result(v, root, p);
-        if winner.is_none() && result == core_model::ParticipantResult::Win {
-            winner = Some(num(p, "teamId"));
-        }
         if only.is_some_and(|id| id != uid) {
             continue;
         }
@@ -506,7 +538,10 @@ fn parse_sgp_match(
             ("", "")
         };
         participants.push(ParticipantRecord {
-            excluded_from_analysis: core_model::excluded_from_analysis(v, p),
+            excluded_from_analysis: matches!(
+                result,
+                core_model::ParticipantResult::Abort | core_model::ParticipantResult::Remake
+            ) || core_model::excluded_from_analysis(v, p),
             game_id,
             platform_id: platform_id.into(),
             puuid: uid.into(),
@@ -525,7 +560,10 @@ fn parse_sgp_match(
                         .unwrap_or_else(|| num(p, &format!("summoner{i}Id")))
                 })
                 .collect(),
-            team_id: num(p, "teamId"),
+            team_id,
+            placement: pick::number(&p["placement"])
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| *n > 0),
             champion_id: num(p, "championId"),
             champion_level: num(p, "champLevel"),
             kills: num(p, "kills"),
@@ -591,7 +629,11 @@ fn parse_sgp_match(
             .filter(|n| *n > 0.)
             .unwrap_or_default() as i64,
         game_version: string(&v["gameVersion"]),
-        winning_team_id: winner.unwrap_or_default(),
+        winning_team_id: if winners.len() == 1 {
+            *winners.first().unwrap()
+        } else {
+            0
+        },
         source: "sgp".into(),
         archived_at: now(),
         participants,
@@ -713,7 +755,9 @@ mod ranks;
 pub use game_names::InGamePlayer;
 mod roster;
 pub use ranks::SoloRank;
-pub use roster::{LiveSeat, SeatIdentity, SideCount, public_identity, roster_counts};
+pub use roster::{
+    LiveSeat, SeatIdentity, SideCount, public_identity, roster_counts, roster_team_counts,
+};
 #[derive(Default)]
 pub struct LiveSnapshot {
     /// Current combat stats in participant order. Never used for history.
@@ -837,11 +881,11 @@ fn live_jobs(
         || st.generation != generation
         || st.connection != connection
         || st.scope.as_ref() != Some(&scope(&session.puuid, live))
-        || live.platform_id != session.platform_id
+        || !core_model::same_platform(&live.platform_id, &session.platform_id)
         || !st
             .owner
             .as_ref()
-            .is_some_and(|(o, r)| o == &session.puuid && r == &session.platform_id)
+            .is_some_and(|(o, r)| o == &session.puuid && core_model::same_platform(r, &session.platform_id))
     {
         return Vec::new();
     }
@@ -852,7 +896,7 @@ fn live_jobs(
             let own = uid == &session.puuid;
             if !public_identity(uid, &p.riot_name)
                 || st.denied.contains(uid)
-                || (!p.platform_id.is_empty() && p.platform_id != live.platform_id)
+                || (!p.platform_id.is_empty() && !core_model::same_platform(&p.platform_id, &live.platform_id))
                 || live.participants.iter().filter(|q| &q.puuid == uid).count() != 1
                 || !st
                     .privacy
@@ -912,6 +956,25 @@ pub struct Draft {
 }
 pub type DraftListener = Arc<dyn Fn(Option<Draft>) + Send + Sync>;
 type DraftFeed = Arc<std::sync::Mutex<Option<DraftListener>>>;
+
+fn temporary_read(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+        e.status().is_none_or(|s| s.is_server_error() || matches!(s.as_u16(), 408 | 429))
+    }) || error.downcast_ref::<std::io::Error>().is_some()
+}
+
+fn retain_draft(misses: &mut u8, read_failed: bool) -> bool {
+    *misses = if read_failed { misses.saturating_add(1) } else { 0 };
+    (1..3).contains(misses)
+}
+
+#[test]
+fn draft_read_grace() {
+    let mut n = 0;
+    for (failed, retain) in [(true,true),(true,true),(false,false),(true,true),(true,true),(true,false),(true,false)] {
+        assert_eq!(retain_draft(&mut n, failed), retain);
+    }
+}
 
 fn verified_draft(
     cached: Option<Value>,
@@ -1112,7 +1175,14 @@ fn current_command(stamp: u64, epoch: u64, cmd: Command) -> Option<Command> {
 }
 #[cfg(all(test, not(windows)))]
 mod worker_tests;
-const BENCH_TTL: Duration = Duration::from_secs(5);
+const BENCH_TTL: Duration = Duration::from_secs(20);
+
+// None also records that the UI has cleared the last published bench.
+fn renew_bench(at: &mut Option<std::time::Instant>, read: std::time::Instant, ids: &[i64]) -> bool {
+    let resend = at.is_none() && !ids.is_empty();
+    *at = (!ids.is_empty()).then_some(read);
+    resend
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MatchStage {
@@ -1354,7 +1424,7 @@ fn live_tick(
             .map(|p| (p.team_id, p.puuid.clone(), p.riot_name.clone()))
             .collect::<Vec<_>>();
         if !state.scope.as_ref().is_some_and(|(owner, platform, g, _)| {
-            owner == id && platform == region && *g == live.game_id
+            owner == id && core_model::same_platform(&platform, &region) && *g == live.game_id
         }) || state.privacy.history_enabled != history_enabled
             || (live.game_id <= 0 && state.privacy.raw_slots != slots)
             || (state.scope.as_ref().is_some_and(|v| v.3.contains(id))
@@ -1406,7 +1476,7 @@ fn live_tick(
             && state
                 .owner
                 .as_ref()
-                .is_some_and(|(account, platform)| account == id && platform == region)
+                .is_some_and(|(account, platform)| account == id && core_model::same_platform(&platform, &region))
         {
             f.projection = Some((id.clone(), live.clone(), state.pick_frame.clone()));
         }
@@ -1482,7 +1552,7 @@ fn local_frame(
             && state
                 .owner
                 .as_ref()
-                .is_some_and(|(owner, r)| owner == id && r == &m.region)
+                .is_some_and(|(owner, r)| owner == id && core_model::same_platform(r, &m.region))
     });
     if state.scope.is_some() || state.roster_view.is_some() || local.is_none() {
         state.reset();
@@ -1844,7 +1914,7 @@ impl BridgeWorker {
         }
         let state = pick_guard(&self.state)?;
         let (owner, region) = state.owner.as_ref()?;
-        if owner != account || region != &m.platform_id {
+        if owner != account || !core_model::same_platform(&region, &m.platform_id) {
             return None;
         }
         let feed = pick_guard(&self.commands.picks)?;
@@ -1942,7 +2012,7 @@ impl BridgeWorker {
             || !state
                 .owner
                 .as_ref()
-                .is_some_and(|(id, region)| id == account && region == &m.platform_id)
+                .is_some_and(|(id, region)| id == account && core_model::same_platform(&region, &m.platform_id))
             || state.scope.as_ref() != Some(&scope(account, m))
         {
             return None;
@@ -2135,6 +2205,8 @@ impl BridgeWorker {
             let mut replay_job = None;
             let mut events = None;
             let mut misses = 0;
+            let mut draft_misses = 0;
+            let mut live_misses = 0;
             let mut reconnect = Reconnect::default();
             loop {
                 let emit_for = |token: &Arc<std::sync::atomic::AtomicBool>, event| {
@@ -2188,7 +2260,7 @@ impl BridgeWorker {
                     (pool, stage)
                 };
                 let poll_at = std::time::Instant::now();
-                let (ready, stage, _incomplete) = discovery::probe(pool, initial, |c| {
+                let (mut ready, mut stage, _incomplete) = discovery::probe(pool, initial, |c| {
                     c.active = active.clone();
                     let phase = c
                         .gameflow_phase()
@@ -2201,6 +2273,39 @@ impl BridgeWorker {
                         .map_err(|e| discovery::failure(e, Stage::Identity))?;
                     Ok((phase, me))
                 });
+                let mut region = String::new();
+                let mut prefetched = None;
+                if let Some((c, phase, me)) = &ready {
+                    // A resolved login region is valid for this poll, not a launch hint.
+                    if !was_ready {
+                        launch_platform.clone_from(&c.c.platform_id);
+                    }
+                    // Both reads are local. Consume the game only after binding the
+                    // current account, resolved platform and matching SGP session.
+                    let resolve = |client: &LcuClient| {
+                        connection_platform(&launch_platform, |path| {
+                            client.read(path).ok()
+                        })
+                    };
+                    (region, prefetched) = if phase == "InProgress"
+                        && (launch_platform.trim().is_empty()
+                            || launch_platform.trim().eq_ignore_ascii_case("TENCENT"))
+                    {
+                        thread::scope(|scope| {
+                            let platform = scope.spawn(|| resolve(c));
+                            let game = c.read("/lol-gameflow/v1/session");
+                            (platform.join().unwrap(), Some(game))
+                        })
+                    } else {
+                        (resolve(c), None)
+                    };
+                    if was_ready && account == string(&me["puuid"])
+                        && lost_platform(&platform, &region)
+                    {
+                        ready = None;
+                        stage = Stage::Identity;
+                    }
+                }
                 let stale = keep_online(&mut misses, was_ready, stage);
                 diag::probe(
                     stage,
@@ -2340,29 +2445,6 @@ impl BridgeWorker {
                         old.owner = None;
                         old.reset();
                     }
-                    // A resolved login region is valid for this poll, not a launch hint.
-                    if !was_ready {
-                        launch_platform.clone_from(&c.c.platform_id);
-                    }
-                    // Both reads are local. Consume the game only after binding the
-                    // current account, resolved platform and matching SGP session.
-                    let resolve = |client: &LcuClient| {
-                        connection_platform(&launch_platform, |path| {
-                            client.request(path, false).ok()?.json().ok()
-                        })
-                    };
-                    let (region, prefetched) = if phase == "InProgress"
-                        && (launch_platform.trim().is_empty()
-                            || launch_platform.trim().eq_ignore_ascii_case("TENCENT"))
-                    {
-                        thread::scope(|scope| {
-                            let platform = scope.spawn(|| resolve(c));
-                            let game = c.read("/lol-gameflow/v1/session").ok();
-                            (platform.join().unwrap(), Some(game))
-                        })
-                    } else {
-                        (resolve(c), None)
-                    };
                     if !active.load(Ordering::Acquire) {
                         continue;
                     }
@@ -2372,9 +2454,9 @@ impl BridgeWorker {
                     }
                     c.c.platform_id = region.clone();
                     diag::emit(DiagEvent::Phase(MatchStage::from_phase(&phase)));
-                    if changed || platform != region || !was_ready {
+                    if changed || !core_model::same_platform(&platform, &region) || !was_ready {
                         picks.lock().unwrap().take();
-                        if !changed && platform != region {
+                        if !changed && !core_model::same_platform(&platform, &region) {
                             diag::emit(DiagEvent::Reset {
                                 reason: ResetReason::Region,
                                 changed_connection: true,
@@ -2400,6 +2482,8 @@ impl BridgeWorker {
                     };
                     emit(BridgeEvent::Connected(region.clone(), display));
                     if phase != last {
+                        live_misses = 0;
+                        picks.lock().unwrap().take();
                         if !bench.is_empty() {
                             bench.clear();
                             emit(BridgeEvent::Bench(vec![]));
@@ -2423,9 +2507,53 @@ impl BridgeWorker {
                         shared.lock().unwrap().privacy.bind(c);
                     }
 
+                    let select = phase == "ChampSelect";
+                    let mut refresh_session = || {
+                        if now() >= refresh {
+                            refresh = now() + 15000;
+                            if let Ok(token) = c.league_session_token() {
+                                if let Some(exp) = decode_jwt_exp_ms(&token)
+                                    .filter(|&e| e > now() && sgp_base_url(&region).is_some())
+                                {
+                                    let s = SessionCache {
+                                        platform_id: region.clone(),
+                                        puuid: id.clone(),
+                                        expires_at: exp,
+                                        updated_at: now(),
+                                        sgp_token: token,
+                                    };
+                                    if active.load(Ordering::Acquire)
+                                        && db.save_session_cache(&s).is_ok()
+                                    {
+                                        shared.lock().unwrap().session_revision += 1;
+                                        notify_live(&shared);
+                                        refresh = std::cmp::min(exp - 30000, now() + 300000)
+                                            .max(now() + 15000);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let cached_session = || {
+                        db.load_valid_session_cache(now())
+                            .ok()
+                            .flatten()
+                            .filter(|s| s.puuid == id && core_model::same_platform(&s.platform_id, &region))
+                    };
+                    let live_phase = select || phase == "InProgress";
+                    let mut session = live_phase.then(cached_session).flatten();
+                    // On first login a token obtained this tick must be usable
+                    // this tick. A warm roster never waits for a periodic refresh.
+                    let cold = live_phase && session.is_none();
+                    if cold {
+                        refresh_session();
+                        session = cached_session();
+                    }
+                    flow.verify_roster = select && session.is_some();
                     let bench_read = std::time::Instant::now();
                     flow.lobby = None;
                     flow.draft_flow = None;
+                    flow.draft_read_failed = false;
                     flow.watch_draft = listener.is_some() || cfg.borderless;
                     flow.draft_session = None;
                     let previous_selection = flow.selection.clone();
@@ -2469,7 +2597,11 @@ impl BridgeWorker {
                             control.match_stage = MatchStage::Accepted;
                         }
                     }
-                    let select = phase == "ChampSelect";
+                    if !select || listener.is_none() || changed || !was_ready
+                        || (previous_selection.is_none() && flow.selection.is_some())
+                    {
+                        draft_misses = 0;
+                    }
                     if select && effective.borderless && !actions.paused() {
                         video.schedule(
                             flow.draft_session.as_ref(),
@@ -2490,13 +2622,18 @@ impl BridgeWorker {
                                     .as_ref()
                                     .is_some_and(|v| Arc::ptr_eq(v, cb))
                         };
+                        let mut failed = flow.draft_read_failed;
                         let data = flow.draft_session.take().and_then(|s| {
                             verified_draft(flow.draft_flow.take(), &s, &id, |path| {
-                                if valid() { c.read(path).ok() } else { None }
+                                if !valid() {
+                                    return None;
+                                }
+                                c.read(path).inspect_err(|e| failed = temporary_read(e.as_ref())).ok()
                             })
                         });
                         let data = data.filter(|_| valid());
-                        draft_live = data.is_some();
+                        let retain = retain_draft(&mut draft_misses, failed && valid());
+                        draft_live = retain || data.is_some();
                         if let Some(d) = &data {
                             diag::emit(DiagEvent::Draft {
                                 team: d.team.len(),
@@ -2504,41 +2641,11 @@ impl BridgeWorker {
                                 cards: d.cards.len(),
                             });
                         }
-                        cb(data);
+                        if !retain {
+                            cb(data);
+                        }
                     }
                     flow.draft_session = None;
-                    let mut refresh_session = || {
-                        if now() >= refresh {
-                            refresh = now() + 15000;
-                            if let Ok(token) = c.league_session_token() {
-                                if let Some(exp) = decode_jwt_exp_ms(&token)
-                                    .filter(|&e| e > now() && sgp_base_url(&region).is_some())
-                                {
-                                    let s = SessionCache {
-                                        platform_id: region.clone(),
-                                        puuid: id.clone(),
-                                        expires_at: exp,
-                                        updated_at: now(),
-                                        sgp_token: token,
-                                    };
-                                    if active.load(Ordering::Acquire)
-                                        && db.save_session_cache(&s).is_ok()
-                                    {
-                                        shared.lock().unwrap().session_revision += 1;
-                                        notify_live(&shared);
-                                        refresh = std::cmp::min(exp - 30000, now() + 300000)
-                                            .max(now() + 15000);
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    let cached_session = || {
-                        db.load_valid_session_cache(now())
-                            .ok()
-                            .flatten()
-                            .filter(|s| s.puuid == id && s.platform_id == region)
-                    };
                     if phase == "Lobby"
                         && cfg.history
                         && !shared.lock().unwrap().history_paused
@@ -2574,15 +2681,6 @@ impl BridgeWorker {
                         dispatch(c, &s, &live, generation, connection, &mut sync);
                         live_request = Some((s, generation, connection, live));
                     }
-                    let live_phase = select || phase == "InProgress";
-                    let mut session = live_phase.then(cached_session).flatten();
-                    // On first login a token obtained this tick must be usable
-                    // this tick. A warm roster never waits for a periodic refresh.
-                    let cold = live_phase && session.is_none();
-                    if cold {
-                        refresh_session();
-                        session = cached_session();
-                    }
                     if select
                         && previous_selection.is_some()
                         && previous_selection != flow.selection
@@ -2590,104 +2688,127 @@ impl BridgeWorker {
                         bench.clear();
                         emit(BridgeEvent::Bench(vec![]));
                     }
-                    let reread = select && session.is_some();
+                    let reread = flow.verify_roster;
+                    let mut temporary = select && flow.draft_read_failed;
                     let (mut session, mut game) = poll_live(&phase, session, |path| {
-                        prefetched.unwrap_or_else(|| c.read(path).ok())
+                        if select {
+                            return flow.verified_session.take();
+                        }
+                        prefetched.unwrap_or_else(|| c.read(path))
+                            .inspect_err(|e| temporary = temporary_read(e.as_ref())).ok()
                     });
-                    // A slow cold login can outlive the prefetched game. Renew the
-                    // whole proof, never the timestamp of a cached response.
                     let mut pick_at = poll_at;
                     let mut me = me;
                     if phase == "InProgress" && game.is_some() && poll_at.elapsed() >= SLOW_POLL {
                         pick_at = std::time::Instant::now();
-                        let fresh = c
-                            .gameflow_phase()
-                            .ok()
-                            .filter(|p| p == &phase)
-                            .and_then(|_| c.current_summoner().ok())
-                            .filter(|m| m["puuid"] == id && resolve(c) == region);
-                        if let Some(identity) = fresh {
-                            me = identity;
-                            (session, game) = poll_live(&phase, session, |path| c.read(path).ok());
-                        } else {
-                            game = None;
-                        }
-                    }
-                    if let Some(q) = game
-                        .as_ref()
-                        .and_then(|g| automation::queue_id(&Value::Null, g))
-                    {
-                        diag::emit(DiagEvent::Queue(q.into()));
-                    }
-                    let binding = game
-                        .as_ref()
-                        .and_then(|g| local_pick(&phase, g, &me, &region));
-                    *pick_status.lock().unwrap() =
-                        pick::status(&phase, game.as_ref(), binding.is_some());
-                    if reread && !next.is_empty() {
-                        next = flow.confirm_bench(game.as_ref());
-                    }
-                    if let Some(s) = session
-                        && let Some(game) = game.as_ref()
-                        && active.load(Ordering::Acquire)
-                    {
-                        let (live, generation, connection, frame, reset) = live_tick(
-                            &shared,
-                            c,
-                            &s,
-                            game,
-                            &me,
-                            &phase,
-                            cfg.history,
-                            &picks,
-                            &active,
-                            pick_at,
-                            binding,
-                        );
-                        if select && game["benchEnabled"] == false {
-                            next.clear();
-                        }
-                        if reset {
-                            diag::emit(DiagEvent::Reset {
-                                reason: ResetReason::Roster,
-                                changed_connection: false,
+                        let fresh = (|| -> Result<Option<Value>> {
+                            if c.gameflow_phase()? != phase { return Ok(None); }
+                            let identity = c.current_summoner()?;
+                            if identity["puuid"] != id || !roster::consistent_ids(&identity, &id)
+                                || !player_search::same_region(&identity, &region) {
+                                return Ok(None);
+                            }
+                            let mut failure = None;
+                            let platform = connection_platform(&launch_platform, |path| {
+                                c.read(path).inspect_err(|e| failure = Some(temporary_read(e.as_ref()))).ok()
                             });
-                        }
-                        if cfg.history {
-                            dispatch(c, &s, &live, generation, connection, &mut sync);
-                            live_request = Some((s, generation, connection, live.clone()));
-                        }
-                        emit(BridgeEvent::Live((live, frame)));
-                        if notified_frame != Some(frame) {
-                            notified_frame = Some(frame);
-                            notify_live(&shared);
-                        }
-                    } else if matches!(phase.as_str(), "ChampSelect" | "InProgress") {
-                        let event = local_frame(
-                            &mut shared.lock().unwrap(),
-                            &picks,
-                            &active,
-                            pick_at,
-                            &id,
-                            binding,
-                        );
-                        shared
-                            .lock()
-                            .unwrap()
-                            .warn("实时阵容暂不可用，请检查连接与缓存状态");
-                        emit(BridgeEvent::Live(event));
+                            if !core_model::same_platform(&platform, &region) {
+                                temporary = failure == Some(true) && lost_platform(&region, &platform);
+                                return Ok(None);
+                            }
+                            me = identity;
+                            let next = c.read("/lol-gameflow/v1/session")?;
+                            Ok(current_game(&next).then_some(next))
+                        })();
+                        game = fresh.inspect_err(|e| temporary = temporary_read(e.as_ref())).ok().flatten();
+                        session = session.filter(|s| s.expires_at > now());
                     }
-                    if select {
-                        let mut at = bench_at.lock().unwrap();
-                        if bench_read.elapsed() >= BENCH_TTL {
-                            next.clear();
+                    if retain_draft(&mut live_misses, temporary) {
+                        // Do not publish a replacement frame or renew the pick proof.
+                        // Flow blocked writes before returning the failed selection.
+                        next.clone_from(&bench);
+                        if select && !bench.is_empty() {
+                            let mut at = bench_at.lock().unwrap();
+                            if renew_bench(&mut at, std::time::Instant::now(), &bench) {
+                                emit(BridgeEvent::Bench(bench.clone()));
+                            }
                         }
-                        // A stalled worker may have lost its lease even if IDs are unchanged.
-                        if bench != next || (at.is_none() && !next.is_empty()) {
-                            bench.clone_from(&next);
-                            emit(BridgeEvent::Bench(bench.clone()));
+                    } else {
+                        if let Some(q) = game
+                            .as_ref()
+                            .and_then(|g| automation::queue_id(&Value::Null, g))
+                        {
+                            diag::emit(DiagEvent::Queue(q.into()));
                         }
-                        *at = (!next.is_empty()).then_some(bench_read);
+                        let binding = game
+                            .as_ref()
+                            .and_then(|g| local_pick(&phase, g, &me, &region));
+                        *pick_status.lock().unwrap() =
+                            pick::status(&phase, game.as_ref(), binding.is_some());
+                        if reread && !next.is_empty() {
+                            next = flow.confirm_bench(game.as_ref());
+                        }
+                        if let Some(s) = session
+                            && let Some(game) = game.as_ref()
+                            && active.load(Ordering::Acquire)
+                        {
+                            let (live, generation, connection, frame, reset) = live_tick(
+                                &shared,
+                                c,
+                                &s,
+                                game,
+                                &me,
+                                &phase,
+                                cfg.history,
+                                &picks,
+                                &active,
+                                pick_at,
+                                binding,
+                            );
+                            if select && game["benchEnabled"] == false {
+                                next.clear();
+                            }
+                            if reset {
+                                diag::emit(DiagEvent::Reset {
+                                    reason: ResetReason::Roster,
+                                    changed_connection: false,
+                                });
+                            }
+                            if cfg.history {
+                                dispatch(c, &s, &live, generation, connection, &mut sync);
+                                live_request = Some((s, generation, connection, live.clone()));
+                            }
+                            emit(BridgeEvent::Live((live, frame)));
+                            if notified_frame != Some(frame) {
+                                notified_frame = Some(frame);
+                                notify_live(&shared);
+                            }
+                        } else if matches!(phase.as_str(), "ChampSelect" | "InProgress") {
+                            let event = local_frame(
+                                &mut shared.lock().unwrap(),
+                                &picks,
+                                &active,
+                                pick_at,
+                                &id,
+                                binding,
+                            );
+                            shared
+                                .lock()
+                                .unwrap()
+                                .warn("实时阵容暂不可用，请检查连接与缓存状态");
+                            emit(BridgeEvent::Live(event));
+                        }
+                        if select {
+                            let mut at = bench_at.lock().unwrap();
+                            if bench_read.elapsed() >= BENCH_TTL {
+                                next.clear();
+                            }
+                            // A stalled worker may have lost its lease even if IDs are unchanged.
+                            if renew_bench(&mut at, bench_read, &next) || bench != next {
+                                bench.clone_from(&next);
+                                emit(BridgeEvent::Bench(bench.clone()));
+                            }
+                        }
                     }
                     if !cold {
                         refresh_session();
@@ -2736,7 +2857,7 @@ impl BridgeWorker {
                     .filter(|s| {
                         online
                             && account == s.puuid
-                            && platform == s.platform_id
+                            && core_model::same_platform(&platform, &s.platform_id)
                             && !s.sgp_token.trim().is_empty()
                     })
                     .map_or(0, |s| s.expires_at);
@@ -2745,7 +2866,7 @@ impl BridgeWorker {
                     if cfg.archive
                         && online
                         && account == s.puuid
-                        && platform == s.platform_id
+                        && core_model::same_platform(&platform, &s.platform_id)
                         && now() >= sync
                         && !shared.lock().unwrap().cooling_down()
                         && !shared.lock().unwrap().denied.contains(&s.puuid)
@@ -3010,7 +3131,16 @@ mod tests {
         ] {
             assert!(sgp_base_url(region).is_some());
         }
-        for id in ["unknown", "BGP1", "HN2", "TJ102"] {
+        assert_eq!(
+            sgp_base_url("PBE1").unwrap(),
+            "https://usw2-red.pp.sgp.pvp.net"
+        );
+        assert_eq!(sgp_base_url("CN_PBE"), sgp_base_url("TENCENT_PBE"));
+        assert!(!player_search::same_region(
+            &serde_json::json!({"platformId":"TENCENT"}),
+            "NA1"
+        ));
+        for id in ["EUN1", "ME1", "PBE", "TENCENT_PBE1", "unknown", "BGP1", "HN2", "TJ102"] {
             assert!(sgp_base_url(id).is_none());
         }
     }
@@ -3070,11 +3200,20 @@ fn queued_events_follow_detection_generation_even_when_ready() {
         commands: CommandSender::channel().0,
         events,
     };
+    for seconds in [6, 15] {
+        *worker.commands.bench_at.lock().unwrap() = Some(std::time::Instant::now() - Duration::from_secs(seconds));
+        assert!(worker.pending_events().next().is_none());
+    }
     *worker.commands.bench_at.lock().unwrap() = Some(std::time::Instant::now() - BENCH_TTL);
     assert!(
         matches!(worker.pending_events().next(), Some(BridgeEvent::Bench(ids)) if ids.is_empty())
     );
     assert!(worker.pending_events().next().is_none());
+    {
+        let mut at = worker.commands.bench_at.lock().unwrap();
+        assert!(renew_bench(&mut at, std::time::Instant::now(), &[7]));
+        assert!(!renew_bench(&mut at, std::time::Instant::now(), &[7]));
+    }
     let token = || worker.control.lock().unwrap().active.clone();
     let connected = |name: &str| BridgeEvent::Connected("R".into(), name.into());
     let first = token();
@@ -3482,4 +3621,20 @@ fn dictionary_and_private_lobby_members() {
     assert_eq!(scope("own", &m).3, ["own", "peer"]);
     v["localMember"]["puuid"] = json!("peer");
     assert!(lobby_roster(&v, &me, "HN1").is_none());
+}
+
+#[test]
+fn arena_placement_roundtrip() -> Result<()> {
+    let raw = br#"{"gameId":17,"queueId":1700,"participants":[{"puuid":"a","teamId":100,"playerSubteamId":4,"placement":2,"win":true},{"puuid":"b","teamId":100,"playerSubteamId":5,"placement":1,"win":true}]}"#;
+    let m = parse_sgp_match_json("KR", raw)?;
+    assert_eq!(m.winning_team_id, 0);
+    let mut db = Storage::open(":memory:")?;
+    db.upsert_match(&m, Some(raw))?;
+    let read = db.get_match_detail("KR", 17)?.unwrap();
+    assert!(
+        read.participants
+            .iter()
+            .any(|p| p.team_id == 4 && p.placement == Some(2))
+    );
+    Ok(())
 }

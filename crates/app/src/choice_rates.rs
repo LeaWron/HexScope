@@ -29,12 +29,7 @@ impl Rates {
             self.owner = owner.to_owned();
             self.patch = patch.to_owned();
         }
-        if owner.is_empty()
-            || patch.is_empty()
-            || !core_model::is_hex_queue(queue)
-            || hero <= 0
-            || game <= 0
-        {
+        if owner.is_empty() || patch.is_empty() || !core_model::is_hex_queue(queue) || hero <= 0 || game <= 0 {
             return None;
         }
         Some(RateBook {

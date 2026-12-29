@@ -1,15 +1,14 @@
 const CARDS_TAB: usize = 100;
 const BUILD_TAB: usize = 101;
 use super::*;
-use overlay_ocr::scoreboard::AlliedColumn;
-use overlay_ocr::{
-    companion::{Frame, Hud, Mode, Rect, Row, Tone},
-    observe::{Layout, Observer, Rect as Crop, Snapshot},
-};
+use overlay_ocr::companion::{Frame, Hud, Mode, Row, Tone};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "choice_inventory.rs"]
 mod inventory;
+#[path = "augment_search.rs"]
+mod search;
+use search::Quality;
 #[path = "choice_pick.rs"]
 pub(super) mod pick;
 #[path = "choice_rates.rs"]
@@ -92,6 +91,7 @@ fn names(d: &MetaSnapshot, ids: &[i64]) -> Vec<String> {
 }
 #[derive(Clone, Default)]
 struct Progress {
+    transform_pending: bool,
     mage: Option<i64>,
     held: Vec<i64>,
     round: Option<u8>,
@@ -104,8 +104,22 @@ struct Change {
     hint: Option<String>,
     markable: bool,
 }
+struct Editor {
+    slot: usize,
+    original: Option<i64>,
+    tier: Quality,
+    query: String,
+}
+const SLOT: usize = 200;
+const FILTER: usize = 210;
+const DELETE: usize = 220;
+const BACK: usize = 221;
 #[derive(Default)]
 pub(super) struct Session {
+    index: search::Index,
+    editor: Option<Editor>,
+
+    mark: Option<pick::Mark>,
     clicks: pick::Clicks,
     rollback: Option<pick::Rollback>,
     pub(super) book: Option<rates::RateBook>,
@@ -116,16 +130,10 @@ pub(super) struct Session {
     history: Vec<Change>,
     pub(super) revision: u64,
     window: Option<Window>,
-    paused: bool,
-    board: Board,
-    manual_shop: bool,
     manual_tab: Option<bool>,
     shop_options: loadout::Options,
     selected_tab: Option<metaui::tactics::ShopPage>,
     inventory: inventory::Inventory,
-    layout: Layout,
-    shop: Option<(Instant, Window)>,
-    // Manual input only. Never feed this back into live, rounds or board.offer.
     recall: Option<(Window, Vec<i64>, Vec<String>)>,
     pub(super) live: Option<(Instant, Window, Vec<i64>)>,
 }
@@ -154,6 +162,8 @@ impl Session {
         if self.current.mage.is_some() && self.current.mage != next.mage {
             self.inventory.revoke();
         }
+        self.mark = None;
+        self.editor = None;
         self.history.push(Change {
             markable,
             before: std::mem::replace(&mut self.current, next),
@@ -168,16 +178,17 @@ impl Session {
         }
     }
     fn pause(&mut self) {
+        self.mark = None;
         self.revision += 1;
-        self.paused = true;
         self.rollback = None;
         self.provisional = None;
         self.clicks = Default::default();
-        self.board.stop("手动纠正优先，恢复自动需重新校准");
 
         self.live = None
     }
     fn undo(&mut self) {
+        self.editor = None;
+        self.mark = None;
         if let Some(c) = self.history.pop() {
             let changed = self.current.held != c.before.held;
             if self.current.mage != c.before.mage {
@@ -195,6 +206,16 @@ impl Session {
                 self.live = None;
             }
         }
+    }
+    fn remove_slot(&mut self, d: &MetaSnapshot, i: usize) {
+        let mut held = self.current.held.clone();
+        if i < held.len() {
+            held.remove(i);
+            self.apply(d, held, true);
+        }
+    }
+    pub(super) fn prepare_search(&mut self, d: &MetaSnapshot, h: &ChampionMeta) {
+        self.index = search::Index::new(d, h);
     }
     fn apply(&mut self, d: &MetaSnapshot, held: Vec<i64>, manual: bool) -> bool {
         self.apply_from(d, held, manual, false)
@@ -217,7 +238,7 @@ impl Session {
             return false;
         }
         // A retained ID must stay in its original slot. Never infer a move.
-        if (!manual || !held.is_empty())
+        if !manual
             && (held.len() < old.len()
                 || held
                     .iter()
@@ -238,25 +259,18 @@ impl Session {
                 _ => {}
             }
         }
-        let detail = if held.is_empty() {
+        let detail = if held.len() + 1 == old.len() && !held.is_empty() {
+            format!(
+                "删除 {}",
+                name(d, *old.iter().find(|id| !held.contains(id)).unwrap())
+            )
+        } else if held.is_empty() {
             "清空已选".into()
         } else {
             parts.join(" · ")
         };
-        let hint = if manual || clicked {
-            None
-        } else {
-            self.board.offer.take().and_then(|(at, ids)| {
-                (at.elapsed() < Duration::from_secs(10))
-                    .then(|| possible(d, old, &held, &ids))
-                    .flatten()
-            })
-        };
-        let verified = (self.board.bound == self.window || clicked)
-            && self.window.and_then(|w| self.inventory.signal(w)).is_some();
-        if !manual && pick::transformed(d, old, &held) {
-            self.board.offer = None;
-        } else {
+        let verified = clicked && self.window.and_then(|w| self.inventory.signal(w)).is_some();
+        if manual || !pick::transformed(d, old, &held) {
             let seen = self
                 .auto
                 .acquire(&held, old.len(), manual || swap || !verified);
@@ -271,10 +285,21 @@ impl Session {
             self.rollback = None;
             self.clicks = Default::default();
         }
+        let transform_pending = held.last().is_some_and(|&id| pick::kind(d, id).is_some());
         let round = self.current.round.filter(|_| !held.is_empty());
         let mage = resolve(d, "大法师").filter(|id| held.contains(id));
-        self.change(Progress { held, round, mage }, detail, swap, manual);
-        self.history.last_mut().unwrap().hint = hint;
+        self.change(
+            Progress {
+                transform_pending,
+                held,
+                round,
+                mage,
+            },
+            detail,
+            swap,
+            manual,
+        );
+
         true
     }
     pub(super) fn update_offer(&mut self, next: Option<(Instant, Window, Vec<i64>)>) {
@@ -288,6 +313,123 @@ impl Session {
     pub(super) fn set_shop(&mut self, options: loadout::Options) {
         self.shop_options = options;
         self.selected_tab = None;
+    }
+    fn edit_event(&mut self, d: &MetaSnapshot, win: Window, event: overlay_ocr::companion::Event) {
+        use overlay_ocr::companion::Event::*;
+        if self.window != Some(win) {
+            return;
+        }
+        let held = &self.current.held;
+        if let Some(mut e) = self.editor.take() {
+            if held.get(e.slot).copied() != e.original {
+                return;
+            }
+            match event {
+                Tab(BACK) | SearchKey(27) => return,
+                Tab(DELETE) => {
+                    self.remove_slot(d, e.slot);
+                    return;
+                }
+                Tab(i) if (FILTER..FILTER + 4).contains(&i) => {
+                    e.tier = Quality::OPTIONS[i - FILTER].0
+                }
+                SearchKey(8) => {
+                    e.query.pop();
+                }
+                SearchKey(k @ 65..=90) => e.query.push((k as char).to_ascii_lowercase()),
+                Replace(_) | SearchKey(13) => {
+                    let results = self.index.results(&e.query, e.tier, held, Some(e.slot));
+                    let chosen = match event {
+                        Replace(id) => Some(id),
+                        _ => results.first().copied(),
+                    };
+                    if let Some(id) = chosen.filter(|id| results.contains(id)) {
+                        let mut next = held.clone();
+                        if e.slot == next.len() {
+                            next.push(id)
+                        } else {
+                            next[e.slot] = id
+                        }
+                        if self.apply(d, next, true) {
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.editor = Some(e);
+        } else if let Tab(i) = event {
+            if (SLOT..SLOT + 4).contains(&i) && i - SLOT <= held.len() {
+                let slot = i - SLOT;
+                let original = held.get(slot).copied();
+                self.editor = Some(Editor {
+                    slot,
+                    original,
+                    tier: original.map_or(Quality::All, |id| self.index.target(id)),
+                    query: String::new(),
+                });
+            } else {
+                self.shop_tab(win, i);
+            }
+        }
+    }
+    fn edit_frame(&self, d: &MetaSnapshot, e: &Editor, context: u64) -> Frame {
+        use overlay_ocr::companion::Tab;
+        let results = self
+            .index
+            .results(&e.query, e.tier, &self.current.held, Some(e.slot));
+        let mut tabs = Quality::OPTIONS
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t, label))| Tab {
+                id: FILTER + i,
+                label,
+                selected: e.tier == t,
+            })
+            .collect::<Vec<_>>();
+        if e.original.is_some() {
+            tabs.push(Tab {
+                id: DELETE,
+                label: "删除",
+                selected: false,
+            });
+        }
+        tabs.push(Tab {
+            id: BACK,
+            label: "返回",
+            selected: false,
+        });
+        let mut rows = results
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| Row {
+                text: format!("{}  {}", i + 1, name(d, id)),
+                tone: Tone::Normal,
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            rows.push(Row {
+                text: "无匹配".into(),
+                tone: Tone::Reference,
+            });
+        }
+        Frame {
+            mode: Mode::Game,
+            context,
+            tabs,
+            rows,
+            search_results: Some(results),
+            title: format!(
+                "槽{} · {}",
+                e.slot + 1,
+                if e.query.is_empty() {
+                    "拼音搜索"
+                } else {
+                    &e.query
+                }
+            ),
+            ..Default::default()
+        }
     }
     fn shop_tab(&mut self, win: Window, id: usize) {
         if self.window != Some(win) {
@@ -304,30 +446,9 @@ impl Session {
             self.selected_tab = Some(tab);
         }
     }
-    fn accept(&mut self, s: Snapshot, at: Instant, win: Window, version: u64) {
-        if self.revision == version && at.elapsed() < overlay_ocr::CHOICE_TTL {
-            if self.manual_tab.is_none() && !self.manual_shop && s.shop_open && !self.shop_open(win)
-            {
-                self.selected_tab = None;
-            }
-            if s.shop_open && !self.shop_open(win) {
-                // Invalidate even a capture spanning an entire shop visit.
-                self.revision += 1;
-                self.live = None;
-            }
-            self.shop = s.shop_open.then_some((at, win));
-        }
-    }
     fn gear(&self, win: Window) -> bool {
-        self.manual_tab.unwrap_or_else(|| {
-            self.manual_shop
-                || self.shop_open(win)
-                || (self.window == Some(win) && self.ids(win).is_empty())
-        })
-    }
-    pub(super) fn shop_open(&self, win: Window) -> bool {
-        self.shop
-            .is_some_and(|(t, w)| win == w && t.elapsed() < overlay_ocr::CHOICE_TTL)
+        self.manual_tab
+            .unwrap_or_else(|| self.window == Some(win) && self.ids(win).is_empty())
     }
     fn ids(&self, win: Window) -> &[i64] {
         self.live
@@ -385,21 +506,11 @@ impl Session {
             return;
         }
         if ids.contains(&0) {
-            self.board.offer = None;
             self.auto.discard_offer();
             return;
         }
         let round = self.estimate(*w, ids);
         self.auto.observe(*t, ids, round);
-        let b = &mut self.board;
-        if b.enabled
-            && !self.paused
-            && b.bound == Some(*w)
-            && b.baseline.is_some_and(|at| *t > at)
-            && t.elapsed() < overlay_ocr::CHOICE_TTL
-        {
-            b.offer = Some((*t, ids.clone()));
-        }
     }
     fn last(&self) -> String {
         self.history
@@ -409,29 +520,6 @@ impl Session {
             .unwrap_or_default()
     }
 }
-fn regions(l: &Layout) -> [Crop; 7] {
-    [
-        l.tabs[0], l.tabs[1], l.header, l.slots[0], l.slots[1], l.slots[2], l.slots[3],
-    ]
-}
-fn layout(r: [Crop; 7]) -> Layout {
-    Layout {
-        tabs: [r[0], r[1]],
-        header: r[2],
-        slots: [r[3], r[4], r[5], r[6]],
-    }
-}
-fn reserved(l: &Layout, (_, w, h): Window) -> Vec<Rect> {
-    regions(l)
-        .into_iter()
-        .map(|Crop(x, y, a, b)| Rect {
-            x: w / 2 + x * h / 1080 - 2,
-            y: y * h / 1080 - 2,
-            w: a * h / 1080 + 4,
-            h: b * h / 1080 + 4,
-        })
-        .collect()
-}
 const HEARTBEAT_MS: u64 = 240;
 
 fn wait(work: &Work, start: Instant, ms: u64) {
@@ -440,44 +528,10 @@ fn wait(work: &Work, start: Instant, ms: u64) {
     }
 }
 impl Work {
-    pub(super) fn observe(&self) {
-        let mut screen = Screen::new();
-        let mut o = Observer::default();
-        let mut previous = None;
-
-        while self.valid() {
-            let start = Instant::now();
-            let window = foreground(&screen);
-            if window != previous {
-                o.poll(&mut screen, None, &[]);
-                let mut s = self.session.lock().unwrap();
-
-                s.shop = None;
-                previous = window;
-            }
-            if let Some(win) = window {
-                let v = {
-                    let s = self.session.lock().unwrap();
-                    o.layout.tabs = s.layout.tabs;
-                    // Invalid header short-circuits Rect::pixels before any owned-list capture.
-                    o.layout.header = Crop(0, 0, 0, 0);
-                    s.revision
-                };
-                if !self.valid() {
-                    break;
-                }
-                let snap = o.poll(&mut screen, Some("current"), &[]);
-                if self.valid() && foreground(&screen) == window {
-                    self.session.lock().unwrap().accept(snap, start, win, v);
-                }
-            }
-            wait(self, start, 600)
-        }
-        o.poll(&mut screen, None, &[]);
-    }
     pub(super) fn bars(&self, cards: &[Choice]) -> Vec<Hint> {
         let ids = cards.iter().map(|c| c.id).collect::<Vec<_>>();
         let s = self.session.lock().unwrap();
+        let selected = s.mark.as_ref().map(|m| m.id);
         let result = s.advice(&self.context, &ids);
         let progress = s.progress(s.window, &ids);
         let round = progress.round;
@@ -489,6 +543,7 @@ impl Work {
         drop(s);
         let mut bars = Self::format_bars(cards, result, &self.context, round);
         for ((bar, rate), &id) in bars.iter_mut().zip(rates).zip(&ids) {
+            bar.selected = selected == Some(id);
             if let Some(rate) = rate {
                 bar.text.push('\n');
                 bar.text.push_str(&rate);
@@ -516,7 +571,7 @@ impl Work {
         cards
             .iter()
             .zip(result.picks)
-            .map(|(c, p)| Hint {
+            .map(|(c, p)| Hint { id:c.id,selected:false,
                 x: c.x + c.width / 2.,
                 y: bottom,
                 preferred: p.rank == 1,
@@ -560,44 +615,14 @@ impl Work {
                 if window.is_none() {
                     s.validate_window();
                 }
-                if window.is_none() && s.board.bound.is_some_and(|w| !window_exists(w)) {
-                    s.board.stop("游戏窗口已关闭，请重新校准");
-                }
-
-                if !s.paused
-                    && window.is_some()
-                    && s.board.focus(window)
-                    && self.valid()
-                    && let Some(win) = window
-                {
-                    let held = s.board_expected(win);
-                    let hero = self
-                        .job
-                        .upgrade()
-                        .and_then(|j| u32::try_from(j.lease.hero()).ok());
-                    let slots = s.board.poll((context, win.0), hero, &held);
-                    let after = foreground(&screen);
-                    if !self.valid() {
-                        s.board.stop("本局已结束");
-                    } else if after != window {
-                        s.transition(after);
-                        if after.is_some() {
-                            s.board.focus(after);
-                        }
-                        hud.clear();
-                        continue;
-                    } else {
-                        s.review(&self.dict, slots);
-                    }
-                }
             }
             if let Some(win) = window {
                 while let Some(event) = hud.poll() {
-                    if let overlay_ocr::companion::Event::Tab(id) = event
-                        && self.valid()
-                        && foreground(&screen) == Some(win)
-                    {
-                        self.session.lock().unwrap().shop_tab(win, id);
+                    if self.valid() && foreground(&screen) == Some(win) {
+                        self.session
+                            .lock()
+                            .unwrap()
+                            .edit_event(&self.dict, win, event);
                     }
                 }
                 let frame = self.frame(win, context);
@@ -620,6 +645,9 @@ impl Work {
     }
     fn frame(&self, win: Window, context: u64) -> Frame {
         let s = self.session.lock().unwrap();
+        if let Some(e) = &s.editor {
+            return s.edit_frame(&self.dict, e, context);
+        }
         let gear = s.gear(win);
         let shop_page = gear.then_some(s.selected_tab.unwrap_or(s.shop_options.home));
         let ids = s.ids(win).to_vec();
@@ -629,7 +657,6 @@ impl Work {
         let owned = ids_owned.map(|v| v.to_vec());
         let last = s.last();
         let skills = p.mage.and_then(|_| s.inventory.current_skills(win));
-        let status = s.board.enabled.then(|| s.board.status.clone());
         let mut f = Frame {
             mode: Mode::Game,
             context: context + gear as u64,
@@ -648,6 +675,24 @@ impl Work {
                         selected: gear,
                     },
                 ];
+                for (i, label) in ["槽1", "槽2", "槽3", "槽4"]
+                    .into_iter()
+                    .enumerate()
+                    .take(p.held.len())
+                {
+                    tabs.push(Tab {
+                        id: SLOT + i,
+                        label,
+                        selected: false,
+                    });
+                }
+                if p.held.len() < 4 {
+                    tabs.push(Tab {
+                        id: SLOT + p.held.len(),
+                        label: "+",
+                        selected: false,
+                    });
+                }
                 if let Some(page) = shop_page {
                     tabs.extend(s.shop_options.tabs(page));
                 }
@@ -661,7 +706,6 @@ impl Work {
                     format!("{} · {mode}", self.title)
                 }
             },
-            reserved: reserved(&s.layout, win),
             ..Default::default()
         };
         drop(s);
@@ -861,9 +905,6 @@ impl Work {
                 }
             }
         }
-        if let Some(msg) = status {
-            row(msg, Tone::Reference)
-        }
         if !p.held.is_empty() {
             row(
                 format!("已选 {}", names(&self.dict, &p.held).join("、")),
@@ -895,27 +936,12 @@ impl Work {
 pub(super) struct Controls {
     slot: Option<usize>,
     draft: String,
+    tier: Quality,
+    page: usize,
     message: String,
     pub(super) show: bool,
-    calibrate: bool,
-    area: usize,
-    coords: String,
     items: String,
     history: bool,
-}
-fn parse_crop(text: &str) -> Option<Crop> {
-    let nums = text
-        .split_whitespace()
-        .map(str::parse::<i32>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    let [x, y, w, h] = nums.try_into().ok()?;
-    ((-570..=540).contains(&x)
-        && (72..=650).contains(&y)
-        && (48..=340).contains(&w)
-        && (20..=55).contains(&h)
-        && x + w <= 570)
-        .then_some(Crop(x, y, w, h))
 }
 impl Controls {
     fn round_controls(&mut self, ui: &mut Ui, s: &mut Session, d: &MetaSnapshot) {
@@ -954,14 +980,7 @@ impl Controls {
         });
     }
 
-    pub(super) fn panel(
-        &mut self,
-        ui: &mut Ui,
-        job: &Arc<Job>,
-        network: Option<meta_data::DataNetwork>,
-        d: &MetaSnapshot,
-        last: &[i64],
-    ) {
+    pub(super) fn panel(&mut self, ui: &mut Ui, job: &Arc<Job>, d: &MetaSnapshot, last: &[i64]) {
         let mut s = job.session.lock().unwrap();
         if !self.show
             && s.current.mage.is_none()
@@ -982,18 +1001,19 @@ impl Controls {
 
         ui.row().gap(6).children(|ui| {
             ui.switch(&mut self.show, "补录或纠正");
-            if ui.switch(&mut s.manual_shop, "常看出装").changed() {
-                s.manual_tab = None;
-                s.selected_tab = None;
-            }
-            if s.paused {
-                ui.text("已选自动更新暂停");
-            }
         });
         ui.row().items_center().gap(12).children(|ui| {
             if !s.current.held.is_empty() {
-                ui.text(format!("已选 {}", names(d, &s.current.held).join("、")))
-                    .font_semibold();
+                for (i, &id) in s.current.held.iter().enumerate() {
+                    if ui.button(format!("{} {}", i + 1, name(d, id))).clicked() {
+                        self.slot = Some(i);
+                        self.tier = s.index.target(id);
+                        self.draft.clear();
+                        self.page = 0;
+                        self.show = true;
+                        self.message.clear();
+                    }
+                }
             }
             let last = s.last();
             if !last.is_empty() {
@@ -1003,35 +1023,77 @@ impl Controls {
         if !self.show {
             s.mage_panel(ui, job.lease.hero());
         }
-        s.board_panel(ui, job, d, network);
         if !self.show {
             return;
         }
         self.round_controls(ui, &mut s, d);
-        ui.row().gap(6).children(|ui| {
+        let mut chosen = None;
+        ui.row().gap(5).children(|ui| {
             if ui.button("新增").clicked() {
-                self.slot = None
+                self.slot = None;
+                self.tier = Quality::All;
+                self.draft.clear();
+                self.page = 0;
             }
-            for (i, id) in s.current.held.iter().enumerate() {
-                if ui.button(format!("换{} {}", i + 1, name(d, *id))).clicked() {
-                    self.slot = Some(i)
+            if let Some(i) = self.slot
+                && ui.button(format!("删除槽{}", i + 1)).clicked()
+                && job.current()
+            {
+                s.remove_slot(d, i);
+                self.slot = None;
+                self.show = false;
+            }
+            for (t, label) in Quality::OPTIONS {
+                if ui
+                    .button(format!("{}{label}", if self.tier == t { "✓" } else { "" }))
+                    .clicked()
+                {
+                    self.tier = t;
+                    self.page = 0;
                 }
             }
         });
-        let mut chosen = None;
-        ui.row().gap(6).children(|ui| {
-            ui.text(
-                self.slot
-                    .map_or("确认新增".into(), |i| format!("替换槽{}", i + 1)),
-            );
-            ui.text_input(&mut self.draft)
-                .placeholder("强化全名或 ID")
-                .w(150);
-            if ui.button("确认").clicked() {
-                chosen = resolve(d, &self.draft);
-                self.message = "名称缺失或重名，请核对 ID".into()
+        if !self.show {
+            return;
+        }
+        let mut results = Vec::new();
+        ui.row().gap(5).children(|ui| {
+            if ui
+                .text_input(&mut self.draft)
+                .placeholder("拼音 / 名称 / ID")
+                .w(165)
+                .changed()
+            {
+                self.page = 0;
+            }
+            results = s
+                .index
+                .results(&self.draft, self.tier, &s.current.held, self.slot);
+            self.page = self.page.min(results.len().saturating_sub(1) / 6);
+            if self.page > 0 && ui.button("上一页").clicked() {
+                self.page -= 1;
+            }
+            if (self.page + 1) * 6 < results.len() && ui.button("下一页").clicked() {
+                self.page += 1;
+            }
+            if results.is_empty() {
+                ui.text("无匹配");
             }
         });
+        for row in results
+            .chunks(6)
+            .nth(self.page)
+            .unwrap_or_default()
+            .chunks(3)
+        {
+            ui.row().gap(5).children(|ui| {
+                for &id in row {
+                    if ui.button(name(d, id)).clicked() {
+                        chosen = Some(id);
+                    }
+                }
+            });
+        }
         if !last.is_empty() && s.recalled(d) == last {
             ui.row().gap(5).children(|ui| {
                 ui.text("从上次候选确认");
@@ -1055,9 +1117,10 @@ impl Controls {
             }
             self.message = if s.apply(d, held, true) {
                 self.slot = None;
-                if s.current.mage.is_some() {
-                    self.show = false;
-                }
+                self.show = false;
+                self.draft.clear();
+                self.tier = Quality::All;
+                self.page = 0;
                 String::new()
             } else {
                 "已满、重复或无效，请核对槽位和 ID".into()
@@ -1075,7 +1138,6 @@ impl Controls {
         }
         ui.row().gap(6).children(|ui| {
             ui.switch(&mut self.history, "变化记录");
-            ui.switch(&mut self.calibrate, "商店区域");
             ui.text_input(&mut self.items)
                 .w(165)
                 .placeholder("已购装备 ID 空格分隔");
@@ -1121,36 +1183,6 @@ impl Controls {
                 }
             }
         }
-        if self.calibrate {
-            ui.text(
-                "按游戏高度折算至1080。输入左边距（中心为0）、顶距、宽、高，空格分隔。仅本局。",
-            );
-            let mut r = regions(&s.layout);
-            ui.row().gap(5).children(|ui| {
-                for (i, label) in ["推荐", "所有物品"].iter().enumerate() {
-                    if ui.button(*label).clicked() {
-                        self.area = i;
-                        self.coords.clear()
-                    }
-                }
-            });
-            let Crop(x, y, w, h) = r[self.area];
-            ui.row().gap(5).children(|ui| {
-                ui.text(format!("区域{} · {x} {y} {w} {h}", self.area + 1));
-                ui.text_input(&mut self.coords).w(155);
-                if ui.button("应用校准").clicked() {
-                    if let Some(c) = parse_crop(&self.coords) {
-                        r[self.area] = c;
-                        s.layout = layout(r);
-                        s.revision += 1;
-                        s.shop = None;
-                        self.message = "已应用校准".into();
-                    } else {
-                        self.message = "横向限±570，顶距72–650，宽48–340，高20–55".into()
-                    }
-                }
-            });
-        }
     }
 }
 
@@ -1178,249 +1210,9 @@ impl Change {
         }
     }
 }
-// Game IDs, not the shorter Arena IDs. Chaos has no discriminating target tier.
-fn possible(d: &MetaSnapshot, old: &[i64], next: &[i64], cards: &[i64]) -> Option<String> {
-    let tier = |id: i64| {
-        let a = d
-            .assets
-            .iter()
-            .find(|a| a.id == id && a.icon.starts_with("augment/"))?;
-        if resolve(d, &a.name) != Some(id) {
-            return None;
-        }
-        a.rarity.as_deref()
-    };
-    if old.is_empty()
-        || !matches!(cards.len(), 3 | 4)
-        || cards.iter().enumerate().any(|(i, id)| {
-            cards[..i].contains(id) || tier(*id).is_none() || old.contains(id) || next.contains(id)
-        })
-        || old
-            .iter()
-            .chain(next)
-            .any(|&id| !matches!(tier(id), Some("gold" | "prismatic" | "silver")))
-    {
-        return None;
-    }
-    let mut sources = cards
-        .iter()
-        .copied()
-        .filter(|id| matches!(id, 1237 | 1238 | 1243 | 12317));
-    let id = sources.next()?;
-    if sources.next().is_some() {
-        return None;
-    }
-    let (title, source, target, label) = match id {
-        1237 => ("质变：黄金阶", "silver", "gold", "新增黄金"),
-        1238 => ("质变：棱彩阶", "gold", "prismatic", "新增棱彩"),
-        12317 => ("潘朵拉的盒子", "prismatic", "prismatic", "全槽变棱彩"),
-        _ => return None,
-    };
-    if name(d, id) != title || cards.iter().any(|&x| tier(x) != Some(source)) {
-        return None;
-    }
-    if id == 12317 {
-        if next.len() < old.len()
-            || next.len() > old.len() + 1
-            || next
-                .iter()
-                .any(|x| old.contains(x) || tier(*x) != Some(target))
-        {
-            return None;
-        }
-    } else if !next.starts_with(old)
-        || next.len() != old.len() + 1
-        || tier(*next.last()?) != Some(target)
-    {
-        return None;
-    }
-    Some(format!("可能是{title}（近期候选，{label}）"))
-}
-#[derive(Default)]
-struct Board {
-    column: Option<AlliedColumn>,
-    portrait: Option<(u32, cpui::Bitmap)>,
-    face_error: bool,
-    baseline: Option<Instant>,
-    offer: Option<(Instant, Vec<i64>)>,
-    enabled: bool,
-    generation: u64,
-    tracker: overlay_ocr::scoreboard::Tracker,
-    loading: bool,
-    count: usize,
-    total: usize,
-    armed: bool,
-    bound: Option<Window>,
-    status: String,
-}
-impl Board {
-    fn poll(&mut self, binding: (u64, usize), hero: Option<u32>, held: &[i64]) -> [Option<i64>; 4] {
-        let Some(col) = self.column else {
-            return self.tracker.poll_with_held(Some(binding), held);
-        };
-        if let Some((id, b)) = self.portrait.take() {
-            if hero != Some(id)
-                || !self
-                    .tracker
-                    .enable_auto(binding, id, col, b.size().0, b.rgba())
-            {
-                self.stop("头像不可用，请改用两点校准");
-                return [None; 4];
-            }
-        }
-        self.tracker
-            .poll_auto(hero.map(|id| (binding, id, col)), held)
-    }
-    fn locate(&mut self, j: &Arc<Job>, col: AlliedColumn, network: Option<meta_data::DataNetwork>) {
-        self.stop(if network.is_some() {
-            "正在准备本人头像"
-        } else {
-            "正在读取本人头像"
-        });
-        if !j.unique_hero || !j.current() {
-            self.status = "本人英雄未确认或重复，请用两点校准".into();
-            return;
-        }
-        let Ok(hero) = u32::try_from(j.lease.hero()) else {
-            return;
-        };
-        self.column = Some(col);
-
-        let token = self.generation;
-        let patch = j.patch.clone();
-        let weak = Arc::downgrade(j);
-        std::thread::spawn(move || {
-            let active = || {
-                weak.upgrade().is_some_and(|j| {
-                    j.current() && j.session.lock().unwrap().board.generation == token
-                })
-            };
-            let face = crate::icons::portrait(&patch, hero, network.clone(), active);
-            if let Some(j) = weak.upgrade().filter(|j| j.current()) {
-                let mut s = j.session.lock().unwrap();
-                let b = &mut s.board;
-                if b.generation != token {
-                    return;
-                }
-
-                b.portrait = face.map(|f| (hero, f));
-                b.armed = b.portrait.is_some();
-                b.face_error = !b.armed;
-                b.status = if b.armed {
-                    "切回游戏，按住 Tab 定位本人"
-                } else {
-                    if network.is_some() {
-                        "头像下载或版本校验失败，请重试或用两点校准"
-                    } else {
-                        "未找到本版头像，请准备头像或用两点校准"
-                    }
-                }
-                .into();
-                if b.armed {
-                    s.paused = false;
-                }
-            }
-        });
-    }
-
-    fn stop(&mut self, reason: &str) {
-        self.baseline = None;
-        self.offer = None;
-        self.armed = false;
-        self.bound = None;
-        self.generation += 1;
-        self.loading = false;
-        self.face_error = false;
-        self.column = None;
-        self.portrait = None;
-        self.tracker.cancel();
-        self.status = reason.into();
-    }
-    fn focus(&mut self, win: Option<Window>) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        if self.bound.is_some() && win.is_none() {
-            self.baseline = None;
-            self.offer = None;
-            self.tracker.suspend();
-            self.status = self.tracker.status().into();
-            return false;
-        }
-        if let (Some(old), Some(next)) = (self.bound, win)
-            && old != next
-        {
-            if old.0 == next.0 && self.column.is_some() {
-                self.tracker.suspend();
-                self.baseline = None;
-                self.offer = None;
-                self.bound = Some(next);
-            } else {
-                self.stop("窗口变化，请重新校准");
-            }
-        }
-        if self.armed && win.is_some() {
-            self.armed = false;
-            self.bound = win;
-            if self.column.is_none() {
-                self.tracker.begin_calibration();
-            }
-        }
-        self.bound.is_some()
-    }
-    fn prepare(
-        &mut self,
-        job: &Arc<Job>,
-        d: &MetaSnapshot,
-        network: Option<meta_data::DataNetwork>,
-    ) {
-        self.stop("正在读取本版图标");
-        let token = self.generation;
-        let weak = Arc::downgrade(job);
-        let patch = d.patch_version.clone();
-        let assets = d
-            .assets
-            .iter()
-            .filter(|a| a.icon.starts_with("augment/"))
-            .map(|a| (a.id, a.icon.clone()))
-            .collect::<Vec<_>>();
-        self.total = assets.len();
-        self.loading = true;
-        let _ = std::thread::spawn(move || {
-            let active = || {
-                weak.upgrade().is_some_and(|j| {
-                    j.current() && j.session.lock().unwrap().board.generation == token
-                })
-            };
-            let (tracker, n) =
-                crate::icons::board_icons(&patch, &assets, network, active, |i, n| {
-                    if let Some(j) = weak.upgrade() {
-                        let mut s = j.session.lock().unwrap();
-                        if s.board.generation == token {
-                            s.board.status = format!("准备图标 {i}/{} · 可用 {n}", assets.len())
-                        }
-                    }
-                });
-            if let Some(j) = weak.upgrade().filter(|j| j.current()) {
-                let mut s = j.session.lock().unwrap();
-                let b = &mut s.board;
-                if b.generation == token {
-                    b.tracker = tracker;
-                    b.count = n;
-                    b.loading = false;
-                    b.status = if n < 2 {
-                        "图标不足，请联网准备或手动补录"
-                    } else {
-                        "待校准，缺图请联网准备或手动补录"
-                    }
-                    .into();
-                }
-            }
-        });
-    }
-}
 impl Session {
     pub(super) fn close(&mut self) {
+        self.mark = None;
         self.recall = None;
         self.transition(None);
         self.clicks = Default::default();
@@ -1432,7 +1224,6 @@ impl Session {
         self.joint = Default::default();
         self.rollback = None;
         self.provisional = None;
-        self.board.stop("本局已结束");
     }
     pub(super) fn transition(&mut self, window: Option<Window>) {
         if self
@@ -1443,214 +1234,25 @@ impl Session {
             self.recall = None;
         }
         if self.window != window {
+            self.editor = None;
+            self.mark = None;
             self.clicks = Default::default();
+            self.rollback = None;
+            self.provisional = None;
             self.window = window;
             self.manual_tab = None;
-            if window.is_none() {
-                self.board.focus(None);
-            }
             self.revision += 1;
             self.auto.focus(window);
             self.inventory.focus(window);
             self.selected_tab = None;
             self.live = None;
-            self.shop = None;
-        }
-    }
-    fn review(&mut self, d: &MetaSnapshot, slots: [Option<i64>; 4]) {
-        use overlay_ocr::scoreboard::Phase;
-        let b = &mut self.board;
-        if b.bound.is_none() {
-            return;
-        }
-        if !b.tracker.active() {
-            let reason = if b.tracker.phase() == Phase::Manual {
-                b.tracker.status()
-            } else {
-                "窗口或校准失效，请重新校准"
-            };
-            b.stop(reason);
-            return;
-        }
-        b.status = b.tracker.status().into();
-        match b.tracker.phase() {
-            Phase::Confirmed if slots.iter().any(Option::is_some) => self.slots(d, slots),
-            Phase::Manual => {
-                b.baseline = None;
-                b.offer = None;
-            }
-            _ => {}
-        }
-    }
-    fn slots(&mut self, d: &MetaSnapshot, slots: [Option<i64>; 4]) {
-        if self.paused || !self.board.enabled || self.board.bound.is_none() {
-            return;
-        }
-        let ids = slots.into_iter().map_while(|x| x).collect::<Vec<_>>();
-        let old = &self.current.held;
-        let full_swap = old.len() > 1 && !old.iter().any(|id| ids.contains(id));
-        if full_swap && old.contains(&12317) && !pick::transformed(d, old, &ids) {
-            self.board.status = "潘朵拉结果待核对".into();
-            return;
-        }
-        if ids.len() < self.current.held.len() || slots[ids.len()..].iter().any(Option::is_some) {
-            self.board.offer = None;
-            self.board.baseline = None;
-            self.board.status = "缺格或尚未稳定，保留原已选".into();
-        } else if !ids.is_empty() {
-            let n = ids.len();
-            self.board.status = if ids == self.current.held || self.apply(d, ids, false) {
-                self.rollback = None;
-                self.provisional = None;
-                self.board.baseline = Some(Instant::now());
-                if n == 4 {
-                    "已核对全部四格".into()
-                } else {
-                    format!("已核对前 {n} 格 · 其余未确认")
-                }
-            } else {
-                self.board.offer = None;
-                self.board.baseline = None;
-                "槽位冲突，请手动核对".into()
-            };
-        }
-    }
-    fn board_panel(
-        &mut self,
-        ui: &mut Ui,
-        j: &Arc<Job>,
-        d: &MetaSnapshot,
-        net: Option<meta_data::DataNetwork>,
-    ) {
-        let b = &mut self.board;
-        let before = b.enabled;
-        ui.switch(&mut b.enabled, "按 Tab 识别我的已选（本局）");
-        if !b.enabled {
-            if before {
-                *b = Board {
-                    generation: b.generation + 1,
-                    ..Default::default()
-                }
-            }
-            return;
-        }
-        if !before {
-            b.prepare(j, d, None)
-        }
-        if !b.loading && b.count >= 2 && j.unique_hero {
-            ui.text("自动定位 · 请选择我方所在列").muted();
-            ui.row().gap(5).children(|ui| {
-                for (col, name) in [
-                    (AlliedColumn::Left, "左列"),
-                    (AlliedColumn::LeftMirrored, "左列（镜像）"),
-                    (AlliedColumn::Right, "右列"),
-                ] {
-                    if b.column == Some(col) {
-                        ui.text(format!("我方在{name}"));
-                    } else if ui
-                        .button(format!(
-                            "{}我方在{name}",
-                            if self.paused {
-                                "恢复并确认"
-                            } else {
-                                "确认"
-                            }
-                        ))
-                        .clicked()
-                    {
-                        b.locate(j, col, None);
-                    }
-                }
-            });
-            if let Some(col) = b.column
-                && b.face_error
-            {
-                if net.is_none() {
-                    ui.text("请先配置数据网络");
-                } else if ui.button("联网准备本人头像").clicked() {
-                    b.locate(j, col, net.clone())
-                }
-            }
-        }
-        if !j.unique_hero {
-            ui.text("无法确认唯一头像，请用两点校准。");
-        }
-        if b.column.is_none() {
-            ui.text(
-                "两点校准 · 回到游戏按住 Tab，在本人首格和正下方第四格中心各停 1 秒，再移开鼠标。",
-            )
-            .muted();
-        }
-        ui.row().gap(5).children(|ui| {
-            if !b.loading {
-                if net.is_none() && b.count < 2 {
-                    ui.text("请先配置数据网络");
-                }
-                if net.is_some() && ui.button("联网准备强化图标").clicked() {
-                    b.prepare(j, d, net)
-                } else if ui.button("重读缓存").clicked() {
-                    b.prepare(j, d, None)
-                } else if b.count >= 2
-                    && ui
-                        .button(if self.paused {
-                            "恢复自动并两点校准"
-                        } else {
-                            "两点校准"
-                        })
-                        .clicked()
-                {
-                    self.paused = false;
-                    b.stop("等待切回游戏后开始校准");
-                    b.armed = true;
-                }
-            }
-            if ui.button("取消并关闭").clicked() {
-                *b = Board {
-                    generation: b.generation + 1,
-                    ..Default::default()
-                }
-            }
-        });
-        if b.enabled {
-            ui.text(format!("图标 {}/{} · {}", b.count, b.total, b.status));
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     const WIN: Window = (1, 1920, 1080);
-    #[test]
-    fn shop_interrupts_only_live_cards() {
-        for n in [3, 4] {
-            let mut s = Session::default();
-            s.transition(Some(WIN));
-            s.current.held = vec![1048];
-            s.current.round = Some(2);
-            s.board.bound = Some(WIN);
-            s.manual_shop = true;
-            s.live = Some((Instant::now(), WIN, (1..=n).collect()));
-            assert!(s.gear(WIN) && !s.shop_open(WIN));
-            assert!(!s.ids(WIN).is_empty());
-            let old = s.revision;
-            let open = Snapshot {
-                shop_open: true,
-                ..Default::default()
-            };
-            s.accept(open, Instant::now(), WIN, old);
-            assert!(s.live.is_none());
-            assert_ne!(old, s.revision);
-            s.accept(Snapshot::default(), Instant::now(), WIN, old);
-            assert!(s.shop_open(WIN));
-            s.accept(Snapshot::default(), Instant::now(), WIN, s.revision);
-            assert!(s.gear(WIN) && !s.shop_open(WIN));
-            assert!(s.live.is_none() && s.history.is_empty());
-            assert_eq!(s.current.held, [1048]);
-            assert_eq!(s.current.round, Some(2));
-            assert_eq!(s.board.bound, Some(WIN));
-        }
-    }
     #[test]
     fn recall_is_manual_and_session_local() {
         let mut d = fixture().dict.clone();
@@ -1675,18 +1277,9 @@ mod tests {
             ));
             s.snapshot(&d);
             assert_eq!(s.matching_ids(&d), ids);
-            s.accept(
-                Snapshot {
-                    shop_open: true,
-                    ..Default::default()
-                },
-                Instant::now(),
-                WIN,
-                s.revision,
-            );
             s.transition(None);
             assert_eq!(s.matching_ids(&d), ids);
-            assert!(s.ids(WIN).is_empty() && s.board.offer.is_none() && s.history.is_empty());
+            assert!(s.ids(WIN).is_empty() && s.history.is_empty());
             assert!(s.current.held.is_empty() && s.current.round.is_none());
             s.lock_round(Some(2));
             assert!(s.apply(&d, vec![1047], true));
@@ -1758,7 +1351,7 @@ mod tests {
                 7 => s.close(),
                 8 => s.evidence(&d, None, &pick::Evidence::Invalid),
                 9 => s.revision += 1,
-                10 => s.shop = Some((Instant::now(), WIN)),
+                10 => s.transition(Some((2, 1920, 1080))),
                 11 => {
                     pick_frame(&mut s, &d, &[]);
                     pick_frame(&mut s, &d, &ids)
@@ -1771,7 +1364,7 @@ mod tests {
         }
     }
     #[test]
-    fn click_replay_tab_and_manual() {
+    fn click_replay_manual() {
         let w = fixture();
         pulse(&w, 1, 1., 3, false);
         pulse(&w, 1, 3., 3, false);
@@ -1784,18 +1377,13 @@ mod tests {
         assert!(s.history.is_empty());
         pick_frame(&mut s, d, &[]);
         assert_eq!(s.current.held, [1068]);
-        assert!(s.board_expected(WIN).is_empty());
-        s.board.enabled = true;
-        s.board.bound = Some(WIN);
-        s.slots(d, [Some(1047), None, None, None]);
+        s.apply_from(d, vec![1047], false, true);
         assert_eq!(s.current.held, [1047]);
-        assert_eq!(s.board_expected(WIN), [1047]);
         pick_frame(&mut s, d, &[1048, 1068, 1388]);
         press(&mut s, 0.5, 0.45);
         assert!(s.apply(d, vec![1098], true));
         pick_frame(&mut s, d, &[]);
         pick_frame(&mut s, d, &[]);
-        s.slots(d, [Some(1047), None, None, None]);
         assert_eq!(s.current.held, [1098]);
         assert_eq!(s.history.len(), 3);
     }
@@ -1839,9 +1427,7 @@ mod tests {
                 assert!(bars[1].text.ends_with("我选 50.0% (1/2)"));
                 let mut s = w.session.lock().unwrap();
                 assert_eq!(label(&s, 1048), None);
-                s.board.enabled = true;
-                s.board.bound = Some(WIN);
-                s.slots(d, [Some(1098), None, None, None]);
+                s.apply_from(d, vec![1098], false, true);
                 assert_eq!(label(&s, 1047).as_deref(), Some("我选 100.0% (1/1)"));
                 assert_eq!(label(&s, 1098).as_deref(), Some("我选 0.0% (0/1)"));
             }
@@ -1903,9 +1489,7 @@ mod tests {
             assert_eq!(s.current.held, [1068], "case {case}");
             assert!(s.book.as_ref().unwrap().label(1068).is_some());
             if case == 3 {
-                s.board.enabled = true;
-                s.board.bound = Some(WIN);
-                s.slots(d, [Some(1068), None, None, None]);
+                s.rollback = None;
             }
             if case == 4 {
                 assert!(s.apply(d, vec![1098], true));
@@ -1948,9 +1532,7 @@ mod tests {
         }
         let mut s = Session::default();
         s.transition(Some(WIN));
-        s.board.enabled = true;
-        s.board.bound = Some(WIN);
-        s.slots(&d, [Some(1047), None, None, None]);
+        s.apply_from(&d, vec![1047], false, true);
         for ids in [[1237, 3, 4], [1238, 1, 2], [12317, 1068, 1388]] {
             s.evidence(
                 &d,
@@ -1963,17 +1545,230 @@ mod tests {
         pick_frame(&mut s, &d, &[]);
         pick_frame(&mut s, &d, &[]);
         assert_eq!(s.current.held, [1047, 12317]);
-        assert!(s.board_expected(WIN).is_empty());
-        s.slots(&d, [Some(1048), Some(1098), None, None]);
+        s.apply_from(&d, vec![1048, 1098], false, true);
         for c in &s.history {
             println!("{} {}", c.label(), c.detail)
         }
         assert_eq!(s.history.len(), 5);
         assert_eq!(s.current.held, [1048, 1098]);
-        assert_eq!(s.board_expected(WIN), s.current.held);
         s.undo();
         assert_eq!(s.current.held, [1047, 12317]);
-        assert!(s.paused);
+    }
+    #[test]
+    fn consecutive_rerolls_keep_the_mark() {
+        let d = &fixture().dict;
+        let mut s = Session::default();
+        s.transition(Some(WIN));
+        let row = [1047, 1068, 1388];
+        pick_frame(&mut s, d, &row);
+        s.click_hint(d, 1047, &row);
+        pick_frame(&mut s, d, &[1047, 1068, 1048]);
+        let last = [1047, 1098, 1048];
+        pick_frame(&mut s, d, &last);
+        assert_eq!(s.mark.as_ref().unwrap().id, 1047);
+        s.click_hint(d, 1047, &last);
+        assert!(s.history.is_empty());
+    }
+    #[test]
+    fn refocus_cannot_undo_a_previous_offer() {
+        let d = &fixture().dict;
+        let mut s = Session::default();
+        s.transition(Some(WIN));
+        let row = [1047, 1068, 1388];
+        pick_frame(&mut s, d, &row);
+        s.click_hint(d, 1047, &row);
+        s.transition(None);
+        s.transition(Some(WIN));
+        pick_frame(&mut s, d, &row);
+        s.click_hint(d, 1047, &row);
+        assert_eq!(s.current.held, [1047]);
+        assert_eq!(s.history.len(), 1);
+    }
+    #[test]
+    fn overlapping_next_offer_keeps_previous_pick() {
+        let w = fixture();
+        let mut s = w.session.lock().unwrap();
+        let d = &w.dict;
+        s.transition(Some(WIN));
+        let old = [1047, 1068, 1388];
+        pick_frame(&mut s, d, &old);
+        s.click_hint(d, 1047, &old);
+        let next = [1068, 1048, 1098];
+        pick_frame(&mut s, d, &next);
+        assert!(s.mark.is_none());
+        s.click_hint(d, 1068, &old);
+        assert_eq!(s.current.held, [1047]);
+        s.click_hint(d, 1048, &next);
+        assert_eq!(s.current.held, [1047, 1048]);
+        assert_eq!(s.history.len(), 2);
+    }
+    #[test]
+    fn explicit_pick_replaces_cancels_and_overrides_face() {
+        let w = fixture();
+        let mut s = w.session.lock().unwrap();
+        let d = &w.dict;
+        s.transition(Some(WIN));
+        let row = [1047, 1068, 1388];
+        pick_frame(&mut s, d, &row);
+        press(&mut s, 0.5, 0.45);
+        s.click_hint(d, 1047, &row);
+        assert_eq!(s.current.held, [1047]);
+        let cards = row.map(|id| Choice {
+            id,
+            x: 0.3,
+            y: 0.4,
+            width: 0.1,
+            height: 0.03,
+        });
+        drop(s);
+        let selected = w
+            .bars(&cards)
+            .into_iter()
+            .filter(|b| b.selected)
+            .map(|b| b.id)
+            .collect::<Vec<_>>();
+        assert_eq!(selected, [1047]);
+        let mut s = w.session.lock().unwrap();
+        s.click_hint(d, 1068, &row);
+        assert_eq!(s.current.held, [1068]);
+        assert_eq!(s.history.len(), 1);
+        s.click_hint(d, 1068, &row);
+        assert!(s.history.is_empty() && s.current.held.is_empty());
+        s.click_hint(d, 1388, &row);
+        press(&mut s, 0.5, 0.45);
+        pick_frame(&mut s, d, &[]);
+        pick_frame(&mut s, d, &[]);
+        assert_eq!(s.current.held, [1388]);
+        assert_eq!(s.history.len(), 1);
+        pick_frame(&mut s, d, &[1048, 1098, 1068]);
+        s.click_hint(d, 1048, &[1048, 1098, 1068]);
+        assert_eq!(s.current.held, [1388, 1048]);
+        s.click_hint(d, 1048, &[1048, 1098, 1068]);
+        press(&mut s, 0.5, 0.45);
+        pick_frame(&mut s, d, &[]);
+        pick_frame(&mut s, d, &[]);
+        assert_eq!(s.current.held, [1388, 1098]);
+    }
+    #[test]
+    fn ordinary_rewards_do_not_transform_augments() {
+        let mut a = fixture().dict.assets[0].clone();
+        a.id = 99999;
+        a.name = "奖励".into();
+        a.summary.clear();
+        for description in [
+            "随机获得与你拥有的黄金强化符文数量相同的棱彩装备。",
+            "随机获得与你拥有的黄金强化符文数量相同的金币。",
+            "随机获得与你拥有的黄金强化符文数量相同的铁砧。",
+            "随机获得黄金强化符文数量相同的金币。",
+            "获得金币并统计黄金强化符文。",
+            "将此强化符文升级为黄金阶强化符文数量相同的金币。",
+            "随机获得与你拥有的强化符文数量相同的棱彩装备。",
+            "获得此强化符文时，随机获得一件棱彩装备。",
+            "此强化符文随机获得黄金铁砧",
+            "This augment grants a random prismatic item",
+            "gain a random amount of gold",
+            "升级为黄金装备",
+            "This augment grants a random amount of gold",
+        ] {
+            a.description = description.into();
+            assert_eq!(pick::transform(&a), None);
+        }
+        use pick::Transform::{All, One, Random};
+        a.description.clear();
+        for (id, expected) in [(1237, One("gold")), (1238, One("prismatic")), (1243, Random), (12317, All)] {
+            a.id = id;
+            assert_eq!(pick::transform(&a), Some(expected));
+        }
+        a.id = 99999;
+        for (description, expected) in [
+            ("将此强化符文升级为黄金阶强化符文", One("gold")),
+            ("随机获得一个黄金强化符文", One("gold")),
+            ("获得一个随机的白银强化符文", One("silver")),
+            ("随机获得混沌强化符文", Random),
+            ("Gain a random prismatic augment", One("prismatic")),
+            ("Gain a random chaos augment", Random),
+        ] {
+            a.description = description.into();
+            assert_eq!(pick::transform(&a), Some(expected));
+        }
+        a.description = "Upgrade your augment to prismatic".into();
+        assert_eq!(pick::transform(&a), Some(One("prismatic")));
+        a.description = "gain a random gold augment".into();
+        assert_eq!(pick::transform(&a), Some(pick::Transform::One("gold")));
+    }
+    #[test]
+    fn transform_metadata_precedes_fallback() {
+        let mut a = fixture().dict.assets[0].clone();
+        a.id = 1237;
+        a.summary.clear();
+        a.description = "获得1个随机棱彩阶强化符文。".into();
+        assert_eq!(pick::transform(&a), Some(pick::Transform::One("prismatic")));
+        a.description.clear();
+        assert_eq!(pick::transform(&a), Some(pick::Transform::One("gold")));
+        a.id = 99999;
+        a.description = "将你的所有强化符文变为随机的棱彩阶强化符文。".into();
+        assert_eq!(pick::transform(&a), Some(pick::Transform::All));
+    }
+    #[test]
+    fn search_and_edit_slots() {
+        use overlay_ocr::companion::Event::*;
+        let mut d = fixture().dict.clone();
+        for (id, title, tier) in [
+            (8001, "大法师", "gold"),
+            (8002, "质变：黄金阶", "silver"),
+            (8003, "棱彩盒", "gold"),
+            (8004, "Quick Draw", "prismatic"),
+        ] {
+            d.assets.push(core_model::Asset {
+                id,
+                name: title.into(),
+                rarity: Some(tier.into()),
+                ..d.assets[0].clone()
+            });
+        }
+        let mut hero = meta_data::sample().champions.remove(0);
+        hero.augments = vec![core_model::AugmentMeta {
+            id: 8001,
+            games: 900,
+            win_rate: 55.,
+            low_sample: false,
+        }];
+        hero.combos.clear();
+        let mut s = Session::default();
+        s.transition(Some(WIN));
+        s.prepare_search(&d, &hero);
+        for (q, id) in [
+            ("zghs", 1048),
+            ("zhuguang", 1048),
+            ("光护", 1048),
+            ("gauntlet", 1048),
+            ("df", 8001),
+            ("zb", 8002),
+            ("gj", 1047),
+            ("draw", 8004),
+            ("", 8001),
+        ] {
+            assert_eq!(s.index.results(q, Quality::All, &[], None)[0], id, "{q}");
+        }
+        assert_eq!(s.index.target(8003), Quality::Prismatic);
+        assert!(s.apply(&d, vec![8002, 1047], true));
+        s.edit_event(&d, WIN, Tab(SLOT));
+        assert_eq!(s.editor.as_ref().unwrap().tier, Quality::Gold);
+        for k in b"DF" {
+            s.edit_event(&d, WIN, SearchKey(*k));
+        }
+        assert_eq!(
+            s.edit_frame(&d, s.editor.as_ref().unwrap(), 1)
+                .search_results,
+            Some(vec![8001])
+        );
+        s.edit_event(&d, WIN, Replace(8001));
+        assert_eq!(s.current.held, [8001, 1047]);
+        s.edit_event(&d, WIN, Tab(SLOT));
+        s.edit_event(&d, WIN, Tab(DELETE));
+        assert_eq!(s.current.held, [1047]);
+        s.undo();
+        assert_eq!(s.current.held, [8001, 1047]);
     }
     fn fixture() -> Work {
         scored_fixture(None)
@@ -2165,7 +1960,7 @@ mod tests {
         assert_eq!(work.frame(WIN, 1).title, "测试 · 出装 · 第1轮");
         let mut s = work.session.lock().unwrap();
         assert!(s.last().is_empty());
-        s.manual_shop = true;
+        s.shop_tab(WIN, BUILD_TAB);
         drop(s);
         assert_eq!(work.frame(WIN, 1).title, "测试 · 出装 · 第1轮");
         work.session.lock().unwrap().lock_round(None);
@@ -2192,7 +1987,7 @@ mod tests {
             s.evidence(d, Some((at, WIN, rev)), &pick::Evidence::Invalid);
             s.snapshot(d);
             s.remember();
-            assert!(s.recall.is_none() && s.board.offer.is_none());
+            assert!(s.recall.is_none());
             assert_eq!(s.estimate(WIN, &[1047, 0, 1388]), None);
             s.input(Some((false, 0.5, 0.45)), Instant::now());
             s.input(Some((true, 0.5, 0.45)), Instant::now());
@@ -2234,10 +2029,18 @@ mod tests {
             slots[i] = Some(id);
             {
                 let mut s = work.session.lock().unwrap();
-                s.board.enabled = true;
-                s.board.bound = Some(WIN);
-                s.slots(&work.dict, slots);
-                s.slots(&work.dict, slots);
+                s.apply_from(
+                    &work.dict,
+                    slots.into_iter().flatten().collect(),
+                    false,
+                    true,
+                );
+                s.apply_from(
+                    &work.dict,
+                    slots.into_iter().flatten().collect(),
+                    false,
+                    true,
+                );
                 assert_eq!(s.current.held.len(), i + 1);
             }
             let n = 2000 + 3 * i as i64;
@@ -2256,9 +2059,7 @@ mod tests {
         present(&w, ids, Some(1));
         {
             let mut s = w.session.lock().unwrap();
-            s.board.enabled = true;
-            s.board.bound = Some(WIN);
-            s.slots(&w.dict, [Some(1047), None, None, None]);
+            s.apply_from(&w.dict, vec![1047], false, true);
         }
         let next = [1048, 1098, 1388];
         pulse(&w, 1, 4., 6, true);
@@ -2269,9 +2070,9 @@ mod tests {
         present(&w, next, Some(2));
         {
             let mut s = w.session.lock().unwrap();
-            s.slots(&w.dict, [Some(1098), Some(1048), None, None]);
-            s.slots(&w.dict, [Some(1068), Some(1388), None, None]);
-            s.slots(&w.dict, [Some(1047), Some(1098), None, None]);
+            s.apply_from(&w.dict, vec![1098, 1048], false, true);
+            s.apply_from(&w.dict, vec![1068, 1388], false, true);
+            s.apply_from(&w.dict, vec![1047, 1098], false, true);
         }
         pulse(&w, 1, 7., 15, true);
         present(&w, [1048, 1068, 1388], None);
@@ -2596,16 +2397,7 @@ mod tests {
         );
         {
             let mut s = work.session.lock().unwrap();
-            let revision = s.revision;
-            s.accept(
-                Snapshot {
-                    shop_open: true,
-                    ..Default::default()
-                },
-                Instant::now(),
-                WIN,
-                revision,
-            );
+            s.shop_tab(WIN, BUILD_TAB);
         }
         let shop = frame();
         assert!(
@@ -2621,107 +2413,10 @@ mod tests {
         if let Some(dir) = std::env::var_os("JOINT_PREVIEW") {
             std::fs::write(
                 std::path::Path::new(&dir).join("work.txt"),
-                format!("逐卡\n{hint}\n选卡\n{picks}\n商店\n{shop}\n撤权\n{revoked}"),
+                format!("逐卡\n{hint}\n选卡\n{picks}\n出装\n{shop}\n撤权\n{revoked}"),
             )?;
         }
         Ok(())
-    }
-    #[test]
-    fn confirmed_slot_drives_bars_and_shop() {
-        let work = fixture();
-        assert!(!work.session.lock().unwrap().board.enabled);
-        assert!(work.frame(WIN, 2).rows.is_empty());
-        let cards = [1047, 1068, 1388].map(|id| Choice {
-            id,
-            x: 0.3,
-            y: 0.4,
-            width: 0.1,
-            height: 0.03,
-        });
-        let seen = |n: &str, shop_open| Snapshot {
-            held: vec![n.into()],
-            shop_open,
-            ..Default::default()
-        };
-        let read = |n: &str, shop| {
-            let mut s = work.session.lock().unwrap();
-            let version = s.revision;
-            s.accept(seen(n, shop), Instant::now(), WIN, version);
-            s.board.enabled = true;
-            s.board.bound = Some(WIN);
-            s.slots(&work.dict, [resolve(&work.dict, n), None, None, None]);
-        };
-        let display = || {
-            let frame = work.frame(WIN, 2);
-            let text = frame
-                .rows
-                .into_iter()
-                .map(|r| r.text)
-                .collect::<Vec<_>>()
-                .join(" ");
-            println!("{} {text}", frame.title);
-            text
-        };
-        {
-            let mut s = work.session.lock().unwrap();
-            s.current.round = Some(2);
-            s.live = Some((Instant::now(), WIN, vec![1047, 1068, 1388]));
-            assert!(s.current.held.is_empty());
-        }
-        read("珠光护手", false);
-        assert!(work.bars(&cards)[0].text.ends_with("已选联动"));
-        assert!(work.bars(&cards)[2].text.contains("建议重随"));
-        assert!(display().contains("关键暴击 首选 · 已选联动"));
-        read("珠光护手", true);
-        assert!(display().contains("核心 无尽"));
-        assert!(!work.frame((2, 1920, 1080), 2).title.contains("出装"));
-        read("急急小子", true);
-        assert!(display().contains("核心 鞋子"));
-        assert!(work.bars(&cards)[1].text.ends_with("已选联动"));
-        let update = |seconds, ids| {
-            let mut s = work.session.lock().unwrap();
-            s.inventory.focus(Some(WIN));
-            s.inventory.finish(
-                1,
-                Instant::now(),
-                Ok(league_bridge::inventory::Snapshot {
-                    skills: Default::default(),
-                    ids,
-                    seconds,
-                    level: Some(7),
-                    dead: Some(true),
-                }),
-            );
-        };
-        assert!(display().contains("等待游戏前台"));
-        update(1., vec![3158]);
-        assert!(display().contains("已购齐"));
-        update(2., vec![]);
-        assert!(display().contains("核心 鞋子"));
-        update(3., vec![3158]);
-        assert!(display().contains("已购齐"));
-        update(4., vec![3031]);
-        assert!(display().contains("核心 鞋子"));
-        work.session.lock().unwrap().inventory.set(Some(vec![3158]));
-        assert!(display().contains("已购齐"));
-        read("急急小子", false);
-        assert!(!work.frame(WIN, 2).title.contains("出装"));
-        read("珠光护手", false);
-        let mut s = work.session.lock().unwrap();
-        assert_eq!(s.history.len(), 3);
-        assert_eq!(s.current.round, Some(2));
-        assert!(s.last().contains("已替换"));
-        s.undo();
-        assert_eq!(s.current.held, [1098]);
-        s.accept(seen("珠光护手", true), Instant::now(), WIN, 0);
-        assert_eq!(s.current.held, [1098]);
-        assert!(!s.gear(WIN));
-        assert!(!s.apply(&work.dict, vec![1098, 1098], true));
-        s.shop = Some((Instant::now() - Duration::from_secs(2), WIN));
-        assert!(!s.gear(WIN));
-        s.manual_shop = true;
-        assert!(s.gear(WIN));
-        assert!(Session::default().current.held.is_empty());
     }
     #[test]
     fn foreground_build_and_manual_tabs_without_shop_ocr() {
@@ -2738,65 +2433,8 @@ mod tests {
         s.update_offer(Some((Instant::now(), WIN, vec![1047, 1068, 1388])));
         assert!(s.gear(WIN));
         s.shop_tab(WIN, CARDS_TAB);
-        s.shop = Some((Instant::now() - Duration::from_secs(3), WIN));
         s.update_offer(None);
         assert!(!s.gear(WIN));
-    }
-    #[test]
-    fn shop_keeps_manual_page_and_respects_visibility() {
-        use metaui::tactics::ShopPage;
-        let w = fixture();
-        let accept = |open| {
-            let mut s = w.session.lock().unwrap();
-            let revision = s.revision;
-            s.accept(
-                Snapshot {
-                    shop_open: open,
-                    ..Default::default()
-                },
-                Instant::now(),
-                WIN,
-                revision,
-            );
-        };
-        let selected = || {
-            w.frame(WIN, 1)
-                .tabs
-                .into_iter()
-                .find(|t| t.selected && t.id < CARDS_TAB)
-                .map(|t| t.label)
-        };
-        w.session.lock().unwrap().transition(Some(WIN));
-        assert_eq!(selected(), Some("热门装备"));
-        accept(true);
-        assert_eq!(selected(), Some("热门装备"));
-        w.session
-            .lock()
-            .unwrap()
-            .shop_tab(WIN, ShopPage::Boots as usize);
-        accept(true);
-        assert_eq!(selected(), Some("鞋子"));
-        w.session.lock().unwrap().shop_tab((9, 1920, 1080), 0);
-        assert_eq!(selected(), Some("鞋子"));
-        accept(false);
-        w.session
-            .lock()
-            .unwrap()
-            .shop_tab(WIN, ShopPage::Boots as usize);
-        assert_eq!(selected(), Some("鞋子"));
-        accept(true);
-        assert_eq!(selected(), Some("鞋子"));
-        let opts =
-            serde_json::from_str(r#"{"home":"Core","visible":[true,false,false,true]}"#).unwrap();
-        w.session.lock().unwrap().set_shop(opts);
-        w.session
-            .lock()
-            .unwrap()
-            .shop_tab(WIN, ShopPage::Popular as usize);
-        assert_eq!(selected(), Some("核心组合"));
-        assert_eq!(w.frame(WIN, 1).tabs.len(), 4);
-        w.session.lock().unwrap().transition(None);
-        assert_eq!(selected(), None);
     }
     #[test]
     fn batch_refreshes_gear_and_recommendation() {
@@ -2825,202 +2463,25 @@ mod tests {
         }
         {
             let mut s = w.session.lock().unwrap();
-            s.board.enabled = true;
-            s.board.bound = Some(WIN);
-            s.manual_shop = true;
-            s.slots(&d, [Some(1048), Some(1), None, None]);
+            s.transition(Some(WIN));
+            s.shop_tab(WIN, BUILD_TAB);
+            s.apply_from(&d, vec![1048, 1], false, true);
         }
         assert!(gear().contains("核心 无尽") && w.bars(&cards)[0].text.ends_with("已选联动"));
         w.session
             .lock()
             .unwrap()
-            .slots(&d, [Some(1098), Some(2), Some(3), None]);
+            .apply_from(&d, vec![1098, 2, 3], false, true);
         assert!(gear().contains("核心 鞋子") && w.bars(&cards)[1].text.ends_with("已选联动"));
         w.session.lock().unwrap().undo();
         assert!(gear().contains("核心 无尽") && w.bars(&cards)[0].text.ends_with("已选联动"));
     }
     #[test]
-    fn atomic_batches_and_undo() {
-        let mut d = fixture().dict.clone();
-        for id in 1..=12 {
-            d.assets.push(core_model::Asset {
-                id,
-                name: format!("强化{id}"),
-                ..d.assets[0].clone()
-            });
-        }
-        let mut s = Session::default();
-        s.board.enabled = true;
-        s.board.bound = Some(WIN);
-        s.current.round = Some(2);
-        s.slots(&d, [Some(1), Some(2), None, None]);
-        for invalid in [
-            [Some(3), None, Some(5), None],
-            [Some(2), Some(1), None, None],
-            [Some(3), Some(3), None, None],
-            [Some(3), Some(88), None, None],
-            [Some(3), Some(4), Some(1), None],
-        ] {
-            s.slots(&d, invalid);
-            assert_eq!(s.current.held, [1, 2]);
-        }
-        s.slots(&d, [Some(3), Some(4), Some(5), None]);
-        assert!(s.last().contains("槽3新增"));
-        for batch in [[6, 7, 8, 9], [1, 2, 3, 4], [9, 10, 11, 12]] {
-            s.slots(&d, batch.map(Some));
-            s.slots(&d, batch.map(Some));
-            assert_eq!(s.current.held, batch);
-            assert_eq!(s.current.round, Some(2));
-        }
-        assert_eq!(s.history.len(), 5);
-        assert_eq!(s.last().matches('→').count(), 4);
-        s.undo();
-        s.slots(&d, [9, 10, 11, 12].map(Some));
-        assert_eq!(s.current.held, [1, 2, 3, 4]);
-        assert!(s.apply(&d, vec![], true));
-        assert_eq!(s.current.round, None);
-        s.undo();
-        assert_eq!(s.current.held, [1, 2, 3, 4]);
-        assert_eq!(s.current.round, Some(2));
-    }
-    #[test]
-    fn offer_requires_bound_fresh_unique_typed_evidence() {
-        let mut d = fixture().dict.clone();
-        for a in &mut d.assets {
-            a.rarity = Some("prismatic".into())
-        }
-        for (id, title, tier) in [
-            (12317, "潘朵拉的盒子", "prismatic"),
-            (1237, "质变：黄金阶", "silver"),
-            (1238, "质变：棱彩阶", "gold"),
-            (1243, "质变：混沌", "prismatic"),
-            (1, "甲甲", "gold"),
-            (2, "乙乙", "gold"),
-            (3, "丙丙", "silver"),
-            (4, "丁丁", "silver"),
-        ] {
-            d.assets.push(core_model::Asset {
-                id,
-                name: title.into(),
-                rarity: Some(tier.into()),
-                ..d.assets[0].clone()
-            });
-        }
-        let cards = [12317, 1047, 1068];
-        let orig = [1, 2];
-        let after = [1048, 1098, 1388];
-        assert!(possible(&d, &orig, &after, &cards).is_some());
-        for bad in [[1, 1098, 1388], [1048, 1098, 3], [1047, 1098, 1388]] {
-            assert!(possible(&d, &orig, &bad, &cards).is_none());
-        }
-        assert!(possible(&d, &orig, &after, &[1243, 1047, 1068]).is_none());
-        assert!(possible(&d, &[1047], &[1047, 1], &[1237, 3, 4]).is_some());
-        assert!(possible(&d, &[1047], &[1047, 1048], &[1238, 1, 2]).is_some());
-        assert!(possible(&d, &[1047], &[1047, 1], &[1238, 1, 2]).is_none());
-        let mut s = Session::default();
-        s.board.enabled = true;
-        s.board.bound = Some(WIN);
-        s.slots(&d, [Some(1), Some(2), None, None]);
-        s.live = Some((
-            Instant::now() - Duration::from_secs(12),
-            WIN,
-            cards.to_vec(),
-        ));
-        s.remember();
-        assert!(s.board.offer.is_none());
-        s.live = Some((Instant::now(), WIN, cards.to_vec()));
-        s.remember();
-        s.slots(&d, [Some(1048), Some(1098), Some(1388), None]);
-        assert!(s.last().contains("可能是潘朵拉"));
-        assert!(s.board.offer.is_none());
-        s.history.last_mut().unwrap().cause = "更正";
-        assert!(s.last().contains("手动标记·更正") && !s.last().contains("可能"));
-        d.assets[0].rarity = None;
-        assert!(possible(&d, &orig, &after, &cards).is_none());
-        d.assets[0].rarity = Some("prismatic".into());
-        d.assets[0].name = "潘朵拉的盒子".into();
-        assert!(possible(&d, &orig, &after, &cards).is_none());
-    }
-    #[test]
-    fn tab_lifecycle() {
-        let d = fixture().dict.clone();
-        let mut s = Session::default();
-        s.accept(
-            Snapshot {
-                held: vec!["珠光护手".into()],
-                ..Default::default()
-            },
-            Instant::now(),
-            WIN,
-            0,
-        );
-        assert!(s.current.held.is_empty());
-        s.board.enabled = true;
-        s.board.armed = true;
-        assert!(!s.board.focus(None));
-        assert!(s.board.armed);
-        assert!(s.board.focus(Some(WIN)));
-        assert!(s.board.tracker.active());
-        s.slots(&d, [Some(1047), None, Some(1048), None]);
-        assert!(s.current.held.is_empty());
-        s.slots(&d, [1047, 1068, 1048, 1098].map(Some));
-        assert_eq!(s.current.held.len(), 4);
-        s.slots(&d, [Some(1388), None, None, None]);
-        assert_eq!(s.current.held, [1047, 1068, 1048, 1098]);
-        s.current.round = Some(4);
-        s.slots(&d, [1388, 1068, 1048, 1098].map(Some));
-        s.slots(&d, [1047, 1068, 1048, 1098].map(Some));
-        assert_eq!(s.history.iter().filter(|c| c.swap).count(), 2);
-        assert_eq!(s.current.round, Some(4));
-        assert!(!s.board.focus(None));
-        assert!(s.board.baseline.is_none() && s.board.offer.is_none());
-        assert_eq!(
-            s.board.tracker.phase(),
-            overlay_ocr::scoreboard::Phase::Waiting
-        );
-        assert!(s.board.focus(Some(WIN)));
-        assert!(!s.board.focus(Some((2, WIN.1, WIN.2))));
-        assert!(!s.board.focus(Some(WIN)));
-        assert!(!s.board.tracker.active());
-        assert!(s.apply(&d, vec![1388, 1068, 1048, 1098], true));
-        s.slots(&d, [1047, 1068, 1048, 1098].map(Some));
-        assert_eq!(s.current.held[0], 1388);
-    }
-    #[test]
-    fn resume_invalidates_transient_evidence() {
-        let mut s = Session::default();
-        s.transition(Some(WIN));
-        let version = s.revision;
-        let at = Instant::now();
-        s.live = Some((at, WIN, vec![1, 2, 3]));
-        s.shop = Some((at, WIN));
-        s.board.enabled = true;
-        s.board.armed = true;
-        assert!(s.board.focus(Some(WIN)));
-        s.board.baseline = Some(at);
-        s.board.offer = Some((at, vec![1, 2, 3]));
-        s.transition(None);
-        for _ in 0..50 {
-            assert!(!s.board.focus(None));
-        }
-        assert!(s.live.is_none() && s.shop.is_none());
-        assert!(s.board.baseline.is_none() && s.board.offer.is_none());
-        s.transition(Some(WIN));
-        assert_ne!(s.revision, version);
-        assert!(s.board.focus(Some(WIN)));
-        assert!(!s.board.focus(Some((WIN.0, 1280, 720))));
-        assert!(!s.board.tracker.active());
-    }
-    #[test]
-    fn ambiguous_names_and_layout() {
+    fn ambiguous_names() {
         let mut w = fixture();
         w.dict.assets[1].name = "关键暴击".into();
         assert_eq!(resolve(&w.dict, "关键暴击"), None);
         assert_eq!(resolve(&w.dict, "1047"), Some(1047));
-        let mut l = Layout::default();
-        l.header = parse_crop("-155 80 310 36").unwrap();
-        assert_eq!(reserved(&l, WIN)[2].y, 78);
-        assert!(parse_crop("0 0 1920 1080").is_none());
     }
     #[test]
     fn archmage_live() -> crate::Result<()> {
@@ -3037,6 +2498,7 @@ mod tests {
         let sample = |seconds: f64, hero: &str| {
             let v = json!({"activePlayer":{"riotId":"旅人#1","level":16,"championStats":{"abilityHaste":200.0},"abilities":{"Q":{"abilityLevel":0},"W":{"abilityLevel":5},"E":{"abilityLevel":4},"R":{"abilityLevel":3}}},"gameData":{"gameTime":seconds},"allPlayers":rows});
             league_bridge::inventory::parse(&v, "旅人#1", &[hero])
+                .map_err(inventory::Failure::Invalid)
         };
         struct Panel(Session, i64);
         impl cpui::App for Panel {
@@ -3148,10 +2610,7 @@ mod tests {
         let s = &mut panel.0;
         s.inventory.finish(3, Instant::now(), sample(133., "艾希"));
         assert!(s.inventory.review.is_none());
-        s.board.enabled = true;
-        s.board.bound = Some(WIN);
-        s.paused = false;
-        s.slots(&d, [Some(2087), None, None, None]);
+        s.apply_from(&d, vec![2087], false, true);
         assert_eq!(s.current.mage, Some(2087));
         assert!(!labels!().contains("恢复本局自动"));
         let s = &mut panel.0;
@@ -3173,6 +2632,7 @@ mod tests {
         let sample = |seconds: f64, hero: &str| {
             let v = json!({"activePlayer":{"riotId":"旅人#1","level":16,"championStats":{"abilityHaste":42.123456789},"abilities":{"Q":{"abilityLevel":5},"W":{"abilityLevel":3},"E":{"abilityLevel":4},"R":{"abilityLevel":3}}},"gameData":{"gameTime":seconds},"allPlayers":rows});
             league_bridge::inventory::parse(&v, "旅人#1", &[hero])
+                .map_err(inventory::Failure::Invalid)
         };
         let s = &mut panel.0;
         s.transition(Some(WIN));

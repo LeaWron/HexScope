@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cnb_publish as c
@@ -17,7 +17,8 @@ STORE = "https://storage.cnb.cool/object"
 
 class Tests(unittest.TestCase):
     def test_rc_revision(self):
-        suffixes = ("-rc.7", "-rc.8", "-rc.8.1", "-rc.8.2", "-rc.8.10", "-rc.9",
+        suffixes = ("-alpha.1", "-alpha.65534.65534", "-beta.1", "-beta.2.1",
+                    "-rc.7", "-rc.8", "-rc.8.1", "-rc.8.2", "-rc.8.10", "-rc.9",
                     "-rc.65534.65534", "")
         keys = [c.version("v0.2.8" + s) for s in suffixes]
         self.assertLess(c.version("v0.2.7"), keys[0])
@@ -29,6 +30,11 @@ class Tests(unittest.TestCase):
             self.assertRaises(ValueError, c.version, "v0.2.8-rc." + bad)
 
     def test_windows_versions(self):
+        for stage, channel in enumerate(("alpha", "beta", "rc")):
+            prefix = "v1.2.3-" + channel + "."
+            self.assertEqual(c.version(prefix + "1"), (1, 2, 3, stage, 1, 0))
+            for bad in ("0", "01", "65535", "1.0", "1.01", "1.65535", "1.2.3"):
+                self.assertRaises(ValueError, c.version, prefix + bad)
         self.assertLess(c.version("v65535.65535.65535-rc.65534"), c.version("v65535.65535.65535"))
         for tag in ("v65536.0.0", "v0.65536.0", "v0.0.65536", "v0.0.0-rc.65535",
                     "v0.0.0-rc.0", "v0.0.0-rc.01", "v0.00.0"):
@@ -133,6 +139,10 @@ class Tests(unittest.TestCase):
         third = "c" * 40
         def plan(state, name, oid):
             return c.plan(state, name, oid, lambda a, b: a <= b)
+        for channel in ("alpha", "beta"):
+            name = "v0.2.8-" + channel + ".1"
+            self.assertEqual(plan(stable, name, NEW)[0], NEW + ":" + rc)
+            self.assertRaises(ValueError, plan, refs, name, third)
         self.assertEqual(plan(stable, tag+"2", NEW), [NEW+":"+rc, NEW+":refs/tags/"+tag+"2"])
         self.assertEqual(plan(refs, tag+"2", NEW), [])
         revised = refs | {"refs/tags/" + tag + "2.2": NEW}
@@ -170,6 +180,26 @@ class Tests(unittest.TestCase):
         self.assertNotIn("HTTPS_PROXY", kw["env"])
         self.assertIn("http.followRedirects=false", args[0])
         self.assertEqual(kw["stderr"], c.subprocess.DEVNULL)
+
+    @patch.object(c.http.client, "HTTPSConnection")
+    def test_download_redirect(self, connect):
+        source = f"{c.DOWNLOAD}/{TAG}/{c.EXE}"
+        dest = "https://asset.cnb.cool/assets/a/b"
+        response = connect.return_value.getresponse.return_value
+        response.status = 302
+        for bad in (STORE, dest + "?x", dest + "#fragment", dest + "/c",
+                    dest.replace("/a/", "/../"), dest.replace("/a/", "/%2f/"),
+                    dest.replace("https:", "http:"), dest.replace("asset.", "user@asset.")):
+            response.getheader.return_value = bad
+            self.assertRaises(ValueError, c.request, "GET", source, hops=1)
+        response.getheader.return_value = dest
+        self.assertRaises(ValueError, c.request, "GET", source, hops=2)
+        success = Mock(status=200)
+        success.getheader.return_value = None
+        success.read.return_value = b"ok"
+        connect.return_value.getresponse.side_effect = [response, success]
+        self.assertEqual(c.request("GET", source, hops=1), b"ok")
+        connect.return_value.request.assert_called_with("GET", "/assets/a/b", None, {})
 
     @patch.object(c.http.client, "HTTPSConnection")
     def test_redirects(self, connect):
@@ -214,6 +244,8 @@ class Tests(unittest.TestCase):
         self.lifecycle(TAG, False)
 
     def test_rc_lifecycle(self):
+        self.lifecycle("v0.2.8-alpha.1", True)
+        self.lifecycle("v0.2.8-beta.1.2", True)
         self.lifecycle("v0.2.8-rc.1", True)
         self.lifecycle("v0.2.8-rc.8.1", True)
 

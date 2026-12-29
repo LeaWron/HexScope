@@ -205,7 +205,7 @@ impl Updates {
     pub(super) fn poll_exit(&mut self, safe: bool) -> bool {
         let Some(job) = &self.job else { return false };
         let result = match job.rx.try_recv() {
-            _ if Instant::now() >= job.deadline => Err(TIMEOUT),
+            Err(mpsc::TryRecvError::Empty) if Instant::now() >= job.deadline => Err(TIMEOUT),
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(_) => Err(FAILED),
@@ -451,7 +451,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.release.updates.job = Some(Job {
             rx,
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: Instant::now() - Duration::from_secs(5),
             automatic: false,
             install: false,
         });
@@ -504,7 +504,7 @@ mod tests {
             let mut updates = Updates::default();
             updates.job = Some(Job {
                 rx,
-                deadline: Instant::now() + Duration::from_secs(5),
+                deadline: Instant::now() - Duration::from_secs(5),
                 automatic: false,
                 install: true,
             });

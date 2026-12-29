@@ -76,7 +76,7 @@ impl Cache {
         if let Some((old, t)) = &mut self.client
             && old.c.port == c.c.port
             && old.c.password == c.c.password
-            && old.c.platform_id == c.c.platform_id
+            && core_model::same_platform(&old.c.platform_id, &c.c.platform_id)
             && Arc::ptr_eq(&old.active, &c.active)
             && t.elapsed() < LEASE
         {
@@ -199,7 +199,7 @@ impl Cache {
             .filter(|p| {
                 public_identity(&p.puuid, &p.riot_name)
                     && profile_source::visible(riot_id_parts(&p.riot_name, "").0)
-                    && (p.platform_id.is_empty() || p.platform_id == m.platform_id)
+                    && (p.platform_id.is_empty() || core_model::same_platform(&p.platform_id, &m.platform_id))
                     && m.participants.iter().filter(|q| q.puuid == p.puuid).count() == 1
             })
             .map(|p| (p.puuid.clone(), p.riot_name.clone()))
@@ -217,19 +217,17 @@ impl Cache {
     }
     pub(super) fn manual_current(&self, since: Instant, old: &LcuClient) -> bool {
         self.manual_since.is_some_and(|start| start <= since)
-            && self.current().is_some_and(|c| {
-                old.c.port == c.c.port
-                    && old.c.password == c.c.password
-                    && old.c.platform_id == c.c.platform_id
-                    && Arc::ptr_eq(&old.active, &c.active)
-            })
+            && self.current().is_some_and(|c| old.c.port == c.c.port
+                && old.c.password == c.c.password
+                && core_model::same_platform(&old.c.platform_id, &c.c.platform_id)
+                && Arc::ptr_eq(&old.active, &c.active))
     }
     pub(super) fn current(&self) -> Option<&Arc<LcuClient>> {
         let (c, t) = self.client.as_ref()?;
         (t.elapsed() < LEASE && c.active.load(Ordering::Acquire)).then_some(c)
     }
     pub(super) fn live_current(&self, platform: &str, id: &str, name: &str) -> bool {
-        self.current().is_some_and(|c| c.c.platform_id == platform)
+        self.current().is_some_and(|c| core_model::same_platform(&c.c.platform_id, &platform))
             && self.live.as_ref().is_some_and(|(rows, t)| {
                 t.elapsed() < LEASE && rows.get(id).is_some_and(|n| n == name)
             })
@@ -494,7 +492,7 @@ impl BridgeWorker {
             || !st
                 .owner
                 .as_ref()
-                .is_some_and(|(a, r)| a == account && r == &m.platform_id)
+                .is_some_and(|(a, r)| a == account && core_model::same_platform(r, &m.platform_id))
             || seats.get(index)?.identity != SeatIdentity::Pending
         {
             return None;
@@ -540,8 +538,8 @@ impl BridgeWorker {
             && st
                 .owner
                 .as_ref()
-                .is_some_and(|(a, r)| a == account && r == &m.platform_id)
-            && cache.current()?.c.platform_id == m.platform_id
+                .is_some_and(|(a, r)| a == account && core_model::same_platform(r, &m.platform_id))
+            && core_model::same_platform(&cache.current()?.c.platform_id, &m.platform_id)
             && !st.cooling_down()
             && !st.denied.contains(id)
             && !cache.revoked.contains_key(id)
@@ -595,7 +593,7 @@ impl BridgeWorker {
         let st = self.state.lock().unwrap();
         st.owner
             .as_ref()
-            .is_some_and(|(a, r)| a == account && r == platform)
+            .is_some_and(|(a, r)| a == account && core_model::same_platform(r, &platform))
             && st.privacy.private_badge(id)
     }
     /// Call only for visible live rows. False includes unknown and pending.
@@ -639,11 +637,11 @@ impl BridgeWorker {
         if !st
             .owner
             .as_ref()
-            .is_some_and(|(a, r)| a == account && r == platform)
+            .is_some_and(|(a, r)| a == account && core_model::same_platform(r, &platform))
             || !st
                 .privacy
                 .current()
-                .is_some_and(|c| c.c.platform_id == platform)
+                .is_some_and(|c| core_model::same_platform(&c.c.platform_id, &platform))
         {
             return false;
         }
@@ -786,9 +784,9 @@ pub(super) fn publish_names(
         || !st
             .owner
             .as_ref()
-            .is_some_and(|(a, r)| a == &session.puuid && r == &session.platform_id)
+            .is_some_and(|(a, r)| a == &session.puuid && core_model::same_platform(r, &session.platform_id))
         || st.scope.as_ref() != Some(&scope(&session.puuid, live))
-        || st.privacy.current()?.c.platform_id != session.platform_id
+        || !core_model::same_platform(&st.privacy.current()?.c.platform_id, &session.platform_id)
     {
         return None;
     }
@@ -883,7 +881,7 @@ pub(super) fn start(state: &history::Shared) {
                     let _flight = token;
                     if !owner
                         .as_ref()
-                        .is_some_and(|(a, r)| !a.is_empty() && r == &client.c.platform_id)
+                        .is_some_and(|(a, r)| !a.is_empty() && core_model::same_platform(r, &client.c.platform_id))
                     {
                         return;
                     }
@@ -958,9 +956,7 @@ mod tests {
     fn profile_demand_joins_only_the_same_roster_lease() {
         let mut cache = Cache::default();
         let token = Arc::new(());
-        cache
-            .fetching
-            .insert("p".into(), (None, Arc::downgrade(&token)));
+        cache.fetching.insert("p".into(), (None, Arc::downgrade(&token)));
         cache.demand("p");
         assert!(cache.queue.is_empty());
         cache.automatic.insert("p".into(), Instant::now());

@@ -60,11 +60,11 @@ fn current(st: &history::State, v: &View) -> bool {
         && st
             .owner
             .as_ref()
-            .is_some_and(|(id, r)| id == &k.owner && r == &k.region)
+            .is_some_and(|(id, r)| id == &k.owner && core_model::same_platform(r, &k.region))
         && st
             .scope
             .as_ref()
-            .is_some_and(|(id, r, g, _)| id == &k.owner && r == &k.region && *g == k.game)
+            .is_some_and(|(id, r, g, _)| id == &k.owner && core_model::same_platform(r, &k.region) && *g == k.game)
         && st
             .roster_view
             .as_ref()
@@ -72,7 +72,7 @@ fn current(st: &history::State, v: &View) -> bool {
         && st
             .privacy
             .current()
-            .is_some_and(|c| c.c.platform_id == k.region && v.client.ptr_eq(&Arc::downgrade(c)))
+            .is_some_and(|c| core_model::same_platform(&c.c.platform_id, &k.region) && v.client.ptr_eq(&Arc::downgrade(c)))
         && !st.denied.contains(&k.owner)
         && !st.expired.contains(&k.owner)
         && !st.rank_denied.contains(&k.owner)
@@ -211,7 +211,7 @@ pub(super) fn feed_key(
         || m.game_id <= 0
         || pick::number(&data["gameId"]) != Some(m.game_id)
         || !current_game(game)
-        || s.platform_id != m.platform_id
+        || !core_model::same_platform(&s.platform_id, &m.platform_id)
         || me["puuid"] != s.puuid
         || !public_identity(&s.puuid, name)
         || !roster::known_name(tag)
@@ -240,17 +240,15 @@ pub(super) fn feed_key(
     if [me, game, data].into_iter().any(restricted) {
         return None;
     }
-    let blocked: Vec<_> = ["teamOne", "teamTwo"]
+    let blocked: Vec<_> = pick::sides(data)
         .into_iter()
         .flat_map(|side| data[side].as_array().into_iter().flatten())
         .enumerate()
         .map(|(i, p)| {
             restricted(p)
-                || ["teamId", "team"].iter().any(|k| {
-                    p.get(*k).is_some_and(|v| {
-                        pick::number(v) != m.participants.get(i).map(|q| q.team_id)
-                    })
-                })
+                || m.participants
+                    .get(i)
+                    .is_none_or(|q| !pick::consistent_team(p, q.team_id))
         })
         .collect();
     if blocked.len() != seats.len() || seats.iter().zip(&blocked).any(|(p, b)| p.is_self && *b) {
@@ -275,7 +273,7 @@ pub(super) fn feed_key(
     Some(Key {
         candidates: roster::candidates(game, &raw.0, &raw.1, me),
         raw,
-        source_ids: ["teamOne", "teamTwo"]
+        source_ids: pick::sides(data)
             .into_iter()
             .flat_map(|side| data[side].as_array().into_iter().flatten())
             .map(|p| {
@@ -422,9 +420,20 @@ fn finish(
     let v = st.panel.view.as_mut().unwrap();
     v.result = None;
     v.combat.clear();
-    if let Some(rows) = result.filter(|r| {
-        sent.elapsed() < LEASE && r.game_time.is_finite() && r.game_time >= v.clock.unwrap_or(0.0)
-    }) {
+    let fresh = result.filter(|r| {
+        sent.elapsed() < LEASE
+            && r.game_time.is_finite()
+            && r.game_time >= 0.
+            && r.game_id.is_none_or(|id| id == v.key.game)
+    });
+    // Discard the discontinuity. The next sample must pass current() again.
+    let rollback = fresh
+        .as_ref()
+        .is_some_and(|r| v.clock.is_some_and(|last| r.game_time < last));
+    if rollback {
+        v.clock = None;
+    }
+    if let Some(rows) = fresh.filter(|_| !rollback) {
         v.retry = REFRESH;
         v.clock = Some(rows.game_time);
         v.combat = rows.combat;
@@ -504,6 +513,7 @@ mod tests {
     }
     fn rows(time: f64) -> Option<game_names::GameNames> {
         Some(game_names::GameNames {
+            game_id: None,
             combat: Vec::new(),
             game_time: time,
             players: (0..10)
@@ -605,7 +615,13 @@ mod tests {
         let f = st.roster_view.as_ref().unwrap().0;
         let key = |st: &history::State| feed_key(st, f, true, "InProgress", &me, &s, &game);
         let before = st.roster_view.clone();
-        for (result, n) in [(rows(20.), 10), (rows(19.), 0), (rows(21.), 10), (None, 0)] {
+        for (result, n) in [
+            (rows(20.), 10),
+            (rows(2.), 0),
+            (rows(3.), 10),
+            (rows(21.), 10),
+            (None, 0),
+        ] {
             st.panel.next = None;
             let k = key(&st);
             let (stamp, id) = begin(&mut st, k).unwrap();

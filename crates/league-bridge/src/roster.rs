@@ -285,17 +285,20 @@ pub(super) fn parse_live(
         ..Default::default()
     };
     let sides = if select {
-        ["myTeam", "theirTeam"]
+        vec!["myTeam", "theirTeam"]
     } else {
-        ["teamOne", "teamTwo"]
+        pick::sides(data)
     };
-    let rows = sides.map(|key| {
-        data[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-    });
+    let rows: Vec<_> = sides
+        .into_iter()
+        .map(|key| {
+            data[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let valid = allowed(v, region)
         && allowed(data, region)
         && v.get("phase")
@@ -339,33 +342,45 @@ pub(super) fn parse_live(
                     .all(|k| p[*k].as_str() != owner)
             })
     });
-    let teams = rows.each_ref().map(|side| {
-        let mut ids = side
-            .iter()
-            .flat_map(|p| [pick::number(&p["teamId"]), pick::number(&p["team"])])
-            .flatten()
-            .filter(|id| matches!(id, 100 | 200));
-        let first = ids.next()?;
-        ids.all(|id| id == first).then_some(first)
-    });
-    let relative = select && teams[0] == teams[1];
+    let teams: Vec<_> = rows
+        .iter()
+        .map(|side| {
+            let mut ids = side.iter().filter_map(|p| pick::team_key(p));
+            let first = ids.next()?;
+            ids.all(|id| id == first).then_some(first)
+        })
+        .collect();
+    let relative = select && rows.iter().flatten().all(|p| pick::team_key(p).is_none());
     if relative {
         live.source = "relative".into();
     }
+    let dual = rows.len() == 2
+        && (matches!(live.queue_id, 400 | 420 | 430 | 440 | 450 | 490 | 700)
+            || core_model::is_hex_queue(live.queue_id));
     for (i, side) in rows.iter().enumerate() {
-        let team = if select {
-            if relative {
-                i as i64 + 1
-            } else {
-                teams[i].unwrap_or_else(|| 300 - teams[1 - i].unwrap())
+        let fallback = if relative {
+            i as i64 + 1
+        } else if dual && select && teams[i].is_none() {
+            match teams[1 - i] {
+                Some(100) => 200,
+                Some(200) => 100,
+                _ => (i as i64 + 1) * 100,
             }
-        } else if teams == [Some(200), Some(100)] {
-            200 - i as i64 * 100
         } else {
             (i as i64 + 1) * 100
         };
-        let mut parties = std::collections::BTreeMap::<i64, Vec<usize>>::new();
+        let mut parties = std::collections::BTreeMap::<(i64, i64), Vec<usize>>::new();
         for p in side {
+            let team = if dual
+                && !select
+                && teams[1 - i].is_none()
+                && teams[i] == Some(if i == 0 { 200 } else { 100 })
+            {
+                // A lone reversed side cannot reassign anonymous seats.
+                (i as i64 + 1) * 100
+            } else {
+                pick::team_key(p).or(teams[i]).unwrap_or(fallback)
+            };
             let normalized = normalized_labels(p);
             let p = normalized.as_ref();
             let by_number = own_number.is_some()
@@ -482,7 +497,7 @@ pub(super) fn parse_live(
                                 pick::number(&p["teamParticipantId"]).filter(|n| *n > 0)
                         {
                             parties
-                                .entry(group)
+                                .entry((team, group))
                                 .or_default()
                                 .push(live.participants.len());
                         }
@@ -498,7 +513,7 @@ pub(super) fn parse_live(
             seats.push(view);
             live.participants.push(seat);
         }
-        for (group, members) in parties {
+        for ((team, group), members) in parties {
             if members.len() > 1 {
                 for index in members {
                     live.participants[index].premade_group_id =
@@ -551,8 +566,36 @@ pub struct SideCount {
     pub missing: Option<usize>,
 }
 
+/// Count every observed team without fabricating empty Arena seats.
+pub fn roster_team_counts(m: &MatchRecord) -> Vec<SideCount> {
+    let mut teams = std::collections::BTreeMap::new();
+    for p in &m.participants {
+        let side = teams.entry(p.team_id).or_insert(SideCount {
+            team_id: p.team_id,
+            seats: 0,
+            visible: 0,
+            missing: None,
+        });
+        side.seats += 1;
+        side.visible += usize::from(public_identity(&p.puuid, &p.riot_name));
+    }
+    teams.into_values().collect()
+}
+
 /// Client rows include anonymous seats. Only pad known five-player queues in the view.
 pub fn roster_counts(m: &MatchRecord) -> [SideCount; 2] {
+    let observed = roster_team_counts(m);
+    if observed.iter().any(|s| !matches!(s.team_id, 100 | 200)) && m.source != "relative" {
+        let mut observed = observed.into_iter();
+        return std::array::from_fn(|_| {
+            observed.next().unwrap_or(SideCount {
+                team_id: 0,
+                seats: 0,
+                visible: 0,
+                missing: None,
+            })
+        });
+    }
     let ids = if m.source == "relative" {
         [1, 2]
     } else {
@@ -847,7 +890,7 @@ pub(super) fn sources(
     {
         return Default::default();
     }
-    let rows: Vec<_> = ["teamOne", "teamTwo"]
+    let rows: Vec<_> = pick::sides(d)
         .into_iter()
         .flat_map(|key| d[key].as_array().into_iter().flatten())
         .collect();
@@ -876,9 +919,7 @@ pub(super) fn sources(
             ]
             .iter()
             .any(|k| !p[*k].is_null() && p[*k] != "")
-            || ["teamId", "team"]
-                .iter()
-                .any(|k| p.get(*k).is_some_and(|v| pick::number(v) != Some(team)))
+            || !pick::consistent_team(p, team)
             || checked_name(p, false) != Some(("", ""))
         {
             continue;
@@ -1044,4 +1085,15 @@ fn gameflow_team_participant_groups() {
     for i in [0, 1, 5, 6] {
         assert!(ids[i].is_none());
     }
+}
+
+#[test]
+fn eight_subteams() {
+    let players: Vec<_> = (1..=8)
+        .map(|id| serde_json::json!({"teamId":100,"playerSubteamId":id}))
+        .collect();
+    let game = serde_json::json!({"gameData":{"queueId":1700,"teamOne":players}});
+    let m = parse("KR", &game, false);
+    assert!(m.participants.iter().map(|p| p.team_id).eq(1..=8));
+    assert_eq!(roster_team_counts(&m).len(), 8);
 }

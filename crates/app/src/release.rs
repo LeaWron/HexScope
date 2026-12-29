@@ -39,10 +39,7 @@ pub(super) fn valid_version(v: &str, include_rc: bool) -> bool {
         Some(_) => return false,
         None => v,
     };
-    core.split('.').count() == 3
-        && core
-            .split('.')
-            .all(|p| canonical(p) && p.parse::<u16>().is_ok())
+    core.split('.').count() == 3 && core.split('.').all(|p| canonical(p) && p.parse::<u16>().is_ok())
 }
 
 #[test]

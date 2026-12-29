@@ -139,21 +139,14 @@ impl Dashboard {
                                 self.sync_feedback(ui);
                                 for (name, version, date) in [
                                     ("英雄资料", &self.dict.patch_version, ""),
-                                    (
-                                        "ARAMKit 统计",
-                                        &self.meta.patch_version,
-                                        self.meta.kit.date.as_str(),
-                                    ),
+                                    ("ARAMKit 统计", &self.meta.patch_version, self.meta.kit.date.as_str()),
                                 ] {
                                     let value = if matches!(version.trim(), "" | "演示") {
                                         "待同步"
                                     } else {
                                         version.as_str()
                                     };
-                                    ui.text(
-                                        format!("{name}  {value} {date}").trim_end().to_owned(),
-                                    )
-                                    .muted();
+                                    ui.text(format!("{name}  {value} {date}").trim_end().to_owned()).muted();
                                 }
                             }
                             3 => {
@@ -186,12 +179,8 @@ impl Dashboard {
                                 if !self.path.is_empty() {
                                     ui.row().gap(8).items_center().children(|ui| {
                                         let mut on = crate::diag::enabled();
-                                        if ui.switch(&mut on, "诊断日志").changed() {
-                                            crate::diag::enable(on);
-                                        }
-                                        if ui.button("打开日志目录").clicked() {
-                                            crate::diag::open(&self.path);
-                                        }
+                                        if ui.switch(&mut on, "诊断日志").changed() { crate::diag::enable(on); }
+                                        if ui.button("打开日志目录").clicked() { crate::diag::open(&self.path); }
                                     });
                                     if ui
                                         .button(if self.settings_nav.details {

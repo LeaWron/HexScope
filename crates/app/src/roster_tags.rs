@@ -24,12 +24,6 @@ impl RosterTags {
                     history_visible(current, p)
                 }
         });
-        // The bridge also supplies relative sides 1/2. The graph expects 100/200.
-        for p in &mut roster.participants {
-            if matches!(p.team_id, 1 | 2) {
-                p.team_id *= 100;
-            }
-        }
         let ids: Set<_> = roster
             .participants
             .iter()
@@ -40,7 +34,7 @@ impl RosterTags {
         let mut latest = Map::new();
         let mut met = Map::new();
         for g in games {
-            if g.platform_id != current.platform_id
+            if !core_model::same_platform(&g.platform_id, &current.platform_id)
                 || g.game_id <= 0
                 || g.game_id == current.game_id
                 || g.game_creation <= 0
@@ -52,7 +46,7 @@ impl RosterTags {
                 let id = p.puuid.as_str();
                 if !ids.contains(id)
                     || p.game_id != g.game_id
-                    || (!p.platform_id.is_empty() && p.platform_id != g.platform_id)
+                    || (!p.platform_id.is_empty() && !core_model::same_platform(&p.platform_id, &g.platform_id))
                     || g.participants.iter().filter(|q| q.puuid == id).count() != 1
                 {
                     continue;
@@ -176,14 +170,8 @@ fn flash_tag<'a>(
             1030..=1032 | 1040 | 1041 | 1050 | 1051 | 1060 | 1061 | 1070 | 1071 |
             1800 | 1810 | 1820 | 1830 | 1840 | 1850 | 1860 | 1870 | 1880 | 1890 |
             2000 | 2010 | 2020
-        ) || matches!(
-            stats.result_of(p),
-            core_model::ParticipantResult::Remake | core_model::ParticipantResult::Abort
-        ) || p.excluded_from_analysis
-            || stats
-                .0
-                .get(&participant_key(p))
-                .is_some_and(|row| row.contains_key("excludedFromAnalysis"))
+        ) || matches!(stats.result_of(p), core_model::ParticipantResult::Remake | core_model::ParticipantResult::Abort) || p.excluded_from_analysis
+            || stats.0.get(&participant_key(p)).is_some_and(|row| row.contains_key("excludedFromAnalysis"))
         {
             continue;
         }
@@ -204,35 +192,33 @@ fn flash_distribution(ui: &mut Ui, anchor: &cpui::Response, [d, f]: [usize; 2]) 
     let d_text = format!("D 位 {d} 次（{:.1}%）", fraction(d) * 100.);
     let f_text = format!("F 位 {f} 次（{:.1}%）", fraction(f) * 100.);
     let summary = format!("基于最近 {total} 场已分析对局统计");
-    ui.tooltip_with(anchor, format!("闪现位置分布 {d_text} {f_text} {summary}"))
-        .children(|ui| {
-            ui.text("闪现位置分布").font_semibold();
-            ui.row().items_center().gap(10).children(|ui| {
-                ui.canvas(92, 92).paint(|p| {
-                    let split = fraction(d) as f32;
-                    for (from, to, color) in [(0., split, blue), (split, 1., orange)] {
-                        let mut sector = cpui::Path::new();
-                        sector.move_to(46., 46.);
-                        for step in 0..=96 {
-                            let angle =
-                                (from + (to - from) * step as f32 / 96.) * std::f32::consts::TAU;
-                            sector.line_to(46. + 45. * angle.sin(), 46. - 45. * angle.cos());
-                        }
-                        sector.close();
-                        p.fill_path(&sector, cpui::FillRule::NonZero, color);
+    ui.tooltip_with(anchor, format!("闪现位置分布 {d_text} {f_text} {summary}")).children(|ui| {
+        ui.text("闪现位置分布").font_semibold();
+        ui.row().items_center().gap(10).children(|ui| {
+            ui.canvas(92, 92).paint(|p| {
+                let split = fraction(d) as f32;
+                for (from, to, color) in [(0., split, blue), (split, 1., orange)] {
+                    let mut sector = cpui::Path::new();
+                    sector.move_to(46., 46.);
+                    for step in 0..=96 {
+                        let angle = (from + (to - from) * step as f32 / 96.) * std::f32::consts::TAU;
+                        sector.line_to(46. + 45. * angle.sin(), 46. - 45. * angle.cos());
                     }
-                });
-                ui.column().gap(4).children(|ui| {
-                    for (color, text) in [(blue, d_text), (orange, f_text)] {
-                        ui.row().items_center().gap(5).children(|ui| {
-                            ui.row().w(10).h(10).rounded(2).bg(color).children(|_| {});
-                            ui.text(text).text_size(12);
-                        });
-                    }
-                });
+                    sector.close();
+                    p.fill_path(&sector, cpui::FillRule::NonZero, color);
+                }
             });
-            ui.text(summary).text_size(12).muted();
+            ui.column().gap(4).children(|ui| {
+                for (color, text) in [(blue, d_text), (orange, f_text)] {
+                    ui.row().items_center().gap(5).children(|ui| {
+                        ui.row().w(10).h(10).rounded(2).bg(color).children(|_| {});
+                        ui.text(text).text_size(12);
+                    });
+                }
+            });
         });
+        ui.text(summary).text_size(12).muted();
+    });
 }
 
 fn form_tags(h: &[&P], stats: &Records<'_>, t: &Theme) -> Vec<RosterTag> {
@@ -244,11 +230,7 @@ fn form_tags(h: &[&P], stats: &Records<'_>, t: &Theme) -> Vec<RosterTag> {
         tags.push((label, t.accent, None));
     }
     if let Some(win) = h.iter().find_map(|p| stats.win(p)) {
-        let n = h
-            .iter()
-            .filter_map(|p| stats.win(p))
-            .take_while(|&v| v == win)
-            .count();
+        let n = h.iter().filter_map(|p| stats.win(p)).take_while(|&v| v == win).count();
         if n >= 3 {
             tags.push((
                 format!("{n}连{}", if win { "胜" } else { "败" }),
@@ -260,7 +242,11 @@ fn form_tags(h: &[&P], stats: &Records<'_>, t: &Theme) -> Vec<RosterTag> {
     tags
 }
 
-fn tag_lines(tags: &[RosterTag], width: i32, mut draw: impl FnMut(&[RosterTag])) -> usize {
+fn tag_lines(
+    tags: &[RosterTag],
+    width: i32,
+    mut draw: impl FnMut(&[RosterTag]),
+) -> usize {
     let mut lines = 0;
     let mut rest = tags;
     while !rest.is_empty() {
@@ -289,16 +275,9 @@ fn compact_tags(ui: &mut Ui, tags: &[RosterTag], width: i32, min_lines: usize) {
         ui.row().gap(3).line_height(14).min_h(14).children(|ui| {
             for (label, c, tip) in line {
                 if let Some(tip) = tip {
-                    let (_, anchor) =
-                        ui.row()
-                            .px(3)
-                            .rounded(2)
-                            .bg(*c)
-                            .children_with_response(|ui| {
-                                ui.text(label)
-                                    .text_size(11)
-                                    .text_color(Color::hex(0xffffff));
-                            });
+                    let (_, anchor) = ui.row().px(3).rounded(2).bg(*c).children_with_response(|ui| {
+                        ui.text(label).text_size(11).text_color(Color::hex(0xffffff));
+                    });
                     flash_distribution(ui, &anchor, *tip);
                     continue;
                 }
@@ -410,10 +389,7 @@ mod roster_tests {
             (450, "CUSTOM_GAME", "", false, [7, 4]),
             (450, "MATCHED_GAME", "Abort_Unexpected", false, [7, 4]),
             (450, "MATCHED_GAME", "", true, [7, 4]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ].into_iter().enumerate() {
             let raw = serde_json::to_vec(&serde_json::json!({"json":{
                 "gameId": i+1, "gameCreation": i+1, "queueId": queue, "gameType": kind,
                 "endOfGameResult": end, "participants": [{"puuid":"first",
@@ -428,9 +404,7 @@ mod roster_tests {
         }
         let cache = std::cell::RefCell::new(Details::new());
         let records = Records::new(cache.borrow());
-        let tag = |rows: &[MatchRecord]| {
-            flash_tag(true, rows.iter().map(|g| (g, &g.participants[0])), &records)
-        };
+        let tag = |rows: &[MatchRecord]| flash_tag(true, rows.iter().map(|g| (g, &g.participants[0])), &records);
         assert_eq!(tag(&games).unwrap().2, Some([2, 1]));
         for game in &games {
             assert!(tag(std::slice::from_ref(game)).is_none());
@@ -464,13 +438,7 @@ mod roster_tests {
         assert_eq!(player_games(&rows, "second", 50).len(), 1);
         let base = std::cell::RefCell::new(Details::new());
         let data = history_stats(&hist, &Records::new(base.borrow()));
-        let mut tags: Vec<_> = flash_tag(
-            true,
-            hist.iter().map(|(r, p)| (r.game, *p)),
-            &Records::new(data.borrow()),
-        )
-        .into_iter()
-        .collect();
+        let mut tags: Vec<_> = flash_tag(true, hist.iter().map(|(r, p)| (r.game, *p)), &Records::new(data.borrow())).into_iter().collect();
         tags.extend(form_tags(
             &hist.iter().map(|r| r.1).collect::<Vec<_>>(),
             &Records::new(data.borrow()),

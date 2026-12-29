@@ -5,6 +5,7 @@ use serde::Deserialize;
 use std::sync::LazyLock;
 
 use super::Dashboard;
+const TABLE_SOURCE: &str = "技能表 16.24.1 · 充能时间 16.24";
 const KEYS: [&str; 4] = ["Q", "W", "E", "R"];
 #[derive(Deserialize)]
 struct Spell {
@@ -28,8 +29,8 @@ impl Hero {
         if self.title.trim().is_empty() { &self.name } else { &self.title }
     }
 
-    fn matches(&self, q: &str) -> bool {
-        Dashboard::hero_search(self.id, q)
+    fn matches(&self, assets: &[super::Asset], q: &str) -> bool {
+        Dashboard::hero_search(assets, self.id, q)
             || self.name.contains(q)
             || self.title.contains(q)
             || self.key.to_ascii_lowercase().contains(q)
@@ -638,6 +639,9 @@ impl Inputs {
                 {
                     self.manual[i] = true;
                 }
+                if self.manual[i] && !s.cd.is_empty() && ui.button("恢复").clicked() {
+                    self.rank(h, i, self.ranks[i]);
+                }
             }
         });
         if !self.base[i].is_empty() && !parse(&self.base[i]).is_some_and(|n| n > 0) {
@@ -784,6 +788,7 @@ impl Live {
         let width = ui.available_width();
         if let Some(trial) = &mut self.trial {
             trial.show(ui, h, &mut self.open, true, initial.ranks, width);
+            if !h.key.is_empty() { ui.text(TABLE_SOURCE).muted().text_size(12); }
         } else {
             let mut values = initial.clone();
             if values.show(ui, h, &mut self.open, false, initial.ranks, width) || values != initial
@@ -840,7 +845,7 @@ impl Calculator {
             )
         };
     }
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    pub(super) fn show(&mut self, ui: &mut Ui, assets: &[super::Asset]) {
         // Measure before the horizontal scroller can expand to fit the table.
         let list_width = 162;
         let gap = 12;
@@ -855,7 +860,7 @@ impl Calculator {
                 let q = self.query.trim().to_lowercase();
                 ui.scroll().fill().gap(4).children(|ui| {
                     let mut found = false;
-                    for (i, h) in HEROES.iter().enumerate().filter(|(_, h)| h.matches(&q)) {
+                    for (i, h) in HEROES.iter().enumerate().filter(|(_, h)| h.matches(assets, &q)) {
                         found = true;
                         let mut selected = self.hero;
                         if ui.sidebar_item(&mut selected, i, h.label()).changed() {
@@ -889,7 +894,7 @@ impl Calculator {
                     [None; 4],
                     width,
                 );
-                ui.text("技能表 16.24.1 · 充能时间 16.24")
+                ui.text(TABLE_SOURCE)
                     .muted()
                     .text_size(12);
             });
@@ -924,7 +929,7 @@ mod tests {
             }
         }
         let h = &HEROES[Calculator::default().hero];
-        assert!(h.matches("寒冰") && h.matches("ashe"));
+        assert!(h.matches(&[], "寒冰") && h.matches(&[], "ashe"));
         assert_eq!(h.spells[2].cd, [90., 80., 70., 60., 50.]);
     }
     #[test]

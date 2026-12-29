@@ -764,6 +764,9 @@ compare:
   StrCmp $versionOrder 0 0 ordered
   StrCpy $versionOrder $comparison
 ordered:
+  StrCpy $incomingPart "65535"
+  Call ComparePart
+  StrCmp $comparison 1 reject
   IntOp $R2 $R2 + 1
   IntCmp $R2 3 complete component reject
 complete:

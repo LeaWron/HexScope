@@ -186,7 +186,10 @@ impl Dashboard {
                 );
                 if c.spell_strategy == 0 {
                     ui.text("推荐分段");
-                    ui.tabs(&mut c.spell_band, &[(0, "全分段"), (3, "高分段")]);
+                    ui.tabs(
+                        &mut c.spell_band,
+                        &[(0, "全分段"), (3, "高分段")],
+                    );
                 }
                 self.hero_pool(ui, &mut c.pool);
             },
@@ -218,30 +221,26 @@ impl Dashboard {
             {
                 let games = worker.temporary_matches();
                 let mut graph = TeamUpGraph::default();
-                for mut game in games {
-                    if game.platform_id != live.platform_id
+                for game in games {
+                    if !core_model::same_platform(&game.platform_id, &live.platform_id)
                         || game.game_id == live.game_id
                         || (live.game_creation > 0 && game.game_creation >= live.game_creation)
                     {
                         continue;
                     }
-                    game.participants
-                        .retain(|p| !p.puuid.is_empty() && matches!(p.team_id, 100 | 200));
                     graph.add(&game);
                 }
                 graph.infer(&mut live, self.min);
-                for (i, p) in live.participants.iter().enumerate() {
+                let mut seats: Vec<_> = live.participants.iter().enumerate().collect();
+                seats.sort_by_key(|(_, p)| p.team_id);
+                for (i, p) in seats {
                     if let Some(group) = &p.premade_group_id {
-                        let side = if p.team_id == 100 {
-                            "队伍一"
-                        } else {
-                            "队伍二"
-                        };
+                        let side = format!("队伍 {}", p.team_id);
                         ui.text(format!(
                             "席位 {} · {} · {side} 疑似组队 {}",
                             i + 1,
                             self.names("champion", &[p.champion_id]),
-                            group.chars().skip(1).collect::<String>()
+                            group.rsplit(['蓝', '红', '-']).next().unwrap_or(group)
                         ));
                     }
                 }

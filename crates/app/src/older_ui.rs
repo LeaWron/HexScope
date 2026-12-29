@@ -4,10 +4,7 @@ fn remember_results(out: &mut ResultsByPlayer, game: &MatchRecord, details: Opti
     let Some(details) = details else { return };
     for p in &game.participants {
         if details.contains_key(&p.puuid) {
-            out.insert(
-                participant_key(p),
-                core_model::participant_result(p, Some(details)),
-            );
+            out.insert(participant_key(p), core_model::participant_result(p, Some(details)));
         }
     }
 }
@@ -104,7 +101,7 @@ impl Paging {
         };
         if page.archived != (archive && (!self.manual || req.player == req.account))
             || page.records.iter().any(|m| {
-                m.platform_id != req.platform
+                !core_model::same_platform(&m.platform_id, &req.platform)
                     || !m.participants.iter().any(|p| p.puuid == req.player)
             })
         {
@@ -157,12 +154,11 @@ impl Dashboard {
         self.idle_latest = None;
         let removed = self
             .games
-            .extract_if(.., |m| keys.contains(&(m.platform_id.clone(), m.game_id)))
+            .extract_if(.., |m| keys.contains(&(crate::platform_code(&m.platform_id), m.game_id)))
             .collect();
         if !self.players.pages.displaced.is_empty() {
             self.games.append(&mut self.players.pages.displaced);
-            self.games
-                .sort_by_key(|m| std::cmp::Reverse(m.game_creation));
+            self.games.sort_by_key(|m| std::cmp::Reverse(m.game_creation));
         }
         self.index = current
             .as_ref()
@@ -172,7 +168,7 @@ impl Dashboard {
                     self.selected
                         .as_ref()
                         .is_some_and(|id| m.participants.iter().any(|p| p.puuid == *id))
-                        && current.as_ref().is_some_and(|k| k.0 == m.platform_id)
+                        && current.as_ref().is_some_and(|k| core_model::same_platform(&k.0, &m.platform_id))
                 })
             })
             .unwrap_or(0);
@@ -184,17 +180,12 @@ impl Dashboard {
         removed
     }
     pub(super) fn permanent(&mut self, m: &MatchRecord) {
-        for p in &m.participants {
-            self.players.pages.results.remove(&participant_key(p));
-        }
-        self.players
-            .pages
-            .displaced
-            .retain(|g| g.platform_id != m.platform_id || g.game_id != m.game_id);
+        for p in &m.participants { self.players.pages.results.remove(&participant_key(p)); }
+        self.players.pages.displaced.retain(|g| !core_model::same_platform(&g.platform_id, &m.platform_id) || g.game_id != m.game_id);
         self.players
             .pages
             .temporary
-            .remove(&(m.platform_id.clone(), m.game_id));
+            .remove(&(crate::platform_code(&m.platform_id), m.game_id));
     }
     fn page_scope(&self) -> Option<(String, String, String, bool)> {
         self.history_scope().ok()
@@ -272,30 +263,15 @@ impl Dashboard {
     pub(super) fn poll_pages(&mut self) {
         let nav = &mut self.players.nav;
         nav.detached.retain(|&id, _| {
-            nav.remote == Some(id)
-                || self.players.home.review_source == Some(id)
-                || self
-                    .players
-                    .parked
-                    .iter()
-                    .any(|v| v.home.review_source == Some(id))
+            nav.remote == Some(id) || self.players.home.review_source == Some(id)
+                || self.players.parked.iter().any(|v| v.home.review_source == Some(id))
         });
         // A player tab can change the selected match while the same comparison is parked.
         if !self.automation.history
-            || self
-                .players
-                .recent
-                .key
-                .as_ref()
-                .is_some_and(|(owner, (region, _))| {
-                    self.region_pending
-                        || !self.sidebar_verified
-                        || owner != &self.account
-                        || !self
-                            .login
-                            .as_ref()
-                            .is_some_and(|l| l.0 == platform_code(region) && &l.1 == owner)
-                })
+            || self.players.recent.key.as_ref().is_some_and(|(owner, (region, _))| {
+                self.region_pending || !self.sidebar_verified || owner != &self.account
+                    || !self.login.as_ref().is_some_and(|l| l.0 == platform_code(region) && &l.1 == owner)
+            })
         {
             self.players.recent = Default::default();
             self.players.recent_by_game.clear();
@@ -368,17 +344,13 @@ impl Dashboard {
         let mut seen: std::collections::HashSet<_> = self
             .games
             .iter()
-            .map(|m| (m.platform_id.clone(), m.game_id))
+            .map(|m| (crate::platform_code(&m.platform_id), m.game_id))
             .collect();
         for m in page.records {
-            let key = (m.platform_id.clone(), m.game_id);
+            let key = (crate::platform_code(&m.platform_id), m.game_id);
             if seen.insert(key.clone()) {
                 if !page.archived {
-                    remember_results(
-                        &mut self.players.pages.results,
-                        &m,
-                        page.details.get(&m.game_id),
-                    );
+                    remember_results(&mut self.players.pages.results, &m, page.details.get(&m.game_id));
                     self.players.pages.temporary.insert(key);
                 }
                 self.games.push(m);
@@ -417,11 +389,9 @@ impl Dashboard {
         if self.selected.is_none() && !self.waiting_for_self() {
             return String::new();
         }
-        if !self.players.home.detail
-            && !self.waiting_for_self()
+        if !self.players.home.detail && !self.waiting_for_self()
             && !self.games.iter().any(|g| {
-                self.focus(g)
-                    .is_some_and(|j| history_visible(g, &g.participants[j]))
+                self.focus(g).is_some_and(|j| history_visible(g, &g.participants[j]))
             })
         {
             return String::new();
@@ -527,7 +497,7 @@ impl Dashboard {
                         self.games
                             .iter()
                             .filter(|m| {
-                                &m.platform_id == region
+                                core_model::same_platform(&m.platform_id, &region)
                                     && m.participants.iter().any(|p| &p.puuid == id)
                             })
                             .take(21)
@@ -563,12 +533,7 @@ impl Dashboard {
             if pages.simulated {
                 return;
             }
-            if let Err(e) = pages
-                .cursor
-                .as_mut()
-                .unwrap()
-                .request_with_wake(req.serial, wake)
-            {
+            if let Err(e) = pages.cursor.as_mut().unwrap().request_with_wake(req.serial, wake) {
                 pages.submission_failed(e);
             }
         }
@@ -608,12 +573,7 @@ fn live_with_history_off() -> Result<()> {
         ctx.frame(&mut buf, &mut app);
     }
     let tree = ctx.accessibility();
-    for token in [
-        "实时阵容",
-        "VisibleEnemy",
-        "战绩自动加载已关",
-        "自动加载双方战绩",
-    ] {
+    for token in ["实时阵容", "VisibleEnemy", "战绩自动加载已关", "自动加载双方战绩"] {
         assert!(
             tree.nodes
                 .iter()
@@ -634,15 +594,11 @@ fn recent_cutoff() -> Result<()> {
     app.index = 0;
     app.games[0].game_creation = 100;
     app.games[0].game_id = 1;
-    for p in &mut app.games[0].participants {
-        p.game_id = 1;
-    }
+    for p in &mut app.games[0].participants { p.game_id = 1; }
     for (id, time) in [(2, 99), (3, 100), (4, 101), (5, 0), (6, 90)] {
         let mut game = app.games[0].clone();
         game.game_id = id;
-        for p in &mut game.participants {
-            p.game_id = id;
-        }
+        for p in &mut game.participants { p.game_id = id; }
         game.game_creation = time;
         if id == 6 {
             game.platform_id = "OTHER".into();
@@ -687,9 +643,7 @@ fn recent_fifty_survive_tabs_and_reject_other_scopes() -> Result<()> {
     m.source = "sgp".into();
     m.game_id = 100;
     m.game_creation = 100;
-    for p in &mut m.participants {
-        p.game_id = 100;
-    }
+    for p in &mut m.participants { p.game_id = 100; }
     app.players.recent.key = Some((app.account.clone(), (m.platform_id.clone(), 100)));
     let count = |app: &Dashboard| app.combined_recent(&app.games[0].participants[1]).len();
     for id in (40..=101).rev() {
@@ -892,7 +846,13 @@ fn member_page_navigation() -> Result<()> {
         ctx.frame(&mut buf, &mut app);
     }
     let tree = ctx.accessibility();
-    for text in ["加载更早战绩", "已到末页", "返回对局", "下页", "搜索玩家"] {
+    for text in [
+        "加载更早战绩",
+        "已到末页",
+        "返回对局",
+        "下页",
+        "搜索玩家",
+    ] {
         let rect = tree
             .nodes
             .iter()
@@ -967,7 +927,7 @@ fn recent_target(m: &MatchRecord, p: &P, owner: &str) -> bool {
     p.puuid != owner
         && visible_identity(m, p)
         && (p.platform_id.is_empty()
-            || platform_code(&p.platform_id) == platform_code(&m.platform_id))
+            || core_model::same_platform(&p.platform_id, &m.platform_id))
 }
 impl PlayerView {
     fn matches_recent(&self, owner: &str, m: &MatchRecord, id: &str, archive: bool) -> bool {
@@ -975,7 +935,7 @@ impl PlayerView {
             && !self.dirty
             && self.player.as_deref() == Some(id)
             && self.pages.scope.as_ref().is_some_and(|s| {
-                s.0 == owner && s.1 == m.platform_id && s.2 == id && s.3 == archive
+                s.0 == owner && core_model::same_platform(&s.1, &m.platform_id) && s.2 == id && s.3 == archive
             })
             && [
                 self.origin.as_ref(),
@@ -984,7 +944,7 @@ impl PlayerView {
             ]
             .into_iter()
             .flatten()
-            .any(|k| k.0 == m.platform_id && k.1 == m.game_id)
+            .any(|k| core_model::same_platform(&k.0, &m.platform_id) && k.1 == m.game_id)
             && self.pages.available()
     }
     fn lends(&self, owner: &str, m: &MatchRecord, id: &str, archive: bool) -> bool {
@@ -995,7 +955,7 @@ impl PlayerView {
         self.pages.offset == 0
             && self.extra.is_empty()
             && self.pages.pending.as_ref().is_some_and(|req| {
-                req.account == owner && req.platform == m.platform_id && req.player == id
+                req.account == owner && core_model::same_platform(&req.platform, &m.platform_id) && req.player == id
             })
             && self.matches_recent(owner, m, id, archive)
     }
@@ -1094,7 +1054,7 @@ impl Dashboard {
             }
         }
         let cache = &mut self.players.recent;
-        let key = (owner.clone(), (m.platform_id.clone(), m.game_id));
+        let key = (owner.clone(), (crate::platform_code(&m.platform_id), m.game_id));
         if cache.key.as_ref() != Some(&key) {
             let parked = &mut self.players.recent_by_game;
             if let Some((_, game)) = &cache.key {
@@ -1112,6 +1072,7 @@ impl Dashboard {
             cache.pending.remove(&id);
             match result {
                 Ok(page) => {
+                    cache.retried.remove(&id);
                     if !page.end {
                         cache.more.insert(id.clone());
                     }
@@ -1119,7 +1080,7 @@ impl Dashboard {
                         if g.game_id <= 0
                             || g.game_id == m.game_id
                             || g.game_creation >= m.game_creation
-                            || g.platform_id != m.platform_id
+                            || !core_model::same_platform(&g.platform_id, &m.platform_id)
                             || g.game_creation <= 0
                         {
                             continue;
@@ -1138,29 +1099,26 @@ impl Dashboard {
                         continue;
                     }
                     let job = cache.jobs.remove(&id).unwrap();
-                    cache
-                        .games
-                        .retain(|g| !g.participants.iter().any(|p| p.puuid == id));
+                    cache.games.retain(|g| !g.participants.iter().any(|p| p.puuid == id));
                     if e == PageError::Stale
                         && job.can_requeue()
-                        && !cache.retried.contains_key(&id)
+                        && cache.retried.get(&id).is_none_or(|old| !old.same_connection(&job))
                     {
                         cache.retried.insert(id, job);
                     } else {
+                        if e == PageError::Stale { cache.retried.insert(id.clone(), job); }
                         cache.fail(id, e);
                     }
                 }
             }
         }
-        cache.jobs.retain(|id, job| {
+        let stale = cache.jobs.extract_if(|id, job| {
             if m.participants
                 .iter()
                 .any(|p| p.puuid == *id && recent_target(m, p, &owner))
-                && (job.valid()
-                    || job.resume_recent()
-                    || cache.pending.contains(id) && job.can_requeue())
+                && (job.valid() || job.resume_recent() || cache.pending.contains(id) && job.can_requeue())
             {
-                return true;
+                return false;
             }
             cache
                 .games
@@ -1168,8 +1126,9 @@ impl Dashboard {
             cache.errors.insert(id.clone(), PageError::Stale);
             cache.pending.remove(id);
             cache.more.remove(id);
-            false
+            true
         });
+        cache.retried.extend(stale);
         let Some(w) = &self.worker else { return };
 
         if !cache.pending.is_empty() {
@@ -1184,14 +1143,23 @@ impl Dashboard {
             ui.request_repaint_after(std::time::Duration::from_secs(1));
             return;
         }
+        // A terminal stale error only applies to the connection that produced it.
+        cache.errors.retain(|id, error| {
+            if *error == PageError::Stale
+                && let Some(old) = cache.retried.get(id)
+                && let Ok(current) = w.visible_history(&owner, m, id)
+                && !old.same_connection(&current)
+            {
+                cache.retried.remove(id);
+                return false;
+            }
+            true
+        });
         // A first page can run before the login token reaches storage.
         // Retry only that missing session, once per newly saved revision.
         cache.errors.retain(|id, error| {
             *error != PageError::SessionMissing
-                || !cache
-                    .jobs
-                    .get(id)
-                    .is_some_and(|job| job.retryable() && job.session_updated())
+                || !cache.jobs.get(id).is_some_and(|job| job.retryable() && job.session_updated())
         });
         if cache.errors.values().any(Recent::transient) && ui.button("重试未加载的战绩").clicked()
         {
@@ -1200,10 +1168,7 @@ impl Dashboard {
         // Count the merged, deduplicated rows after applying the match cutoff.
         let more = cache.more.clone();
         for id in more {
-            let missing = m
-                .participants
-                .iter()
-                .find(|p| p.puuid == id)
+            let missing = m.participants.iter().find(|p| p.puuid == id)
                 .map_or(0, |p| self.recent_missing(p));
             let cache = &mut self.players.recent;
             if missing == 0 {
@@ -1217,20 +1182,13 @@ impl Dashboard {
                 continue;
             }
             let wake = ui.waker();
-            match cache
-                .jobs
-                .get_mut(&id)
-                .unwrap()
-                .request_recent(missing, move || wake.wake())
-            {
+            match cache.jobs.get_mut(&id).unwrap().request_recent(missing, move || wake.wake()) {
                 Ok(()) => {
                     cache.more.remove(&id);
                     cache.pending.insert(id);
                     ui.request_repaint();
                 }
-                Err(PageError::Busy) => {
-                    ui.request_repaint_after(std::time::Duration::from_millis(150))
-                }
+                Err(PageError::Busy) => ui.request_repaint_after(std::time::Duration::from_millis(150)),
                 Err(e) => cache.fail(id, e),
             }
         }
@@ -1248,20 +1206,18 @@ impl Dashboard {
         let cache = &mut self.players.recent;
         for (p, missing) in targets {
             if !cache.queued(&p.puuid)
-                || self
-                    .players
-                    .parked
-                    .iter()
-                    .any(|v| v.awaiting_first(&owner, m, &p.puuid, self.automation.archive))
+                || self.players.parked.iter().any(|v| {
+                    v.awaiting_first(&owner, m, &p.puuid, self.automation.archive)
+                })
             {
                 continue;
             }
             let id = p.puuid.clone();
             match w.visible_history(&owner, m, &id).and_then(|mut c| {
-                if cache
-                    .retried
-                    .get(&id)
-                    .is_some_and(|old| !old.can_requeue() || !old.same_connection(&c))
+                if cache.retried.get(&id).is_some_and(|old| !old.same_connection(&c)) {
+                    cache.retried.remove(&id);
+                }
+                if cache.retried.get(&id).is_some_and(|old| !old.can_requeue())
                 {
                     return Err(PageError::Stale);
                 }
@@ -1290,12 +1246,11 @@ impl Dashboard {
         };
         let cache = &self.players.recent;
         let id = &p.puuid;
-        let status = if n >= self.automation.count.clamp(1, RECENT_SIZE)
-            || self
-                .players
-                .parked
-                .iter()
-                .any(|v| v.lends(owner, m, id, self.automation.archive))
+        let status = if n >= self.automation.count.clamp(1, RECENT_SIZE) || self
+            .players
+            .parked
+            .iter()
+            .any(|v| v.lends(owner, m, id, self.automation.archive))
         {
             return String::new();
         } else if let Some(e) = cache.errors.get(id) {
@@ -1323,9 +1278,7 @@ impl Dashboard {
         status.into()
     }
     fn recent_missing(&self, p: &P) -> usize {
-        self.automation
-            .count
-            .clamp(1, RECENT_SIZE)
+        self.automation.count.clamp(1, RECENT_SIZE)
             .saturating_sub(self.combined_recent(p).len())
     }
     fn combined_recent(&self, p: &P) -> Vec<(usize, &P, &MatchRecord)> {
@@ -1341,8 +1294,7 @@ impl Dashboard {
         let cache = &self.players.recent;
         let same_match = cache.key.as_ref().is_none_or(|(owner, (region, id))| {
             self.recent_owner(selected) == Some(owner.as_str())
-                && region == &selected.platform_id
-                && *id == selected.game_id
+                && core_model::same_platform(&region, &selected.platform_id) && *id == selected.game_id
                 && recent_target(selected, p, owner)
         });
         // Borrow directly from the tab so closing it leaves no copied history.
@@ -1356,12 +1308,9 @@ impl Dashboard {
                     })
                 })
                 .flat_map(|v| v.extra.iter());
-        let cached = cache
-            .games
-            .iter()
-            .take(if same_match { cache.games.len() } else { 0 });
+        let cached = cache.games.iter().take(if same_match { cache.games.len() } else { 0 });
         for (i, g) in cached.chain(borrowed).enumerate() {
-            if g.platform_id == selected.platform_id
+            if core_model::same_platform(&g.platform_id, &selected.platform_id)
                 && g.game_id > 0
                 && g.game_creation > 0
                 && g.game_creation < selected.game_creation
@@ -1484,9 +1433,7 @@ fn parked_first_page_on_return() -> Result<()> {
     app.games[0].source = "sgp".into();
     app.games[0].game_creation = 100;
     app.games[0].game_id = 100;
-    for p in &mut app.games[0].participants {
-        p.game_id = 100;
-    }
+    for p in &mut app.games[0].participants { p.game_id = 100; }
     let serial = app.begin_older_page().unwrap().serial;
     app.back();
     app.automation.history = true;
@@ -1525,9 +1472,7 @@ fn parked_first_page_failure_and_empty() -> Result<()> {
         let mut app = manual_selection_fixture()?;
         app.games[0].source = "sgp".into();
         app.games[0].game_id = 100;
-        for p in &mut app.games[0].participants {
-            p.game_id = 100;
-        }
+        for p in &mut app.games[0].participants { p.game_id = 100; }
         let serial = app.begin_older_page().unwrap().serial;
         app.back();
         app.automation.history = true;
@@ -1535,7 +1480,7 @@ fn parked_first_page_failure_and_empty() -> Result<()> {
             Err(PageError::Failed)
         } else {
             Ok(Batch {
-                details: Default::default(),
+            details: Default::default(),
                 records: vec![],
                 next_offset: 0,
                 end: true,
@@ -1558,9 +1503,7 @@ fn parked_history_cutoff_and_revocation() -> Result<()> {
     app.games[0].source = "sgp".into();
     app.games[0].game_creation = 100;
     app.games[0].game_id = 100;
-    for p in &mut app.games[0].participants {
-        p.game_id = 100;
-    }
+    for p in &mut app.games[0].participants { p.game_id = 100; }
     let mut buf = cpui::Offscreen::new(880., 800., 1.)?;
     let mut ctx = cpui::Context::new(Theme::light());
     ctx.frame(&mut buf, &mut app);
@@ -1569,9 +1512,7 @@ fn parked_history_cutoff_and_revocation() -> Result<()> {
         .map(|i| {
             let mut g = app.games[0].clone();
             g.game_id = i;
-            for p in &mut g.participants {
-                p.game_id = i;
-            }
+            for p in &mut g.participants { p.game_id = i; }
             g.game_creation = i;
             g
         })
@@ -1606,14 +1547,10 @@ fn parked_history_cutoff_and_revocation() -> Result<()> {
             .is_some_and(|s| s.contains("截至本局 11 场") || s.contains("临时显示"))
     }));
     app.games[0].game_id += 1;
-    for p in &mut app.games[0].participants {
-        p.game_id += 1;
-    }
+    for p in &mut app.games[0].participants { p.game_id += 1; }
     assert_eq!(count(&app, 1), 1);
     app.games[0].game_id -= 1;
-    for p in &mut app.games[0].participants {
-        p.game_id -= 1;
-    }
+    for p in &mut app.games[0].participants { p.game_id -= 1; }
     app.account.push('x');
     assert_eq!(count(&app, 1), 1);
     app.account.pop();
@@ -1689,16 +1626,8 @@ fn edge_second_limit_requires_manual_retry() {
 
 #[test]
 fn temporary_page_remake_is_not_a_defeat() {
-    let p = P {
-        puuid: "player".into(),
-        game_id: 11,
-        ..Default::default()
-    };
-    let game = MatchRecord {
-        game_id: 11,
-        participants: vec![p.clone()],
-        ..Default::default()
-    };
+    let p = P { puuid: "player".into(), game_id: 11, ..Default::default() };
+    let game = MatchRecord { game_id: 11, participants: vec![p.clone()], ..Default::default() };
     let mut details = Details::new();
     core_model::ParticipantResult::Remake.write_to(&mut details, &p.puuid);
     let mut pages = Paging::default();

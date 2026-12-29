@@ -36,14 +36,14 @@ impl Dashboard {
             .games
             .iter()
             .filter_map(|m| {
-                if m.queue_id != 2400
+                if !core_model::queues::is_hex_queue(m.queue_id)
                     || m.source != "sgp"
                     || m.game_id <= 0
                     || m.game_creation <= 0
                     || m.archived_at <= 0
                     || m.game_duration <= 0
                     || m.game_version == "演示"
-                    || !matches!(m.winning_team_id, 100 | 200)
+                    || m.winning_team_id <= 0
                 {
                     return None;
                 }
@@ -51,10 +51,10 @@ impl Dashboard {
                 let p = mine.next()?;
                 (mine.next().is_none()
                     && p.game_id == m.game_id
-                    && p.platform_id == m.platform_id
+                    && core_model::same_platform(&p.platform_id, &m.platform_id)
                     && p.champion_id == hero
                     && concrete_platform(&m.platform_id).as_ref() == Some(&region)
-                    && matches!(p.team_id, 100 | 200)
+                    && p.team_id > 0
                     && p.win == (p.team_id == m.winning_team_id)
                     && [
                         p.kills,
@@ -229,6 +229,7 @@ mod tests {
         assert_eq!(metrics(&g[..10]), (6.125, 825.));
         assert_eq!(metrics(&g[10..]), (3.625, 325.));
         a.games.truncate(8);
+        a.games[6].queue_id = 2401;
         a.games[0].queue_id = 450;
         a.games[1].participants[0].puuid = "other".into();
         a.games[2].winning_team_id = 0;
@@ -314,12 +315,11 @@ mod tests {
             for _ in 0..3 {
                 ctx.frame(&mut buf, &mut a);
             }
-            assert!(
-                ctx.accessibility()
-                    .nodes
-                    .iter()
-                    .any(|(_, n)| { n.label().or(n.value()).is_some_and(|s| s == name) })
-            );
+            assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
+                n.label()
+                    .or(n.value())
+                    .is_some_and(|s| s == name)
+            }));
         }
         Ok(())
     }

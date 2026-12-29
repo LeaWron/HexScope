@@ -48,10 +48,11 @@ def git(*args):
 
 def version(tag):
     match = re.fullmatch(r"v((?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2})"
-                         r"(?:-rc\.([1-9][0-9]{0,19})(?:\.([1-9][0-9]{0,19}))?)?", tag)
+                         r"(?:-(alpha|beta|rc)\.([1-9][0-9]{0,19})(?:\.([1-9][0-9]{0,19}))?)?", tag)
     require(match, "invalid tag")
-    base, rc, revision = match.groups()
-    parts = tuple(map(int, base.split("."))) + (rc is None, int(rc or 0), int(revision or 0))
+    base, channel, number, revision = match.groups()
+    stage = {"alpha": 0, "beta": 1, "rc": 2, None: 3}[channel]
+    parts = tuple(map(int, base.split("."))) + (stage, int(number or 0), int(revision or 0))
     require(max(parts[:3]) <= 65535 and max(parts[4:]) <= 65534, "version overflow")
     return parts
 
@@ -76,7 +77,7 @@ def source(tag):
 
 
 def download(tag, folder):
-    candidate = not version(tag)[3]
+    candidate = version(tag)[3] < 3
     release = json.loads(fetch(f"{API}/releases/tags/{tag}", 2 << 20))
     require(release["tag_name"] == tag and release["draft"] is False
             and release["prerelease"] is candidate and release["published_at"]

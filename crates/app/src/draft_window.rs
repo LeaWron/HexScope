@@ -344,6 +344,7 @@ impl Dashboard {
         self.draft.cache = Some(cache);
     }
     fn render_draft(&mut self, ui: &mut Ui, book: &Book, live: Option<&Draft>) {
+        let sheet = self.balance_sheet();
         ui.set_appearance(self.mode);
         let t = ui.theme();
         let preview;
@@ -384,54 +385,43 @@ impl Dashboard {
             .p(12)
             .gap(8)
             .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .drag_window()
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        use league_bridge::DraftSide;
-                        let side = live
-                            .filter(|_| self.automation.show_draft_side)
-                            .and_then(|d| d.side);
-                        match side {
-                            Some(DraftSide::Blue) => ui.text("蓝方 · 左下").text_color(t.accent),
-                            Some(DraftSide::Red) => ui.text("红方 · 右上").text_color(t.danger),
-                            None => ui.text(if live.is_some() {
-                                "海克斯大乱斗"
-                            } else {
-                                "英雄速查"
-                            }),
-                        }
-                        .font_bold()
-                        .text_size(17);
-                        if live.is_some() && !self.draft.folded && !d.bench.is_empty() {
-                            if ui
-                                .button(if self.draft.comparison {
-                                    "返回"
-                                } else {
-                                    "比较"
-                                })
-                                .ghost()
-                                .clicked()
-                            {
-                                self.draft.comparison ^= true;
-                            }
-                        }
-                        ui.text(crate::BAND_NAMES[self.band]).muted().text_size(12);
-                        ui.spacer();
+                ui.row().w_fill().drag_window().items_center().gap(8).children(|ui| {
+                    use league_bridge::DraftSide;
+                    let side = live.filter(|_| self.automation.show_draft_side).and_then(|d| d.side);
+                    match side {
+                        Some(DraftSide::Blue) => ui.text("蓝方 · 左下").text_color(t.accent),
+                        Some(DraftSide::Red) => ui.text("红方 · 右上").text_color(t.danger),
+                        None => ui.text(if live.is_some() { "海克斯大乱斗" } else { "英雄速查" }),
+                    }
+                    .font_bold()
+                    .text_size(17);
+                    if live.is_some() && !self.draft.folded && !d.bench.is_empty() {
                         if ui
-                            .button(if self.draft.folded {
-                                "展开"
+                            .button(if self.draft.comparison {
+                                "返回"
                             } else {
-                                "收起"
+                                "比较"
                             })
                             .ghost()
                             .clicked()
                         {
-                            self.draft.folded = !self.draft.folded
+                            self.draft.comparison ^= true;
                         }
-                    });
+                    }
+                    ui.text(crate::BAND_NAMES[self.band]).muted().text_size(12);
+                    ui.spacer();
+                    if ui
+                        .button(if self.draft.folded {
+                            "展开"
+                        } else {
+                            "收起"
+                        })
+                        .ghost()
+                        .clicked()
+                    {
+                        self.draft.folded = !self.draft.folded
+                    }
+                });
                 if self.draft.comparison
                     && !self.draft.folded
                     && live.is_some()
@@ -500,7 +490,7 @@ impl Dashboard {
                             if let Some(h) = h
                                 && !self.draft.folded
                             {
-                                let balance = meta_data::mayhem_balance(&self.meta, &self.dict, id);
+                                let balance = sheet.get(&id).map_or("", String::as_str);
                                 if let Some(summary) = balance.lines().next() {
                                     ui.row().w_fill().items_center().gap(5).children(|ui| {
                                         let mut compact = t;
@@ -548,12 +538,7 @@ impl Dashboard {
                         });
                 };
                 if live.is_some() {
-                    detail(
-                        ui,
-                        d.current,
-                        current_name.as_deref().unwrap_or("当前英雄"),
-                        true,
-                    );
+                    detail(ui, d.current, current_name.as_deref().unwrap_or("当前英雄"), true);
                 } else {
                     ui.text("进入海克斯大乱斗选人后同步备选席")
                         .muted()
@@ -660,7 +645,7 @@ impl Dashboard {
             live.map_or(&[], |d| d.bench.as_slice()),
         );
         if let Some(id) = self.draft.balance {
-            let balance = meta_data::mayhem_balance(&self.meta, &self.dict, id);
+            let balance = sheet.get(&id).map_or("", String::as_str);
             if !self.draft.folded
                 && (d.current == id || focus == Some(id))
                 && !balance.is_empty()
@@ -719,8 +704,7 @@ fn draft_attached_without_popup() -> crate::Result<()> {
     app.meta.champions.push(hero);
     for (auto, visible) in [(false, false), (true, true), (true, false)] {
         app.tips.auto = auto;
-        app.draft
-            .route(Some(data.game), auto, false, None, || panic!());
+        app.draft.route(Some(data.game), auto, false, None, || panic!());
         assert_eq!(app.draft.visible, visible);
         let frame = app.attached_frame(&app.draft.feed.read().unwrap());
         assert_eq!(frame.draft.len(), 2);
@@ -868,10 +852,7 @@ fn draft_feed_yone_offscreen() -> crate::Result<()> {
             self.0.draft_window(ui);
         }
     }
-    let mut app = Preview(Dashboard::load(
-        crate::Storage::open(":memory:")?,
-        String::new(),
-    )?);
+    let mut app = Preview(Dashboard::load(crate::Storage::open(":memory:")?, String::new())?);
     let cb = app.0.draft.feed.listener();
     let mut ctx = cpui::Context::new(palette(false));
     let mut buf = cpui::Offscreen::new(374., 632., 1.)?;
@@ -885,72 +866,38 @@ fn draft_feed_yone_offscreen() -> crate::Result<()> {
         (2, true, true, false),
     ] {
         cb((game != 0).then(|| Draft {
-            side: Some(if game == 1 {
-                league_bridge::DraftSide::Red
-            } else {
-                league_bridge::DraftSide::Blue
-            }),
+            side: Some(if game == 1 { league_bridge::DraftSide::Red } else { league_bridge::DraftSide::Blue }),
             game,
             current: 777,
-            team: vec![
-                (54, false),
-                (777, true),
-                (110, false),
-                (26, false),
-                (236, false),
-            ],
+            team: vec![(54, false), (777, true), (110, false), (26, false), (236, false)],
             bench: vec![1, 7, 22, 99, 157, 64],
             cards: vec![],
         }));
         let a = &mut app.0.draft;
-        a.route(
-            a.feed.read().map(|d| d.game),
-            auto,
-            started,
-            None,
-            || panic!(),
-        );
-        println!(
-            "draft game={game} auto={auto} started={started} visible={}",
-            a.visible
-        );
+        a.route(a.feed.read().map(|d| d.game), auto, started, None, || panic!());
+        println!("draft game={game} auto={auto} started={started} visible={}", a.visible);
         assert_eq!(a.visible, expected);
         if expected {
             for enabled in [true, false, true] {
                 app.0.automation.show_draft_side = enabled;
-                for _ in 0..3 {
-                    ctx.frame(&mut buf, &mut app);
-                }
+                for _ in 0..3 { ctx.frame(&mut buf, &mut app); }
                 let tree = ctx.accessibility();
                 for (g, label) in [(1, "红方 · 右上"), (2, "蓝方 · 左下")] {
-                    let count = tree
-                        .nodes
-                        .iter()
-                        .filter(|(_, n)| n.label().or(n.value()) == Some(label))
-                        .count();
+                    let count = tree.nodes.iter().filter(|(_, n)| n.label().or(n.value()) == Some(label)).count();
                     assert_eq!(count, usize::from(enabled && game == g));
                 }
             }
-            for _ in 0..3 {
-                ctx.frame(&mut buf, &mut app);
-            }
+            for _ in 0..3 { ctx.frame(&mut buf, &mut app); }
             let tree = ctx.accessibility();
             for label in ["永恩", "封魔剑魂"] {
-                assert!(
-                    tree.nodes
-                        .iter()
-                        .any(|(_, n)| n.label().or(n.value()) == Some(label))
-                );
+                assert!(tree.nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some(label)));
             }
             if game == 1 {
                 if let Ok(dir) = std::env::var("DRAFT_PREVIEW") {
                     let mut ppm = b"P6\n374 632\n255\n".to_vec();
-                    ppm.extend(
-                        buf.snapshot()
-                            .pixels
-                            .iter()
-                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
-                    );
+                    ppm.extend(buf.snapshot().pixels.iter().flat_map(|p| {
+                        [(p >> 16) as u8, (p >> 8) as u8, *p as u8]
+                    }));
                     std::fs::write(format!("{dir}/yone.ppm"), ppm)?;
                 }
                 app.0.draft.dismiss();

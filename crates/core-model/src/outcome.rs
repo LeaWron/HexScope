@@ -43,9 +43,11 @@ pub fn compute_result(
     win: Option<bool>,
 ) -> ParticipantResult {
     use ParticipantResult::*;
-    if end_of_game_result.is_some_and(|s| s == "Abort" || s.starts_with("Abort_")) {
+    if end_of_game_result.is_some_and(is_abort) {
         Abort
-    } else if game_ended_in_early_surrender == Some(true) {
+    } else if game_ended_in_early_surrender == Some(true)
+        || end_of_game_result.is_some_and(is_remake)
+    {
         Remake
     } else if team_early_surrendered == Some(true) {
         Loss
@@ -77,9 +79,11 @@ mod tests {
     #[test]
     fn priority() {
         let yes = Some(true);
-        for end in ["Abort", "Abort_Tutorial"] {
+        for end in ["Abort", "Abort_Tutorial", "ABORT_ANTICHEAT", "aBoRt"] {
             assert_eq!(compute_result(Some(end), yes, yes, yes), Abort)
         }
+        assert_eq!(compute_result(Some("REMAKE"), None, None, yes), Remake);
+        assert_eq!(compute_result(Some("ABORT_ANTICHEAT"), None, None, yes), Abort);
         assert_eq!(compute_result(None, None, yes, yes), Loss);
         assert_eq!(compute_result(None, None, None, None), Unknown);
         for (result, win) in [
@@ -123,4 +127,21 @@ mod tests {
         Unknown.write_to(&mut d, &p.puuid);
         assert_eq!(participant_result(&p, Some(&d)), Unknown);
     }
+}
+
+pub fn is_remake(s: &str) -> bool {
+    let mut words = s.split('_');
+    !words.clone().any(|w| w.eq_ignore_ascii_case("NOT"))
+        && words.any(|w| w.eq_ignore_ascii_case("REMAKE"))
+}
+
+pub fn is_abort(s: &str) -> bool {
+    s.split_once('_').map_or(s, |(prefix, _)| prefix).eq_ignore_ascii_case("abort")
+}
+
+#[test]
+fn remake_tokens() {
+    assert!(!is_remake("NOT_REMAKE"));
+    assert!(!is_remake("PREMAKE"));
+    assert!(is_remake("Game_Remake"));
 }

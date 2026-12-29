@@ -34,16 +34,12 @@ impl Rollback {
             .zip(cards)
             .filter(|(id, c)| **id != c.id)
             .count();
-        // An identical row still offers the supposedly held card. A one-slot
-        // reroll is weaker evidence: restrict it to the same uninterrupted
-        // offer interval as Rounds::estimate, with no live phase change.
-        changed == 0
-            || (changed == 1
-                && revision == self.revision
-                && at
-                    .checked_duration_since(self.pressed)
-                    .is_some_and(|age| age < Duration::from_secs(2))
-                && self.signal == signal.map(|(level, dead, _)| (level, dead)))
+        changed <= 1
+            && revision == self.revision
+            && at
+                .checked_duration_since(self.pressed)
+                .is_some_and(|age| age < Duration::from_secs(2))
+            && self.signal == signal.map(|(level, dead, _)| (level, dead))
     }
 }
 struct Press {
@@ -64,12 +60,131 @@ pub(in super::super) enum Evidence {
     Stable(Vec<Choice>),
 }
 
-fn target(id: i64) -> Option<&'static str> {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Transform {
+    One(&'static str),
+    All,
+    Random,
+}
+pub(super) fn transform(a: &core_model::Asset) -> Option<Transform> {
+    use Transform::*;
+    let summary = a
+        .summary
+        .split_once('·')
+        .map_or(a.summary.as_str(), |(_, s)| s);
+    let name = a.name.trim().to_lowercase().replace(['：', ':'], "");
+    if matches!(name.as_str(), "潘朵拉的盒子" | "潘多拉的盒子" | "pandora's box") {
+        return Some(All);
+    }
+    // Keep the effect and its target together. A separate mention of an
+    // augment must not turn a random currency reward into a tier change.
+    for field in [&a.description[..], summary, &a.name] {
+        let lower = field.to_lowercase();
+        for text in lower.split(['，', ',', '。', '.', ';', '；', '\n']) {
+            let has_augment = |s: &str| {
+                s.contains("强化符文")
+                    || s.trim_end().ends_with("强化")
+                    || s.split(|c: char| !c.is_alphabetic())
+                        .any(|word| matches!(word, "augment" | "augments"))
+            };
+            if !has_augment(text) {
+                continue;
+            }
+            if text.contains("所有强化符文变为") || text.contains("pandora") {
+                return Some(All);
+            }
+            if text.contains("金→彩") {
+                return Some(One("prismatic"));
+            }
+            if text.contains("银→金") {
+                return Some(One("gold"));
+            }
+            if text.contains("高一阶的随机强化符文") {
+                return match a.rarity.as_deref() {
+                    Some("silver") => Some(One("gold")),
+                    Some("gold") => Some(One("prismatic")),
+                    _ => fallback(a.id).or(Some(Random)),
+                };
+            }
+            for (zh, en, effect) in [
+                ("混沌", "chaos", Random),
+                ("棱彩", "prismatic", One("prismatic")),
+                ("黄金", "gold", One("gold")),
+                ("白银", "silver", One("silver")),
+            ] {
+                let granted = text.match_indices(zh).any(|(i, _)| {
+                    let mut before = text[..i].trim_end();
+                    while let Some(rest) = ["的", "随机", "1个", "一个", "一枚", "一张", "个"]
+                        .iter()
+                        .find_map(|suffix| before.strip_suffix(suffix))
+                    {
+                        before = rest.trim_end();
+                    }
+                    let noun = text[i + zh.len()..]
+                        .trim_start_matches('阶')
+                        .trim_start_matches('的');
+                    let action = [
+                        "随机获得", "获得", "质变为", "质变", "升级为", "变为", "替换为", "转化为", "换成",
+                    ]
+                    .iter()
+                    .any(|verb| before.ends_with(verb));
+                    action && noun
+                        .strip_prefix("强化符文")
+                        .or_else(|| noun.strip_prefix("强化"))
+                        .is_some_and(|tail| tail.trim().is_empty())
+                });
+                let english = text.match_indices(en).any(|(i, _)| {
+                    let before = &text[..i];
+                    let after = &text[i + en.len()..];
+                    if before.ends_with("augment to ") && after.trim().is_empty() {
+                        return before.contains("upgrade ") || before.contains("transmute ");
+                    }
+                    (before.ends_with("random ") || before.ends_with("transmute ")
+                        || before.ends_with("upgrade to ") || before.ends_with("augment to "))
+                        && [" augment", " tier augment", "-tier augment"].iter().any(|noun| {
+                            after.strip_prefix(noun).is_some_and(|tail| {
+                                !tail.trim_start_matches('s').starts_with(char::is_alphabetic)
+                            })
+                        })
+                });
+                if granted || english || text.trim_end().ends_with(&format!("强化符文升级为{zh}阶")) {
+                    return Some(effect);
+                }
+            }
+        }
+    }
+    match name.as_str() {
+        "质变黄金阶" | "transmute gold" => Some(One("gold")),
+        "质变棱彩阶" | "棱彩盒" | "transmute prismatic" => Some(One("prismatic")),
+        "质变混沌" | "transmute chaos" => Some(Random),
+        _ => fallback(a.id),
+    }
+}
+fn fallback(id: i64) -> Option<Transform> {
+    use Transform::*;
     match id {
-        1237 => Some("gold"),
-        1238 | 12317 => Some("prismatic"),
+        1237 => Some(One("gold")),
+        1238 => Some(One("prismatic")),
+        12317 => Some(All),
+        1243 => Some(Random),
         _ => None,
     }
+}
+pub(super) fn kind(d: &MetaSnapshot, id: i64) -> Option<Transform> {
+    d.assets
+        .iter()
+        .find(|a| a.id == id && a.icon.starts_with("augment/"))
+        .and_then(transform)
+        .or_else(|| fallback(id))
+}
+pub(super) struct Mark {
+    window: Window,
+    offer_epoch: u64,
+    pub(super) id: i64,
+    row: Vec<i64>,
+    rounds: rounds::Rounds,
+    previous: Option<Window>,
+    empty: bool,
 }
 fn tier(d: &MetaSnapshot, id: i64) -> Option<&str> {
     d.assets
@@ -79,9 +194,12 @@ fn tier(d: &MetaSnapshot, id: i64) -> Option<&str> {
         .as_deref()
 }
 fn upgrade(d: &MetaSnapshot, source: i64, ids: &[i64]) -> bool {
-    target(source).is_some_and(|t| {
-        !ids.is_empty() && ids.iter().all(|&id| id != source && tier(d, id) == Some(t))
-    })
+    let t = match kind(d, source) {
+        Some(Transform::One(t)) => t,
+        Some(Transform::All) => "prismatic",
+        _ => return false,
+    };
+    !ids.is_empty() && ids.iter().all(|&id| id != source && tier(d, id) == Some(t))
 }
 
 pub(super) fn transformed(d: &MetaSnapshot, old: &[i64], next: &[i64]) -> bool {
@@ -89,13 +207,86 @@ pub(super) fn transformed(d: &MetaSnapshot, old: &[i64], next: &[i64]) -> bool {
         return false;
     }
     let i = old.len() - 1;
-    if old[i] == 12317 {
-        return upgrade(d, 12317, next) && next.iter().all(|x| !old.contains(x));
+    if kind(d, old[i]) == Some(Transform::All) {
+        return upgrade(d, old[i], next) && next.iter().all(|x| !old.contains(x));
     }
     old[..i] == next[..i] && upgrade(d, old[i], &next[i..])
 }
 
+impl Mark {
+    fn follow_offer(&mut self, w: Window, revision: u64, ids: &[i64]) -> bool {
+        if self.window != w || self.offer_epoch != revision || !ids.contains(&self.id)
+            || ids.len() != self.row.len()
+            || ids.iter().zip(&self.row).filter(|(a, b)| a != b).count() > 1
+        {
+            return false;
+        }
+        self.row.copy_from_slice(ids);
+        self.empty = false;
+        true
+    }
+}
+
 impl Session {
+    pub(in super::super) fn click_hint(&mut self, d: &MetaSnapshot, id: i64, shown: &[i64]) {
+        let Some((_, w, row)) = self.live.clone().filter(|(at, w, row)| {
+            self.window == Some(*w)
+                && at.elapsed() < overlay_ocr::CHOICE_TTL
+                && id > 0
+                && row == shown && row.contains(&id)
+        }) else {
+            return;
+        };
+        if resolve(d, &id.to_string()) != Some(id) {
+            return;
+        }
+        self.clicks.pending = None;
+        self.rollback = None;
+        if self.mark.as_mut().is_some_and(|m| !m.follow_offer(w, self.revision, &row)) {
+            self.mark = None;
+        }
+        if self.current.held.contains(&id) && !self.mark.as_ref().is_some_and(|m| m.id == id) {
+            return;
+        }
+        if let Some(m) = self.mark.take() {
+            if let Some(c) = self.history.pop() {
+                if let Some(book) = &self.book {
+                    book.correct(&self.current.held, &c.before.held)
+                }
+                if self.current.mage != c.before.mage {
+                    self.inventory.revoke();
+                }
+                self.current = c.before;
+                self.auto = m.rounds;
+                self.provisional = m.previous;
+            }
+            if m.id == id {
+                return;
+            }
+        }
+        let mark = Mark {
+            offer_epoch: self.revision,
+            window: w,
+            id,
+            row,
+            rounds: self.auto.clone(),
+            previous: self.provisional,
+            empty: false,
+        };
+        let mut held = self.current.held.clone();
+        if held.last().is_some_and(|&src| {
+            matches!(kind(d, src), Some(Transform::One(_))) && upgrade(d, src, &[id])
+        }) {
+            held.pop();
+        }
+        held.push(id);
+        if self.apply_from(d, held, false, true) {
+            self.mark = Some(mark);
+            self.provisional = Some(w);
+            self.history.last_mut().unwrap().hint = Some("选卡".into());
+        }
+    }
+
     pub(super) fn input(&mut self, input: Option<(bool, f32, f32)>, now: Instant) {
         let Some((down, x, y)) = input else {
             self.clicks = Clicks::default();
@@ -115,10 +306,9 @@ impl Session {
             return;
         }
         self.clicks.pending = None;
-        if let Some((at, w, ids)) = &self.live
-            && !self.paused
+        if self.mark.is_none()
+            && let Some((at, w, ids)) = &self.live
             && self.window == Some(*w)
-            && !self.shop_open(*w)
             && now
                 .checked_duration_since(*at)
                 .is_some_and(|age| age < overlay_ocr::CHOICE_TTL)
@@ -149,11 +339,7 @@ impl Session {
         frame: &Evidence,
     ) {
         let Some((at, w, r)) = sample.filter(|(t, w, r)| {
-            self.window == Some(*w)
-                && !self.paused
-                && !self.shop_open(*w)
-                && self.revision == *r
-                && t.elapsed() < overlay_ocr::CHOICE_TTL
+            self.window == Some(*w) && self.revision == *r && t.elapsed() < overlay_ocr::CHOICE_TTL
         }) else {
             self.clicks = Clicks::default();
             return;
@@ -177,6 +363,19 @@ impl Session {
             }
             _ => vec![],
         };
+        if let Some(m) = &mut self.mark {
+            let end = match frame {
+                Evidence::Empty => std::mem::replace(&mut m.empty, true),
+                Evidence::Stable(_) => {
+                    let ids = cards.iter().map(|c| c.id).collect::<Vec<_>>();
+                    !m.follow_offer(w, r, &ids)
+                }
+                _ => false,
+            };
+            if end {
+                self.mark = None;
+            }
+        }
         if !cards.is_empty()
             && let Some(saved) = self.rollback.take()
             && saved.window == w
@@ -211,11 +410,14 @@ impl Session {
                 Evidence::Empty => true,
                 Evidence::Candidate(ids) => {
                     (!p.empty && ids == &p.row)
-                        || (at > p.at && p.id != 12317 && upgrade(d, p.id, ids))
+                        || (at > p.at
+                            && kind(d, p.id) != Some(Transform::All)
+                            && upgrade(d, p.id, ids))
                 }
                 Evidence::Stable(row) => {
                     let ids = row.iter().map(|c| c.id).collect::<Vec<_>>();
-                    if at > p.at && upgrade(d, p.id, &ids) && p.id != 12317 {
+                    if at > p.at && upgrade(d, p.id, &ids) && kind(d, p.id) != Some(Transform::All)
+                    {
                         accept = true;
                         false
                     } else {
@@ -247,7 +449,7 @@ impl Session {
         };
         let mut next = self.current.held.clone();
         if let Some(&source) = next.last()
-            && matches!(source, 1237 | 1238)
+            && matches!(kind(d, source), Some(Transform::One(_)))
             && upgrade(d, source, &[id])
         {
             next.pop();
@@ -256,35 +458,27 @@ impl Session {
         if self.apply_from(d, next, false, true) {
             self.rollback = Some(backup);
             self.provisional = Some(w);
-            self.board.offer = None;
 
             self.history.last_mut().unwrap().hint = Some("选卡".into());
         }
-    }
-
-    pub(super) fn board_expected(&self, w: Window) -> Vec<i64> {
-        let held = &self.current.held;
-        // A Tab-confirmed transform can itself be replaced before the next
-        // observation. Keep checking the row and the other retained slots.
-        if (held.len() == 1
-            && (self.provisional == Some(w) || matches!(held[0], 1237 | 1238 | 1243 | 12317)))
-            || held.last() == Some(&12317)
-        {
-            return vec![];
-        }
-        held.clone()
     }
 }
 
 #[cfg(windows)]
 impl Work {
-    pub(in super::super) fn watch_clicks(&self) {
+    pub(in super::super) fn watch_clicks(&self, hints: mpsc::Receiver<(i64, Vec<i64>)>) {
+        let screen = Screen::new();
         while self.valid() {
             {
                 let mut s = self.session.lock().unwrap();
-                let win = s
-                    .window
-                    .filter(|_| s.clicks.watching || s.clicks.pending.is_some());
+                while let Ok((id, row)) = hints.try_recv() {
+                    if s.window.is_some() && s.window == foreground(&screen) {
+                        s.click_hint(&self.dict, id, &row);
+                    }
+                }
+                let win = s.window.filter(|_| {
+                    self.context.compatible && (s.clicks.watching || s.clicks.pending.is_some())
+                });
                 if let Some(w) = win {
                     s.input(overlay_ocr::screen::choice_button(w), Instant::now());
                 } else {
@@ -355,6 +549,8 @@ mod tests {
             })
             .collect();
         for case in [
+            "focus",
+            "expired-identical",
             "reroll",
             "four",
             "confirmed",
@@ -376,20 +572,29 @@ mod tests {
             select(&mut s, &d);
             assert_eq!(s.current.held, [10]);
             assert!(s.book.as_ref().unwrap().label(10).is_some());
-            ids[0] = 11;
+            if !matches!(case, "focus" | "expired-identical") {
+                ids[0] = 11;
+            }
             match case {
-                "confirmed" => {
-                    s.board.enabled = true;
-                    s.board.bound = Some(WIN);
-                    s.slots(&d, [Some(10), None, None, None]);
+                "focus" => {
+                    assert!(s.rollback.is_some() && s.provisional.is_some());
+                    s.transition(None);
+                    assert!(s.rollback.is_none() && s.provisional.is_none());
+                    s.transition(Some(WIN));
                 }
-                "later" => s.rollback.as_mut().unwrap().pressed -= Duration::from_secs(3),
+                "confirmed" => {
+                    s.rollback = None;
+                }
+                "later" | "expired-identical" => s.rollback.as_mut().unwrap().pressed -= Duration::from_secs(3),
                 "next" => pulse(&mut s, 60., 7, true),
                 "new-row" => ids[1] = 6,
                 "manual" => assert!(s.apply(&d, vec![5], true)),
                 _ => {}
             }
             frame(&mut s, &d, &ids);
+            if matches!(case, "focus" | "expired-identical") {
+                assert_eq!(s.history.len(), 1);
+            }
             println!(
                 "{case}: held={:?} round={:?} sample={:?}",
                 s.current.held,

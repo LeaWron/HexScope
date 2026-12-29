@@ -6,26 +6,23 @@ use skin::palette;
 mod tray;
 #[cfg(windows)]
 mod window_icon;
-fn platform_code(raw: &str) -> String {
-    let id = raw.trim().to_ascii_uppercase();
-    let platform = ["TENCENT_", "TENCENT-", "CN_", "CN-"]
-        .iter()
-        .find_map(|prefix| id.strip_prefix(prefix))
-        .unwrap_or(&id);
-    platform.to_owned()
-}
-// Only known mainland regions accept a prefixed alias. Other platform
-// codes must be literal ASCII alphanumerics, as in bridge player search.
+use core_model::canonical_platform_key as platform_code;
+
 fn concrete_platform(raw: &str) -> Option<String> {
     let code = platform_code(raw);
-    if matches!(
-        code.as_str(),
-        "" | "UNKNOWN" | "TENCENT" | "0" | "NULL" | "NONE" | "UNDEFINED"
-    ) || (region_label(raw) == raw && !raw.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
-        return None;
+    (core_model::same_platform(raw, raw)
+        && !matches!(code.as_str(), "UNKNOWN" | "0" | "NULL" | "NONE" | "UNDEFINED"))
+        .then_some(code)
+}
+
+#[test]
+fn platform_aliases_respect_operator() {
+    assert_eq!(concrete_platform("NA"), Some("NA1".into()));
+    let cn = concrete_platform("TENCENT_PBE").unwrap();
+    for riot in ["PBE", "PBE1"] {
+        assert_ne!(cn, concrete_platform(riot).unwrap());
     }
-    Some(code)
+    assert!(concrete_platform("CN_UNKNOWN").is_none());
 }
 fn region_label(raw: &str) -> &str {
     match platform_code(raw).as_str() {
@@ -215,6 +212,16 @@ mod network;
 mod pairs;
 mod sync;
 const BAND_NAMES: [&str; 4] = ["全分段", "娱乐段", "中分段", "高分段"];
+fn available_band(meta: &MetaSnapshot, selected: usize) -> usize {
+    if !stats_rows(meta, selected).is_empty() {
+        selected
+    } else if meta.champions.is_empty() && !stats_rows(meta, 3).is_empty() {
+        3
+    } else {
+        0
+    }
+}
+
 fn stats_rows(meta: &MetaSnapshot, band: usize) -> &[ChampionMeta] {
     if band == 0 {
         &meta.champions
@@ -346,6 +353,11 @@ impl Dashboard {
         }
         app.analyze();
         Ok(app)
+    }
+
+    fn balance_sheet(&self) -> std::collections::BTreeMap<i64, String> {
+        let dir = std::path::Path::new(&self.path).parent().unwrap_or_else(|| std::path::Path::new(""));
+        meta_data::balance_sheet(dir, &self.meta, &self.dict)
     }
 
     fn load(db: Storage, path: String) -> Result<Self> {
@@ -500,7 +512,7 @@ impl Dashboard {
         }
         let time = self.games[self.index].game_creation;
         for m in &self.games {
-            if m.platform_id == self.games[self.index].platform_id && m.game_creation < time {
+            if core_model::same_platform(&m.platform_id, &self.games[self.index].platform_id) && m.game_creation < time {
                 graph.add(m)
             }
         }
@@ -565,10 +577,7 @@ fn offline() -> Result<()> {
     assert_eq!(app.games.len(), 8);
     assert!(app.games[0].participants.iter().all(|p| p.spell1_casts > 0));
     assert_eq!(app.games[0].participants.len(), 10);
-    assert!(
-        app.archive_groups
-            .contains_key(&app.games[0].participants[0].puuid)
-    );
+    assert!(app.archive_groups.contains_key(&app.games[0].participants[0].puuid));
     assert_eq!(app.meta.champions.len(), 12);
     Ok(())
 }
@@ -687,7 +696,7 @@ impl Dashboard {
                     }
                     self.replay.connect(&region);
                     if let Some(card) = &mut self.connected
-                        && card.region == region
+                        && core_model::same_platform(&card.region, &region)
                     {
                         card.name = name;
                     } else {
@@ -742,7 +751,7 @@ impl Dashboard {
                     self.details.take();
                     self.live_details.take();
                     self.games
-                        .retain(|g| g.platform_id != m.platform_id || g.game_id != m.game_id);
+                        .retain(|g| !core_model::same_platform(&g.platform_id, &m.platform_id) || g.game_id != m.game_id);
                     self.games.push(m);
                 }
                 _ => {}
@@ -760,11 +769,7 @@ impl Dashboard {
     fn with_pick_key(&mut self, run: impl FnOnce(&mut Self)) {
         // A reconnect can publish a local binding before the old roster's
         // removal reaches the UI. Only the bridge can certify frame zero.
-        let Some(key) = self
-            .worker
-            .as_ref()
-            .and_then(|w| w.local_pick_key(&self.account))
-        else {
+        let Some(key) = self.worker.as_ref().and_then(|w| w.local_pick_key(&self.account)) else {
             run(self);
             return;
         };
@@ -934,7 +939,7 @@ impl App for Dashboard {
                     let mut enable = false;
                     match self.page {
                         0 => self.heroes(ui, content_width - 28.),
-                        3 => self.mage.show(ui),
+                        3 => self.mage.show(ui, &self.dict.assets),
                         4 => self.settings(ui),
                         1 => enable = self.match_page(ui),
                         5 => self.full_review(ui),
@@ -974,9 +979,7 @@ impl Dashboard {
             if self.page == 4 {
                 self.settings_nav = settings::Navigation::default();
             }
-            if previous == 5 {
-                self.leave_review();
-            }
+            if previous == 5 { self.leave_review(); }
             if previous == 2 {
                 self.leave_players();
             }
@@ -986,9 +989,7 @@ impl Dashboard {
             self.previous_player = None;
             self.selected = None;
         }
-        if previous != 5 && self.page == 5 {
-            self.resume_review();
-        }
+        if previous != 5 && self.page == 5 { self.resume_review(); }
         if previous != 2 && self.page == 2 {
             self.resume_players();
         }
@@ -1051,17 +1052,9 @@ impl Dashboard {
         });
         let names = self.names(kind, &r.ids);
         ui.row().w_fill().gap(6).items_center().children(|ui| {
-            let (_, label) = ui
-                .row()
-                .w_fill()
-                .items_center()
-                .children_with_response(|ui| {
-                    ui.text(&names)
-                        .w_fill()
-                        .truncate()
-                        .font_semibold()
-                        .text_size(13);
-                });
+            let (_, label) = ui.row().w_fill().items_center().children_with_response(|ui| {
+                ui.text(&names).w_fill().truncate().font_semibold().text_size(13);
+            });
             ui.tooltip(&label, &names);
             if r.games > 0 {
                 ui.text(games_label(r.games)).muted();
@@ -1071,10 +1064,7 @@ impl Dashboard {
             if special && !joint::public_row(self, r) {
                 return;
             }
-            if let Some(p) = r
-                .pick_rate
-                .filter(|v| r.games > 0 && (0.0..=100.).contains(v))
-            {
+            if let Some(p) = r.pick_rate.filter(|v| r.games > 0 && (0.0..=100.).contains(v)) {
                 ui.text(format!("选取率 {p:.2}%")).muted();
             }
             if special {
@@ -1087,6 +1077,7 @@ impl Dashboard {
     }
     fn heroes(&mut self, ui: &mut Ui, width: f32) {
         let t = ui.theme();
+        self.band = available_band(&self.meta, self.band);
         let version = self.meta.patch_version.trim().to_owned();
         let mut parts = version.trim_start_matches('v').split('.');
         let valid = parts
@@ -1094,7 +1085,7 @@ impl Dashboard {
             .and_then(|n| n.parse::<u32>().ok())
             .is_some_and(|n| n > 0)
             && parts.next().is_some_and(|n| n.parse::<u32>().is_ok())
-            && !stats_rows(&self.meta, 0).is_empty();
+            && !self.band_rows().is_empty();
         ui.row().gap(8).children(|ui| {
             self.sync_button(ui);
             ui.text("海克斯大乱斗").font_semibold();
@@ -1107,8 +1098,7 @@ impl Dashboard {
                 }
             }
             if valid {
-                ui.text(format!("ARAMKit · {version} {}", self.meta.kit.date))
-                    .muted();
+                ui.text(format!("ARAMKit · {version} {}", self.meta.kit.date)).muted();
             }
         });
         self.sync_feedback(ui);
@@ -1118,18 +1108,12 @@ impl Dashboard {
             return;
         }
         let selected = self.band_rows().get(self.hero).map(|h| h.id);
-        if self.meta.bands.is_empty() {
-            ui.text("同步最新数据后可切换分段").muted();
-        } else {
+        if !self.meta.champions.is_empty() && !stats_rows(&self.meta, 3).is_empty() {
             let previous = self.band;
             ui.row().gap(4).children(|ui| {
                 for (band, label) in [(0, "全分段"), (3, "高分段")] {
                     let button = ui.button(label).small();
-                    let button = if self.band == band {
-                        button.primary()
-                    } else {
-                        button
-                    };
+                    let button = if self.band == band { button.primary() } else { button };
                     if button.clicked() {
                         self.band = band;
                     }
@@ -1153,7 +1137,9 @@ impl Dashboard {
         let rows: Vec<_> = champions
             .iter()
             .enumerate()
-            .filter(|(_, h)| query.is_empty() || self.champion_matches(h.id, query))
+            .filter(|(_, h)| {
+                query.is_empty() || self.champion_matches(h.id, query)
+            })
             .map(|(i, _)| i)
             .collect();
         if !rows.contains(&self.hero) {
@@ -1440,7 +1426,8 @@ fn region_sidebar() -> Result<()> {
     // The active history tab can repeat the account name outside the sidebar.
     let sidebar_has = |ctx: &cpui::Context, label: &str| {
         ctx.accessibility().nodes.iter().any(|(_, n)| {
-            n.label().or(n.value()) == Some(label) && n.bounds().is_some_and(|r| r.x0 < 174.)
+            n.label().or(n.value()) == Some(label)
+                && n.bounds().is_some_and(|r| r.x0 < 174.)
         })
     };
     let tree = ctx.accessibility();

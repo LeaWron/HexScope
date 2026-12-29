@@ -78,6 +78,7 @@ impl Dashboard {
             self.tips.focus = None;
         }
         let Some(id) = self.tips.focus else { return };
+        let sheet = self.balance_sheet();
         let width = (ui.window_size().0 - 40.).clamp(260., 450.);
         let mut focus = id;
         ui.sheet(POPUP)
@@ -139,7 +140,7 @@ impl Dashboard {
                                 .when_some(full, |el, text| el.tooltip(text));
                         });
                         ui.text(summary(x)).text_size(13);
-                        for line in meta_data::mayhem_balance(&self.meta, &self.dict, x).lines() {
+                        for line in sheet.get(&x).map_or("", String::as_str).lines() {
                             ui.text(line).w_fill().text_size(13).muted();
                         }
                     }

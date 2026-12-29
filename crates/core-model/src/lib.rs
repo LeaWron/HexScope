@@ -1,3 +1,5 @@
+mod platform;
+pub use platform::*;
 pub mod queues;
 pub use queues::*;
 mod outcome;
@@ -15,6 +17,11 @@ pub struct MatchRecord {
     pub source: String,
     pub archived_at: i64,
     pub participants: Vec<ParticipantRecord>,
+}
+impl MatchRecord {
+    pub fn excluded_from_analysis(&self) -> bool {
+        self.participants.iter().any(|p| p.excluded_from_analysis)
+    }
 }
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize, Debug)]
 pub struct ParticipantRecord {
@@ -57,6 +64,8 @@ pub struct ParticipantRecord {
     pub riot_tag: String,
     pub team_id: i64,
     pub win: bool,
+    #[serde(default)]
+    pub placement: Option<u8>,
     pub champion_id: i64,
     pub champion_level: i64,
     pub kills: i64,
@@ -114,8 +123,10 @@ pub struct KitStats {
 }
 impl KitStats {
     pub fn sync_date(&self) -> &str {
-        if self.bands.get("high").is_some_and(|rows| {
-            !rows.is_empty() && rows.values().all(|h| h.special_items.is_some())
+        if ["high", "all"].iter().any(|&band| {
+            self.bands.get(band).is_some_and(|rows| {
+                !rows.is_empty() && rows.values().all(|h| h.special_items.is_some())
+            })
         }) {
             &self.date
         } else {
@@ -123,6 +134,7 @@ impl KitStats {
         }
     }
 }
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KitChampion {
     pub augments: Vec<KitAugment>,
@@ -315,12 +327,35 @@ fn read_equipment_map<'de, D: serde::Deserializer<'de>>(
 pub type Details = std::collections::BTreeMap<String, std::collections::BTreeMap<String, f64>>;
 pub type RoleDetails =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+pub fn interrupted_result(value: &serde_json::Value) -> Option<ParticipantResult> {
+    let mut remake = false;
+    for key in [
+        MATCH_RESULT,
+        "result",
+        "endOfGameResult",
+        "end_of_game_result",
+    ] {
+        let field = &value[key];
+        if field.as_str().is_some_and(is_abort)
+            || field.as_f64() == Some(ParticipantResult::Abort.code() as f64)
+        {
+            return Some(ParticipantResult::Abort);
+        }
+        remake |= field.as_str().is_some_and(is_remake)
+            || field.as_f64() == Some(ParticipantResult::Remake.code() as f64);
+    }
+    (remake
+        || ["gameEndedInEarlySurrender", "game_ended_in_early_surrender"]
+            .iter()
+            .any(|&key| value[key] == true || value[key].as_f64() == Some(1.0)))
+    .then_some(ParticipantResult::Remake)
+}
+
 pub fn excluded_from_analysis(game: &serde_json::Value, player: &serde_json::Value) -> bool {
     game["gameType"].as_str() != Some("MATCHED_GAME")
-        || game["endOfGameResult"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("Abort_"))
-        || player["gameEndedInEarlySurrender"].as_bool() == Some(true)
+        || [game, player, &player["stats"]]
+            .into_iter()
+            .any(|v| interrupted_result(v).is_some())
 }
 
 pub fn details(raw: &[u8]) -> serde_json::Result<Details> {
@@ -402,8 +437,13 @@ fn extract_value(
                 }
             }
         }
-        if keep(MATCH_RESULT) && !row.contains_key(MATCH_RESULT) {
+        if keep(MATCH_RESULT) {
             let stats = p.get("stats").unwrap_or(p);
+            let interrupted = [root, game, p, stats].into_iter()
+                .filter_map(interrupted_result).max_by_key(|r| r.code());
+            if let Some(result) = interrupted {
+                row.insert(MATCH_RESULT.into(), result.code() as f64);
+            }
             let result = compute_result(
                 game["endOfGameResult"]
                     .as_str()
@@ -412,7 +452,7 @@ fn extract_value(
                 stats["teamEarlySurrendered"].as_bool(),
                 stats["win"].as_bool(),
             );
-            if result != ParticipantResult::Unknown {
+            if result != ParticipantResult::Unknown && !row.contains_key(MATCH_RESULT) {
                 row.insert(MATCH_RESULT.into(), result.code() as f64);
             }
         }

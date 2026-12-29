@@ -12,7 +12,7 @@ fn card_stats(
     data: &core_model::KitChampion,
 ) -> std::collections::HashMap<i64, String> {
     let mut out = std::collections::HashMap::new();
-    if s.source != "aramkit" || h.games == 0 || !(0.0..=100.).contains(&h.win_rate) {
+    if !crate::metaui::has_augment_stats(s) || h.games == 0 || !(0.0..=100.).contains(&h.win_rate) {
         return out;
     }
     let mut rows = vec![];
@@ -106,11 +106,7 @@ impl Pick {
         if self.rank == 0 {
             return self.label.into();
         }
-        let text = if detail {
-            self.caption()
-        } else {
-            self.recommendation.into()
-        };
+        let text = if detail { self.caption() } else { self.recommendation.into() };
         format!("第{}名 · {text}", self.rank)
     }
     pub(crate) fn caption(&self) -> String {
@@ -149,22 +145,20 @@ pub(crate) struct Gear {
 }
 
 // Symmetric pairs from the zh_CN kiwi entries in 海克斯复验.csv.
+const RULES: &[(i64, &str)] = &[
+    (1047, "关键暴击"), (1068, "循环往复"), (1048, "珠光护手"),
+    (1098, "急急小子"), (1388, "无限循环往复"), (1004, "回归基本功"),
+    (3055, "终极循环往复"), (1390, "超凡邪恶"),
+];
+fn rule_name(id: i64, fallback: &str) -> &str {
+    RULES.iter().find(|r| r.0 == id).map_or(fallback, |r| r.1)
+}
 fn supported(id: i64, name: &str, desc: &str) -> bool {
-    if desc.contains("待确认") || desc.contains('@') {
+    if desc.is_empty() || desc.contains("待确认") || desc.contains('@') {
         return false;
     }
-    let expected = match name {
-        "关键暴击" => 1047,
-        "循环往复" => 1068,
-        "珠光护手" => 1048,
-        "急急小子" => 1098,
-        "无限循环往复" => 1388,
-        "回归基本功" => 1004,
-        "终极循环往复" => 3055,
-        "超凡邪恶" => 1390,
-        _ => id,
-    };
-    if id != expected {
+    let name = rule_name(id, name);
+    if RULES.iter().any(|r| r.1 == name && r.0 != id) {
         return false;
     }
     match name {
@@ -215,7 +209,7 @@ fn pair(a: &str, b: &str) -> Option<(i8, &'static str)> {
     None
 }
 
-// Require the sampled kiwi ID and title. New rules also require the synced
+// Require the sampled kiwi ID. New rules also require the synced
 // tooltip to corroborate the mechanism (海克斯复验.csv, 2026-12-24).
 fn timing(d: &MetaSnapshot, id: i64, name: &str, round: Option<u8>) -> (i8, &'static str) {
     let Some(r @ 1..=4) = round else {
@@ -228,9 +222,12 @@ fn timing(d: &MetaSnapshot, id: i64, name: &str, round: Option<u8>) -> (i8, &'st
     else {
         return (0, "");
     };
+    if a.name.trim() != name || name.is_empty() || a.description.contains('@') || a.description.contains("待确认") {
+        return (0, "");
+    }
     let desc = &a.description;
-    let (early, late) = match (id, name) {
-        (1390, "超凡邪恶")
+    let (early, late) = match id {
+        1390
             if desc.contains("永久获得") && desc.contains("法术强度") && desc.contains("技能") =>
         {
             if r == 2 {
@@ -241,16 +238,16 @@ fn timing(d: &MetaSnapshot, id: i64, name: &str, round: Option<u8>) -> (i8, &'st
                 "末轮靠技能伤害叠法强的时间较少",
             )
         }
-        (1388, "无限循环往复") if desc.contains("每次参与击杀") && desc.contains("技能急速") => {
+        1388 if desc.contains("每次参与击杀") && desc.contains("技能急速") => {
             ("早拿可多次参与击杀叠急速", "末轮参与击杀叠急速的机会较少")
         }
-        (1154, "海牛阿福的勇士") if desc.contains("任务：参与击杀") && desc.contains("金铲铲") => {
+        1154 if desc.contains("任务：参与击杀") && desc.contains("金铲铲") => {
             (
                 "早拿有更多时间参与击杀换金铲铲",
                 "末轮参与击杀任务可能来不及完成",
             )
         }
-        (1353, "坦克引擎")
+        1353
             if desc.contains("参与击杀")
                 && desc.contains("最大生命值")
                 && desc.contains("阵亡时损失") =>
@@ -260,7 +257,7 @@ fn timing(d: &MetaSnapshot, id: i64, name: &str, round: Option<u8>) -> (i8, &'st
                 "末轮叠生命机会少，阵亡还会掉层",
             )
         }
-        (1373, "缩小引擎")
+        1373
             if desc.contains("参与击杀")
                 && desc.contains("技能急速")
                 && desc.contains("移动速度")
@@ -271,13 +268,13 @@ fn timing(d: &MetaSnapshot, id: i64, name: &str, round: Option<u8>) -> (i8, &'st
                 "末轮叠急速和移速机会少，阵亡还会掉层",
             )
         }
-        (3053, "热舞怪兽") if desc.contains("参与击杀") && desc.contains("永久提升") => {
+        3053 if desc.contains("参与击杀") && desc.contains("永久提升") => {
             (
                 "早拿可多次参与击杀永久强化技能效果",
                 "末轮参与击杀强化技能的机会较少",
             )
         }
-        (2100, "急速之追求") | (2116, "威能之追求") | (2055, "多重射击")
+        2100 | 2116 | 2055
             if desc.contains("任务：用") && desc.contains("命中敌方英雄") =>
         {
             (
@@ -310,11 +307,10 @@ fn affinity(name: &str, item: &str, summary: &str) -> Option<&'static str> {
 impl Context {
     /// Show a checkable figure when there is no distinct recommendation.
     pub(crate) fn hud_caption(&self, p: &Pick) -> String {
-        if p.rank == 0
-            && p.cue == Cue::None
+        if p.rank == 0 && p.cue == Cue::None
             && p.label == "可选"
             && self.compatible
-            && self.source == "aramkit"
+            && crate::metaui::stats_source(&self.source)
             && p.games > 0
             && let Some(rate) = self.pick_rates.get(&p.id)
         {
@@ -352,8 +348,9 @@ impl Context {
         let band = bands
             .max_by_key(|(_, rows)| rows.iter().any(|x| std::ptr::eq(x, h)))
             .map(|(k, _)| k);
-        let compatible =
-            band.is_some() && h.id > 0 && crate::pairs::version(&d.patch_version, patch);
+        let compatible = band.is_some()
+            && h.id > 0
+            && crate::pairs::version(&d.patch_version, patch);
         let data = band.and_then(|b| super::kit(s, b, h.id));
         let items = band
             .and_then(|b| super::equipment_rows(s, b, h.id))
@@ -386,11 +383,9 @@ impl Context {
         let data = data.filter(|_| compatible);
         let card_stats = data.map(|x| card_stats(h, d, s, x)).unwrap_or_default();
         Self {
-            pick_rates: h
-                .augments
-                .iter()
-                .filter_map(|a| Some((a.id, super::native_card(data?, a)?.pick_rate)))
-                .collect(),
+            pick_rates: h.augments.iter().filter_map(|a| {
+                Some((a.id, super::native_card(data?, a)?.pick_rate))
+            }).collect(),
             stages: data.map(|x| x.stages.clone()).unwrap_or_default(),
             combos: data.map(|x| x.combos.clone()).unwrap_or_default(),
             card_stats,
@@ -522,8 +517,8 @@ impl Context {
                             reasons.push(short);
                         }
                         if supported(id, name, &a.description) {
-                            for &(_, b) in &active {
-                                if let Some((w, msg)) = pair(name, b) {
+                            for &(other, b) in &active {
+                                if let Some((w, msg)) = pair(rule_name(id,name), rule_name(other,b)) {
                                     if w < 0 {
                                         evidence.conflict = true;
                                         p.label = "机制冲突";
@@ -597,11 +592,7 @@ impl Context {
             vec![]
         };
         let order = priority::rank(h, &mut picks, &signals, &self.pick_rates);
-        Advice {
-            picks,
-            order,
-            equipment,
-        }
+        Advice { picks, order, equipment }
     }
     fn gear(
         &self,
@@ -644,8 +635,8 @@ impl Context {
                         if entries.next().is_some() {
                             return None;
                         }
-                        active.iter().find_map(|(_, name)| {
-                            affinity(name, &a.name, &a.summary)
+                        active.iter().find_map(|(id, name)| {
+                            affinity(rule_name(*id, name), &a.name, &a.summary)
                                 .map(|why| format!("通用·机制·{name}：{why}"))
                         })
                     });
@@ -1013,6 +1004,8 @@ mod tests {
         assert!(late[0].reason.contains("来不及"));
 
         assert_eq!(timing(&c.dict, 1388, "海牛阿福的勇士", Some(1)), (0, ""));
+        c.dict.assets.last_mut().unwrap().name = "新版任务".into();
+        assert_eq!(get(&c, Some(1))[0].label, "早期成长");
         c.dict.assets.last_mut().unwrap().description = "参与击杀后获得移速".into();
         assert_eq!(get(&c, Some(1))[0].label, "可选");
     }

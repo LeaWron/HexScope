@@ -74,11 +74,23 @@ impl Worker {
             return;
         }
         if f.is_none()
-            || m.latest
-                .as_ref()
-                .map(|(_, a)| (a.mode, a.context, &a.tabs, &a.choice_ids))
-                != f.as_ref()
-                    .map(|a| (a.mode, a.context, &a.tabs, &a.choice_ids))
+            || m.latest.as_ref().map(|(_, a)| {
+                (
+                    a.mode,
+                    a.context,
+                    &a.tabs,
+                    &a.choice_ids,
+                    a.search_results.is_some(),
+                )
+            }) != f.as_ref().map(|a| {
+                (
+                    a.mode,
+                    a.context,
+                    &a.tabs,
+                    &a.choice_ids,
+                    a.search_results.is_some(),
+                )
+            })
         {
             m.epoch += 1;
         }
@@ -163,53 +175,82 @@ fn draft_target(bound: Option<Target>, draft: isize) -> Option<Target> {
             if bound.is_some_and(|t| client.pid != t.pid) {
                 return None;
             }
+            struct Candidate {
+                root: HWND,
+                parent: Rect,
+                best: Option<Rect>,
+                area: i64,
+            }
             unsafe extern "system" fn find_browser(hwnd: HWND, data: LPARAM) -> i32 {
                 unsafe {
-                    if IsWindowVisible(hwnd) == 0 {
-                        return 1;
-                    }
+                    let candidate = &mut *(data as *mut Candidate);
                     let mut class = [0; 64];
-                    let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-                    if class[..n as usize]
-                        .iter()
-                        .copied()
-                        .eq("CefBrowserWindow".encode_utf16())
+                    let mut r = zeroed();
+                    let mut pt = zeroed();
+                    let n = GetClassNameW(hwnd, class.as_mut_ptr(), 64);
+                    if IsWindowVisible(hwnd) != 0
+                        && class[..n as usize]
+                            .iter()
+                            .copied()
+                            .eq("CefBrowserWindow".encode_utf16())
+                        && GetClientRect(hwnd, &mut r) != 0
+                        && ClientToScreen(hwnd, &mut pt) != 0
                     {
-                        *(data as *mut HWND) = hwnd;
-                        return 0;
+                        let mut p = candidate.parent;
+                        let mut ancestor = GetParent(hwnd);
+                        let mut seen = std::collections::HashSet::new();
+                        while ancestor != candidate.root {
+                            let mut bounds = zeroed();
+                            let mut origin = zeroed();
+                            if ancestor.is_null() || !seen.insert(ancestor)
+                                || IsWindowVisible(ancestor) == 0
+                                || GetClientRect(ancestor, &mut bounds) == 0
+                                || ClientToScreen(ancestor, &mut origin) == 0
+                            {
+                                return 1;
+                            }
+                            let x = p.x.max(origin.x);
+                            let y = p.y.max(origin.y);
+                            let w = (p.x + p.w).min(origin.x + bounds.right) - x;
+                            let h = (p.y + p.h).min(origin.y + bounds.bottom) - y;
+                            if w <= 0 || h <= 0 { return 1; }
+                            p = Rect { x, y, w, h };
+                            ancestor = GetParent(ancestor);
+                        }
+                        let x = p.x.max(pt.x);
+                        let y = p.y.max(pt.y);
+                        let w = (p.x + p.w).min(pt.x + r.right) - x;
+                        let h = (p.y + p.h).min(pt.y + r.bottom) - y;
+                        let area = i64::from(w) * i64::from(h);
+                        if w > 0 && h > 0 && area > candidate.area {
+                            candidate.best = Some(Rect { x, y, w, h });
+                            candidate.area = area;
+                        }
                     }
                     1
                 }
             }
-            let mut browser: HWND = null_mut();
-            EnumChildWindows(
+            let mut candidate = Candidate {
                 root,
-                Some(find_browser),
-                (&mut browser as *mut HWND) as LPARAM,
-            );
-            if !browser.is_null() {
-                let mut r = zeroed();
-                let mut pt = zeroed();
-                if GetClientRect(browser, &mut r) == 0 || ClientToScreen(browser, &mut pt) == 0 {
-                    return Some(client);
-                }
-                if (Rect {
+                parent: Rect {
                     x: client.x,
                     y: client.y,
                     w: client.w,
                     h: client.h,
-                })
-                .contains(Rect {
-                    x: pt.x,
-                    y: pt.y,
-                    w: r.right,
-                    h: r.bottom,
-                }) {
-                    client.x = pt.x;
-                    client.y = pt.y;
-                    client.w = r.right;
-                    client.h = r.bottom;
-                }
+                },
+                best: None,
+                area: 0,
+            };
+            EnumChildWindows(
+                root,
+                Some(find_browser),
+                (&mut candidate as *mut Candidate) as LPARAM,
+            );
+            if let Some(r) = candidate.best {
+                client.x = r.x;
+                client.y = r.y;
+                client.w = r.w;
+                client.h = r.h;
             }
             return Some(client);
         }
@@ -561,6 +602,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
         let mut bound = None;
         let mut drag = None;
         let mut primary_down = false;
+        let mut typing = [false; 128];
         let mut drag_context = None;
         let mut last_style = Hud::game_style();
         let mut epoch = 0;
@@ -611,6 +653,22 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     break;
                 }
                 if let (Some((_, f)), Some((t, plan))) = (&latest, &prev) {
+                    if msg.message == WM_LBUTTONDOWN
+                        && GetForegroundWindow() == t.win
+                        && ws.get(1).is_some_and(|v| v.0 == msg.hwnd)
+                        && let Some(results) = &f.search_results
+                        && let Some(tile) = plan.tiles.get(1)
+                    {
+                        let y = (msg.lParam >> 16) as i16 as i32;
+                        let i = (y * tile.lines.len() as i32 / tile.rect.h) as usize;
+                        if let Some(line) = tile.lines.get(i)
+                            && let Some(idx) = f.rows.iter().position(|row| row == line)
+                            && let Some(&id) = results.get(idx)
+                        {
+                            let _ = tx.try_send((epoch, Event::Replace(id)));
+                        }
+                        continue;
+                    }
                     if ws.first().is_some_and(|v| v.0 == msg.hwnd) && GetForegroundWindow() == t.win
                     {
                         let p = &mut positions[f.mode as usize];
@@ -629,7 +687,8 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                                             p.page = (p.page + d) % plan.pages;
                                             event = Event::Page(p.page)
                                         }
-                                        Event::Tab(_) => {}
+                                        Event::Tab(_) | Event::SearchKey(_) | Event::Replace(_) => {
+                                        }
                                         Event::Moved => {
                                             SetCapture(msg.hwnd);
                                             drag = Some((x, y));
@@ -858,6 +917,21 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     clear(&mut ws, &mut drag);
                     return Some((t, plan));
                 }
+                if f.search_results.is_some()
+                    && !p.folded
+                    && sample(t).is_some()
+                    && GetAsyncKeyState(17) >= 0
+                    && GetAsyncKeyState(18) >= 0
+                {
+                    for k in (65u8..=90).chain([8, 27, 13]) {
+                        let down = GetAsyncKeyState(k.into()) < 0;
+                        if !std::mem::replace(&mut typing[k as usize], down) && down {
+                            let _ = tx.try_send((epoch, Event::SearchKey(k)));
+                        }
+                    }
+                } else {
+                    typing.fill(false);
+                }
                 if ws.is_empty()
                     || style.transparency != last_style.transparency
                     || prev.as_ref().is_none_or(|(o, p)| {
@@ -870,7 +944,8 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     ws.truncate(plan.tiles.len());
                     for (i, tile) in plan.tiles.iter().enumerate() {
                         if i == ws.len() {
-                            let hwnd = create_tile(i == 0);
+                            let hwnd =
+                                create_tile(i == 0 || (i == 1 && f.search_results.is_some()));
                             if hwnd.is_null() {
                                 return None;
                             }
@@ -904,6 +979,7 @@ pub(crate) fn badge(
     font: i32,
     text: String,
     preferred: bool,
+    hover: bool,
 ) -> bool {
     let tile = Tile {
         rect,
@@ -936,7 +1012,13 @@ pub(crate) fn badge(
         &p,
         false,
         Some(Hud::game_style()),
-        Some(if preferred { 0x97f756 } else { 0xffac77 }),
+        Some(if hover {
+            0xffffff
+        } else if preferred {
+            0x97f756
+        } else {
+            0xffac77
+        }),
     )
 }
 

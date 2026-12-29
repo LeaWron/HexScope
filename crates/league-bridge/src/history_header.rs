@@ -112,7 +112,7 @@ impl BridgeWorker {
     ) -> Outcome<HeaderRequest> {
         let st = self.state.lock().unwrap();
         let client = st.privacy.current().ok_or(Stale)?.clone();
-        if game.platform_id != client.c.platform_id
+        if !core_model::same_platform(&game.platform_id, &client.c.platform_id)
             || game.game_id <= 0
             || !game
                 .participants

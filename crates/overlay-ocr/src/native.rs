@@ -135,7 +135,87 @@ impl Target {
     }
 }
 
+struct Button {
+    hint: Hint,
+    offer: Vec<i64>,
+    origin: (i32, i32),
+    rect: crate::companion::Rect,
+    font: i32,
+    hover: std::cell::Cell<bool>,
+    pressed: std::cell::Cell<bool>,
+    send: mpsc::Sender<(i64, Vec<i64>)>,
+}
+impl Button {
+    fn paint(&self, hwnd: HWND) -> bool {
+        let h = &self.hint;
+        let text = if h.selected {
+            format!("✓ 已选  {}", h.text)
+        } else {
+            h.text.clone()
+        };
+        crate::companion::badge(
+            hwnd,
+            self.origin,
+            self.rect,
+            self.font,
+            text,
+            h.preferred || h.selected,
+            self.hover.get(),
+        )
+    }
+}
+#[repr(C)]
+struct Tracking {
+    size: u32,
+    flags: u32,
+    hwnd: HWND,
+    time: u32,
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn TrackMouseEvent(event: *mut Tracking) -> i32;
+}
+const WM_MOUSELEAVE: u32 = 0x02a3;
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+}
+unsafe extern "system" fn hint_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_MOUSEACTIVATE {
+            return MA_NOACTIVATE as isize;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Button;
+        if !ptr.is_null() {
+            let b = &*ptr;
+            match msg {
+                WM_MOUSEMOVE if !b.hover.replace(true) => {
+                    TrackMouseEvent(&mut Tracking {
+                        size: size_of::<Tracking>() as _,
+                        flags: 2,
+                        hwnd,
+                        time: 0,
+                    });
+                    b.paint(hwnd);
+                }
+                WM_MOUSELEAVE => {
+                    b.hover.set(false);
+                    b.pressed.set(false);
+                    b.paint(hwnd);
+                }
+                WM_LBUTTONDOWN => b.pressed.set(true),
+                WM_LBUTTONUP if b.pressed.replace(false) && b.hint.id > 0 => {
+                    let _ = b.send.send((b.hint.id, b.offer.clone()));
+                }
+                _ => return DefWindowProcW(hwnd, msg, w, l),
+            }
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+}
 struct Bars {
+    buttons: Vec<Box<Button>>,
     windows: Vec<HWND>,
 }
 impl Drop for Bars {
@@ -149,7 +229,12 @@ impl Drop for Bars {
     }
 }
 impl Bars {
-    fn show(t: Target, hints: &[Hint], active: impl Fn() -> bool) -> R<Self> {
+    fn show(
+        t: Target,
+        hints: &[Hint],
+        send: mpsc::Sender<(i64, Vec<i64>)>,
+        active: impl Fn() -> bool,
+    ) -> R<Self> {
         unsafe {
             let row = badge_row(
                 t.w,
@@ -161,7 +246,24 @@ impl Bars {
             .ok_or(DRAW)?;
             let width = row.width;
             let font = row.font;
-            let mut bars = Self { windows: vec![] };
+            let class = windows_sys::core::w!("HexScopeChoiceButton");
+            let instance = GetModuleHandleW(null_mut());
+            static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*REGISTERED.get_or_init(|| {
+                RegisterClassW(&WNDCLASSW {
+                    lpszClassName: class,
+                    hInstance: instance,
+                    lpfnWndProc: Some(hint_proc),
+                    hCursor: LoadCursorW(null_mut(), IDC_HAND),
+                    ..zeroed()
+                }) != 0
+            }) {
+                return Err(DRAW.into());
+            }
+            let mut bars = Self {
+                windows: vec![],
+                buttons: vec![],
+            };
             for (h, x) in hints.iter().zip(row.left) {
                 if !(0.0..=1.0).contains(&h.x)
                     || !(0.0..=1.0).contains(&h.y)
@@ -174,8 +276,8 @@ impl Bars {
                 let height = badge_height(font, text.lines().count() as i32);
                 let y = bar_top(t.h, h.y, height).ok_or(DRAW)?;
                 let win = CreateWindowExW(
-                    WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-                    windows_sys::core::w!("STATIC"),
+                    WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                    class,
                     null_mut(),
                     WS_POPUP,
                     0,
@@ -184,7 +286,7 @@ impl Bars {
                     height,
                     null_mut(),
                     null_mut(),
-                    null_mut(),
+                    instance,
                     null_mut(),
                 );
                 if win.is_null() {
@@ -198,9 +300,19 @@ impl Bars {
                     w: width,
                     h: height,
                 };
-                if !active()
-                    || !crate::companion::badge(win, (t.x, t.y), rect, font, text, h.preferred)
-                {
+                let button = Box::new(Button {
+                    hint: h.clone(),
+                    offer: hints.iter().map(|hint| hint.id).collect(),
+                    origin: (t.x, t.y),
+                    rect,
+                    font,
+                    hover: Default::default(),
+                    pressed: Default::default(),
+                    send: send.clone(),
+                });
+                SetWindowLongPtrW(win, GWLP_USERDATA, (&*button as *const Button) as isize);
+                bars.buttons.push(button);
+                if !active() || !bars.buttons.last().unwrap().paint(win) {
                     return Err(DRAW.into());
                 }
             }
@@ -212,12 +324,14 @@ impl Bars {
 
 #[derive(Default)]
 struct Display {
-    stop: Option<mpsc::Sender<()>>,
+    refresh: Option<mpsc::Sender<Instant>>,
+    hints: Vec<Hint>,
+    style: crate::companion::GameStyle,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Display {
     fn stop(&mut self) -> bool {
-        self.stop.take();
+        self.refresh.take();
         let start = Instant::now();
         if let Some(w) = &self.worker {
             while !w.is_finished() {
@@ -232,6 +346,7 @@ impl Display {
     }
 }
 pub struct Screen {
+    clicks: (mpsc::Sender<(i64, Vec<i64>)>, mpsc::Receiver<(i64, Vec<i64>)>),
     face: CardFace,
     visibility: usize,
     pipe: Pipeline,
@@ -239,8 +354,19 @@ pub struct Screen {
     display: Display,
 }
 impl Screen {
+    pub(crate) fn game_active(&self, win: usize) -> bool {
+        let Ok(_dpi) = Dpi::enter() else { return false };
+        foreground().is_some_and(|t| t.win == win)
+    }
+    pub fn hint_events(&mut self) -> mpsc::Receiver<(i64, Vec<i64>)> {
+        std::mem::replace(&mut self.clicks.1, mpsc::channel().1)
+    }
+    pub fn take_clicked_hint(&mut self) -> Option<i64> {
+        self.clicks.1.try_recv().ok().map(|(id, _)| id)
+    }
     pub fn new() -> Self {
         Self {
+            clicks: mpsc::channel(),
             target: None,
             visibility: 0,
             face: Default::default(),
@@ -306,11 +432,24 @@ impl Screen {
         Ok((lines, horizontal_scale(t.w, t.h).ok_or(FAIL)?))
     }
     pub fn present(&mut self, hints: &[Hint]) -> R<()> {
+        let epoch = self.visibility;
+        let visible = move || Hud::bars_visible(epoch);
+        let style = Hud::game_style();
+        // Keep the same HWND across OCR samples so a press can span frames.
+        if visible()
+            && !hints.is_empty()
+            && self.display.style == style
+            && self.display.hints == hints
+            && let Some((_, sampled)) = self.target
+            && remaining(sampled.elapsed()).is_some()
+            && let Some(tx) = &self.display.refresh
+            && tx.send(sampled).is_ok()
+        {
+            return Ok(());
+        }
         if !self.display.stop() {
             return Err(DRAW.into());
         }
-        let epoch = self.visibility;
-        let visible = move || Hud::bars_visible(epoch);
         if !visible() || hints.is_empty() {
             return Ok(());
         }
@@ -319,7 +458,9 @@ impl Screen {
         }
         let (t, sampled) = self.target.ok_or(LOST)?;
         let budget = remaining(sampled.elapsed()).ok_or("识别结果已过期")?;
+        self.display.hints = hints.to_vec();
         let hints = hints.to_vec();
+        let send = self.clicks.0.clone();
         let (tx, rx) = mpsc::channel();
         let (ready, result) = mpsc::channel();
         let worker = thread::Builder::new()
@@ -329,7 +470,7 @@ impl Screen {
                     t.uncovered()?;
                     Ok((
                         dpi,
-                        Bars::show(t, &hints, || {
+                        Bars::show(t, &hints, send, || {
                             visible()
                                 && remaining(sampled.elapsed()).is_some()
                                 && matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
@@ -346,6 +487,7 @@ impl Screen {
                 if remaining(sampled.elapsed()).is_none() || ready.send(Ok(())).is_err() {
                     return;
                 }
+                let mut sampled = sampled;
                 while visible() {
                     unsafe {
                         let mut msg = zeroed();
@@ -363,21 +505,20 @@ impl Screen {
                     let Some(left) = remaining(sampled.elapsed()) else {
                         break;
                     };
-                    if !matches!(
-                        rx.recv_timeout(left.min(Duration::from_millis(20))),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) || remaining(sampled.elapsed()).is_none()
-                        || t.uncovered().is_err()
-                    {
+                    match rx.recv_timeout(left.min(Duration::from_millis(20))) {
+                        Ok(newer) => sampled = newer,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    if remaining(sampled.elapsed()).is_none() || t.uncovered().is_err() {
                         break;
                     }
                 }
             })
             .map_err(|_| DRAW)?;
-        self.display = Display {
-            worker: Some(worker),
-            stop: Some(tx),
-        };
+        self.display.worker = Some(worker);
+        self.display.refresh = Some(tx);
+        self.display.style = style;
         let status = result
             .recv_timeout(budget.min(Duration::from_millis(400)))
             .unwrap_or_else(|_| Err(DRAW.into()));
@@ -478,119 +619,9 @@ impl Target {
     }
 }
 
-impl Screen {
-    pub(crate) fn observe_active(&self, win: usize) -> bool {
-        let Ok(_dpi) = Dpi::enter() else { return false };
-        foreground().is_some_and(|t| t.win == win)
-    }
-    pub(crate) fn observe_lines(
-        &mut self,
-        layout: &crate::observe::Layout,
-    ) -> Option<(usize, Vec<String>)> {
-        let _dpi = Dpi::enter().ok()?;
-        let t = foreground()?;
-        crop(t.w, t.h)?;
-        let start = Instant::now();
-        let mut regions = Vec::new();
-        let mut read = |r: crate::observe::Rect| -> Option<String> {
-            if start.elapsed() > Duration::from_millis(350) {
-                return None;
-            }
-            let rect = r.pixels(t.w, t.h)?;
-            regions.push(rect);
-            let data = t.region(rect).ok()?;
-            crate::observe::line(&data, rect[2] as usize, rect[3] as usize, |input, width| {
-                self.pipe.engine.get_or_init(crate::inference::Engine::new);
-                self.pipe
-                    .engine
-                    .get_mut()?
-                    .as_mut()
-                    .ok()?
-                    .infer(input, width)
-                    .ok()
-            })
-        };
-        let lines = layout.scan(&mut read);
-        if start.elapsed() > Duration::from_millis(400)
-            || !regions
-                .into_iter()
-                .all(|[x, y, w, h]| t.visible_band(x, y, w, h))
-        {
-            return None;
-        }
-        Some((t.win, lines))
-    }
-}
-
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetAsyncKeyState(key: i32) -> i16;
-}
-
-fn board_down() -> bool {
-    unsafe { GetAsyncKeyState(9) < 0 && GetAsyncKeyState(0x12) >= 0 }
-}
-
-pub(crate) fn board_input(
-    win: usize,
-    locating: bool,
-) -> Option<([i32; 6], bool, Option<[i32; 2]>)> {
-    let _dpi = Dpi::enter().ok()?;
-    let t = foreground().filter(|t| t.win == win)?;
-    let down = board_down();
-    let point = if locating && down {
-        let mut p = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut p) } == 0 || !t.visible_band(p.x - t.x, p.y - t.y, 1, 1) {
-            return None;
-        }
-        Some([p.x - t.x, p.y - t.y])
-    } else {
-        None
-    };
-    t.check().ok()?;
-    Some((
-        [
-            t.x,
-            t.y,
-            t.w,
-            t.h,
-            t.pid as i32,
-            unsafe { GetDpiForWindow(t.win as HWND) } as i32,
-        ],
-        down,
-        point,
-    ))
-}
-
-pub(crate) fn board_tile(win: usize, key: [i32; 6], rect: [i32; 4]) -> Option<Vec<u8>> {
-    let _dpi = Dpi::enter().ok()?;
-    let t = foreground()?;
-    let [x, y, w, h] = rect;
-    if t.win != win
-        || [
-            t.x,
-            t.y,
-            t.w,
-            t.h,
-            t.pid as i32,
-            unsafe { GetDpiForWindow(t.win as HWND) } as i32,
-        ] != key
-        || x < 0
-        || y < 0
-        || w < 12
-        || h != w
-        || x > t.w - w
-        || y > t.h - h
-        || !board_down()
-    {
-        return None;
-    }
-    let bytes = match t.region(rect) {
-        Ok(v) => v,
-        Err(e) if e == "游戏画面不可用" => Vec::new(), // black empty slot
-        Err(_) => return None,
-    };
-    (board_down() && t.check().is_ok()).then_some(bytes)
 }
 
 // Sample only while a stable offer is on screen. Never use the unreliable
@@ -599,7 +630,7 @@ pub fn choice_button((win, w, h): (usize, i32, i32)) -> Option<(bool, f32, f32)>
     let _dpi = Dpi::enter().ok()?;
     unsafe {
         let hwnd = win as HWND;
-        if GetForegroundWindow() != hwnd || GetAsyncKeyState(9) < 0 || GetAsyncKeyState(0x12) < 0 {
+        if GetForegroundWindow() != hwnd || GetAsyncKeyState(0x12) < 0 {
             return None;
         }
         if GetAsyncKeyState(1) >= 0 {

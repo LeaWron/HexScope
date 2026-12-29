@@ -44,7 +44,7 @@ impl Profile {
         band: &str,
     ) -> Self {
         let mut profile = Self::default();
-        if stats.source != "aramkit" || hero.games == 0 {
+        if !crate::metaui::has_augment_stats(stats) || hero.games == 0 {
             return profile;
         }
         let rows = if band.is_empty() {
@@ -63,13 +63,9 @@ impl Profile {
             if other.id == hero.id || other.games == 0 {
                 continue;
             }
-            let Some(data) = super::super::kit(stats, band, other.id) else {
-                continue;
-            };
+            let Some(data) = super::super::kit(stats, band, other.id) else { continue };
             for a in &other.augments {
-                if !a.low_sample
-                    && let Some(row) = super::super::native_card(data, a)
-                {
+                if !a.low_sample && let Some(row) = super::super::native_card(data, a) {
                     let counter = totals.entry(a.id).or_default();
                     counter.0 += row.pick_rate;
                     counter.1 += 1;
@@ -82,18 +78,14 @@ impl Profile {
                 continue;
             }
             // Equal weight per hero. Allow for Kit rounding to 0.01 percentage points.
-            let relative = data
-                .and_then(|x| super::super::native_card(x, a))
-                .and_then(|row| {
-                    let &(sum, count) = totals.get(&a.id)?;
-                    let mean = sum / count as f64;
-                    (mean > 0.005).then(|| {
-                        (
-                            (row.pick_rate - 0.005) / (mean + 0.005),
-                            (row.pick_rate + 0.005) / (mean - 0.005),
-                        )
-                    })
-                });
+            let relative = data.and_then(|x| super::super::native_card(x, a)).and_then(|row| {
+                let &(sum, count) = totals.get(&a.id)?;
+                let mean = sum / count as f64;
+                (mean > 0.005).then(|| (
+                    (row.pick_rate - 0.005) / (mean + 0.005),
+                    (row.pick_rate + 0.005) / (mean - 0.005),
+                ))
+            });
             let (lower, upper) = relative.unwrap_or((0., f64::INFINITY));
             let entry = |s: &MetaSnapshot| {
                 let mut it = s
@@ -116,7 +108,14 @@ impl Profile {
             if entry(dict) != Some((name, tier)) || title(dict, a.id).is_none() {
                 continue;
             }
-            profile.0.insert(a.id, Range { tier, lower, upper });
+            profile.0.insert(
+                a.id,
+                Range {
+                    tier,
+                    lower,
+                    upper,
+                },
+            );
         }
         profile
     }
@@ -176,43 +175,22 @@ impl Profile {
 }
 
 // Keep OCR slots intact. The prior contributes 200 games at the hero's mean.
-pub(super) fn rank(
-    hero: &ChampionMeta,
-    picks: &mut [Pick],
-    signals: &[Signals],
-    rates: &HashMap<i64, f64>,
-) -> Vec<usize> {
+pub(super) fn rank(hero: &ChampionMeta, picks: &mut [Pick], signals: &[Signals],
+    rates: &HashMap<i64, f64>) -> Vec<usize> {
     let mut scores = Vec::new();
     for (i, p) in picks.iter().enumerate() {
-        let Some(a) = hero
-            .augments
-            .iter()
-            .find(|a| a.id == p.id && p.games > 0 && (0.0..=100.).contains(&a.win_rate))
-        else {
-            continue;
-        };
+        let Some(a) = hero.augments.iter().find(|a| a.id == p.id && p.games > 0
+            && (0.0..=100.).contains(&a.win_rate)) else { continue };
         let confidence = a.games as f64 / (a.games as f64 + 200.);
-        let affinity = rates
-            .get(&p.id)
-            .copied()
-            .unwrap_or_default()
-            .clamp(0., 100.);
+        let affinity = rates.get(&p.id).copied().unwrap_or_default().clamp(0., 100.);
         let delta = (a.win_rate - hero.win_rate) * confidence
-            + signals[i].round_delta * 0.25
-            + affinity.sqrt() * 0.15;
-        let score = if a.low_sample {
-            delta * 0.25 - 2.
-        } else {
-            delta
-        } + 2. * signals[i].support() as f64
-            + match p.cue {
-                Cue::First => 1.,
-                Cue::Reroll => -2.,
-                _ => 0.,
-            };
+            + signals[i].round_delta * 0.25 + affinity.sqrt() * 0.15;
+        let score = if a.low_sample { delta * 0.25 - 2. } else { delta }
+            + 2. * signals[i].support() as f64
+            + match p.cue { Cue::First => 1., Cue::Reroll => -2., _ => 0. };
         scores.push((i, score));
     }
-    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scores.sort_by(|a,b| b.1.total_cmp(&a.1));
     let mut order = Vec::new();
     for (r, &(i, score)) in scores.iter().enumerate() {
         order.push(i);
@@ -320,13 +298,7 @@ mod tests {
         s.champions[0].augments[4].games = 125;
         assert_eq!(cues(&s, &d, &ids, &[], None), [Cue::None; 3]);
         for h in &s.champions {
-            let data = s
-                .kit
-                .bands
-                .entry("all".into())
-                .or_default()
-                .entry(h.id)
-                .or_default();
+            let data = s.kit.bands.entry("all".into()).or_default().entry(h.id).or_default();
             for a in &h.augments {
                 data.augments.push(core_model::KitAugment {
                     id: a.id,

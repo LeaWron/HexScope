@@ -203,11 +203,7 @@ pub(super) trait Actions {
             return Err("点赞尚未开始".into());
         }
         let votes = pick::number(&b["votePool"]["votes"]).or_else(|| pick::number(&b["numVotes"]));
-        if votes == Some(0)
-            || b["honoredPlayers"]
-                .as_array()
-                .is_some_and(|p| !p.is_empty())
-        {
+        if votes == Some(0) || b["honoredPlayers"].as_array().is_some_and(|p| !p.is_empty()) {
             return Ok(false);
         }
         let mut allies: Vec<_> = b["eligibleAllies"]
@@ -328,6 +324,9 @@ impl Actions for Guarded<'_> {
 pub(super) struct Flow {
     pub(super) watch_draft: bool,
     pub(super) lobby: Option<Value>,
+    pub(super) draft_read_failed: bool,
+    pub(super) verify_roster: bool,
+    pub(super) verified_session: Option<Value>,
     pub(super) draft_flow: Option<Value>,
     pub(super) draft_session: Option<Value>,
     pub(super) selection: Option<Selection>,
@@ -591,25 +590,45 @@ impl Flow {
             }
             "ChampSelect" => {
                 next.clear();
-                let session = c.read("/lol-champ-select/v1/session").inspect_err(|_| {
+                self.verified_session = None;
+                self.draft_read_failed = false;
+                self.draft_session = None;
+                let mut read = || -> Result<Value> {
+                    let s = c.read("/lol-champ-select/v1/session").inspect_err(|e| {
+                        self.draft_read_failed = temporary_read(e.as_ref());
+                    })?;
+                    if s["isSpectating"] == true || s.get("phase").is_some_and(|v| v != "ChampSelect") {
+                        return Err("选人阶段已变化".into());
+                    }
+                    let Some(team) = s["myTeam"].as_array() else {
+                        self.draft_read_failed = true;
+                        return Err("选人阵容缺失".into());
+                    };
+                    if team.iter().any(|p| {
+                        let local = p["cellId"] == s["localPlayerCellId"];
+                        (p["puuid"] == me && !local) ||
+                            (local && !p["puuid"].is_null() && p["puuid"] != "" && p["puuid"] != me)
+                    }) {
+                        return Err("选人账号不匹配".into());
+                    }
+                    Ok(s)
+                };
+                let checked = read().and_then(|first| {
+                    if !self.verify_roster {
+                        return Ok(first);
+                    }
+                    let second = read()?;
+                    if Selection::from_session(&first) != Selection::from_session(&second) {
+                        return Err("选人阵容已变化".into());
+                    }
+                    self.verified_session = Some(second.clone());
+                    Ok(second)
+                });
+                let session = checked.inspect_err(|_| {
                     self.pending = None;
                     self.blocked = true;
                 })?;
                 let selection = Selection::from_session(&session);
-                if session["isSpectating"] == true
-                    || session["myTeam"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|p| p["puuid"] == me && p["cellId"] != selection.cell)
-                    || selection.team.iter().any(|(cell, _, uid)| {
-                        selection.cell == *cell && !uid.is_empty() && uid != me
-                    })
-                {
-                    self.pending = None;
-                    self.blocked = true;
-                    return Err("选人账号不匹配".into());
-                }
                 let changed = self.selection.as_ref().is_some_and(|old| old != &selection);
                 if changed {
                     self.enter(phase, time);
@@ -649,7 +668,8 @@ impl Flow {
                 }
                 let manual = swap.filter(|_| cfg.bench_quick_swap);
                 let auto = session["benchEnabled"] == true && cfg.grab && !self.manual;
-                let candidates = if !blocked && (manual.is_some() || (auto && !cfg.pool.is_empty()))
+                let candidates = if !blocked
+                    && (manual.is_some() || (auto && !cfg.pool.is_empty()))
                 {
                     swappable(c, &session, next, manual, &cfg.pool)
                 } else {

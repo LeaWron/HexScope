@@ -102,8 +102,11 @@ def request(method, url, status=200, data=None, token=None, limit=2**20, hops=0,
         if hops and response.status in (301, 302, 303, 307, 308):
             require(method == "GET" and token is None)
             dest = response.getheader("Location")
-            require(urlsplit(dest).hostname != "api.cnb.cool")
-            return request("GET", dest, limit=limit, hops=hops - 1)
+            require(url.startswith(DOWNLOAD + "/") and isinstance(dest, str)
+                    and re.fullmatch(r"https://asset\.cnb\.cool/assets/[A-Za-z0-9._~-]+/[A-Za-z0-9._~-]+", dest)
+                    and all(part not in (".", "..") for part in dest.split("/")[-2:]),
+                    "unexpected download redirect")
+            return request("GET", dest, limit=limit, hops=0)
         if missing_ok and response.status == 404:
             return None
         require(response.status == status or (method == "PUT" and response.status in (201, 204)), f"HTTP {method} status={response.status:d}")
@@ -155,7 +158,7 @@ def verify(tag, files):
             time.sleep(delay)
             try:
                 require(request("GET", f"{DOWNLOAD}/{tag}/{name}",
-                                limit=len(expected), hops=4) == expected)
+                                limit=len(expected), hops=1) == expected)
                 break
             except (OSError, http.client.HTTPException, ValueError):
                 if delay == 60:
@@ -164,10 +167,11 @@ def verify(tag, files):
 
 def version(tag):
     match = re.fullmatch(r"v((?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2})"
-                         r"(?:-rc\.([1-9][0-9]{0,19})(?:\.([1-9][0-9]{0,19}))?)?", tag)
+                         r"(?:-(alpha|beta|rc)\.([1-9][0-9]{0,19})(?:\.([1-9][0-9]{0,19}))?)?", tag)
     require(match, "invalid tag")
-    base, rc, revision = match.groups()
-    parts = tuple(map(int, base.split("."))) + (rc is None, int(rc or 0), int(revision or 0))
+    base, channel, number, revision = match.groups()
+    stage = {"alpha": 0, "beta": 1, "rc": 2, None: 3}[channel]
+    parts = tuple(map(int, base.split("."))) + (stage, int(number or 0), int(revision or 0))
     require(max(parts[:3]) <= 65535 and max(parts[4:]) <= 65534, "version overflow")
     return parts
 
@@ -176,7 +180,7 @@ def plan(refs, tag, commit, ancestor):
     target = "refs/tags/" + tag
     main, rc = "refs/heads/main", "refs/heads/rc"
     requested = version(tag)
-    branch = main if requested[3] else rc
+    branch = main if requested[3] == 3 else rc
     require(re.fullmatch(SHA, commit) and (main in refs or not refs and branch == main))
     require(refs.get(target, commit) == commit)
     highest = {}
@@ -186,7 +190,7 @@ def plan(refs, tag, commit, ancestor):
             continue
         require(ref.startswith("refs/tags/"))
         key = version(ref.removeprefix("refs/tags/"))
-        channel = main if key[3] else rc
+        channel = main if key[3] == 3 else rc
         require(channel in refs and ancestor(oid, refs[channel]))
         highest[channel] = max(highest.get(channel, ()), (key, oid))
     for channel, (_, tip) in highest.items():
@@ -274,7 +278,7 @@ def check_hint(hint, label, tag, commit, refs, root, token):
     if not hint:
         return
     aliases = {tag: target, target: target, "main": main, main: main, "HEAD": main}
-    if not version(tag)[3]:
+    if version(tag)[3] < 3:
         aliases = {tag: target, target: target, "rc": "refs/heads/rc", "refs/heads/rc": "refs/heads/rc"}
     value = hint.lower()
     hex_id = bool(re.fullmatch("[0-9a-fA-F]+", hint))
@@ -314,7 +318,7 @@ def parse_response(body, stage):
 
 def write(tag, commit, files, token):
     require(token and re.fullmatch(r"[!-~]+", token))
-    candidate = not version(tag)[3]
+    candidate = version(tag)[3] < 3
     title = "HexScope " + tag
     body = (f"[GitHub 正式发行说明](https://github.com/LeaWron/HexScope/releases/tag/{tag})\n\n"
             f"[CNB 直接下载安装包]({DOWNLOAD}/{tag}/{EXE})")
@@ -479,7 +483,7 @@ def write(tag, commit, files, token):
             promote = (not candidate and current.get("refs/heads/main") == commit
                        and version(tag) == max(version(k.removeprefix("refs/tags/"))
                                                for k in current if k.startswith("refs/tags/")
-                                               and version(k.removeprefix("refs/tags/"))[3]))
+                                               and version(k.removeprefix("refs/tags/"))[3] == 3))
             request("PATCH", endpoint, data=dict(draft=False, prerelease=candidate,
                     make_latest="true" if promote else "false"), token=token)
         final = get(BASE + "/tags/" + tag)

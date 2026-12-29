@@ -208,9 +208,9 @@ impl Request {
             && st
                 .privacy
                 .current()
-                .is_some_and(|c| Arc::ptr_eq(c, &self.client) && c.c.platform_id == self.owner.1)
+                .is_some_and(|c| Arc::ptr_eq(c, &self.client) && core_model::same_platform(&c.c.platform_id, &self.owner.1))
             && st.scope.as_ref().is_some_and(|(owner, region, game, _)| {
-                owner == &self.owner.0 && region == &self.owner.1 && *game == self.game
+                owner == &self.owner.0 && core_model::same_platform(&region, &self.owner.1) && *game == self.game
             })
             && st
                 .privacy
@@ -331,8 +331,8 @@ pub(super) fn retry(st: &history::State, account: &str, frame: u64, index: usize
         && st
             .owner
             .as_ref()
-            .is_some_and(|(a, r)| a == account && r == &m.platform_id)
-        && st.privacy.current()?.c.platform_id == m.platform_id
+            .is_some_and(|(a, r)| a == account && core_model::same_platform(r, &m.platform_id))
+        && core_model::same_platform(&st.privacy.current()?.c.platform_id, &m.platform_id)
         && st.privacy.expires_at > now()
         && !st.history_paused
         && !st.cooling_down()

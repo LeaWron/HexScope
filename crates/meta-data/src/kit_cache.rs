@@ -39,20 +39,25 @@ fn parse_manifest(bytes: &[u8]) -> Result<Release, String> {
     let mut current = m.versions.into_iter().filter(|r| r.version == m.latest);
     let r = current.next().ok_or("清单缺少最新版本")?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let hash = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let build = |s: &str| {
+        !s.is_empty()
+            && !s.ends_with('.')
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+    };
+    let parts: Vec<_> = r.version.split('.').collect();
     let date = r.data_date.replace('-', "");
     let data = format!("data/{}-{date}-", r.version);
     let resources = format!("resources/{}-", r.version);
     if current.next().is_some()
-        || !r
-            .version
-            .split_once('.')
-            .is_some_and(|(a, b)| digits(a) && digits(b))
+        || !(2..=3).contains(&parts.len())
+        || !parts.iter().all(|p| digits(p))
         || date.len() != 8
         || !digits(&date)
         || r.data_date != format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..])
-        || !r.data_path.strip_prefix(&data).is_some_and(hash)
-        || !r.resource_path.strip_prefix(&resources).is_some_and(hash)
+        || !r.data_path.strip_prefix(&data).is_some_and(build)
+        || !r.resource_path.strip_prefix(&resources).is_some_and(build)
     {
         return Err("清单版本、日期或目录无效".into());
     }
