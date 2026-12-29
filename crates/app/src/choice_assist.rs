@@ -89,6 +89,7 @@ struct View {
 // Only the dashboard holds a strong reference between polls. Closing,
 // resetting or refreshing statistics revokes outstanding OCR results.
 struct Work {
+    icons: crate::icons::HudIconProvider,
     job: Weak<Job>,
     context: metaui::tactics::Context,
     title: String,
@@ -125,6 +126,7 @@ impl Assist {
     }
     fn start(
         &mut self,
+        network: Option<meta_data::DataNetwork>,
         me: String,
         band: usize,
         context: metaui::tactics::Context,
@@ -177,6 +179,7 @@ impl Assist {
             self.tx = Some(tx)
         }
         let work = Work {
+            icons: crate::icons::HudIconProvider::new(dict, network),
             job: Arc::downgrade(&job),
             context,
             title,
@@ -419,6 +422,7 @@ impl Work {
                     let rev = {
                         let mut session = self.session.lock().unwrap();
                         if win.is_none() {
+                            session.observe_shop(None);
                             session.transition(None);
                             sample.set(None);
                             return Err("未检测到前台游戏窗口".into());
@@ -430,14 +434,18 @@ impl Work {
                     if let Some((_, old, version)) = previous
                         && (Some(old) != win || rev != version)
                     {
+                        self.session.lock().unwrap().observe_shop(None);
                         return Err("识别结果已过期".into());
                     }
                     let lines = screen.capture_band();
-                    if win != session::foreground(screen)
-                        || rev != self.session.lock().unwrap().revision
+                    let mut session = self.session.lock().unwrap();
+                    if win != session::foreground(screen) || rev != session.revision
+                        || sample.get().is_none_or(|(at, _, _)| at.elapsed() >= overlay_ocr::CHOICE_TTL)
                     {
+                        session.observe_shop(None);
                         return Err("识别结果已过期".into());
                     }
+                    session.observe_shop(lines.as_ref().ok().and(screen.shop_open()));
                     lines
                 },
                 |screen, bars| match bars {
@@ -497,6 +505,21 @@ impl Work {
     }
 }
 
+fn poll_delay(status: &str, elapsed: Duration) -> Duration {
+    if status.starts_with("识别不可用") {
+        Duration::from_millis(1600)
+    } else {
+        Duration::from_millis(80).saturating_sub(elapsed)
+    }
+}
+
+#[test]
+fn polling_includes_capture_time() {
+    assert_eq!(poll_delay("等待新画面", Duration::from_millis(30)).as_millis(), 50);
+    assert!(poll_delay("识别中", Duration::from_millis(90)).is_zero());
+    assert_eq!(poll_delay("识别不可用", Duration::ZERO).as_millis(), 1600);
+}
+
 fn poll<S>(
     screen: &mut S,
     mut reader: Reader,
@@ -535,13 +558,11 @@ fn poll<S>(
             break;
         }
         publish(&reader.view);
-        let delay = if reader.view.status.starts_with("识别不可用") {
-            40
-        } else {
-            6
-        };
-        for _ in 0..delay {
-            std::thread::sleep(Duration::from_millis(40));
+        let mut delay = poll_delay(reader.view.status, start.elapsed() - at);
+        while !delay.is_zero() {
+            let slice = delay.min(Duration::from_millis(40));
+            std::thread::sleep(slice);
+            delay -= slice;
             if !valid() {
                 break 'poll;
             }
@@ -699,6 +720,7 @@ impl Dashboard {
             m.game_id,
         );
         self.assist.start(
+            self.network.saved.clone(),
             self.connected.as_ref().unwrap().name.clone(),
             self.band,
             context,
@@ -1565,4 +1587,32 @@ fn kit_card_replay() -> crate::Result<()> {
         high.public.len()
     );
     Ok(())
+}
+
+#[test]
+fn shop_recording() {
+    let Some(root) = std::env::var_os("HEXSCOPE_SHOP_SAMPLES") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    // The 15-second contact sheets show scoreboards but no open shop.
+    let mut worst = Duration::ZERO;
+    let mut total = Duration::ZERO;
+    for n in 0..=75 {
+        let file = if n == 75 {
+            root.join("hud_mock/shop_open.png")
+        } else {
+            root.join(format!("video3/frames/t_{:04}s.png", 15 * n))
+        };
+        let b = cpui::Bitmap::from_png(&std::fs::read(&file).unwrap()).unwrap();
+        let (w, h) = b.size();
+        let data = b.rgba();
+        let start = Instant::now();
+        let open = overlay_ocr::screen::detect_shop_open(w as _, h as _, data);
+        let elapsed = start.elapsed();
+        worst = worst.max(elapsed);
+        total += elapsed;
+        assert_eq!(open, n == 75, "{}", file.display());
+    }
+    println!("76 frames: mean {:?}, max {worst:?}", total / 76);
 }

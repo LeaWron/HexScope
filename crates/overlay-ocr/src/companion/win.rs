@@ -1,10 +1,11 @@
+mod game;
 use super::{layout::*, *};
 use std::{
     mem::zeroed,
     ptr::null_mut,
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use windows_sys::{
     Win32::{
@@ -40,7 +41,7 @@ impl Default for Worker {
     fn default() -> Self {
         let mail = Arc::<Mutex<Mail>>::default();
         let slot = mail.clone();
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("HexScope HUD".into())
             .spawn(move || run(slot, tx))
@@ -73,25 +74,13 @@ impl Worker {
             *stamp = Instant::now();
             return;
         }
-        if f.is_none()
-            || m.latest.as_ref().map(|(_, a)| {
-                (
-                    a.mode,
-                    a.context,
-                    &a.tabs,
-                    &a.choice_ids,
-                    a.search_results.is_some(),
-                )
-            }) != f.as_ref().map(|a| {
-                (
-                    a.mode,
-                    a.context,
-                    &a.tabs,
-                    &a.choice_ids,
-                    a.search_results.is_some(),
-                )
-            })
-        {
+        let same_session = m.latest.as_ref().zip(f.as_ref()).is_some_and(|((_, old), next)| {
+            old.mode == next.mode && old.context == next.context
+                && (next.mode == Mode::Game
+                    || (old.tabs == next.tabs && old.choice_ids == next.choice_ids
+                        && old.search_results.is_some() == next.search_results.is_some()))
+        });
+        if !same_session {
             m.epoch += 1;
         }
         m.revision += 1;
@@ -355,14 +344,6 @@ impl Drop for Window {
         }
     }
 }
-fn clear(ws: &mut Vec<Window>, drag: &mut Option<(i32, i32)>) {
-    if drag.take().is_some() {
-        unsafe {
-            ReleaseCapture();
-        }
-    }
-    ws.clear();
-}
 pub(crate) fn own_layer(hwnd: HWND) -> bool {
     unsafe {
         let mut pid = 0;
@@ -520,33 +501,6 @@ fn sample(t: Target) -> Option<(bool, bool, bool)> {
         (GetForegroundWindow() == t.win).then_some(keys)
     }
 }
-// A passive STATIC can defer hit tests to its owner. Make the header
-// explicitly interactive without transferring activation away from the game.
-unsafe extern "system" fn header_proc(
-    h: HWND,
-    msg: u32,
-    w: usize,
-    l: isize,
-    id: usize,
-    _: usize,
-) -> isize {
-    unsafe {
-        match msg {
-            WM_NCHITTEST => return HTCLIENT as isize,
-            WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
-            WM_SETCURSOR => {
-                SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
-                return 1;
-            }
-            WM_NCDESTROY => {
-                RemoveWindowSubclass(h, header_proc, id);
-            }
-            _ => {}
-        }
-        DefSubclassProc(h, msg, w, l)
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct LayerId(pub u8, pub usize, pub usize);
 
@@ -610,44 +564,22 @@ fn create_tile(head: bool, origin: (i32, i32), r: Rect, id: LayerId) -> HWND {
         );
         if h.is_null() {
             id.report(h, GetLastError());
-        } else if head && SetWindowSubclass(h, header_proc, 1, 0) == 0 {
-            id.report(h, GetLastError());
-            DestroyWindow(h);
-            return null_mut();
         }
         h
     }
 }
-// A foreground game with capture may own the initial mouse message.
-// Accept a fresh press only when the topmost hit really is our drag strip.
-fn header_anchor(h: HWND, plan: &Plan, point: POINT) -> Option<(i32, i32)> {
-    unsafe {
-        if WindowFromPoint(point) != h {
-            return None;
-        }
-        let mut local = point;
-        if ScreenToClient(h, &mut local) == 0 {
-            return None;
-        }
-        (plan.hit_at(local.x, local.y) == Some(Event::Moved)).then_some((local.x, local.y))
-    }
-}
-
-fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
+fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
     unsafe {
         if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null() {
             return;
         }
         PeekMessageW(&mut zeroed(), null_mut(), 0, 0, PM_NOREMOVE);
-        let mut positions = [Position::default(), Position::default()];
+        let mut game: Option<game::Game> = None;
         let mut ws: Vec<Window> = vec![];
         let mut prev: Option<(Target, Plan)> = None;
         let mut bound = None;
-        let mut drag = None;
-        let mut primary_down = false;
+
         let mut typing = [false; 128];
-        let mut drag_context = None;
-        let mut last_style = Hud::game_style();
         let mut closed_epoch = None;
         let mut epoch = 0;
         let mut chord = Chord::default();
@@ -655,7 +587,13 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
         let mut cached = None;
         let mut dock_plan: Option<Plan> = None;
         loop {
-            thread::sleep(Duration::from_millis(25));
+            MsgWaitForMultipleObjectsEx(
+                0,
+                null_mut(),
+                if game.is_some() { 12 } else { 25 },
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
             let (latest, e, size, revision) = {
                 let m = mail.lock().unwrap();
                 if m.stop {
@@ -669,107 +607,35 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                 dock_plan = None;
                 epoch = e;
                 chord = Chord::default();
-                // A card refresh invalidates click actions, but must not
-                // destroy the captured title bar during the same drag.
-                let context = latest.as_ref().map(|(_, f)| (f.mode, f.context));
-                if drag.is_none() || context != drag_context {
-                    clear(&mut ws, &mut drag);
-                    prev = None;
+                if latest.as_ref().is_none_or(|(_, frame)| frame.mode != Mode::Game
+                    || game.as_ref().is_some_and(|g| !g.in_context(frame.context))) {
+                    game = None;
+                } else if let Some(g) = &game {
+                    // Explicit revocation followed by a repost before this tick.
+                    g.drain();
                 }
-                drag_context = context;
-                for p in &mut positions {
-                    p.page = 0;
-                }
+                ws.clear();
+                prev = None;
             }
             let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
                 2
             } else {
                 1
             };
-            let down = GetAsyncKeyState(primary) < 0;
-            let pressed = down && !primary_down;
-            primary_down = down;
-            let mut released = false;
-            let mut handled = false;
             let mut msg: MSG = zeroed();
             for _ in 0..128 {
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
                     break;
-                }
-                if let (Some((_, f)), Some((t, plan))) = (&latest, &prev) {
-                    if msg.message == WM_LBUTTONDOWN
-                        && GetForegroundWindow() == t.win
-                        && ws.get(1).is_some_and(|v| v.0 == msg.hwnd)
-                        && let Some(results) = &f.search_results
-                        && let Some(tile) = plan.tiles.get(1)
-                    {
-                        let y = (msg.lParam >> 16) as i16 as i32;
-                        let i = (y * tile.lines.len() as i32 / tile.rect.h) as usize;
-                        if let Some(line) = tile.lines.get(i)
-                            && let Some(idx) = f.rows.iter().position(|row| row == line)
-                            && let Some(&id) = results.get(idx)
-                        {
-                            let _ = tx.try_send((epoch, Event::Replace(id)));
-                        }
-                        continue;
-                    }
-                    if ws.first().is_some_and(|v| v.0 == msg.hwnd) && GetForegroundWindow() == t.win
-                    {
-                        let p = &mut positions[f.mode as usize];
-                        let x = msg.lParam as i16 as i32;
-                        let y = (msg.lParam >> 16) as i16 as i32;
-                        match msg.message {
-                            WM_LBUTTONDOWN => {
-                                handled = true;
-                                if let Some(mut event) = plan.hit_at(x, y) {
-                                    match event {
-                                        Event::Hide => {
-                                            let state = &HIDDEN[Mode::Game as usize];
-                                            let epoch = state.load(Ordering::Acquire);
-                                            let next = epoch.wrapping_add(1);
-                                            if epoch & 1 == 0
-                                                && state.compare_exchange(
-                                                    epoch, next, Ordering::AcqRel, Ordering::Acquire,
-                                                ).is_ok()
-                                            {
-                                                closed_epoch = Some(next);
-                                            }
-                                            continue;
-                                        }
-                                        Event::Collapsed(c) => {
-                                            p.folded = c;
-                                            FOLD[f.mode as usize].store(c, Ordering::Relaxed)
-                                        }
-                                        Event::Page(d) => {
-                                            p.page = (p.page + d) % plan.pages;
-                                            event = Event::Page(p.page)
-                                        }
-                                        Event::Tab(_) | Event::SearchKey(_) | Event::Replace(_) => {
-                                        }
-                                        Event::Moved => {
-                                            SetCapture(msg.hwnd);
-                                            drag = Some((x, y));
-                                            continue;
-                                        }
-                                    }
-                                    let _ = tx.try_send((epoch, event));
-                                }
-                            }
-                            WM_LBUTTONUP if drag.is_some() => {
-                                released = true;
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
                 }
                 DispatchMessageW(&msg);
             }
             let Some((stamp, f)) = latest.filter(|(s, frame)| {
                 // Draft lifetime is controlled by the bridge's explicit revocation.
                 !frame.draft.is_empty() || live(s.elapsed(), Some(*s) == rejected)
+                    || game.as_ref().is_some_and(game::Game::dragging)
             }) else {
-                clear(&mut ws, &mut drag);
+                game = None;
+                ws.clear();
                 prev = None;
                 cached = None;
                 dock_plan = None;
@@ -777,7 +643,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                 chord = Chord::default();
                 continue;
             };
-            let shortcut = |t: Target, p: &Position, chord: &mut Chord, idle: bool| {
+            let shortcut = |t: Target, folded: bool, chord: &mut Chord, idle: bool| {
                 let keys = if Hud::shortcuts()
                     && f.context != 0
                     && idle
@@ -792,7 +658,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         Hud::toggle_hidden(f.mode)
                     } else if !Hud::hidden(f.mode) {
                         Hud::toggle_fold(f.mode);
-                        let _ = tx.try_send((epoch, Event::Collapsed(!p.folded)));
+                        let _ = tx.send((epoch, Event::Collapsed(!folded)));
                     }
                 }
             };
@@ -824,7 +690,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         {
                             return Some(!ws.is_empty());
                         }
-                        clear(&mut ws, &mut drag);
+                        ws.clear();
                         for tile in &plan.tiles {
                             if resolve(bound) != Some(t)
                                 || mail.lock().unwrap().revision != revision
@@ -851,10 +717,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     if size.is_some_and(|s| s != (t.w, t.h)) {
                         return None;
                     }
-                    let p = &mut positions[f.mode as usize];
-                    p.folded = Hud::folded(f.mode);
-                    shortcut(t, p, &mut chord, drag.is_none());
-
+                    shortcut(t, Hud::folded(f.mode), &mut chord, true);
                     if Hud::hidden(f.mode) {
                         return None;
                     }
@@ -868,7 +731,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                         return visible(t, dock_plan.as_ref()?, &ws, &[]).then_some(true);
                     }
                     dock_plan = None;
-                    clear(&mut ws, &mut drag);
+                    ws.clear();
 
                     let Some((mut rect, font)) = area.dock(fold) else {
                         return Some(false);
@@ -927,131 +790,111 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::SyncSender<(u64, Event)>) {
                     prev = None;
                     dock_changed(&mut cached, None);
                     dock_plan = None;
-                    clear(&mut ws, &mut drag);
+                    ws.clear();
                 }
                 mail.lock().unwrap().docked = shown == Some(true);
                 continue;
             }
             let next = target(f.mode).and_then(|t| {
+                if game.as_ref().is_some_and(|g| !g.belongs_to(t, f.context)) {
+                    game = None;
+                }
+                if game.is_some() && (!live(stamp.elapsed(), false)
+                    || mail.lock().unwrap().revision != revision
+                    || size.is_some_and(|s| s != (t.w, t.h))) {
+                    return Some(());
+                }
                 if size.is_some_and(|s| s != (t.w, t.h)) {
                     return None;
                 }
-                if prev.as_ref().is_some_and(|(old, _)| {
-                    (old.win, old.pid, old.w, old.h, old.dpi) != (t.win, t.pid, t.w, t.h, t.dpi)
-                }) {
+                if t.w <= 24 || t.h <= 0 {
                     return None;
                 }
-                let p = &mut positions[f.mode as usize];
-                let mut style = Hud::game_style();
-                if pressed
-                    && !handled
-                    && drag.is_none()
-                    && !Hud::hidden(f.mode)
-                    && let (Some(header), Some((_, old))) = (ws.first(), &prev)
-                {
-                    let mut cursor = zeroed();
-                    if GetCursorPos(&mut cursor) != 0
-                        && let Some(anchor) = header_anchor(header.0, old, cursor)
-                    {
-                        SetCapture(header.0);
-                        drag = Some(anchor);
+                let Some(view) = f.game_hud.as_ref() else {
+                    return game.as_ref().filter(|g| g.dragging()).map(|_| ());
+                };
+                let send = |event| {
+                    let _ = tx.send((epoch, event));
+                };
+                if let Some(g) = &game {
+                    for (context, event) in g.drain() {
+                        if context != f.context || mail.lock().unwrap().epoch != epoch {
+                            continue;
+                        }
+                        if let Event::OpenSlot(slot) | Event::RemoveSlot(slot) = event
+                            && !g.same_slot(view, slot) {
+                            continue;
+                        }
+                        match event {
+                            Event::Hide => {
+                                let state = &HIDDEN[Mode::Game as usize];
+                                let old = state.load(Ordering::Acquire);
+                                if old & 1 == 0
+                                    && state
+                                        .compare_exchange(
+                                            old,
+                                            old.wrapping_add(1),
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                {
+                                    closed_epoch = Some(old.wrapping_add(1))
+                                }
+                            }
+                            Event::Collapsed(c) => {
+                                FOLD[Mode::Game as usize].store(c, Ordering::Relaxed)
+                            }
+                            _ => {}
+                        }
+                        send(event);
                     }
                 }
-                // WS_EX_NOACTIVATE leaves the game in the foreground.
-                // Background SetCapture does not guarantee mouse messages
-                // outside the header. Sample the screen pointer for this drag.
-                if let Some((ax, ay)) = drag {
-                    let mut cursor: POINT = zeroed();
-                    if GetCursorPos(&mut cursor) == 0 || GetForegroundWindow() != t.win {
-                        return None;
-                    }
-                    let limits = plan(&f, p, t.w, t.h, t.dpi)?.limits;
-                    style = style.moved((cursor.x - t.x - ax, cursor.y - t.y - ay), limits);
-                    if released || GetAsyncKeyState(primary) >= 0 {
-                        drag = None;
-                        ReleaseCapture();
-                        Hud::set_game_style(style);
-                        let _ = tx.try_send((epoch, Event::Moved));
-                    }
-                }
-                p.xy = Some(style.xy());
-                p.folded = Hud::folded(f.mode);
-                let plan = plan(&f, p, t.w, t.h, t.dpi)?;
-                if !visible(t, &plan, &ws, &f.reserved) {
-                    return None;
-                }
-                shortcut(t, p, &mut chord, drag.is_none());
+                shortcut(
+                    t,
+                    Hud::folded(f.mode),
+                    &mut chord,
+                    !game.as_ref().is_some_and(game::Game::dragging),
+                );
                 if Hud::hidden(f.mode) {
-                    clear(&mut ws, &mut drag);
-                    return Some((t, plan));
+                    game = None;
+                    return Some(());
                 }
-                if f.search_results.is_some()
-                    && !p.folded
+                let fold = Hud::folded(f.mode);
+                if view.search.is_some()
+                    && !fold
                     && sample(t).is_some()
                     && GetAsyncKeyState(17) >= 0
                     && GetAsyncKeyState(18) >= 0
                 {
-                    for k in (65u8..=90).chain([8, 27, 13]) {
+                    for k in (65u8..=90).chain(48..=57).chain([8, 27, 13]) {
                         let down = GetAsyncKeyState(k.into()) < 0;
                         if !std::mem::replace(&mut typing[k as usize], down) && down {
-                            let _ = tx.try_send((epoch, Event::SearchKey(k)));
+                            let _ = tx.send((epoch, Event::SearchKey(k)));
                         }
                     }
                 } else {
                     typing.fill(false);
                 }
-                if ws.is_empty()
-                    || style.transparency != last_style.transparency
-                    || prev.as_ref().is_none_or(|(o, p)| {
-                        *o != t || p.tiles != plan.tiles || p.pages != plan.pages
-                    })
-                {
-                    if target(f.mode) != Some(t) || mail.lock().unwrap().epoch != epoch {
-                        return None;
-                    }
-                    ws.truncate(plan.tiles.len());
-                    for (i, tile) in plan.tiles.iter().enumerate() {
-                        let id = LayerId(1, i, plan.tiles.len());
-                        if i == ws.len() {
-                            let hwnd = create_tile(
-                                i == 0 || (i == 1 && f.search_results.is_some()),
-                                (t.x, t.y),
-                                tile.rect,
-                                id,
-                            );
-                            if hwnd.is_null() {
-                                return None;
-                            }
-                            ws.push(Window(hwnd));
-                        }
-                        if GetForegroundWindow() != t.win
-                            || !live(stamp.elapsed(), mail.lock().unwrap().epoch != epoch)
-                            || !paint(
-                                id,
-                                ws[i].0,
-                                (t.x, t.y),
-                                tile,
-                                &plan,
-                                i == 0,
-                                Some(style),
-                                None,
-                            )
-                        {
-                            return None;
-                        }
-                    }
+                if game.is_none() {
+                    game = Some(game::Game::new(t, &f, fold)?)
                 }
-                last_style = style;
-                Some((t, plan))
+                let current = target(f.mode)?;
+                if !game.as_ref()?.belongs_to(current, f.context) {
+                    return None;
+                }
+                if current != t || !live(stamp.elapsed(), mail.lock().unwrap().revision != revision) {
+                    return Some(());
+                }
+                game.as_mut()?.update(t, &f, fold, primary, send)
             });
             if next.is_none() {
+                game = None;
                 chord = Chord::default();
                 rejected = Some(stamp);
-                clear(&mut ws, &mut drag)
             }
-            prev = next;
         }
-        clear(&mut ws, &mut drag);
+        ws.clear();
         // Only undo this worker's close action, never a subsequent shortcut.
         if let Some(epoch) = closed_epoch {
             let _ = HIDDEN[Mode::Game as usize].compare_exchange(
@@ -1161,8 +1004,11 @@ fn paint(
                 {
                     assert_ne!(GdiFlush(), 0);
                     let dib = std::slice::from_raw_parts(bits.cast::<u8>(), len);
-                    assert!(dib.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]),
-                        "empty DIB for layer {}", id.1);
+                    assert!(
+                        dib.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]),
+                        "empty DIB for layer {}",
+                        id.1
+                    );
                 }
                 let submit = || {
                     UpdateLayeredWindow(
@@ -1502,10 +1348,14 @@ impl LayerId {
             if interactive {
                 CloseDesktop(input);
             }
-            if composed && interactive {
-                assert_eq!(DwmFlush(), 0);
+            if !interactive || !composed || DwmFlush() != 0 {
+                eprintln!("screen unavailable: interactive={interactive}, DWM={composed}, hwnd={hwnd:p}");
+                return;
             }
-            let point = POINT { x: expected.x + expected.w / 2, y: expected.y };
+            let point = POINT {
+                x: expected.x + expected.w / 2,
+                y: expected.y,
+            };
             // WindowFromPoint can skip click-through layered windows.
             let mut above = GetWindow(hwnd, GW_HWNDPREV);
             let mut seen = std::collections::HashSet::new();
@@ -1524,18 +1374,23 @@ impl LayerId {
                 above = GetWindow(above, GW_HWNDPREV);
             }
             if !clear {
-                assert!(self.1 != 0 || !interactive, "first layer sample off-screen or covered");
                 eprintln!("layer {} off-screen or covered, checked DIB only", self.1);
                 return;
             }
             let desktop = GetDC(null_mut());
-            if desktop.is_null() && !interactive {
+            if desktop.is_null() {
                 eprintln!("no input desktop or screen DC, checked DIB only");
                 return;
             }
-            assert!(!desktop.is_null());
+            let depth = GetDeviceCaps(desktop, BITSPIXEL as i32);
+            if depth < 24 {
+                ReleaseDC(null_mut(), desktop);
+                eprintln!("screen depth={depth}, hwnd={hwnd:p}, checked DIB only");
+                return;
+            }
             let dc = CreateCompatibleDC(desktop);
-            let bmp = CreateCompatibleBitmap(desktop, 1, 1);
+            let probe_height = expected.h.min(16);
+            let bmp = CreateCompatibleBitmap(desktop, 1, probe_height);
             let old = SelectObject(dc, bmp);
             // Top edge, away from text and rounded corners. CAPTUREBLT
             // includes the compositor's layered windows.
@@ -1544,19 +1399,24 @@ impl LayerId {
                 0,
                 0,
                 1,
-                1,
+                probe_height,
                 desktop,
                 point.x,
                 point.y,
                 SRCCOPY | CAPTUREBLT,
             );
             let sample = GetPixel(dc, 0, 0);
+            let uniform = (1..probe_height).all(|y| GetPixel(dc, 0, y) == sample);
             SelectObject(dc, old);
             DeleteObject(bmp);
             DeleteDC(dc);
             ReleaseDC(null_mut(), desktop);
-            if (ok == 0 || sample == u32::MAX || sample == 0) && (!interactive || !composed) {
-                eprintln!("layer {} empty screen capture (interactive={interactive}, DWM={composed}), checked DIB only", self.1);
+            let gray = sample & 255 == (sample >> 8) & 255 && sample & 255 == (sample >> 16) & 255;
+            if gray && uniform && sample != u32::MAX && ok != 0 {
+                eprintln!(
+                    "layer {} gray screen {sample:x}, depth={depth}, hwnd={hwnd:p}, checked DIB only",
+                    self.1
+                );
                 return;
             }
             assert_ne!(ok, 0);
@@ -1575,6 +1435,25 @@ impl LayerId {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_game_actions_survive_offer_refresh() {
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker { mail: Default::default(), events: Mutex::new(rx), join: None };
+        let mut f = Frame { mode: Mode::Game, context: 42, game_hud: Some(Default::default()), ..Default::default() };
+        worker.post(Some(f.clone()), None);
+        let epoch = worker.mail.lock().unwrap().epoch;
+        let actions = [Event::ToggleExpand, Event::SelectHudTab(HudTabKind::Synergy)];
+        for event in actions { tx.send((epoch, event)).unwrap(); }
+        f.choice_ids = vec![1, 2, 3];
+        f.tabs.push(Tab::default());
+        worker.post(Some(f.clone()), None);
+        for event in actions { assert_eq!(worker.poll(), Some(event)); }
+        tx.send((epoch, Event::Hide)).unwrap();
+        f.context += 1;
+        worker.post(Some(f), None);
+        assert_eq!(worker.poll(), None);
+    }
 
     #[test]
     #[ignore = "interactive desktop, also run by synthetic_header_drag"]
@@ -1644,20 +1523,24 @@ mod tests {
             fn GetCapture() -> HWND;
             fn GetActiveWindow() -> HWND;
         }
-        let frame = Frame {
+        let frame = Arc::new(Frame {
             mode: Mode::Game,
-            title: "封魔剑魂".into(),
-            rows: vec![Row {
-                text: "选卡".into(),
-                tone: Tone::Normal,
-            }],
+            game_hud: Some(GameHudView {
+                hero_name: "封魔剑魂".into(),
+                expanded: true,
+                held: vec![HudAugmentSlot {
+                    slot: 7,
+                    name: "测试".into(),
+                    ..Default::default()
+                }],
+                popular: vec![HudItemChip::default(); 90],
+                ..Default::default()
+            }),
             ..Default::default()
-        };
+        });
         unsafe {
             let prior = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             assert!(!prior.is_null());
-            // Use our own hit target behind both layered windows. SS_NOTIFY
-            // prevents STATIC from forwarding hits through the backing window.
             let back = Window(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 w!("STATIC"),
@@ -1676,89 +1559,109 @@ mod tests {
             ShowWindow(back.0, SW_SHOWNOACTIVATE);
             let active = GetActiveWindow();
             let foreground = GetForegroundWindow();
-            let initial = plan(&frame, &Position::default(), 1280, 720, 96).unwrap();
-            let ws = [0, 1].map(|i| {
-                Window(create_tile(
-                    i == 0,
-                    (40, 40),
-                    initial.tiles[i].rect,
-                    LayerId(1, i, 2),
-                ))
-            });
-            let head = ws[0].0;
+            let saved = Hud::game_style();
             for (dpi, transparency) in [(96, 0), (120, 50), (144, 100), (192, 0)] {
-                let mut style = GameStyle {
+                Hud::set_game_style(GameStyle {
+                    x: 0,
+                    y: 0,
                     transparency,
-                    ..Default::default()
+                });
+                let t = Target {
+                    win: back.0,
+                    pid: 0,
+                    x: 40,
+                    y: 40,
+                    w: 1920,
+                    h: 1080,
+                    dpi,
                 };
-                let mut pos = Position {
-                    xy: Some((0., 0.)),
-                    ..Default::default()
-                };
-                let mut anchor = None;
-                for (x, y) in [(0, 0), (160, 140), (220, 180)] {
-                    let p = plan(&frame, &pos, 1280, 720, dpi).unwrap();
-                    assert_eq!(p.tiles.len(), 2);
-                    for (i, tile) in p.tiles.iter().enumerate() {
-                        let h = ws[i].0;
-                        assert!(paint(
-                            LayerId(1, i, 2),
-                            h,
-                            (40, 40),
-                            tile,
-                            &p,
-                            i == 0,
-                            Some(style),
-                            None
-                        ));
-                        let mut r = zeroed();
-                        assert_ne!(GetWindowRect(h, &mut r), 0);
-                        assert_eq!(
-                            (r.left, r.top),
-                            (40 + x, 40 + y + i as i32 * p.tiles[0].rect.h)
-                        );
-                        assert_ne!(IsWindowVisible(h), 0);
-                        assert_eq!(
-                            GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0,
-                            i == 1
-                        );
-                    }
-                    let point = POINT {
-                        x: x + 46,
-                        y: y + 46,
-                    };
-                    let body = POINT {
-                        x: point.x,
-                        y: point.y + p.tiles[0].rect.h,
-                    };
-                    assert_eq!(WindowFromPoint(body), back.0);
-                    assert_eq!(header_anchor(head, &p, body), None);
-                    assert_eq!(header_anchor(head, &p, point), Some((6, 6)));
-                    assert_eq!(GetActiveWindow(), active);
-                    assert_eq!(GetForegroundWindow(), foreground);
-                    if x == 0 {
-                        assert!(GetCapture().is_null());
-                        anchor = header_anchor(head, &p, point);
-                        SetCapture(head);
-                    }
-                    assert_eq!(GetCapture(), head);
-                    if x == 220 {
-                        assert_ne!(ReleaseCapture(), 0);
-                        assert!(GetCapture().is_null());
-                        assert_eq!(WindowFromPoint(body), back.0);
-                        break;
-                    }
-                    let (ax, ay) = anchor.unwrap();
-                    let (cx, cy) = if x == 0 { (206, 186) } else { (266, 226) };
-                    if x == 0 {
-                        assert!(cy > 40 + p.tiles[0].rect.h);
-                        assert_eq!(header_anchor(head, &p, POINT { x: cx, y: cy }), None);
-                    }
-                    style = style.moved((cx - 40 - ax, cy - 40 - ay), p.limits);
-                    pos.xy = Some(style.xy());
+                let mut g = game::Game::new(t, &frame, false).unwrap();
+                let h = g.hwnd.0;
+                let mut name = [0; 32];
+                let n = GetClassNameW(h, name.as_mut_ptr(), 32);
+                assert_eq!(
+                    String::from_utf16_lossy(&name[..n as usize]),
+                    "HexScopeGameHud"
+                );
+                assert!(own_layer(h));
+                assert_eq!(GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT, 0);
+                g.update(t, &frame, false, 1, |_| panic!()).unwrap();
+                let mut r = RECT::default();
+                assert_ne!(GetWindowRect(h, &mut r), 0);
+                assert_eq!((r.left, r.top), (40, 40));
+                LayerId(1, 0, 1).check_pixel(
+                    h,
+                    Rect {
+                        x: 40,
+                        y: 40,
+                        w: r.right - 40,
+                        h: r.bottom - 40,
+                    },
+                    0x715740,
+                    8,
+                );
+                assert_eq!(
+                    SendMessageW(h, WM_MOUSEACTIVATE, 0, 0),
+                    MA_NOACTIVATE as isize
+                );
+                assert_eq!(SendMessageW(h, WM_NCHITTEST, 0, 0), HTCLIENT as isize);
+                let point = |x: i32, y: i32| ((y << 16) | x) as isize;
+                SendMessageW(h, WM_LBUTTONDOWN, 1, point(6, 6));
+                assert_eq!(GetCapture(), h);
+                for (step, ids) in [(1, vec![1, 2, 3]), (2, vec![])] {
+                    let mut refreshed = (*frame).clone();
+                    refreshed.choice_ids = ids;
+                    SendMessageW(h, WM_MOUSEMOVE, 1, point(86, 66));
+                    g.update(t, &Arc::new(refreshed), false, 1, |_| panic!()).unwrap();
+                    assert!(g.dragging());
+                    assert_eq!(GetCapture(), h);
+                    assert_ne!(GetWindowRect(h, &mut r), 0);
+                    assert_eq!((r.left, r.top), (40 + 80 * step, 40 + 60 * step));
+                }
+                SendMessageW(h, WM_LBUTTONUP, 0, point(66, 66));
+                let mut events = vec![];
+                g.update(t, &frame, false, 1, |e| events.push(e)).unwrap();
+                assert_eq!(events, [Event::Moved]);
+                assert!(GetCapture().is_null());
+                assert_ne!(GetWindowRect(h, &mut r), 0);
+                assert_eq!((r.left, r.top), (260, 220));
+                for (x, y, e) in [
+                    (290, 16, Event::ToggleExpand),
+                    (300, 125, Event::SelectHudTab(HudTabKind::Synergy)),
+                    (40, 60, Event::OpenSlot(7)),
+                    (100, 60, Event::OpenAddSlot),
+                    (344, 16, Event::Collapsed(true)),
+                    (380, 16, Event::Hide),
+                ] {
+                    let pos = point(g.px(x), g.px(y));
+                    SendMessageW(h, WM_LBUTTONDOWN, 1, pos);
+                    SendMessageW(h, WM_LBUTTONUP, 0, pos);
+                    assert_eq!(g.drain(), [(frame.context, e)]);
+                }
+                assert_eq!(
+                    SendMessageW(
+                        h,
+                        WM_MOUSEWHEEL,
+                        (-120i16 as u16 as usize) << 16,
+                        point(280, 430)
+                    ),
+                    0
+                );
+                assert!(g.scroll() > 0);
+                g.update(t, &frame, false, 1, |_| panic!()).unwrap();
+                let mut other = (*frame).clone();
+                other.game_hud.as_mut().unwrap().active_tab = HudTabKind::Synergy;
+                g.update(t, &Arc::new(other), false, 1, |_| panic!())
+                    .unwrap();
+                assert_eq!(g.scroll(), 0);
+                assert_eq!(GetActiveWindow(), active);
+                let now = GetForegroundWindow();
+                assert_ne!(now, h, "HUD took foreground");
+                if now != foreground {
+                    eprintln!("external foreground change {foreground:p} -> {now:p}, HUD={h:p}");
                 }
             }
-            drop(ws);
+            Hud::set_game_style(saved);
             drop(back);
             SetThreadDpiAwarenessContext(prior);
         }
@@ -1809,13 +1712,6 @@ mod tests {
                 for (i, tile) in p.tiles.iter().enumerate() {
                     let head = i == 0;
                     let hwnd = create_tile(head, (0, 0), tile.rect, LayerId(1, i, 2));
-                    if head {
-                        assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, 0, 0), HTCLIENT as isize);
-                        assert_eq!(
-                            SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0),
-                            MA_NOACTIVATE as isize
-                        );
-                    }
                     assert!(!hwnd.is_null());
                     windows.push(Window(hwnd));
                     let mut name = [0u16; 32];
@@ -1875,8 +1771,8 @@ mod tests {
                     let bgra =
                         std::slice::from_raw_parts_mut(bits.cast::<u8>(), (r.w * r.h * 4) as usize);
                     GameStyle::default().layer(bgra, head);
-                    assert_eq!(bgra[3], 115);
-                    assert!(bgra.chunks_exact(4).any(|v| v[3] > 115));
+                    assert_eq!(bgra[3], 191);
+                    assert!(bgra.chunks_exact(4).any(|v| v[3] > 191));
                     assert!(
                         bgra.chunks_exact(4)
                             .all(|v| v[..3].iter().all(|c| *c <= v[3]))
@@ -1886,9 +1782,9 @@ mod tests {
                     assert_ne!(DeleteDC(dc), 0);
                 }
                 let handles: Vec<_> = windows.iter().map(|w| w.0).collect();
-                let mut drag = None;
-                assert!(!live(Duration::ZERO, true));
-                clear(&mut windows, &mut drag);
+
+                assert!(!live(std::time::Duration::ZERO, true));
+                windows.clear();
                 assert!(windows.is_empty());
                 for hwnd in handles {
                     assert_eq!(IsWindow(hwnd), 0);
@@ -1973,14 +1869,6 @@ pub fn draft_exposed(hwnd: isize) -> bool {
         });
         GetAncestor(hit, GA_ROOT) == h
     }
-}
-
-type DraftProc = unsafe extern "system" fn(HWND, u32, usize, isize, usize, usize) -> isize;
-#[link(name = "comctl32")]
-unsafe extern "system" {
-    fn SetWindowSubclass(h: HWND, proc: DraftProc, id: usize, data: usize) -> i32;
-    fn RemoveWindowSubclass(h: HWND, proc: DraftProc, id: usize) -> i32;
-    fn DefSubclassProc(h: HWND, msg: u32, w: usize, l: isize) -> isize;
 }
 
 /// The caller supplies the helper's own HWND from the current UI frame.

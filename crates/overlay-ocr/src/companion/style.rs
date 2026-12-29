@@ -9,9 +9,9 @@ pub struct GameStyle {
     pub transparency: i32,
 }
 const DEFAULT: GameStyle = GameStyle {
-    x: 200,
-    y: 0,
-    transparency: 55,
+    x: 9800,
+    y: 580,
+    transparency: 25,
 };
 static GAME: Mutex<GameStyle> = Mutex::new(DEFAULT);
 
@@ -92,7 +92,7 @@ mod tests {
             } else {
                 [0x27, 0x1a, 0x11, 0]
             };
-            for (transparency, want) in [(0, 255), (55, 115), (100, u8::from(head))] {
+            for (transparency, want) in [(0, 255), (25, 191), (55, 115), (100, u8::from(head))] {
                 let mut px = [bg, [0xff, 0xf6, 0xed, 0], [0xb0, 0x6d, 0x39, 0]].concat();
                 GameStyle {
                     transparency,

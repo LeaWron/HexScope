@@ -6,7 +6,7 @@ use std::{
     fs,
     path::Path,
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use storage::AssetCacheDir;
 const ITEM_NAMES: &[(i64, &str)] = include!("item_names.rs");
@@ -473,6 +473,15 @@ fn urls_and_cache() {
     ];
     let portrait = dir.0.join("portrait/1.png");
     assert!(cached(&portrait, || Some(png.clone())).is_some());
+    let icon = hud_pixels(cached(&portrait, || panic!()).unwrap()).unwrap();
+    assert_eq!((icon.width, icon.height, icon.rgba.len()), (1, 1, 4));
+    assert_eq!(
+        icon,
+        IconPixels {
+            rgba: Arc::from([]),
+            ..icon.clone()
+        }
+    );
     let mut store = IconStore::default();
     store
         .images
@@ -510,7 +519,21 @@ fn urls_and_cache() {
     ctx.frame(&mut buf, &mut preview);
     assert!(preview.0.in_flight.get_mut().is_empty());
     assert!(preview.0.retry.get_mut().contains_key("champion/2"));
+    let (tx, rx) = mpsc::channel();
+    let hud = HudIconProvider { queue: Some(tx), ..Default::default() };
+    let key = ("spell", 4);
+    assert!(hud.get(key.0, key.1).is_none());
+    assert_eq!(rx.try_recv().unwrap(), key);
+    hud.cache.lock().unwrap().finish(key, None);
+    assert!(hud.get(key.0, key.1).is_none() && rx.try_recv().is_err());
     assert!(cached(&path, || Some(png)).is_some());
+    hud.cache.lock().unwrap().failed_until.insert(key, Instant::now());
+    assert!(hud.get(key.0, key.1).is_none());
+    assert!(hud.get(key.0, key.1).is_none());
+    assert_eq!(rx.try_recv().unwrap(), key);
+    assert!(rx.try_recv().is_err());
+    hud.cache.lock().unwrap().finish(key, cached(&path, || panic!()).and_then(hud_pixels));
+    assert_eq!(hud.get(key.0, key.1).unwrap().width, 1);
     assert_eq!(cached(&path, || panic!()).unwrap().size(), (1, 1));
     fs::remove_dir_all(dir.0).unwrap();
 }
@@ -1044,5 +1067,145 @@ impl IconStore {
                     .text_color(t.accent);
                 ui.spacer();
             });
+    }
+}
+
+use overlay_ocr::companion::IconPixels;
+type HudKey = (&'static str, i64);
+#[derive(Default)]
+struct HudCache {
+    ready: HashMap<HudKey, IconPixels>,
+    in_flight: HashSet<HudKey>,
+    failed_until: HashMap<HudKey, Instant>,
+}
+impl HudCache {
+    fn finish(&mut self, key: HudKey, icon: Option<IconPixels>) {
+        self.in_flight.remove(&key);
+        if let Some(icon) = icon {
+            self.ready.insert(key, icon);
+            self.failed_until.remove(&key);
+        } else {
+            self.failed_until.insert(key, Instant::now() + Duration::from_secs(8));
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct HudIconProvider {
+    cache: Arc<Mutex<HudCache>>,
+    queue: Option<mpsc::Sender<HudKey>>,
+}
+fn hud_pixels(bitmap: Bitmap) -> Option<IconPixels> {
+    use std::hash::{DefaultHasher, Hasher};
+    let (w, h) = bitmap.size();
+    let mut hash = DefaultHasher::new();
+    hash.write(bitmap.rgba());
+    Some(IconPixels {
+        width: w.try_into().ok()?,
+        height: h.try_into().ok()?,
+        hash: hash.finish(),
+        rgba: Arc::from(bitmap.rgba()),
+    })
+}
+impl HudIconProvider {
+    pub(crate) fn new(dict: &MetaSnapshot, network: Option<meta_data::DataNetwork>) -> Self {
+        let mut provider = Self::default();
+        let Some(root) = dirs::cache_dir() else {
+            return provider;
+        };
+        let patch = dict
+            .patch_version
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let dir = AssetCacheDir(
+            root.join(crate::local_profile::DIRECTORY)
+                .join("icons")
+                .join(patch),
+        );
+        let links: HashMap<_, _> = dict
+            .assets
+            .iter()
+            .filter_map(|a| {
+                let (kind, path) = a.icon.split_once('/')?;
+                let kind = match kind {
+                    "item" => "item",
+                    "augment" => "augment",
+                    "champion" => "champion",
+                    _ => return None,
+                };
+                (!path.is_empty()).then(|| ((kind, a.id), format!("{CD}/{path}")))
+            })
+            .collect();
+        let (tx, rx) = mpsc::channel::<HudKey>();
+        let (missing, downloads) = mpsc::channel::<(HudKey, std::path::PathBuf)>();
+        provider.queue = Some(tx);
+        let cache = Arc::downgrade(&provider.cache);
+        let local = cache.clone();
+        std::thread::spawn(move || {
+            for key in rx {
+                let Some(cache) = local.upgrade() else { break };
+                let Some(path) = dir.icon(key.0, key.1) else {
+                    cache.lock().unwrap().finish(key, None);
+                    continue;
+                };
+                if let Some(icon) = cached(&path, || None).and_then(hud_pixels) {
+                    cache.lock().unwrap().finish(key, Some(icon));
+                } else if missing.send((key, path)).is_err() {
+                    cache.lock().unwrap().finish(key, None);
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            let mut client = None;
+            let mut version = DragonVersion::default();
+            for (key, path) in downloads {
+                if cache.strong_count() == 0 {
+                    break;
+                }
+                let image = cached(&path, || {
+                    if client.is_none() {
+                        client = network.as_ref()?.client(Duration::from_secs(8)).ok();
+                    }
+                    let http = client.as_ref()?;
+                    let link = links.get(&key).cloned().or_else(|| {
+                        let v = if key.0 == "item" {
+                            version.resolve(None, || latest(http))?
+                        } else {
+                            String::new()
+                        };
+                        url(key.0, key.1, &v)
+                    })?;
+                    Some(
+                        http.get(link)
+                            .send()
+                            .ok()?
+                            .error_for_status()
+                            .ok()?
+                            .bytes()
+                            .ok()?
+                            .to_vec(),
+                    )
+                })
+                .and_then(hud_pixels);
+                if let Some(cache) = cache.upgrade() {
+                    cache.lock().unwrap().finish(key, image);
+                }
+            }
+        });
+        provider
+    }
+    pub(crate) fn get(&self, kind: &'static str, id: i64) -> Option<IconPixels> {
+        let key = (kind, id);
+        let tx = self.queue.as_ref()?;
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(icon) = cache.ready.get(&key) {
+            return Some(icon.clone());
+        }
+        if cache.failed_until.get(&key).is_some_and(|until| *until > Instant::now()) {
+            return None;
+        }
+        cache.failed_until.remove(&key);
+        if cache.in_flight.insert(key) && tx.send(key).is_err() {
+            cache.finish(key, None);
+        }
+        None
     }
 }

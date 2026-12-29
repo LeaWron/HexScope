@@ -22,7 +22,7 @@ impl LiveSnapshot {
 }
 fn fetch(uid: &str, read: impl FnOnce(&str) -> Result<Value>) -> (SoloRank, bool) {
     match read(&format!("/lol-ranked/v1/ranked-stats/{uid}")) {
-        Ok(v) if v.get("puuid").is_some_and(|id|id!=uid) => (SoloRank::Failed,false),
+        Ok(v) if v.get("puuid").is_some_and(|id| !id.is_null() && id != "" && id != uid) => (SoloRank::Failed,false),
         Ok(v) => (parse(&v), false),
         Err(e) => (
             SoloRank::Failed,
@@ -39,18 +39,15 @@ fn parse(v: &Value) -> SoloRank {
     queue_rank(v, "RANKED_SOLO_5x5")
 }
 pub(super) fn queue_rank(v: &Value, key: &str) -> SoloRank {
-    let q = v["queueMap"]
-        .get(key)
-        .or_else(|| {
-            v["queues"]
-                .as_array()?
-                .iter()
-                .find(|q| q["queueType"] == key)
-        })
-        .unwrap_or(&Value::Null);
-    if q.get("queueType").is_some_and(|t| t != key) {
-        return SoloRank::Unknown;
-    }
+    v["queueMap"].get(key).into_iter()
+        .chain(v["queues"].as_array().into_iter().flatten().filter(|q| q["queueType"] == key))
+        .filter(|q| q.get("queueType").is_none_or(|t| t == key))
+        .map(parse_entry)
+        .find(|r| *r != SoloRank::Unknown)
+        .unwrap_or(SoloRank::Unknown)
+}
+
+fn parse_entry(q: &Value) -> SoloRank {
     let tier = string(&q["tier"]).to_ascii_uppercase();
     let apex = match tier.as_str() {
         "UNRANKED" => return SoloRank::Unranked,
@@ -58,11 +55,12 @@ pub(super) fn queue_rank(v: &Value, key: &str) -> SoloRank {
         "IRON" | "BRONZE" | "SILVER" | "GOLD" | "PLATINUM" | "EMERALD" | "DIAMOND" => false,
         _ => return SoloRank::Unknown,
     };
-    let division = string(&q["division"]).to_ascii_uppercase();
+    let division = q["division"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| q["rank"].as_str()).unwrap_or_default().to_ascii_uppercase();
     if !apex && !matches!(division.as_str(), "I" | "II" | "III" | "IV") {
         return SoloRank::Unknown;
     }
-    let Some(lp) = q["leaguePoints"].as_u64().and_then(|n| n.try_into().ok()) else {
+    let Some(lp) = pick::number(&q["leaguePoints"]).and_then(|n| n.try_into().ok()) else {
         return SoloRank::Unknown;
     };
     SoloRank::Ranked {
@@ -191,6 +189,19 @@ impl Cache {
         Some(uid)
     }
 }
+// Mainland platforms use the same regional SGP host for league and history APIs.
+fn regional_rank(s: &SessionCache, uid: &str) -> Result<Value> {
+    if s.expires_at <= now() || s.sgp_token.is_empty()
+        || player_search::cn_region(&s.platform_id).is_none() || !roster::ordinary_id(uid)
+    { return Err("段位会话不可用".into()); }
+    let host = sgp_base_url(&s.platform_id).ok_or("未知区服")?;
+    let client = SgpClient::new(s.clone())?;
+    let v: Value = client.http.get(format!("{host}/leagues-ledge/v2/rankedStats/puuid/{uid}"))
+        .bearer_auth(&s.sgp_token).send()?.error_for_status()?.json()?;
+    if !profile_source::local_region(&v, &s.platform_id) { return Err("段位区服不匹配".into()); }
+    Ok(v)
+}
+
 pub(super) struct Loader {
     cache: Shared,
 }
@@ -198,18 +209,23 @@ impl Loader {
     pub(super) fn new(cache: Shared) -> Self {
         Self { cache }
     }
-    pub(super) fn tick(&mut self, c: &LcuClient, state: &history::Shared, g: u64, m: &MatchRecord) {
+    pub(super) fn tick(&mut self, c: &LcuClient, s: &SessionCache, state: &history::Shared, g: u64, m: &MatchRecord) {
         if cfg!(test) {
             return;
         }
-        self.dispatch(c, state, g, m);
+        self.dispatch_with_session(c, state, g, m, Some(s));
     }
-    pub(super) fn dispatch(
+    #[cfg(all(test, not(windows)))]
+    pub(super) fn dispatch(&mut self, c: &LcuClient, state: &history::Shared, g: u64, m: &MatchRecord) {
+        self.dispatch_with_session(c, state, g, m, None);
+    }
+    fn dispatch_with_session(
         &mut self,
         c: &LcuClient,
         state: &history::Shared,
         g: u64,
         m: &MatchRecord,
+        regional: Option<&SessionCache>,
     ) {
         loop {
             let guard = state.lock().unwrap();
@@ -236,6 +252,8 @@ impl Loader {
             else {
                 return;
             };
+            let regional = regional.filter(|s| owner.as_ref().is_some_and(|(id, region)|
+                id == &s.puuid && core_model::same_platform(region, &s.platform_id))).cloned();
             let m = m.clone();
             let started = Instant::now();
             drop(guard);
@@ -265,13 +283,23 @@ impl Loader {
                     if !current(&state.lock().unwrap()) {
                         return;
                     }
-                    let (result, denied) = fetch(&uid, |path| {
-                        let row = session.read(path)?;
+                    let mut fallback = false;
+                    let (mut result, mut denied) = fetch(&uid, |path| {
+                        let row = session.read(path).inspect_err(|e| {
+                            fallback = e.downcast_ref::<reqwest::Error>().is_some_and(|e|
+                                e.is_timeout() || e.is_decode() || e.status()
+                                    .is_some_and(|s| s.as_u16() == 404 || s.is_server_error()));
+                        })?;
                         if !profile_source::local_region(&row, &session.c.platform_id) {
                             return Err("段位区服不匹配".into());
                         }
                         Ok(row)
                     });
+                    if (fallback || result == SoloRank::Unknown) && !denied
+                        && let Some(s) = regional && current(&state.lock().unwrap())
+                    {
+                        (result, denied) = fetch(&uid, |_| regional_rank(&s, &uid));
+                    }
                     let mut guard = state.lock().unwrap();
                     if !current(&guard) {
                         return;
@@ -283,6 +311,8 @@ impl Loader {
                             .lock()
                             .unwrap()
                             .record(uid, result, denied, Instant::now());
+                        drop(guard);
+                        notify_live(&state);
                     }
                 }),
             );
@@ -294,6 +324,22 @@ impl Loader {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn alternate_rank_fields_and_pending_roster() {
+        let payload = json!({"queueMap":{"RANKED_SOLO_5x5":{}},
+            "queues":[{"queueType":"RANKED_SOLO_5x5","tier":"GOLD","rank":"II","leaguePoints":"53"}]});
+        let rank = parse(&payload);
+        assert!(matches!(rank, SoloRank::Ranked { lp: 53, .. }));
+        let players: Vec<_> = (0..10).map(|i|json!({"puuid":format!("player-{i}"),"gameName":"Visible"})).collect();
+        let m = roster::parse("HN1", &json!({"gameId":1,"myTeam":players}), true);
+        let mut st = ready(&m, 1);
+        for seat in &mut st.roster_view.as_mut().unwrap().2 { seat.identity = SeatIdentity::Pending; }
+        let mut cache = Cache::default();
+        while let Some(id) = cache.next(1, &m, Instant::now(), &st) {
+            cache.record(id, rank.clone(), false, Instant::now());
+        }
+        assert_eq!(cache.snapshot(&st, &m).len(), 10);
+    }
     #[test]
     fn solo_only() {
         let rank = |q: Value| parse(&json!({"queueMap":{"RANKED_SOLO_5x5":q}}));

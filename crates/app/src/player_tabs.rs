@@ -326,6 +326,24 @@ impl Dashboard {
         }
     }
 
+    pub(super) fn recent_controls(&mut self, ui: &mut Ui) {
+        let Some(r) = &self.recent else { return; };
+        let id = r.game.game_id;
+        let region = platform_code(&r.game.platform_id);
+        let saved = self.locate_game(&(region.clone(), id))
+            .filter(|&i| self.owner_record(&self.games[i], &region));
+        let older = self.games.iter().position(|m| m.game_id != id && self.owner_record(m, &region)
+            && (r.game.game_creation <= 0 || m.game_creation <= r.game.game_creation));
+        ui.text(format!("#{id}"));
+        if let Some(i) = older && ui.button("上一场").clicked() {
+            self.review_key = self.game_key(i);
+            self.live_focus = None;
+        }
+        if let Some(i) = saved && ui.button("完整复盘").clicked() {
+            self.open_review(i);
+        }
+    }
+
     pub(super) fn idle_controls(&mut self, ui: &mut Ui, mut i: usize) {
         let region = platform_code(&self.games[i].platform_id);
         let older = (i + 1..self.games.len()).find(|&j| self.owner_record(&self.games[j], &region));
@@ -337,6 +355,9 @@ impl Dashboard {
         if let Some(j) = newer && ui.button("下一场").clicked() {
             i = j;
             self.review_key = self.game_key(i);
+        }
+        if self.recent.is_some() && ui.button("刚结束的对局").clicked() {
+            self.review_key = None;
         }
         if self.index != i {
             self.index = i;

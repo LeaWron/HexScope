@@ -279,6 +279,7 @@ struct Dashboard {
     pool_query: String,
     live: Option<MatchRecord>,
     live_frame: u64,
+    recent: Option<matches::RecentMatch>,
     worker: Option<BridgeWorker>,
     automation: AutomationConfig,
     connected: Option<sidebar::Card>,
@@ -418,6 +419,7 @@ impl Dashboard {
             pool_query: String::new(),
             live: None,
             live_frame: 0,
+            recent: None,
             worker: None,
             automation: cfg.clone(),
             connected: None,
@@ -608,6 +610,7 @@ fn metric(ui: &mut Ui, label: &str, value: impl std::fmt::Display) {
 }
 impl Dashboard {
     fn revoke_live(&mut self) {
+        self.recent = None;
         self.joint = Default::default();
         self.review_key = None;
         self.live_frame = 0;
@@ -738,7 +741,13 @@ impl Dashboard {
                     }
                 }
                 BridgeEvent::Live((m, frame)) => {
-                    if !m.participants.is_empty() { self.review_key = None; }
+                    if !m.participants.is_empty() {
+                        self.review_key = None;
+                        if self.recent.as_ref().is_some_and(|r| r.game.game_id != m.game_id
+                            || !core_model::same_platform(&r.game.platform_id, &m.platform_id)) {
+                            self.recent = None;
+                        }
+                    }
                     self.live_frame = frame;
                     if m.participants.is_empty() {
                         self.live_focus = None;
@@ -861,6 +870,7 @@ impl App for Dashboard {
             w.on_live_ready(move || wake.wake());
             let events = w.pending_events().collect::<Vec<_>>();
             self.apply_events(events);
+            self.remember_live();
         }
         self.tick_draft();
         self.with_pick_key(Self::tick_joint_assist);

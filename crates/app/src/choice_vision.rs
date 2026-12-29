@@ -457,6 +457,18 @@ mod tests {
         assert!(m.detect(&r).is_some());
     }
     #[test]
+    fn reroll_still_requires_two_frames_at_fast_cadence() {
+        let mut tracker = Tracker::default();
+        let matcher = Matcher::new(DATA);
+        let mut cards = row(3, 0.2);
+        let ms = Duration::from_millis;
+        assert!(tracker.update(ms(0), matcher.detect(&cards)).is_none());
+        assert_eq!(tracker.update(ms(80), matcher.detect(&cards)).unwrap().len(), 3);
+        cards[1].text = "紫月".into();
+        assert!(tracker.update(ms(160), matcher.detect(&cards)).is_none());
+        assert_eq!(tracker.update(ms(240), matcher.detect(&cards)).unwrap()[1].id, 1);
+    }
+    #[test]
     fn refresh() {
         let mut t = Tracker::default();
         let m = Matcher::new(DATA);

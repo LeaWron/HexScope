@@ -1,6 +1,10 @@
 //! Refresh timed frames every 250 ms. Draft badges persist until replaced or cleared.
 //! Change context on session changes and clear on revocation.
 //! Coordinates are physical pixels relative to the foreground client origin.
+#[cfg(any(windows, test))]
+mod hud_layout;
+#[cfg(any(windows, test))]
+mod hud_pixels;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -61,8 +65,9 @@ pub struct DraftBadge {
     pub text: String,
     pub me: bool,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
+    pub game_hud: Option<GameHudView>,
     pub draft: Vec<DraftBadge>,
     pub mode: Mode,
     pub context: u64,
@@ -76,6 +81,14 @@ pub struct Frame {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
+    ToggleExpand,
+    SelectHudTab(HudTabKind),
+    OpenSlot(usize),
+    OpenAddSlot,
+    RemoveSlot(usize),
+    SearchTier(usize),
+    SearchPick(i64),
+    SearchBack,
     Moved,
     Hide,
     Collapsed(bool),
@@ -83,6 +96,132 @@ pub enum Event {
     Tab(usize),
     SearchKey(u8),
     Replace(i64),
+}
+use std::sync::Arc;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AugmentRarity {
+    Silver,
+    Gold,
+    Prismatic,
+    #[default]
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HudTabKind {
+    #[default]
+    General,
+    Synergy,
+    Archmage,
+}
+#[derive(Debug, Clone, Default)]
+pub struct IconPixels {
+    pub width: u16,
+    pub height: u16,
+    pub hash: u64,
+    pub rgba: Arc<[u8]>,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudAugmentChip {
+    pub id: i64,
+    pub name: String,
+    pub rarity: AugmentRarity,
+    pub icon: Option<IconPixels>,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudAugmentSlot {
+    pub slot: usize,
+    pub id: i64,
+    pub name: String,
+    pub rarity: AugmentRarity,
+    pub icon: Option<IconPixels>,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudSkillOrder {
+    pub order: String,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+    pub games: u64,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudItemChip {
+    pub id: i64,
+    pub name: String,
+    pub owned: bool,
+    pub win_rate: Option<f64>,
+    pub games: u64,
+    pub icon: Option<IconPixels>,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudBuildRow {
+    pub items: Vec<HudItemChip>,
+    pub win_rate: f64,
+    pub games: u64,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudSynergyRow {
+    pub item: HudItemChip,
+    pub triggers: Vec<HudAugmentChip>,
+    pub win_rate: f64,
+    pub games: u64,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudArchmagePair {
+    pub label: String,
+    pub ranks_text: String,
+    pub status: String,
+    pub threshold_text: String,
+    pub tone: u8,
+    pub gap: Option<u64>,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudArchmageData {
+    pub haste: String,
+    pub ranks: [String; 4],
+    pub pairs: Vec<HudArchmagePair>,
+    pub suggestion: Option<String>,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudSearchCandidate {
+    pub id: i64,
+    pub name: String,
+    pub rarity: AugmentRarity,
+    pub icon: Option<IconPixels>,
+    pub subtitle: String,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudSearchPanel {
+    pub slot: usize,
+    pub editing_existing: bool,
+    pub locked_tier: bool,
+    pub active_tier: usize,
+    pub query: String,
+    pub candidates: Vec<HudSearchCandidate>,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GameHudView {
+    pub hero_name: String,
+    pub hero_icon: Option<IconPixels>,
+    pub status_pill: Option<(String, u8)>,
+    pub expanded: bool,
+    pub shop_open: bool,
+    pub active_tab: HudTabKind,
+    pub show_archmage_tab: bool,
+    pub synergy_count: usize,
+    pub held: Vec<HudAugmentSlot>,
+    pub pick_banner: Option<String>,
+    pub skill_orders: Vec<HudSkillOrder>,
+    pub starters: Vec<HudBuildRow>,
+    pub boots: Vec<HudItemChip>,
+    pub cores: Vec<HudBuildRow>,
+    pub popular: Vec<HudItemChip>,
+    pub synergies: Vec<HudSynergyRow>,
+    pub archmage: Option<HudArchmageData>,
+    pub search: Option<HudSearchPanel>,
+}
+impl PartialEq for IconPixels {
+    fn eq(&self, o: &Self) -> bool {
+        (self.width, self.height, self.hash) == (o.width, o.height, o.hash)
+    }
 }
 mod style;
 pub use style::GameStyle;
@@ -127,7 +266,7 @@ impl Hud {
         FOLD[mode as usize].fetch_xor(true, Ordering::Relaxed);
     }
 
-    /// Shop tabs page through all equipment. Reserve portraits and controls explicitly.
+    /// Publish the latest overlay view for this session.
     pub fn update(&self, frame: Frame) {
         #[cfg(windows)]
         self.inner.post(Some(frame), None);
@@ -161,7 +300,7 @@ impl Hud {
         None
     }
 }
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn hud_font(h: i32, dpi: u32) -> i32 {
     ((dpi.clamp(96, 288) * 15 / 96) as i32)
         .min(h / 40)
@@ -337,6 +476,7 @@ pub(crate) mod layout {
         assert!(s.dock(false).is_none());
         assert!(s.dock(true).is_some());
     }
+    #[cfg(test)]
     fn width(s: &str, font: i32) -> i32 {
         s.chars()
             .take(256)
@@ -360,6 +500,7 @@ pub(crate) mod layout {
                 && b.y < self.y.saturating_add(self.h)
         }
     }
+    #[cfg(test)]
     #[derive(Default)]
     pub struct Position {
         pub xy: Option<(f32, f32)>,
@@ -390,6 +531,7 @@ pub(crate) mod layout {
                 h: header.h / 2,
             }
         }
+        #[cfg(test)]
         pub fn hit_at(&self, x: i32, y: i32) -> Option<Event> {
             let header = self.tiles[0].rect;
             if y < 0 || y >= header.h {
@@ -404,6 +546,7 @@ pub(crate) mod layout {
             }
             self.hit(x)
         }
+        #[cfg(test)]
         pub fn hit(&self, x: i32) -> Option<Event> {
             let d = self.tiles[0].rect.w - x;
             if d <= 0 || x < 0 {
@@ -689,6 +832,7 @@ pub(crate) mod layout {
         }
         assert!(draft_plan(&badges, 0, 0).is_none());
     }
+    #[cfg(test)]
     pub fn plan(f: &Frame, p: &Position, w: i32, h: i32, dpi: u32) -> Option<Plan> {
         if w < 640 || h < 480 || h.checked_mul(14).is_none() || f.reserved.len() > 64 {
             return None;
@@ -826,9 +970,22 @@ pub(crate) mod layout {
         } else {
             (0.02, 0.05)
         });
+        let mut y = (limits.1 as f32 * b.clamp(0., 1.)).round() as i32;
+        // At the default anchor, keep the legacy pick list above the cards
+        // when the right gutter is too narrow. Preserve arbitrary drag positions.
+        let cards = f.choice_ids.len() as i32;
+        let x = (limits.0 as f32 * a.clamp(0., 1.)).round() as i32;
+        if f.mode == Mode::Game
+            && matches!(cards, 3 | 4)
+            && (a, b) == GameStyle::default().xy()
+            && x <= w / 2 + (cards * 184 + 6) * h / 1080
+        {
+            let top = if cards == 3 { 192 } else { 180 };
+            y = y.min(((top * h + 540) / 1080 - height - 1).max(0));
+        }
         let rect = Rect {
-            x: (limits.0 as f32 * a.clamp(0., 1.)).round() as i32,
-            y: (limits.1 as f32 * b.clamp(0., 1.)).round() as i32,
+            x,
+            y,
             w: width,
             h: height,
         };

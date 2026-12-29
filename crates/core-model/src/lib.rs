@@ -136,7 +136,17 @@ impl KitStats {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KitSkillOrder {
+    pub rank: usize,
+    pub order: String,
+    pub games: u64,
+    pub win_rate: f64,
+    pub pick_rate: f64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KitChampion {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<KitSkillOrder>,
     pub augments: Vec<KitAugment>,
     pub stages: std::collections::BTreeMap<u8, Vec<KitAugment>>,
     pub combos: Vec<Recommendation>,

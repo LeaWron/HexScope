@@ -1,0 +1,787 @@
+//! Draw commands and hit regions share 396-wide logical coordinates.
+use super::*;
+use std::cell::Cell;
+pub const WHITE: u32 = 0xf3f7ff;
+const MUTED: u32 = 0xb2c5dd;
+const BLUE: u32 = 0x79ccff;
+const GREEN: u32 = 0x5ce3ad;
+const PURPLE: u32 = 0xd07dff;
+const GOLD: u32 = 0xf0b956;
+const CARD: u32 = 0x192940;
+fn rarity(r: AugmentRarity) -> u32 {
+    match r {
+        AugmentRarity::Silver => 0x9bb3cb,
+        AugmentRarity::Gold => GOLD,
+        AugmentRarity::Prismatic => PURPLE,
+        _ => 0x6e85a4,
+    }
+}
+pub fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+pub enum Paint {
+    Box {
+        from: u32,
+        to: u32,
+        radius: i32,
+        edge: u32,
+        dashed: bool,
+    },
+    Text(String, i32, u32, bool),
+    Icon(IconPixels, i32),
+    Check,
+}
+pub struct Node {
+    pub r: Rect,
+    pub paint: Paint,
+}
+#[derive(Default)]
+pub struct Scene {
+    pub nodes: Vec<Node>,
+    hits: Vec<(Rect, Event)>,
+    tips: Vec<(Rect, String)>,
+}
+impl Scene {
+    fn push(&mut self, r: Rect, paint: Paint) {
+        self.nodes.push(Node { r, paint })
+    }
+    fn panel(&mut self, r: Rect, from: u32, to: u32, radius: i32, edge: u32, dashed: bool) {
+        self.push(
+            r,
+            Paint::Box {
+                from,
+                to,
+                radius,
+                edge,
+                dashed,
+            },
+        )
+    }
+    fn card(&mut self, r: Rect) {
+        self.panel(r, CARD, CARD, 7, 0, false)
+    }
+    fn label(&mut self, r: Rect, s: impl Into<String>, size: i32, color: u32, center: bool) {
+        self.push(r, Paint::Text(s.into(), size, color, center))
+    }
+    fn pill(&mut self, r: Rect, s: impl Into<String>, color: u32) {
+        self.panel(r, 0x122037, 0x122037, r.h / 2, color, false);
+        self.label(r, s, 12, color, true)
+    }
+    fn icon(&mut self, r: Rect, image: &Option<IconPixels>, name: &str, edge: u32, round: i32) {
+        let d = if edge == 0 {
+            0
+        } else if r.w <= 22 {
+            1
+        } else {
+            2
+        };
+        for inset in 0..d.max(1) {
+            self.panel(
+                rect(r.x + inset, r.y + inset, r.w - inset * 2, r.h - inset * 2),
+                0x253954,
+                0x17263c,
+                round - inset,
+                edge,
+                false,
+            );
+        }
+        if let Some(src) = image {
+            self.push(
+                rect(r.x + d, r.y + d, r.w - 2 * d, r.h - 2 * d),
+                Paint::Icon(src.clone(), round - d),
+            )
+        } else {
+            self.label(
+                r,
+                name.chars().take(1).collect::<String>(),
+                (r.h / 2 + 1).min(16),
+                WHITE,
+                true,
+            )
+        }
+    }
+    fn item(&mut self, r: Rect, item: &HudItemChip, stats: Option<(f64, u64)>) {
+        self.icon(r, &item.icon, &item.name, 0, 6);
+        let mut tip = item.name.clone();
+        if let Some((rate, n)) = stats.or(item.win_rate.map(|v| (v, item.games))) {
+            tip += &format!("  {rate:.1}% · {n}场")
+        }
+        if item.owned {
+            self.push(r, Paint::Check);
+            tip += "  已购"
+        }
+        self.tips.push((r, tip))
+    }
+    fn header(&mut self, v: &GameHudView, fold: bool) -> i32 {
+        self.hits.push((rect(0, 0, 396, 36), Event::Moved));
+        for x in [10, 15] {
+            for y in [12, 17, 22] {
+                self.panel(rect(x, y, 2, 2), MUTED, MUTED, 1, MUTED, false)
+            }
+        }
+        self.icon(rect(24, 7, 22, 22), &v.hero_icon, &v.hero_name, 0, 11);
+        let end = if fold { 332 } else { 264 };
+        let mut right = end - 4;
+        if let Some((s, t)) = &v.status_pill {
+            right -= 78;
+            self.pill(
+                rect(right, 8, 78, 20),
+                s,
+                match t {
+                    1 => GREEN,
+                    2 => BLUE,
+                    _ => PURPLE,
+                },
+            )
+        }
+        self.label(rect(54, 0, right - 58, 36), &v.hero_name, 16, WHITE, false);
+        if !fold {
+            let r = rect(264, 0, 68, 36);
+            self.hits.push((r, Event::ToggleExpand));
+            self.label(
+                r,
+                if v.expanded {
+                    "出装 ▴"
+                } else {
+                    "出装 ▾"
+                },
+                14,
+                BLUE,
+                true,
+            )
+        }
+        for (x, s, e) in [
+            (332, if fold { "+" } else { "−" }, Event::Collapsed(!fold)),
+            (364, "×", Event::Hide),
+        ] {
+            let r = rect(x, 0, 32, 36);
+            self.hits.push((r, e));
+            self.label(r, s, 19, WHITE, true)
+        }
+        if fold {
+            return 36;
+        }
+        let cells = v.held.len() + usize::from(v.held.len() < 12);
+        for i in 0..cells {
+            let x = 12 + (i % 6) as i32 * 62;
+            let y = 44 + (i / 6) as i32 * 66;
+            let cell = rect(x, y, 62, 62);
+            if let Some(a) = v.held.get(i) {
+                self.icon(
+                    rect(x + 11, y, 40, 40),
+                    &a.icon,
+                    &a.name,
+                    rarity(a.rarity),
+                    8,
+                );
+                self.label(rect(x + 2, y + 41, 58, 19), &a.name, 12, WHITE, true);
+                self.hits.push((cell, Event::OpenSlot(a.slot)));
+                self.tips.push((cell, a.name.clone()))
+            } else {
+                self.panel(rect(x + 6, y, 50, 54), CARD, CARD, 8, BLUE, true);
+                self.label(rect(x, y, 62, 29), "+", 21, BLUE, true);
+                self.label(rect(x, y + 26, 62, 22), "补录", 12, BLUE, true);
+                self.hits.push((cell, Event::OpenAddSlot));
+            }
+        }
+        let mut y = 44 + cells.div_ceil(6) as i32 * 66;
+        if v.expanded || v.search.is_some() || v.pick_banner.is_some() {
+            self.panel(rect(12, y - 3, 372, 1), 0x324763, 0x324763, 0, 0, false);
+        }
+        if let Some(p) = &v.search {
+            self.card(rect(12, y, 372, 32));
+            let empty = p.query.is_empty();
+            self.label(
+                rect(21, y, if p.editing_existing { 254 } else { 306 }, 32),
+                if empty {
+                    "输入拼音/字母筛选..."
+                } else {
+                    &p.query
+                },
+                14,
+                if empty { MUTED } else { WHITE },
+                false,
+            );
+            for (x, s, c, e) in [
+                (332, "返回", BLUE, Event::SearchBack),
+                (280, "移除", 0xff858d, Event::RemoveSlot(p.slot)),
+            ]
+            .into_iter()
+            .take(1 + p.editing_existing as usize)
+            {
+                let r = rect(x, y, 52, 32);
+                self.label(r, s, 14, c, true);
+                self.hits.push((r, e))
+            }
+            y += 37;
+            for (i, (s, c)) in [
+                ("全部", BLUE),
+                ("棱彩", PURPLE),
+                ("黄金", GOLD),
+                ("白银", MUTED),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = rect(12 + i as i32 * 78, y, 72, 25);
+                if p.active_tier == i {
+                    self.pill(r, s, c)
+                } else {
+                    self.label(r, s, 13, MUTED, true)
+                }
+                if !p.locked_tier {
+                    self.hits.push((r, Event::SearchTier(i)))
+                }
+            }
+            if p.locked_tier {
+                self.label(rect(324, y, 60, 25), "已锁定", 12, MUTED, true)
+            }
+            return y + 32;
+        }
+        if let Some(s) = &v.pick_banner {
+            self.panel(rect(12, y, 372, 26), 0x213b59, 0x262b50, 6, 0, false);
+            self.label(rect(18, y, 360, 26), s, 13, BLUE, true);
+            y += 32
+        }
+        if v.expanded {
+            let n = if v.show_archmage_tab { 3 } else { 2 };
+            let w = 372 / n;
+            for (i, (s, t)) in [
+                ("常规出装", HudTabKind::General),
+                ("海克斯联动", HudTabKind::Synergy),
+                ("大法师", HudTabKind::Archmage),
+            ]
+            .into_iter()
+            .take(n as usize)
+            .enumerate()
+            {
+                let x = 12 + i as i32 * w;
+                let r = rect(x, y, w, 34);
+                let active = t == v.active_tab;
+                self.hits.push((r, Event::SelectHudTab(t)));
+                if active {
+                    self.card(r);
+                    self.panel(rect(x + 8, y + 32, w - 16, 2), BLUE, BLUE, 1, 0, false)
+                }
+                let badge = match t {
+                    HudTabKind::Archmage => Some(("实时".to_string(), PURPLE)),
+                    HudTabKind::Synergy if v.synergy_count > 0 => {
+                        Some((v.synergy_count.to_string(), BLUE))
+                    }
+                    _ => None,
+                };
+                self.label(
+                    rect(x, y, w - if badge.is_some() { 36 } else { 0 }, 34),
+                    s,
+                    14,
+                    if active { WHITE } else { MUTED },
+                    true,
+                );
+                if let Some((b, c)) = badge {
+                    self.pill(rect(x + w - 39, y + 7, 36, 20), b, c)
+                }
+            }
+            y += 40
+        }
+        y
+    }
+    fn stats(&mut self, x: i32, y: i32, w: i32, rate: f64, n: u64) {
+        self.label(rect(x, y, w, 19), format!("{rate:.1}%"), 14, GREEN, true);
+        self.label(rect(x, y + 19, w, 17), format!("{n}场"), 12, MUTED, true)
+    }
+    fn chain(&mut self, x: i32, y: i32, w: i32, row: &HudBuildRow) {
+        let count = row.items.len().max(1) as i32;
+        let step = ((w + 16) / count).min(50);
+        let size = 32.min((step - 4).max(1));
+        for (i, item) in row.items.iter().enumerate() {
+            let left = x + i as i32 * step;
+            if i > 0 && step - size >= 10 {
+                self.label(
+                    rect(left - step + size, y, step - size, 36),
+                    "›",
+                    16,
+                    MUTED,
+                    true,
+                )
+            }
+            self.item(
+                rect(left, y + (36 - size) / 2, size, size),
+                item,
+                Some((row.win_rate, row.games)),
+            )
+        }
+    }
+    fn general(&mut self, v: &GameHudView) -> i32 {
+        let mut y = 0;
+        if let Some(a) = v.skill_orders.first() {
+            self.label(rect(14, y, 78, 32), "技能加点", 14, WHITE, false);
+            for (i, k) in a
+                .order
+                .chars()
+                .filter(|c| "QWER".contains(*c))
+                .take(3)
+                .enumerate()
+            {
+                let x = 92 + i as i32 * 38;
+                if i > 0 {
+                    self.label(rect(x - 14, y, 14, 32), "›", 14, MUTED, true)
+                }
+                let color = match k {
+                    'Q' => 0x275b9b,
+                    'W' => 0x147765,
+                    'E' => 0x7844aa,
+                    _ => 0x925524,
+                };
+                self.panel(rect(x, y + 4, 24, 24), color, color, 5, 0, false);
+                self.label(rect(x, y + 4, 24, 24), k.to_string(), 15, WHITE, true)
+            }
+            self.label(
+                rect(202, y, 180, 32),
+                format!("选用 {:.1}% · 胜率 {:.1}%", a.pick_rate, a.win_rate),
+                12,
+                MUTED,
+                true,
+            );
+            y += 36;
+            if v.skill_orders.len() > 1 {
+                for (i, b) in v.skill_orders.iter().skip(1).take(2).enumerate() {
+                    self.pill(
+                        rect(12 + i as i32 * 188, y, 182, 24),
+                        format!("{} · 胜率 {:.1}%", b.order, b.win_rate),
+                        MUTED,
+                    )
+                }
+                y += 30
+            }
+        }
+        if !v.starters.is_empty() || !v.boots.is_empty() {
+            for (x, s, rows) in [
+                (12, "出门装", v.starters.len()),
+                (200, "鞋子", v.boots.len()),
+            ] {
+                if rows > 0 {
+                    self.label(rect(x, y, 182, 26), s, 14, WHITE, false);
+                    self.card(rect(x, y + 26, 182, rows as i32 * 40 + 4))
+                }
+            }
+            y += 30;
+            for (i, row) in v.starters.iter().enumerate() {
+                let top = y + i as i32 * 40;
+                self.chain(18, top, 102, row);
+                self.stats(122, top, 70, row.win_rate, row.games)
+            }
+            for (i, b) in v.boots.iter().enumerate() {
+                let top = y + i as i32 * 40;
+                self.item(rect(212, top + 2, 32, 32), b, None);
+                if let Some(rate) = b.win_rate {
+                    self.stats(258, top, 110, rate, b.games)
+                }
+            }
+            y += v.boots.len().max(v.starters.len()) as i32 * 40 + 6
+        }
+        if !v.cores.is_empty() {
+            self.label(rect(12, y, 370, 26), "核心组合", 14, WHITE, false);
+            y += 26;
+            for row in &v.cores {
+                self.card(rect(12, y, 370, 42));
+                self.chain(22, y + 3, 255, row);
+                self.stats(282, y + 3, 96, row.win_rate, row.games);
+                y += 46
+            }
+        }
+        if !v.popular.is_empty() {
+            self.label(rect(12, y, 370, 26), "热门单件", 14, WHITE, false);
+            y += 26;
+            for row in v.popular.chunks(6) {
+                for (i, b) in row.iter().enumerate() {
+                    let x = 12 + i as i32 * 62;
+                    self.item(rect(x + 15, y, 32, 32), b, None);
+                    if let Some(rate) = b.win_rate {
+                        self.label(
+                            rect(x, y + 33, 62, 19),
+                            format!("{rate:.1}%"),
+                            12,
+                            MUTED,
+                            true,
+                        )
+                    }
+                }
+                y += 56
+            }
+        }
+        y
+    }
+    fn body(&mut self, v: &GameHudView) -> i32 {
+        let mut y = 0;
+        if let Some(p) = &v.search {
+            for a in &p.candidates {
+                let r = rect(12, y, 370, 42);
+                self.card(r);
+                self.hits.push((r, Event::SearchPick(a.id)));
+                self.icon(
+                    rect(18, y + 5, 32, 32),
+                    &a.icon,
+                    &a.name,
+                    rarity(a.rarity),
+                    6,
+                );
+                self.label(rect(60, y, 183, 42), &a.name, 14, WHITE, false);
+                self.label(rect(244, y, 136, 42), &a.subtitle, 12, MUTED, true);
+                self.tips.push((r, format!("{}  {}", a.name, a.subtitle)));
+                y += 46
+            }
+            if y == 0 {
+                self.label(rect(12, 0, 370, 30), "无匹配结果", 13, MUTED, true);
+                y = 30
+            }
+        } else if v.expanded {
+            match v.active_tab {
+                HudTabKind::General => return self.general(v),
+                HudTabKind::Synergy => {
+                    if v.synergies.is_empty() {
+                        self.label(rect(12, 0, 370, 32), "当前暂无联动装备", 14, MUTED, true);
+                        return 32;
+                    }
+                    // T02 merges by item ID and sorts by win rate and sample size.
+                    for row in &v.synergies {
+                        let h = 54 + ((row.triggers.len().saturating_sub(1) / 10) as i32) * 22;
+                        self.card(rect(12, y, 370, h));
+                        self.item(
+                            rect(20, y + 10, 34, 34),
+                            &row.item,
+                            Some((row.win_rate, row.games)),
+                        );
+                        self.label(rect(66, y + 2, 216, 24), &row.item.name, 15, WHITE, false);
+                        for (i, a) in row.triggers.iter().enumerate() {
+                            let r =
+                                rect(66 + i as i32 % 10 * 22, y + 28 + i as i32 / 10 * 22, 18, 18);
+                            self.icon(r, &a.icon, &a.name, rarity(a.rarity), 4);
+                            self.tips.push((r, a.name.clone()))
+                        }
+                        self.stats(284, y + 9, 94, row.win_rate, row.games);
+                        y += h + 5
+                    }
+                }
+                HudTabKind::Archmage => {
+                    if let Some(a) = &v.archmage {
+                        self.panel(rect(12, 0, 370, 52), 0x533476, 0x203d68, 8, 0, false);
+                        self.label(rect(24, 0, 159, 52), &a.haste, 21, WHITE, false);
+                        for (i, s) in a.ranks.iter().enumerate() {
+                            self.pill(rect(185 + i as i32 * 48, 14, 42, 24), s, WHITE)
+                        }
+                        y += 59;
+                        for p in &a.pairs {
+                            let (bg, c) = match p.tone {
+                                2 => (0x103b35, GREEN),
+                                1 => (0x42301f, GOLD),
+                                _ => (CARD, MUTED),
+                            };
+                            self.panel(rect(12, y, 370, 60), bg, bg, 8, c, false);
+                            self.label(rect(24, y + 3, 102, 28), &p.label, 16, WHITE, false);
+                            self.pill(rect(135, y + 6, 236, 22), &p.status, c);
+                            self.label(rect(24, y + 30, 133, 26), &p.ranks_text, 13, MUTED, false);
+                            self.label(
+                                rect(159, y + 30, 213, 26),
+                                &p.threshold_text,
+                                13,
+                                WHITE,
+                                true,
+                            );
+                            y += 66
+                        }
+                        if let Some(s) = &a.suggestion {
+                            self.panel(rect(12, y, 370, 30), 0x291f42, 0x291f42, 6, PURPLE, true);
+                            self.label(rect(17, y, 360, 30), s, 12, PURPLE, true);
+                            y += 34
+                        }
+                    }
+                }
+            }
+        }
+        y
+    }
+}
+pub struct Layout {
+    pub fixed: Scene,
+    pub body: Scene,
+    pub top: i32,
+    pub height: i32,
+    pub scale: f32,
+    pub scroll: Cell<i32>,
+    pub max_scroll: i32,
+}
+impl Layout {
+    pub fn new(v: &GameHudView, w: i32, h: i32, dpi: u32, fold: bool) -> Self {
+        let mut fixed = Scene::default();
+        let mut body = Scene::default();
+        let top = fixed.header(v, fold);
+        let total = if fold { 0 } else { body.body(v) };
+        let scale = ((h as f32 / 1080.).powf(0.75) * (dpi as f32 / 96.).powf(0.25))
+            .clamp(0.75, 2.5)
+            .min((w - 24).max(1) as f32 / 396.)
+            .min(h as f32 / (top + total.min(70) + 8) as f32);
+        let viewport = total
+            .min(455)
+            .min((h as f32 / scale).floor() as i32 - top - 8)
+            .max(0);
+        let height = top + viewport + if fold { 0 } else { 8 };
+        Self {
+            fixed,
+            body,
+            top,
+            height,
+            scale,
+            scroll: Cell::new(0),
+            max_scroll: total - viewport,
+        }
+    }
+    pub fn px(&self, v: i32) -> i32 {
+        (v as f32 * self.scale).round() as i32
+    }
+    pub fn bounds(&self, w: i32, h: i32, style: GameStyle) -> Rect {
+        let (width, height) = (self.px(396), self.px(self.height));
+        let (a, b) = style.xy();
+        let default = GameStyle::default();
+        let (x, y) = if (style.x, style.y) == (default.x, default.y) {
+            (w - width - 12, (h as f32 * b).round() as i32)
+        } else {
+            (
+                ((w - width) as f32 * a).round() as i32,
+                ((h - height) as f32 * b).round() as i32,
+            )
+        };
+        rect(x.clamp(0, w - width), y.clamp(0, h - height), width, height)
+    }
+    pub fn restore_scroll(&self, previous: &Self, old: &GameHudView, new: &GameHudView) {
+        fn search_key(view: &GameHudView) -> Option<(usize, usize, &str)> {
+            view.search
+                .as_ref()
+                .map(|p| (p.slot, p.active_tier, p.query.as_str()))
+        }
+        if old.active_tab == new.active_tab && search_key(old) == search_key(new) {
+            self.scroll.set(previous.scroll.get().min(self.max_scroll));
+        }
+    }
+    pub fn wheel(&self, delta: i32) {
+        self.scroll.set(
+            (self.scroll.get() - (delta as f32 * 0.5).round() as i32).clamp(0, self.max_scroll),
+        )
+    }
+    pub fn thumb(&self) -> Option<Rect> {
+        if self.max_scroll == 0 {
+            return None;
+        }
+        let h = self.height - self.top - 8;
+        let size = (h * h / (h + self.max_scroll)).max(18).min(h);
+        Some(rect(
+            388,
+            self.top
+                + ((h - size) as i64 * self.scroll.get() as i64 / self.max_scroll as i64) as i32,
+            4,
+            size,
+        ))
+    }
+    fn region<T>(
+        &self,
+        x: i32,
+        y: i32,
+        get: impl Fn(&Scene) -> &[(Rect, T)],
+    ) -> Option<(Rect, &T)> {
+        let (s, dy) = if y < self.px(self.top) {
+            (&self.fixed, 0)
+        } else if y < self.px(self.height - 8) {
+            (&self.body, self.top - self.scroll.get())
+        } else {
+            return None;
+        };
+        get(s).iter().rev().find_map(|(r, v)| {
+            let r = rect(r.x, r.y + dy, r.w, r.h);
+            (x >= self.px(r.x)
+                && x < self.px(r.x + r.w)
+                && y >= self.px(r.y)
+                && y < self.px(r.y + r.h))
+            .then_some((r, v))
+        })
+    }
+    pub fn hit(&self, x: i32, y: i32) -> Option<Event> {
+        self.region(x, y, |s| &s.hits).map(|(_, e)| *e)
+    }
+    pub fn tip(&self, x: i32, y: i32) -> Option<(Rect, String)> {
+        let (r, s) = self.region(x, y, |s| &s.tips)?;
+        let w = (s
+            .chars()
+            .map(|c| if c.is_ascii() { 9 } else { 14 })
+            .sum::<i32>()
+            + 22)
+            .clamp(60, 380);
+        let y = if r.y >= 35 { r.y - 34 } else { r.y + r.h + 4 };
+        Some((
+            rect(
+                (r.x + (r.w - w) / 2).clamp(8, 388 - w),
+                y.clamp(4, self.height - 34),
+                w,
+                30,
+            ),
+            s.clone(),
+        ))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn make(v: &GameHudView) -> Layout {
+        Layout::new(v, 1920, 1080, 96, false)
+    }
+    #[test]
+    fn slots_tabs_and_title() {
+        let mut v = GameHudView {
+            expanded: true,
+            held: (0..12)
+                .map(|slot| HudAugmentSlot {
+                    slot,
+                    name: format!("海克斯{slot}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let l = make(&v);
+        assert_eq!(l.hit(263, 35), Some(Event::Moved));
+        assert_eq!(l.hit(264, 35), Some(Event::ToggleExpand));
+        assert_eq!(l.hit(395, 35), Some(Event::Hide));
+        assert_eq!(l.hit(28, 111), Some(Event::OpenSlot(6)));
+        assert_eq!(l.tip(28, 111).unwrap().1, "海克斯6");
+        assert!(!l.fixed.hits.iter().any(|(_, e)| *e == Event::OpenAddSlot));
+        let mut partial = v.clone();
+        partial.held.pop();
+        let smaller = make(&partial);
+        assert_eq!(l.top, smaller.top);
+        assert!(smaller.fixed.hits.iter().any(|(_, e)| *e == Event::OpenAddSlot));
+        assert_eq!(
+            l.hit(320, l.top - 20),
+            Some(Event::SelectHudTab(HudTabKind::Synergy))
+        );
+        v.show_archmage_tab = true;
+        let l = make(&v);
+        assert_eq!(
+            l.hit(320, l.top - 20),
+            Some(Event::SelectHudTab(HudTabKind::Archmage))
+        );
+        assert!(l.thumb().is_none());
+        for (w, h, d) in [
+            (1280, 720, 96),
+            (1920, 1080, 96),
+            (3440, 1440, 120),
+            (3840, 2160, 192),
+            (640, 480, 240),
+        ] {
+            let l = Layout::new(&v, w, h, d, false);
+            let r = l.bounds(w, h, GameStyle::default());
+            assert_eq!(r.x + r.w, w - 12);
+            assert!(r.y + r.h <= h);
+            assert!(r.w <= w - 24);
+            if h == 1080 {
+                assert_eq!(r.w, 396)
+            }
+        }
+    }
+    #[test]
+    fn scroll_clip_and_search() {
+        let mut v = GameHudView {
+            search: Some(HudSearchPanel {
+                candidates: (0..40)
+                    .map(|id| HudSearchCandidate {
+                        id,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let l = make(&v);
+        assert_eq!(l.hit(30, l.top + 3), Some(Event::SearchPick(0)));
+        assert_eq!(l.height - l.top, 463);
+        l.wheel(-92);
+        assert_eq!(l.hit(30, l.top + 3), Some(Event::SearchPick(1)));
+        assert_eq!(l.hit(30, l.top - 15), Some(Event::SearchTier(0)));
+        l.wheel(-30000);
+        assert_eq!(l.scroll.get(), l.max_scroll);
+        assert_eq!(l.hit(30, l.height - 18), Some(Event::SearchPick(39)));
+        assert!(l.thumb().is_some());
+        l.wheel(30000);
+        assert_eq!(l.scroll.get(), 0);
+        v.search = None;
+        v.expanded = true;
+        v.popular.push(HudItemChip {
+            name: "长剑".into(),
+            owned: true,
+            ..Default::default()
+        });
+        let l = make(&v);
+        assert!(l.tip(40, l.top + 30).unwrap().1.contains("长剑  已购"));
+        assert_eq!(l.height, l.top + 90);
+    }
+
+    #[test]
+    fn search_lock_and_scroll_reset() {
+        let mut v = GameHudView {
+            expanded: true,
+            search: Some(HudSearchPanel {
+                slot: 3,
+                editing_existing: true,
+                locked_tier: true,
+                candidates: vec![HudSearchCandidate::default(); 20],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let old = make(&v);
+        assert_eq!(old.hit(300, 120), Some(Event::RemoveSlot(3)));
+        assert_eq!(old.hit(360, 120), Some(Event::SearchBack));
+        assert_eq!(old.hit(40, 157), None);
+        old.wheel(-120);
+        let new = make(&v);
+        new.restore_scroll(&old, &v, &v);
+        assert_eq!(new.scroll.get(), 60);
+        let prev = v.clone();
+        v.search.as_mut().unwrap().query = "wu".into();
+        let new = make(&v);
+        new.restore_scroll(&old, &prev, &v);
+        assert_eq!(new.scroll.get(), 0);
+        let fold = Layout::new(&v, 1920, 1080, 96, true);
+        assert_eq!(fold.height, 36);
+        assert_eq!(fold.hit(340, 35), Some(Event::Collapsed(false)));
+        assert_eq!(fold.hit(22, 36), None);
+    }
+    #[test]
+    fn synergy_triggers_and_mage() {
+        let mut v = GameHudView {
+            expanded: true,
+            show_archmage_tab: true,
+            active_tab: HudTabKind::Synergy,
+            synergies: vec![HudSynergyRow {
+                triggers: ["一", "二"]
+                    .map(|s| HudAugmentChip {
+                        name: s.into(),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let l = make(&v);
+        assert_eq!(l.tip(70, l.top + 30).unwrap().1, "一");
+        assert_eq!(l.tip(90, l.top + 30).unwrap().1, "二");
+        v.active_tab = HudTabKind::Archmage;
+        v.archmage = Some(HudArchmageData {
+            pairs: vec![HudArchmagePair::default(); 3],
+            suggestion: Some("加点".into()),
+            ..Default::default()
+        });
+        let l = make(&v);
+        assert_eq!(l.height - l.top, 59 + 66 * 3 + 34 + 8);
+        assert!(l.thumb().is_none());
+    }
+}

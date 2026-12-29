@@ -337,7 +337,7 @@ fn settings_navigation_offscreen() -> Result<()> {
                     .accessibility()
                     .nodes
                     .iter()
-                    .find(|(_, n)| n.numeric_value() == Some(55.))
+                    .find(|(_, n)| n.numeric_value() == Some(25.))
                     .and_then(|(_, n)| n.bounds())
                     .expect("透明度滑块");
                 ctx.input.pointer = Some((
@@ -351,7 +351,7 @@ fn settings_navigation_offscreen() -> Result<()> {
                 ctx.input.down = false;
                 ctx.input.released = true;
                 settle!();
-                click!("左上");
+                click!("右上");
                 std::thread::sleep(std::time::Duration::from_millis(220));
                 settle!();
                 click!("右下");

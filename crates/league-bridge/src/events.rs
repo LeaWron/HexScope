@@ -1,22 +1,82 @@
-// Events invalidate the snapshot. Decisions always use authenticated GETs.
+// Pushed data is for display only. Writes still require authenticated reads.
 use super::*;
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpStream},
-    sync::{Mutex, Weak, atomic::AtomicBool},
+    sync::{Mutex, Weak},
 };
 use tungstenite::{Message, client::IntoClientRequest};
 
 type Commands = Weak<mpsc::Sender<(u64, Command)>>;
 
+#[derive(Default)]
+pub(super) struct Updates {
+    queued: bool,
+    binding: Option<(DraftContext, DraftListener)>,
+    other: bool,
+    session: Option<Value>,
+    phase: Option<Value>,
+    flow: Option<Value>,
+}
+impl Updates {
+    fn put(&mut self, uri: &str, data: Value) -> bool {
+        match uri {
+            "/lol-champ-select/v1/session" => self.session = Some(data),
+            "/lol-gameflow/v1/gameflow-phase" => self.phase = Some(data),
+            "/lol-gameflow/v1/session" => self.flow = Some(data),
+            "/lol-champ-select/v1/current-champion"
+            | "/lol-champ-select/v1/pickable-champion-ids" => (),
+            _ => self.other = true,
+        }
+        if self.other
+            || self.phase.as_ref().is_some_and(|v| v != "ChampSelect")
+            || self
+                .flow
+                .as_ref()
+                .is_some_and(|v| v["phase"] != "ChampSelect")
+            || self.session.as_ref().is_some_and(Value::is_null)
+        {
+            self.binding = None;
+        }
+        if uri == "/lol-champ-select/v1/session"
+            && let Some((ctx, cb)) = &self.binding
+            && let Some(data) = self.preview(ctx)
+        {
+            cb(Some(data));
+        }
+        !std::mem::replace(&mut self.queued, true)
+    }
+
+    pub(super) fn preview(&self, context: &DraftContext) -> Option<Draft> {
+        let s = self.session.as_ref()?;
+        if self.other
+            || self.phase.as_ref().is_some_and(|p| p != "ChampSelect")
+            || s.get("phase").is_some_and(|p| p != "ChampSelect")
+            || pick::number(&s["gameId"]) != Some(context.game)
+            || !s["myTeam"]
+                .as_array()?
+                .iter()
+                .any(|p| p["puuid"] == context.owner)
+        {
+            return None;
+        }
+        let flow = self.flow.as_ref().unwrap_or(&context.flow);
+        let d = verified_draft(Some(flow.clone()), s, &context.owner, |path| {
+            context.extra.get(path).cloned()
+        })?;
+        (d.game == context.game).then_some(d)
+    }
+}
+
 pub(super) struct Feed {
     socket: Arc<Mutex<Option<TcpStream>>>,
     reader: thread::JoinHandle<()>,
-    pending: Arc<AtomicBool>,
+    pending: Arc<Mutex<Updates>>,
 }
 
 impl Drop for Feed {
     fn drop(&mut self) {
+        self.pending.lock().unwrap().binding = None;
         if let Some(socket) = self.socket.lock().unwrap().take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -24,8 +84,35 @@ impl Drop for Feed {
 }
 
 impl Feed {
-    pub(super) fn acknowledge(&self) {
-        self.pending.store(false, Ordering::Release);
+    pub(super) fn take(&self) -> Updates {
+        let mut pending = self.pending.lock().unwrap();
+        let binding = pending.binding.take();
+        std::mem::replace(
+            &mut *pending,
+            Updates {
+                binding,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(super) fn clear(&self) {
+        self.pending.lock().unwrap().binding = None;
+    }
+
+    pub(super) fn bind(&self, context: DraftContext, cb: DraftListener, data: Draft) {
+        let mut pending = self.pending.lock().unwrap();
+        // A push during HTTP validation supersedes the older GET snapshot.
+        cb(Some(pending.preview(&context).unwrap_or(data)));
+        if !pending.other
+            && pending.phase.as_ref().is_none_or(|p| p == "ChampSelect")
+            && pending
+                .flow
+                .as_ref()
+                .is_none_or(|f| f["phase"] == "ChampSelect")
+        {
+            pending.binding = Some((context, cb));
+        }
     }
 
     pub(super) fn refresh(slot: &mut Option<Self>, cfg: &LcuConfig, tx: Commands) {
@@ -33,7 +120,7 @@ impl Feed {
             return;
         }
         let socket = Arc::new(Mutex::new(None));
-        let pending = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(Mutex::new(Updates::default()));
         let weak = Arc::downgrade(&socket);
         let flag = pending.clone();
         let cfg = cfg.clone();
@@ -52,7 +139,7 @@ fn connect(
     cfg: LcuConfig,
     socket: Weak<Mutex<Option<TcpStream>>>,
     tx: Commands,
-    pending: Arc<AtomicBool>,
+    pending: Arc<Mutex<Updates>>,
 ) -> Result<()> {
     let stream = TcpStream::connect(("127.0.0.1", cfg.port))?;
     if let Some(handle) = socket.upgrade() {
@@ -85,7 +172,7 @@ fn handshake<S: Read + Write>(cfg: &LcuConfig, stream: S) -> Result<tungstenite:
 fn listen<S: Read + Write>(
     ws: &mut tungstenite::WebSocket<S>,
     tx: Commands,
-    pending: &AtomicBool,
+    pending: &Mutex<Updates>,
 ) -> Result<()> {
     loop {
         let Message::Text(raw) = ws.read()? else {
@@ -94,13 +181,18 @@ fn listen<S: Read + Write>(
         #[derive(serde::Deserialize)]
         struct Event<'a> {
             uri: &'a str,
+            #[serde(borrow, default)]
+            data: Option<&'a serde_json::value::RawValue>,
+            #[serde(rename = "eventType", default)]
+            kind: &'a str,
         }
         let Ok((8, "OnJsonApiEvent", event)) = serde_json::from_str::<(u8, &str, Event)>(&raw)
         else {
             continue;
         };
-        if matches!(
-            event.uri.trim_end_matches('/'),
+        let uri = event.uri.trim_end_matches('/');
+        if !matches!(
+            uri,
             "/lol-gameflow/v1/gameflow-phase"
                 | "/lol-gameflow/v1/session"
                 | "/lol-matchmaking/v1/ready-check"
@@ -112,8 +204,24 @@ fn listen<S: Read + Write>(
                 | "/lol-summoner/v1/current-summoner"
                 | "/lol-lobby/v2/lobby"
                 | "/lol-honor-v2/v1/ballot"
-        ) && !pending.swap(true, Ordering::AcqRel)
-        {
+        ) {
+            continue;
+        }
+        let data = if event.kind != "Delete"
+            && matches!(
+                uri,
+                "/lol-champ-select/v1/session"
+                    | "/lol-gameflow/v1/gameflow-phase"
+                    | "/lol-gameflow/v1/session"
+            ) {
+            event
+                .data
+                .and_then(|data| serde_json::from_str(data.get()).ok())
+                .unwrap_or_default()
+        } else {
+            Value::Null
+        };
+        if pending.lock().unwrap().put(uri, data) {
             let Some(tx) = tx.upgrade() else {
                 return Ok(());
             };
@@ -179,7 +287,7 @@ fn subscription_loopback() -> Result<()> {
     stream.set_read_timeout(Some(LCU_TIMEOUT))?;
     let mut ws = handshake(&cfg, stream)?;
     let (tx, rx) = CommandSender::channel();
-    let pending = AtomicBool::new(false);
+    let pending = Mutex::new(Updates::default());
     thread::scope(|scope| {
         let commands = Arc::downgrade(&tx.tx);
         let reader = scope.spawn(|| {
@@ -190,7 +298,7 @@ fn subscription_loopback() -> Result<()> {
                 matches!(rx.recv_timeout(LCU_TIMEOUT), Ok((_, Command::RefreshLcu))),
                 "{uri}"
             );
-            pending.store(false, Ordering::Release);
+            *pending.lock().unwrap() = Updates::default();
             ack.send(()).unwrap();
         }
         reader.join().unwrap();
@@ -199,4 +307,37 @@ fn subscription_loopback() -> Result<()> {
     assert!(matches!(rx.try_recv(), Ok((_, Command::RefreshLcu))));
     assert!(rx.try_recv().is_err());
     Ok(())
+}
+
+#[test]
+fn newest_swap_is_bound_to_account_and_game() {
+    use serde_json::json;
+    let ctx = DraftContext {
+        owner: "me".into(),
+        game: 91,
+        flow: json!({"phase":"ChampSelect","gameId":91,"queueId":2400}),
+        ..Default::default()
+    };
+    let mut updates = Updates::default();
+    let (tx, rx) = mpsc::channel();
+    updates.binding = Some((ctx.clone(), Arc::new(move |d| tx.send(d.unwrap()).unwrap())));
+    for hero in [1, 2] {
+        assert_eq!(updates.put("/lol-champ-select/v1/session", json!({
+            "gameId":91,"localPlayerCellId":0,"allowSubsetChampionPicks":false,
+            "myTeam":[{"cellId":0,"puuid":"me","championId":7},{"cellId":1,"championId":hero}]
+        })), hero == 1);
+    }
+    assert_eq!(
+        rx.try_iter().map(|d| d.team[1].0).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(updates.preview(&ctx).unwrap().team[1], (2, false));
+    updates.put(
+        "/lol-gameflow/v1/session",
+        json!({"gameId":92,"phase":"ChampSelect","queueId":2400}),
+    );
+    assert!(updates.preview(&ctx).is_none());
+    updates.put("/lol-gameflow/v1/session", ctx.flow.clone());
+    updates.put("/lol-gameflow/v1/gameflow-phase", json!("InProgress"));
+    assert!(updates.preview(&ctx).is_none());
 }

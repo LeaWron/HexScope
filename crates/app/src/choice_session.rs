@@ -110,12 +110,22 @@ struct Editor {
     tier: Quality,
     query: String,
 }
+use overlay_ocr::companion::{
+    AugmentRarity, GameHudView, HudAugmentSlot, HudSearchCandidate, HudSearchPanel, HudTabKind,
+};
+const MAX_HELD: usize = 12;
+static SLOT_LABELS: std::sync::LazyLock<[String; MAX_HELD]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|i| format!("槽{}", i + 1)));
 const SLOT: usize = 200;
-const FILTER: usize = 210;
+const FILTER: usize = SLOT + MAX_HELD;
 const DELETE: usize = 220;
 const BACK: usize = 221;
 #[derive(Default)]
 pub(super) struct Session {
+    shop_open: bool,
+    shop_pending: bool,
+    expanded: bool,
+    active_tab: HudTabKind,
     index: search::Index,
     editor: Option<Editor>,
 
@@ -138,6 +148,26 @@ pub(super) struct Session {
     pub(super) live: Option<(Instant, Window, Vec<i64>)>,
 }
 impl Session {
+    pub(super) fn observe_shop(&mut self, open: Option<bool>) {
+        let Some(open) = open else {
+            self.shop_pending = false;
+            return;
+        };
+        if self.shop_open == open {
+            self.shop_pending = false
+        } else if self.shop_pending {
+            self.shop_pending = false;
+            self.shop_open = open;
+            self.expanded = open;
+        } else {
+            self.shop_pending = true
+        }
+    }
+    fn normalize_tab(&mut self) {
+        if !self.has_mage() && self.active_tab == HudTabKind::Archmage {
+            self.active_tab = HudTabKind::General
+        }
+    }
     pub(super) fn has_mage(&self) -> bool {
         self.current.mage.is_some()
     }
@@ -173,6 +203,7 @@ impl Session {
             swap,
         });
 
+        self.normalize_tab();
         if manual {
             self.pause()
         }
@@ -198,6 +229,7 @@ impl Session {
                 book.correct(&self.current.held, &c.before.held);
             }
             self.current = c.before;
+            self.normalize_tab();
             if changed {
                 self.auto.invalidate();
                 self.pause()
@@ -228,7 +260,7 @@ impl Session {
         clicked: bool,
     ) -> bool {
         let old = &self.current.held;
-        if held.len() > 4
+        if held.len() > MAX_HELD
             || held == *old
             || held
                 .iter()
@@ -320,8 +352,35 @@ impl Session {
             return;
         }
         let held = &self.current.held;
+        let event = match event {
+            ToggleExpand => {
+                self.expanded = !self.expanded;
+                return;
+            }
+            SelectHudTab(tab) => {
+                self.active_tab = tab;
+                self.normalize_tab();
+                return;
+            }
+            RemoveSlot(slot) if slot < held.len() => {
+                self.remove_slot(d, slot);
+                return;
+            }
+            OpenSlot(i) if i < held.len() => {
+                self.editor = None;
+                Tab(SLOT + i)
+            }
+            OpenAddSlot if held.len() < MAX_HELD => {
+                self.editor = None;
+                Tab(SLOT + held.len())
+            }
+            SearchBack => Tab(BACK),
+            SearchPick(id) => Replace(id),
+            SearchTier(i) if i < Quality::OPTIONS.len() => Tab(FILTER + i),
+            other => other,
+        };
         if let Some(mut e) = self.editor.take() {
-            if held.get(e.slot).copied() != e.original {
+            if e.slot >= MAX_HELD || e.slot > held.len() || held.get(e.slot).copied() != e.original {
                 return;
             }
             match event {
@@ -331,12 +390,19 @@ impl Session {
                     return;
                 }
                 Tab(i) if (FILTER..FILTER + 4).contains(&i) => {
-                    e.tier = Quality::OPTIONS[i - FILTER].0
+                    if !e
+                        .original
+                        .is_some_and(|id| self.index.target(id) != Quality::All)
+                    {
+                        e.tier = Quality::OPTIONS[i - FILTER].0
+                    }
                 }
                 SearchKey(8) => {
                     e.query.pop();
                 }
-                SearchKey(k @ 65..=90) => e.query.push((k as char).to_ascii_lowercase()),
+                SearchKey(k) if k.is_ascii_alphanumeric() => {
+                    e.query.push((k as char).to_ascii_lowercase())
+                }
                 Replace(_) | SearchKey(13) => {
                     let results = self.index.results(&e.query, e.tier, held, Some(e.slot));
                     let chosen = match event {
@@ -359,7 +425,7 @@ impl Session {
             }
             self.editor = Some(e);
         } else if let Tab(i) = event {
-            if (SLOT..SLOT + 4).contains(&i) && i - SLOT <= held.len() {
+            if (SLOT..SLOT + MAX_HELD).contains(&i) && i - SLOT <= held.len() {
                 let slot = i - SLOT;
                 let original = held.get(slot).copied();
                 self.editor = Some(Editor {
@@ -601,7 +667,7 @@ impl Work {
     }
     pub(super) fn heartbeat(&self) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let context = NEXT.fetch_add(2, Ordering::Relaxed);
+        let context = NEXT.fetch_add(1, Ordering::Relaxed);
         let hud = Hud::default();
         let mut poll = inventory::Poll::default();
         let screen = Screen::new();
@@ -626,7 +692,7 @@ impl Work {
                     }
                 }
                 let frame = self.frame(win, context);
-                if (!frame.rows.is_empty() || !frame.tabs.is_empty())
+                if (frame.game_hud.is_some() || !frame.rows.is_empty() || !frame.tabs.is_empty())
                     && self.valid()
                     && foreground(&screen) == Some(win)
                 {
@@ -645,9 +711,10 @@ impl Work {
     }
     fn frame(&self, win: Window, context: u64) -> Frame {
         let s = self.session.lock().unwrap();
-        if let Some(e) = &s.editor {
-            return s.edit_frame(&self.dict, e, context);
-        }
+        let editing = s
+            .editor
+            .as_ref()
+            .map(|e| s.edit_frame(&self.dict, e, context));
         let gear = s.gear(win);
         let shop_page = gear.then_some(s.selected_tab.unwrap_or(s.shop_options.home));
         let ids = s.ids(win).to_vec();
@@ -659,7 +726,7 @@ impl Work {
         let skills = p.mage.and_then(|_| s.inventory.current_skills(win));
         let mut f = Frame {
             mode: Mode::Game,
-            context: context + gear as u64,
+            context,
             choice_ids: if gear { vec![] } else { ids.clone() },
             tabs: {
                 use overlay_ocr::companion::Tab;
@@ -675,18 +742,14 @@ impl Work {
                         selected: gear,
                     },
                 ];
-                for (i, label) in ["槽1", "槽2", "槽3", "槽4"]
-                    .into_iter()
-                    .enumerate()
-                    .take(p.held.len())
-                {
+                for (i, label) in SLOT_LABELS.iter().enumerate().take(p.held.len()) {
                     tabs.push(Tab {
                         id: SLOT + i,
                         label,
                         selected: false,
                     });
                 }
-                if p.held.len() < 4 {
+                if p.held.len() < MAX_HELD {
                     tabs.push(Tab {
                         id: SLOT + p.held.len(),
                         label: "+",
@@ -708,10 +771,114 @@ impl Work {
             },
             ..Default::default()
         };
+        let rarity = |id| match self
+            .dict
+            .assets
+            .iter()
+            .find(|a| a.id == id && a.icon.starts_with("augment/"))
+            .and_then(|a| a.rarity.as_deref())
+        {
+            Some("silver" | "白银") => AugmentRarity::Silver,
+            Some("gold" | "黄金") => AugmentRarity::Gold,
+            Some("prismatic" | "棱彩") => AugmentRarity::Prismatic,
+            _ => AugmentRarity::Unknown,
+        };
+        let search = s
+            .editor
+            .as_ref()
+            .zip(editing.as_ref())
+            .map(|(e, frame)| HudSearchPanel {
+                slot: e.slot,
+                editing_existing: e.original.is_some(),
+                locked_tier: e
+                    .original
+                    .is_some_and(|id| s.index.target(id) != Quality::All),
+                active_tier: e.tier as usize,
+                query: e.query.clone(),
+                candidates: frame
+                    .search_results
+                    .iter()
+                    .flatten()
+                    .map(|&id| HudSearchCandidate {
+                        id,
+                        name: name(&self.dict, id),
+                        rarity: rarity(id),
+                        subtitle: self
+                            .context
+                            .card_stats
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default(),
+                        icon: self.icons.get("augment", id),
+                    })
+                    .collect(),
+            });
+        let mut view = GameHudView {
+            hero_name: self.title.clone(),
+            hero_icon: self.icons.get("champion", self.context.hero_id()),
+            expanded: s.expanded || search.is_some(),
+            shop_open: s.shop_open,
+            active_tab: s.active_tab,
+            show_archmage_tab: p.mage.is_some(),
+            search,
+            status_pill: if !ids.is_empty() {
+                Some(("选卡中".into(), 2))
+            } else if s.shop_open {
+                Some(("商店已开".into(), 1))
+            } else {
+                p.mage.map(|_| ("大法师生效".into(), 3))
+            },
+            ..Default::default()
+        };
         drop(s);
+        view.held = p
+            .held
+            .iter()
+            .enumerate()
+            .map(|(slot, &id)| HudAugmentSlot {
+                slot,
+                id,
+                name: name(&self.dict, id),
+                rarity: rarity(id),
+                icon: self.icons.get("augment", id),
+            })
+            .collect();
+        view.archmage = p
+            .mage
+            .and_then(|_| crate::archmage::hud_summary(self.context.hero_id(), skills));
+        self.context.hud_loadout(
+            &mut view,
+            owned.as_deref().unwrap_or_default(),
+            &joint,
+            &self.items,
+            &self.icons,
+        );
+        view.pick_banner = ids.iter().find_map(|&id| {
+            p.held.iter().find_map(|&aug| {
+                let n = joint.cards.get(&(id.min(aug), id.max(aug)))?;
+                n.strong().then(|| {
+                    format!(
+                        "{} × {} · {}",
+                        name(&self.dict, id),
+                        name(&self.dict, aug),
+                        n.label()
+                    )
+                })
+            })
+        });
+        if let Some(mut editor) = editing {
+            editor.game_hud = Some(view);
+            return editor;
+        }
         let a = self
             .context
             .advise_page(&ids, &p.held, p.round, owned.as_deref(), shop_page);
+        if view.pick_banner.is_none() {
+            view.pick_banner = a.picks.iter()
+                .find(|pick| pick.rank == 1 && pick.label == "已选联动")
+                .map(|pick| format!("{} · 已选联动", name(&self.dict, pick.id)));
+        }
+        f.game_hud = Some(view);
         if crate::diag::enabled() {
             crate::diag::hud(
                 gear,
@@ -1218,6 +1385,9 @@ impl Session {
         self.clicks = Default::default();
         self.auto.invalidate();
         self.current = Progress::default();
+        self.active_tab = Default::default();
+        self.shop_open = false;
+        self.expanded = false;
         self.inventory.revoke();
         self.history.clear();
         self.book = None;
@@ -1234,6 +1404,7 @@ impl Session {
             self.recall = None;
         }
         if self.window != window {
+            self.shop_pending = false;
             self.editor = None;
             self.mark = None;
             self.clicks = Default::default();
@@ -1765,10 +1936,104 @@ mod tests {
         s.edit_event(&d, WIN, Replace(8001));
         assert_eq!(s.current.held, [8001, 1047]);
         s.edit_event(&d, WIN, Tab(SLOT));
+        s.edit_event(&d, WIN, SelectHudTab(HudTabKind::Archmage));
+        assert_eq!(s.active_tab, HudTabKind::Archmage);
         s.edit_event(&d, WIN, Tab(DELETE));
+        assert_eq!(s.active_tab, HudTabKind::General);
         assert_eq!(s.current.held, [1047]);
         s.undo();
         assert_eq!(s.current.held, [8001, 1047]);
+    }
+    #[test]
+    fn choice_refresh_keeps_game_context() {
+        let work = fixture();
+        work.session.lock().unwrap().transition(Some(WIN));
+        for ids in [&[][..], &[1047, 1068, 1388], &[]] {
+            pick_frame(&mut work.session.lock().unwrap(), &work.dict, ids);
+            let f = work.frame(WIN, 42);
+            assert_eq!(f.context, 42);
+            assert_eq!(f.choice_ids, ids);
+        }
+    }
+    #[test]
+    fn invalid_capture_breaks_shop_streak() {
+        let mut s = Session::default();
+        for observation in [Some(true), None, Some(true)] {
+            s.observe_shop(observation);
+            assert!(!s.shop_open && !s.expanded);
+        }
+        s.observe_shop(Some(true));
+        assert!(s.shop_open && s.expanded);
+    }
+    #[test]
+    fn hud_slots_shop_and_search() {
+        use overlay_ocr::companion::Event::*;
+        let work = fixture();
+        let d = &work.dict;
+        let mut s = work.session.lock().unwrap();
+        s.transition(Some(WIN));
+        s.prepare_search(d, &meta_data::sample().champions[0]);
+        s.observe_shop(Some(true));
+        assert!(!s.expanded);
+        s.observe_shop(Some(false));
+        s.observe_shop(Some(true));
+        assert!(!s.shop_open);
+        s.observe_shop(Some(true));
+        assert!(s.expanded);
+        s.edit_event(d, WIN, ToggleExpand);
+        s.observe_shop(Some(true));
+        assert!(!s.expanded);
+        s.observe_shop(Some(false));
+        s.observe_shop(Some(false));
+        s.edit_event(d, WIN, ToggleExpand);
+        s.observe_shop(Some(false));
+        assert!(s.expanded);
+        s.observe_shop(Some(true));
+        s.observe_shop(Some(true));
+        assert!(s.apply(d, vec![1047, 1068, 1098, 1388], true));
+        s.edit_event(d, WIN, OpenAddSlot);
+        s.edit_event(d, WIN, SearchTier(0));
+        for k in b"ZGH" {
+            s.edit_event(d, WIN, SearchKey(*k))
+        }
+        s.observe_shop(Some(false));
+        s.observe_shop(Some(false));
+        drop(s);
+        let view = work.frame(WIN, 1).game_hud.unwrap();
+        assert!(view.expanded && !view.shop_open);
+        let panel = view.search.unwrap();
+        assert_eq!(panel.slot, 4);
+        assert_eq!(panel.candidates[0].id, 1048);
+        let mut s = work.session.lock().unwrap();
+        s.edit_event(d, WIN, SearchPick(1048));
+        s.edit_event(d, WIN, SelectHudTab(HudTabKind::Archmage));
+        assert_eq!(s.active_tab, HudTabKind::General);
+        s.edit_event(d, WIN, SelectHudTab(HudTabKind::Synergy));
+        Arc::get_mut(&mut s.joint)
+            .unwrap()
+            .public
+            .insert((1047, 3031), (65., 1000, false));
+        drop(s);
+        let view = work.frame(WIN, 1).game_hud.unwrap();
+        assert!(!view.expanded);
+        assert_eq!(view.held.len(), 5);
+        assert_eq!(view.active_tab, HudTabKind::Synergy);
+        assert_eq!(view.synergy_count, 2);
+        assert_eq!(view.synergies[0].triggers.len(), 2);
+        let mut s = work.session.lock().unwrap();
+        s.edit_event(d, WIN, OpenSlot(4));
+        assert!(s.editor.is_some());
+        s.edit_event(d, WIN, SearchBack);
+        assert!(s.editor.is_none());
+        s.edit_event(d, WIN, RemoveSlot(4));
+        s.edit_event(d, WIN, RemoveSlot(4));
+        s.edit_event(d, WIN, OpenSlot(4));
+        assert!(s.editor.is_none());
+        s.edit_event(d, WIN, OpenAddSlot);
+        s.current.held.pop();
+        s.edit_event(d, WIN, SearchPick(1048));
+        assert!(s.editor.is_none());
+        assert_eq!(s.current.held.len(), 3);
     }
     fn fixture() -> Work {
         scored_fixture(None)
@@ -1829,6 +2094,7 @@ mod tests {
                 .to_vec(),
         );
         Work {
+            icons: Default::default(),
             job: Weak::new(),
             session: Default::default(),
             title: "测试".into(),

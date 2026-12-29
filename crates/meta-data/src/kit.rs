@@ -329,12 +329,65 @@ struct Champion {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Detail {
+    #[serde(default)]
+    skills: Vec<SkillOrder>,
     champion: Champion,
     summoners: Vec<Spells>,
     augments: Augments,
     augment_combinations: Vec<Pair>,
     items: Filtered<Items>,
     builds: Filtered<Builds>,
+}
+#[derive(Deserialize)]
+struct SkillOrder {
+    rank: usize,
+    order: String,
+    #[serde(flatten)]
+    stats: Stats,
+}
+fn skill_orders(rows: Vec<SkillOrder>) -> Vec<KitSkillOrder> {
+    let mut out: Vec<_> = rows
+        .into_iter()
+        .filter_map(|r| {
+            let mut keys = Vec::new();
+            for key in r.order.split('>').map(str::trim) {
+                if !matches!(key, "Q" | "W" | "E" | "R") || keys.contains(&key) {
+                    return None;
+                }
+                keys.push(key);
+            }
+            Some(KitSkillOrder {
+                rank: r.rank,
+                order: keys.join(">"),
+                games: r.stats.sample_count.get(),
+                pick_rate: r.stats.pick_rate,
+                win_rate: r.stats.win_rate,
+            })
+        })
+        .collect();
+    out.sort_by_key(|x| x.rank);
+    out
+}
+#[test]
+fn skill_snapshot() {
+    let mut rows = vec![];
+    for (rank, order) in [(2, "E>W"), (1, " W > E > Q "), (5, "Q>Q"), (3, "Q>>X"), (4, "")] {
+        rows.push(serde_json::from_value(serde_json::json!({"rank":rank,"order":order,"sampleCount":348477,"pickRate":0.0562,"winRate":0.5509})).unwrap());
+    }
+    let s = skill_orders(rows);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0].order, "W>E>Q");
+    assert_eq!(s[0].games, 348477);
+    assert!((s[0].pick_rate - 5.62).abs() < 1e-9);
+    assert!((s[0].win_rate - 55.09).abs() < 1e-9);
+    let v = serde_json::to_value(KitChampion::default()).unwrap();
+    assert!(v.get("skills").is_none());
+    assert!(
+        serde_json::from_value::<KitChampion>(v)
+            .unwrap()
+            .skills
+            .is_empty()
+    );
 }
 #[derive(Deserialize)]
 struct Augments {
@@ -477,6 +530,7 @@ fn assemble(
         return Err("双召、组合或轮次缺失".into());
     }
     let mut extra = KitChampion {
+        skills: skill_orders(d.skills),
         augments: cards(d.augments.all, resources)?,
         ..Default::default()
     };
@@ -784,12 +838,20 @@ mod tests {
                 } else if path.ends_with("rankings.json") {
                     json!({"rows":[row]})
                 } else {
-                    detail.clone()
+                    let mut body=detail.clone();
+                    if missing=="high" {body["skills"]=json!([with_stats(json!({"order":"W>E>Q"}))]);}
+                    body
                 };
                 Ok(serde_json::to_vec(&body).unwrap())
             }, |_| {})?;
             assert_eq!(m.kit.sync_date(), "2026-12-25");
             assert!(!m.kit.bands.contains_key(missing));
+            let skills = &m.kit.bands.values().next().unwrap()[&1].skills;
+            if missing == "high" {
+                assert_eq!(skills[0].order, "W>E>Q");
+            } else {
+                assert!(skills.is_empty())
+            }
         }
         Ok(())
     }

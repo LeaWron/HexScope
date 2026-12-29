@@ -1,3 +1,10 @@
+pub(super) struct RecentMatch {
+    pub(super) owner: String,
+    pub(super) game: MatchRecord,
+    pub(super) snapshot: league_bridge::LiveSnapshot,
+    badges: std::collections::HashMap<String, &'static str>,
+}
+
 include!("roster_tags.rs");
 use league_bridge::{LiveSeat, SeatIdentity};
 #[derive(Clone, Copy)]
@@ -148,19 +155,27 @@ fn usable_name(p: &league_bridge::InGamePlayer) -> bool {
 impl Dashboard {
     fn seat_label(&self, live: &MatchRecord, p: &P, seat: Option<&LiveSeat>,
                   snapshot: &league_bridge::LiveSnapshot) -> String {
+        self.resolved_label(live, p, seat, snapshot).unwrap_or_else(|| "获取姓名中…".into())
+    }
+
+    fn resolved_label(&self, live: &MatchRecord, p: &P, seat: Option<&LiveSeat>,
+                      snapshot: &league_bridge::LiveSnapshot) -> Option<String> {
         if !p.platform_id.is_empty() && !core_model::same_platform(&p.platform_id, &live.platform_id) {
-            return "匿名玩家".into();
+            return Some("匿名玩家".into());
         }
         match seat.map(|s| &s.identity) {
-            Some(SeatIdentity::Hidden) => return "匿名玩家".into(),
-            Some(SeatIdentity::DisplayOnly(n)) => return n.clone(),
+            Some(SeatIdentity::Hidden) => return Some("匿名玩家".into()),
+            Some(SeatIdentity::DisplayOnly(n)) => return Some(n.clone()),
             _ => {}
         }
         if disclosed(live, p) && league_bridge::public_identity(&p.puuid, &p.riot_name) {
-            return name(p);
+            return Some(name(p));
         }
         // The game client has no seat indices. Only join unique team/champion pairs.
-        if p.team_id > 0 && p.champion_id > 0 && self.sidebar_verified && self.live_frame != 0
+        if p.team_id > 0 && p.champion_id > 0 && self.sidebar_verified && (self.live_frame != 0
+                || self.recent.as_ref().is_some_and(|r| r.owner == self.account
+                    && r.game.game_id == live.game_id
+                    && core_model::same_platform(&r.game.platform_id, &live.platform_id)))
             && self.connected.is_some() && !self.account.is_empty()
             && live.participants.iter().filter(|q| q.team_id == p.team_id && q.champion_id == p.champion_id).count() == 1
         {
@@ -170,10 +185,10 @@ impl Dashboard {
                 && Dashboard::localized_title(&q.champion_name) == hero);
             if let Some(q) = matches.next() && matches.next().is_none()
                 && seat.is_none_or(|s| s.is_self == q.is_self) {
-                return q.display_name.clone();
+                return Some(q.display_name.clone());
             }
         }
-        "获取姓名中…".into()
+        None
     }
 }
 
@@ -525,6 +540,75 @@ impl Dashboard {
             });
         });
     }
+    pub(super) fn remember_live(&mut self) {
+        let Some(worker) = self.worker.as_ref() else { return; };
+        if worker.match_stage() == league_bridge::MatchStage::Draft || !self.automation.history {
+            self.recent = None;
+            return;
+        }
+        if !worker.match_started() { return; }
+        let Some(m) = &self.live else { return; };
+        if m.game_id <= 0 || self.verified_player(m).is_none() { return; }
+        if let Some(snapshot) = worker.live_snapshot(&self.account, m, self.live_frame) {
+            self.save_recent(m.clone(), snapshot);
+        }
+    }
+
+    pub(super) fn save_recent(&mut self, mut game: MatchRecord, mut snapshot: league_bridge::LiveSnapshot) {
+        if self.verified_player(&game).is_none() || game.game_id <= 0
+            || game.participants.len() != snapshot.seats.len()
+            || !game.participants.iter().zip(&snapshot.seats).any(|(p,s)| {
+                s.is_self && s.identity != SeatIdentity::Hidden && p.puuid == self.account && disclosed(&game, p)
+            })
+        { return; }
+        let badges = self.privacy_badges(&game, BadgeView::Live).0.into_iter()
+            .map(|(id, label)| (id.to_owned(), label)).collect();
+        if let Some(old) = self.recent.as_ref().filter(|r| {
+            r.owner == self.account && r.game.game_id == game.game_id
+                && core_model::same_platform(&r.game.platform_id, &game.platform_id)
+        }) {
+            use league_bridge::{CombatGap, SoloRank};
+            if old.game.participants.len() > game.participants.len() {
+                return;
+            }
+            for i in 0..game.participants.len() {
+                let p = &game.participants[i];
+                if snapshot.seats[i].identity == SeatIdentity::Hidden || !disclosed(&game, p) {
+                    continue;
+                }
+                let Some((j, prior)) = old.game.participants.iter().enumerate().find(|(_, q)| q.puuid == p.puuid)
+                    else { continue };
+                if old.snapshot.seats[j].identity == SeatIdentity::Hidden || !disclosed(&old.game, prior) {
+                    continue;
+                }
+                if !matches!(snapshot.solo_ranks.get(&p.puuid), Some(SoloRank::Ranked { .. } | SoloRank::Unranked))
+                    && let Some(rank @ (SoloRank::Ranked { .. } | SoloRank::Unranked)) = old.snapshot.solo_ranks.get(&p.puuid)
+                {
+                    snapshot.solo_ranks.insert(p.puuid.clone(), rank.clone());
+                }
+                if let Some(Ok(stats)) = old.snapshot.combat.get(j)
+                    && !matches!(snapshot.combat.get(i), Some(Ok(_) | Err(CombatGap::Restricted)))
+                {
+                    snapshot.combat.resize(game.participants.len(), Err(CombatGap::Unavailable));
+                    snapshot.combat[i] = Ok(stats.clone());
+                }
+                let p = &mut game.participants[i];
+                if p.riot_name.trim().is_empty() && !prior.riot_name.trim().is_empty() {
+                    p.riot_name.clone_from(&prior.riot_name);
+                    p.riot_tag.clone_from(&prior.riot_tag);
+                }
+            }
+        }
+        snapshot.fill_history_names(&mut game);
+        self.recent = Some(RecentMatch { game, snapshot, badges, owner: self.account.clone() });
+    }
+
+    pub(super) fn recent_view(&mut self, ui: &mut Ui) {
+        if let Some(r) = &self.recent {
+            self.render_live(ui, r.game.clone(), &r.snapshot.clone());
+        }
+    }
+
     pub(super) fn live_view(&mut self, ui: &mut Ui) {
         let live = self.live.clone().unwrap_or_default();
         let snapshot = self
@@ -550,6 +634,7 @@ impl Dashboard {
         if !self.automation.history {
             snapshot.games = Default::default();
         }
+        snapshot.fill_history_names(&mut live);
         self.render_live(ui, live, &snapshot);
     }
 
@@ -867,7 +952,11 @@ impl Dashboard {
             && self.sidebar_verified
             && !self.account.is_empty()
             && !live.platform_id.is_empty()
-            && snapshot.game_players.iter().any(usable_name);
+            && snapshot.game_players.iter().any(usable_name)
+            && live.participants.iter().enumerate().any(|(i, p)| {
+                seats.get(i).is_none_or(|s| s.identity != SeatIdentity::Hidden)
+                    && self.resolved_label(&live, p, seats.get(i), snapshot).is_none()
+            });
         let mut jump = None;
         let mut public_player = None;
         let scroll = ui.scroll().fill();
@@ -1170,6 +1259,43 @@ mod live_tests {
         pub(super) static GAME_FRAME: std::cell::Cell<Option<fn()->league_bridge::LiveSnapshot>> = const { std::cell::Cell::new(None) };
     }
     use super::*;
+    #[test]
+    fn recent_preserves_complete_roster_and_valid_fields() -> Result<()> {
+        use league_bridge::{LiveSeat, LiveSnapshot, LiveCombat, SoloRank};
+        let mut app = Dashboard::demo_fixture()?;
+        let mut game = app.games.remove(0);
+        game.platform_id = "HN1".into();
+        game.game_id = 421;
+        assert_eq!(game.participants.len(), 10);
+        for (i, p) in game.participants.iter_mut().enumerate() {
+            p.platform_id = "HN1".into();
+            p.puuid = format!("test-{i}");
+            p.riot_name = format!("队员{i}");
+        }
+        app.apply_events([BridgeEvent::Account("test-0".into()),
+            BridgeEvent::Connected("HN1".into(), "队员0".into())]);
+        let mut frame = LiveSnapshot {
+            seats: (0..10).map(|i| LiveSeat { identity: SeatIdentity::Public, is_self: i == 0 }).collect(),
+            combat: vec![Ok(LiveCombat::default()); 10],
+            ..Default::default()
+        };
+        frame.solo_ranks.insert("test-1".into(), SoloRank::Unranked);
+        app.save_recent(game.clone(), frame.clone());
+        frame.combat.clear();
+        frame.solo_ranks.clear();
+        game.participants[1].riot_name.clear();
+        game.participants.swap(1, 2);
+        app.save_recent(game.clone(), frame.clone());
+        game.participants.pop();
+        frame.seats.pop();
+        app.save_recent(game, frame);
+        let r = app.recent.unwrap();
+        assert_eq!(r.game.participants.len(), 10);
+        assert_eq!(r.game.participants[2].riot_name, "队员1");
+        assert!(r.snapshot.combat[2].is_ok());
+        assert!(matches!(r.snapshot.solo_ranks["test-1"], SoloRank::Unranked));
+        Ok(())
+    }
     #[test]
     fn merge_and_resolve() -> Result<()> {
         let game = |platform: &str, id: i64| {
@@ -1497,6 +1623,12 @@ mod live_tests {
             assert_eq!(text.matches("本局   12 级").count(), 10, "{text}");
             assert_eq!(text.contains("查看游戏内公开名单"), enabled);
         }
+        for (i, p) in app.live.as_mut().unwrap().participants.iter_mut().enumerate() {
+            p.puuid = format!("fixture-{i}");
+            p.riot_name = format!("玩家{i}");
+        }
+        assert!(!frame(&mut app, "all-named", 1280, false, 1.)?.contains("查看游戏内公开名单"));
+        app.live = Some(game.clone());
         GAME_FRAME.set(None);
         app.connected = None;
         app.live_frame = 0;

@@ -59,6 +59,19 @@ impl Dashboard {
     }
 
     fn idle_page(&mut self, ui: &mut Ui, stage: &str) -> bool {
+        if self.review_key.is_none() && self.recent.as_ref().is_some_and(|r| {
+            self.sidebar_verified && r.owner == self.account && self.connected.as_ref()
+                .is_some_and(|c| core_model::same_platform(&c.region, &r.game.platform_id))
+        }) {
+            let mut enable = false;
+            ui.flow().w_fill().items_center().gap(10).children(|ui| {
+                ui.heading("对局已结束");
+                enable = self.match_history_switch(ui);
+                self.recent_controls(ui);
+            });
+            if self.page == 1 { self.recent_view(ui); }
+            return enable;
+        }
         let Some(i) = self.idle_record() else {
             self.review_key = None;
             return self.match_status(ui, stage);
@@ -190,8 +203,40 @@ fn idle_review_clicks() -> crate::Result<()> {
     assert!(!draw!().contains("完整复盘") && app.review_key.is_none());
     app.apply_events([BridgeEvent::Live(Default::default())]);
     assert!(draw!().contains("#422"));
+    let mut latest = app.games[0].clone();
+    latest.game_id = 423;
+    latest.game_creation += 10;
+    for p in &mut latest.participants { p.game_id = 423; }
+    let snapshot = league_bridge::LiveSnapshot {
+        seats: latest.participants.iter().map(|p| league_bridge::LiveSeat {
+            identity: league_bridge::SeatIdentity::Public, is_self: p.puuid == app.account,
+        }).collect(),
+        solo_ranks: latest.participants.iter().map(|p| (p.puuid.clone(), league_bridge::SoloRank::Unranked)).collect(),
+        games: std::sync::Arc::new((1..=50).map(|i| {
+            let mut g = latest.clone();
+            g.game_id = i;
+            g.game_creation -= i;
+            for p in &mut g.participants { p.game_id = i; }
+            std::sync::Arc::new((g, Default::default()))
+        }).collect()),
+        ..Default::default()
+    };
+    app.automation.history = true;
+    app.save_recent(latest.clone(), snapshot);
+    app.apply_events([BridgeEvent::Live(Default::default())]);
+    let ended = draw!();
+    assert!(ended.contains("#423") && ended.contains("未定级") && !ended.contains("完整复盘"), "{ended}");
+    assert_eq!(app.recent.as_ref().unwrap().snapshot.games.len(), 50);
+    assert!(click!("上一场").contains("#422"));
+    assert!(click!("刚结束的对局").contains("#423"));
+    app.apply_events([BridgeEvent::Archived(latest)]);
+    assert!(draw!().contains("完整复盘"));
+    assert!(click!("完整复盘").contains("总览"));
+    assert_eq!(app.games[app.index].game_id, 423);
+    click!("返回对局");
     app.apply_events([BridgeEvent::Connected("NJ100".into(), "合成队员0".into())]);
     app.page = 1;
+    assert!(app.recent.is_none());
     let changed = draw!();
     assert!(!changed.contains("完整复盘") && !changed.contains("#422"));
     app.apply_events([BridgeEvent::Connected("HN1".into(), "合成队员0".into())]);

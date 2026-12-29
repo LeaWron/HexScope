@@ -329,6 +329,8 @@ pub(super) struct Flow {
     pub(super) verified_session: Option<Value>,
     pub(super) draft_flow: Option<Value>,
     pub(super) draft_session: Option<Value>,
+    // Only the first authenticated GET of this tick. Never populated from WS.
+    pub(super) initial_draft: Option<Result<Value>>,
     pub(super) selection: Option<Selection>,
     pub(super) blocked: bool,
     ready: Option<ready::Pending>,
@@ -594,7 +596,8 @@ impl Flow {
                 self.draft_read_failed = false;
                 self.draft_session = None;
                 let mut read = || -> Result<Value> {
-                    let s = c.read("/lol-champ-select/v1/session").inspect_err(|e| {
+                    let s = self.initial_draft.take()
+                        .unwrap_or_else(|| c.read("/lol-champ-select/v1/session")).inspect_err(|e| {
                         self.draft_read_failed = temporary_read(e.as_ref());
                     })?;
                     if s["isSpectating"] == true || s.get("phase").is_some_and(|v| v != "ChampSelect") {

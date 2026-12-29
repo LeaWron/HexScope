@@ -489,6 +489,8 @@ impl Job {
                     matches!(
                         k.as_str(),
                         core_model::MATCH_RESULT | "win" | "kills" | "deaths" | "assists" | "kda"
+                            | "soloKills" | "goldEarned" | "totalDamageDealtToChampions"
+                            | "totalDamageTaken" | "damageGoldEfficiency"
                     )
                 });
             }
@@ -533,6 +535,7 @@ impl Job {
         let mut seen = std::collections::HashSet::new();
         let mut valid = 0;
         let mut first_archive = true;
+        let mut waiting_for_name = self.lease.is_some();
         let mut result = Ok(());
         let client = SgpClient::new(self.session.clone()).map_err(|_| "战绩请求失败")?;
         loop {
@@ -603,9 +606,26 @@ impl Job {
                     && cutoff.is_none_or(|(id, start)| {
                         record.game_id != id && (start <= 0 || time < start)
                     });
+                let named = waiting_for_name && usable && record.participants.iter().any(|p|
+                    p.puuid == self.player && profile_source::visible(&p.riot_name));
                 match self.store_record(db, state, raw, record) {
                     Ok(record) => {
                         valid += usize::from(usable);
+                        if named {
+                            waiting_for_name = false;
+                            let mut st = state.lock().unwrap();
+                            if self.live == Some(st.generation) && st.connection == self.connection
+                                && st.privacy.history_lease(&self.player) == self.lease
+                                && st.roster_view.as_ref().is_some_and(|(_, m, _)|
+                                    m.participants.iter().any(|p| p.puuid == self.player && p.riot_name.is_empty()))
+                                && !st.profile_pending && let Some(tx) = st.profile_tx.upgrade()
+                            {
+                                st.profile_pending = true;
+                                let _ = tx.send((st.generation, Command::ProfileReady));
+                            }
+                            drop(st);
+                            notify_live(state);
+                        }
                         if let Some(record) = record {
                             emit(BridgeEvent::Archived(record));
                             if self.live.is_none() && first_archive {
@@ -771,7 +791,9 @@ fn queued_and_inflight_permissions() -> Result<()> {
         assert!(db.raw("TEST", 8)?.is_none());
     }
     let raw = |id| {
-        serde_json::json!({"gameId":id,"endOfGameResult":"Abort_Test","participants":[{"puuid":"p","teamId":100}]})
+        serde_json::json!({"gameId":id,"endOfGameResult":"Abort_Test","participants":[{"puuid":"p","teamId":100,
+            "challenges":{"soloKills":2.0},"totalDamageDealtToChampions":30500,
+            "totalDamageTaken":8000,"goldEarned":10000}]})
             .to_string()
             .into_bytes()
     };
@@ -784,6 +806,13 @@ fn queued_and_inflight_permissions() -> Result<()> {
         state.lock().unwrap().games[0].1["p"][core_model::MATCH_RESULT],
         core_model::ParticipantResult::Abort.code() as f64
     );
+    {
+        let st = state.lock().unwrap();
+        let row = &st.games[0].1["p"];
+        assert_eq!(row["soloKills"], 2.);
+        assert_eq!(row["totalDamageTaken"], 8000.);
+        assert_eq!(row["totalDamageDealtToChampions"] / row["goldEarned"], 3.05);
+    }
     job.live = None;
     assert!(job.consume(&mut db, &state, &raw(3))?.is_none());
     assert!(db.raw("TEST", 1)?.is_some());

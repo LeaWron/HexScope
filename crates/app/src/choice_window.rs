@@ -2,7 +2,7 @@ use super::{Dashboard, Ui};
 use overlay_ocr::companion::{GameStyle, Hud};
 
 const KEY: &str = "game_window_style";
-const ANCHORS: [(i32, i32); 4] = [(200, 0), (9800, 0), (200, 9800), (9800, 9800)];
+const ANCHORS: [(i32, i32); 4] = [(200, 0), (9800, 580), (200, 9800), (9800, 9800)];
 
 pub(super) fn load(db: &crate::Storage) -> GameStyle {
     db.setting(KEY)
@@ -63,7 +63,14 @@ impl Dashboard {
 #[test]
 fn remembers_drag_and_transparency() -> crate::Result<()> {
     let mut app = Dashboard::load(crate::Storage::open(":memory:")?, String::new())?;
-    assert_eq!(app.assist.style, GameStyle::default());
+    assert_eq!(
+        app.assist.style,
+        GameStyle {
+            x: ANCHORS[1].0,
+            y: ANCHORS[1].1,
+            transparency: 25
+        }
+    );
     let pos = GameStyle {
         x: 7315,
         y: 8924,

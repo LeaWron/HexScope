@@ -569,8 +569,7 @@ fn parse_sgp_match(
             kills: num(p, "kills"),
             deaths: num(p, "deaths"),
             assists: num(p, "assists"),
-            solo_kills: p["challenges"]["soloKills"]
-                .as_i64()
+            solo_kills: pick::number(&p["challenges"]["soloKills"])
                 .unwrap_or_else(|| num(p, "soloKills")),
             double_kills: num(p, "doubleKills"),
             triple_kills: num(p, "tripleKills"),
@@ -758,7 +757,7 @@ pub use ranks::SoloRank;
 pub use roster::{
     LiveSeat, SeatIdentity, SideCount, public_identity, roster_counts, roster_team_counts,
 };
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LiveSnapshot {
     /// Current combat stats in participant order. Never used for history.
     pub combat: Vec<std::result::Result<LiveCombat, CombatGap>>,
@@ -958,6 +957,13 @@ pub struct Draft {
     pub current: i64,
     pub bench: Vec<i64>,
     pub cards: Vec<i64>,
+}
+#[derive(Default, Clone)]
+struct DraftContext {
+    game: i64,
+    owner: String,
+    flow: Value,
+    extra: std::collections::HashMap<String, Value>,
 }
 pub type DraftListener = Arc<dyn Fn(Option<Draft>) + Send + Sync>;
 type DraftFeed = Arc<std::sync::Mutex<Option<DraftListener>>>;
@@ -1458,10 +1464,12 @@ fn live_tick(
         state.privacy.raw_slots = slots;
         state.privacy.set_sources(candidates, numbers);
         state.privacy.observe_badges(game, select, &live);
-        let history::State {
-            privacy, denied, ..
-        } = &mut *state;
-        privacy.complete(&mut live, &mut seats, false);
+        state.privacy.complete(&mut live, &mut seats, false);
+        if history_enabled {
+            state.prune_games();
+            privacy::history_names(&mut live, &seats, &state.games);
+        }
+        let history::State { privacy, denied, .. } = &mut *state;
         privacy.roster(&live);
         if history_enabled {
             privacy.sustain(&live, denied, false);
@@ -2224,7 +2232,7 @@ impl BridgeWorker {
             let mut context = CommandContext::default();
             let mut platform = String::new();
             let mut replay_job = None;
-            let mut events = None;
+            let mut events: Option<events::Feed> = None;
             let mut misses = 0;
             let mut draft_misses = 0;
             let mut live_misses = 0;
@@ -2388,7 +2396,7 @@ impl BridgeWorker {
                                     connection,
                                     sync: &mut i64| {
                     if live.source != "lobby" {
-                        ranks.tick(c, &shared, generation, live);
+                        ranks.tick(c, s, &shared, generation, live);
                     }
                     for job in live_jobs(&shared, &cfg, s, live, &active, generation, connection) {
                         if live.source == "lobby" && job.player == s.puuid {
@@ -2414,9 +2422,10 @@ impl BridgeWorker {
                     events = None;
                 }
                 let mut online = false;
-                let mut draft_live = false;
+                let mut draft_context = DraftContext::default();
                 let listener = draft.lock().unwrap().clone();
                 if !matches!(&ready,Some((_,phase,_)) if phase=="ChampSelect") {
+                    if let Some(feed) = &events { feed.clear(); }
                     if let Some(cb) = &listener {
                         cb(None);
                     }
@@ -2476,6 +2485,7 @@ impl BridgeWorker {
                     c.c.platform_id = region.clone();
                     diag::emit(DiagEvent::Phase(MatchStage::from_phase(&phase)));
                     if changed || !core_model::same_platform(&platform, &region) || !was_ready {
+                        if let Some(feed) = &events { feed.clear(); }
                         picks.lock().unwrap().take();
                         if !changed && !core_model::same_platform(&platform, &region) {
                             diag::emit(DiagEvent::Reset {
@@ -2529,6 +2539,29 @@ impl BridgeWorker {
                     }
 
                     let select = phase == "ChampSelect";
+                    // Show the initial roster before token refresh, the second roster
+                    // check and automation. Only authenticated reads reach Flow.
+                    flow.initial_draft = None;
+                    if select && flow.selection.is_none() && let Some(cb) = &listener {
+                        let first = c.read("/lol-champ-select/v1/session");
+                        if let Ok(s) = &first
+                            && s.get("phase").is_none_or(|v| v == "ChampSelect")
+                            && let Some(preview) = verified_draft(None, s, &id, |path| {
+                                let v = c.read(path).ok()?;
+                                if path == "/lol-gameflow/v1/session" {
+                                    draft_context.flow = v.clone();
+                                } else if path.ends_with("subset-champion-list") {
+                                    draft_context.extra.insert(path.into(), v.clone());
+                                }
+                                Some(v)
+                            })
+                            && active.load(Ordering::Acquire)
+                            && draft.lock().unwrap().as_ref().is_some_and(|v| Arc::ptr_eq(v, cb))
+                        {
+                            cb(Some(preview));
+                        }
+                        flow.initial_draft = Some(first);
+                    }
                     let mut refresh_session = || {
                         if now() >= refresh {
                             refresh = now() + 15000;
@@ -2644,17 +2677,32 @@ impl BridgeWorker {
                                     .is_some_and(|v| Arc::ptr_eq(v, cb))
                         };
                         let mut failed = flow.draft_read_failed;
+                        if let Some(latest) = flow.draft_flow.take() {
+                            draft_context.flow = latest;
+                        }
                         let data = flow.draft_session.take().and_then(|s| {
-                            verified_draft(flow.draft_flow.take(), &s, &id, |path| {
+                            verified_draft((!draft_context.flow.is_null()).then(|| draft_context.flow.clone()), &s, &id, |path| {
                                 if !valid() {
                                     return None;
                                 }
-                                c.read(path).inspect_err(|e| failed = temporary_read(e.as_ref())).ok()
+                                if let Some(saved) = draft_context.extra.get(path) {
+                                    return Some(saved.clone());
+                                }
+                                let value: Value = c.read(path).inspect_err(|e| failed = temporary_read(e.as_ref())).ok()?;
+                                if path == "/lol-gameflow/v1/session" {
+                                    draft_context.flow = value.clone();
+                                } else if path.ends_with("subset-champion-list") {
+                                    draft_context.extra.insert(path.into(), value.clone());
+                                }
+                                Some(value)
                             })
                         });
                         let data = data.filter(|_| valid());
                         let retain = retain_draft(&mut draft_misses, failed && valid());
-                        draft_live = retain || data.is_some();
+                        if let Some(d) = &data && !region.is_empty() && region != "TENCENT" {
+                            draft_context.game = d.game;
+                            draft_context.owner.clone_from(&id);
+                        }
                         if let Some(d) = &data {
                             diag::emit(DiagEvent::Draft {
                                 team: d.team.len(),
@@ -2663,7 +2711,19 @@ impl BridgeWorker {
                             });
                         }
                         if !retain {
-                            cb(data);
+                            if let Some(feed) = &events && draft_context.game > 0
+                                && let Some(value) = data.as_ref()
+                            {
+                                let (callbacks, current, token) = (draft.clone(), cb.clone(), active.clone());
+                                feed.bind(draft_context.clone(), Arc::new(move |value| {
+                                    if token.load(Ordering::Acquire)
+                                        && callbacks.lock().unwrap().as_ref().is_some_and(|cb| Arc::ptr_eq(cb, &current))
+                                    { current(value); }
+                                }), value.clone());
+                            } else {
+                                if let Some(feed) = &events { feed.clear(); }
+                                cb(data);
+                            }
                         }
                     }
                     flow.draft_session = None;
@@ -2924,8 +2984,10 @@ impl BridgeWorker {
                 } else {
                     Duration::from_millis(if online && cfg.grab && last == "ChampSelect" {
                         100
-                    } else if online && draft_live && last == "ChampSelect" {
-                        250
+                    } else if online && last == "ChampSelect" {
+                        if draft_context.game > 0 && events.is_some() { 200 } else { 100 }
+                    } else if online && matches!(last.as_str(), "ReadyCheck" | "Matchmaking") {
+                        200
                     } else if online {
                         750
                     } else {
@@ -2947,7 +3009,11 @@ impl BridgeWorker {
                         // gameflow, automation or the original poll deadline.
                         Ok((_, Command::RefreshLcu)) => {
                             if let Some(feed) = &events {
-                                feed.acknowledge();
+                                let update = feed.take();
+                                if draft_context.game > 0 && update.preview(&draft_context).is_some() {
+                                    // Keep the original automation deadline even under a burst.
+                                    if std::time::Instant::now() < deadline { continue; }
+                                }
                             }
                             break Err(mpsc::RecvTimeoutError::Timeout);
                         }

@@ -397,6 +397,14 @@ impl<'a> PrivacyBadges<'a> {
 impl Dashboard {
     fn privacy_badges<'a>(&self, m: &'a MatchRecord, view: BadgeView<'_>) -> PrivacyBadges<'a> {
         let live = matches!(view, BadgeView::Live);
+        if live && self.live_frame == 0 && let Some(r) = &self.recent
+            && self.verified_player(m) == Some(r.owner.as_str())
+            && r.game.game_id == m.game_id && core_model::same_platform(&m.platform_id, &r.game.platform_id)
+        {
+            return PrivacyBadges(m.participants.iter().filter_map(|p| {
+                Some((p.puuid.as_str(), *r.badges.get(&p.puuid)?))
+            }).collect());
+        }
         let Some(worker) = &self.worker else {
             return PrivacyBadges::default();
         };

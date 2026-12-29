@@ -1484,3 +1484,112 @@ mod tests {
         assert_eq!(direction(10 * S, 9 * S, observed(200.)).gap, 0);
     }
 }
+
+pub(crate) fn hud_summary(
+    hero: i64,
+    skills: Option<Skills>,
+) -> Option<overlay_ocr::companion::HudArchmageData> {
+    use overlay_ocr::companion::{HudArchmageData, HudArchmagePair};
+    let h = HEROES.iter().find(|h| h.id == hero)?;
+    let mut v = Inputs::new(h, skills.unwrap_or_default());
+    let rank = |i: usize| v.ranks[i].map_or("?".into(), |n| n.to_string());
+    let ranks = std::array::from_fn(|i| format!("{}{}", KEYS[i], rank(i)));
+    let haste = if v.haste[0].is_empty() {
+        "急速未知".into()
+    } else {
+        format!("{} 急速", v.haste[0])
+    };
+    let outcomes = v.pairs();
+    let pairs = outcomes
+        .iter()
+        .map(|o| {
+            let (a, b) = o.pair;
+            let (k, l) = (KEYS[a], KEYS[b]);
+            let mut p = HudArchmagePair {
+                label: format!("{k} ↔ {l}"),
+                ranks_text: format!("{k} {}级 · {l} {}级", rank(a), rank(b)),
+                gap: o.gap().and_then(|x| x.try_into().ok()),
+                ..Default::default()
+            };
+            match &o.rows {
+                Err(e) => p.status = e.clone(),
+                Ok([x, y]) => {
+                    let mark = |r: &ResultRow| if r.gap == 0 { " ✓" } else { "" };
+                    p.threshold_text =
+                        format!("{k}≥{}{} · {l}≥{}{}", y.need, mark(y), x.need, mark(x));
+                    p.tone = u8::from(x.gap == 0) + u8::from(y.gap == 0);
+                    let gap = x.gap.max(y.gap);
+                    p.status = match p.tone {
+                        2 if x.natural.is_some() || y.natural.is_some() => {
+                            "双向达标 · 需抽中".into()
+                        }
+                        2 => "双向可刷新 ✓".into(),
+                        1 => {
+                            let (from, to) = if x.gap == 0 { (k, l) } else { (l, k) };
+                            format!("单向 {from} → {to} · 差 {gap} 急速")
+                        }
+                        _ => format!("差 {gap} 急速"),
+                    };
+                }
+            }
+            p
+        })
+        .collect();
+    let suggestion = outcomes
+        .iter()
+        .find(|o| o.gap().is_some_and(|n| n > 0))
+        .and_then(|o| {
+            let (a, b) = o.pair;
+            let floor = v.ranks;
+            let before = v.required(o.pair, v.cooldown(a).ok()?, v.cooldown(b).ok()?)?;
+            if !v.optimize(h, o.pair, floor) || floor == v.ranks {
+                return None;
+            }
+            let after = v.required(o.pair, v.cooldown(a).ok()?, v.cooldown(b).ok()?)?;
+            let changes = [a, b]
+                .into_iter()
+                .filter(|&i| floor[i] != v.ranks[i])
+                .map(|i| format!("{} 升至 {} 级", KEYS[i], v.ranks[i].unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join("、");
+            (after < before).then(|| {
+                format!(
+                    "最优参考：{changes}，{}↔{} 门槛降至 {after}",
+                    KEYS[a], KEYS[b]
+                )
+            })
+        });
+    Some(HudArchmageData {
+        haste,
+        ranks,
+        pairs,
+        suggestion,
+    })
+}
+#[test]
+fn hud_live_summary() {
+    assert!(hud_summary(-1, None).is_none());
+    assert_eq!(hud_summary(22, None).unwrap().ranks[0], "Q?");
+    let data = hud_summary(
+        22,
+        Some(Skills {
+            haste: Some(138.),
+            ranks: [Some(5), Some(5), Some(2), Some(0)],
+        }),
+    )
+    .unwrap();
+    assert_eq!(data.haste, "138 急速");
+    assert_eq!(data.ranks, ["Q5", "W5", "E2", "R0"]);
+    assert_eq!(data.pairs.len(), 6);
+    assert!(data.pairs[0].gap.is_some());
+    let er = |haste, e| hud_summary(22, Some(Skills {
+        haste: Some(haste),
+        ranks: [0, 0, e, 3].map(Some),
+    })).unwrap();
+    let below = er(200., 1);
+    assert_eq!(below.pairs[0].tone, 1);
+    assert!(below.suggestion.unwrap().contains("E 升至 4 级"));
+    let ready = er(234., 4);
+    assert_eq!((ready.pairs[0].tone, ready.pairs[0].gap), (2, Some(0)));
+    assert!(ready.suggestion.is_none());
+}

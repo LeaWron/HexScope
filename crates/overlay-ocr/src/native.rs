@@ -119,9 +119,10 @@ impl Target {
             Err(FAIL.into())
         }
     }
-    fn read(self, screen: &mut Screen) -> R<Vec<OcrLine>> {
+    fn read(self, screen: &mut Screen) -> R<(Vec<OcrLine>, bool)> {
         let [x, y, w, h] = crop(self.w, self.h).ok_or("游戏窗口尺寸不支持")?;
         let pixels = self.region([x, y, w, h])?;
+        let shop = super::shop_strip(self.h, w, &pixels, w, h);
         let mut lines = screen.pipe.read(w as _, h as _, &pixels)?;
         self.uncovered()?;
         screen.face.update(w as usize, h as usize, &pixels, &lines);
@@ -131,7 +132,7 @@ impl Target {
             l.width *= w as f32 / self.w as f32;
             l.height *= h as f32 / self.h as f32;
         }
-        Ok(lines)
+        Ok((lines, shop))
     }
 }
 
@@ -346,9 +347,14 @@ impl Bars {
     }
 }
 
+enum DisplayCommand {
+    Refresh(Instant),
+    Replace(Instant, Vec<Hint>, mpsc::Sender<R<()>>),
+}
+
 #[derive(Default)]
 struct Display {
-    refresh: Option<mpsc::Sender<Instant>>,
+    refresh: Option<mpsc::Sender<DisplayCommand>>,
     hints: Vec<Hint>,
     style: crate::companion::GameStyle,
     worker: Option<thread::JoinHandle<()>>,
@@ -374,6 +380,7 @@ pub struct Screen {
         mpsc::Sender<(i64, Vec<i64>)>,
         mpsc::Receiver<(i64, Vec<i64>)>,
     ),
+    shop: Option<bool>,
     face: CardFace,
     visibility: usize,
     pipe: Pipeline,
@@ -396,6 +403,7 @@ impl Screen {
             clicks: mpsc::channel(),
             target: None,
             visibility: 0,
+            shop: None,
             face: Default::default(),
             pipe: Pipeline::default(),
             display: Display::default(),
@@ -406,12 +414,17 @@ impl Screen {
         self.pipe.set_titles(titles);
     }
     pub fn clear(&mut self) {
+        self.shop = None;
         self.display.stop();
         self.pipe.reader.reset();
         self.face = Default::default();
         self.target = None;
     }
+    pub fn shop_open(&self) -> Option<bool> {
+        self.shop
+    }
     pub fn capture(&mut self) -> R<Vec<OcrLine>> {
+        self.shop = None;
         let visibility = Hud::visibility(Mode::Game);
         if self.visibility != visibility {
             self.visibility = visibility;
@@ -428,7 +441,7 @@ impl Screen {
                 return Err("识别结果已过期".into());
             }
             let sampled = Instant::now();
-            let lines = t.read(self)?;
+            let (lines, shop) = t.read(self)?;
             // The bar monitor may have observed a transient loss of focus or
             // occlusion between polls, even if the same target is back now.
             if self
@@ -441,6 +454,7 @@ impl Screen {
                 return Err("识别结果已过期".into());
             }
             self.target = Some((t, sampled));
+            self.shop = Some(shop);
             Ok(lines)
         })();
         if result.is_err() {
@@ -452,11 +466,14 @@ impl Screen {
     /// physical client. Pass the scale unchanged to both matcher and tracker.
     pub fn capture_band(&mut self) -> R<(Vec<OcrLine>, f32)> {
         let lines = self.capture()?;
+        let shop = self.shop.take();
         if self.pipe.reader.missed_titles || (lines.is_empty() && self.face.retained) {
             return Err("未读齐卡名".into());
         }
         let (t, _) = self.target.ok_or(LOST)?;
-        Ok((lines, horizontal_scale(t.w, t.h).ok_or(FAIL)?))
+        let scale = horizontal_scale(t.w, t.h).ok_or(FAIL)?;
+        self.shop = shop;
+        Ok((lines, scale))
     }
     pub fn present(&mut self, hints: &[Hint]) -> R<()> {
         let epoch = self.visibility;
@@ -464,15 +481,32 @@ impl Screen {
         let style = Hud::game_style();
         // Keep the same HWND across OCR samples so a press can span frames.
         if visible()
-            && !hints.is_empty()
             && self.display.style == style
             && self.display.hints == hints
             && let Some((_, sampled)) = self.target
             && remaining(sampled.elapsed()).is_some()
             && let Some(tx) = &self.display.refresh
-            && tx.send(sampled).is_ok()
+            && tx.send(DisplayCommand::Refresh(sampled)).is_ok()
         {
             return Ok(());
+        }
+        if visible() && hints.len() <= 4
+            && let Some((_, sampled)) = self.target
+            && let Some(budget) = remaining(sampled.elapsed())
+            && let Some(tx) = &self.display.refresh
+        {
+            let (ready, result) = mpsc::channel();
+            if tx.send(DisplayCommand::Replace(sampled, hints.to_vec(), ready)).is_ok() {
+                let status = result.recv_timeout(budget.min(Duration::from_millis(400)))
+                    .unwrap_or_else(|_| Err(DRAW.into()));
+                if status.is_ok() {
+                    self.display.hints = hints.to_vec();
+                    self.display.style = style;
+                } else {
+                    self.clear();
+                }
+                return status;
+            }
         }
         if !self.display.stop() {
             return Err(DRAW.into());
@@ -497,14 +531,14 @@ impl Screen {
                     t.uncovered()?;
                     Ok((
                         dpi,
-                        Bars::show(t, &hints, send, || {
+                        Bars::show(t, &hints, send.clone(), || {
                             visible()
                                 && remaining(sampled.elapsed()).is_some()
                                 && matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
                         })?,
                     ))
                 };
-                let (_dpi, _bars) = match init() {
+                let (_dpi, mut bars) = match init() {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = ready.send(Err(e));
@@ -533,7 +567,29 @@ impl Screen {
                         break;
                     };
                     match rx.recv_timeout(left.min(Duration::from_millis(20))) {
-                        Ok(newer) => sampled = newer,
+                        Ok(DisplayCommand::Refresh(newer)) => sampled = newer,
+                        Ok(DisplayCommand::Replace(newer, next, ack)) => {
+                            sampled = newer;
+                            drop(bars);
+                            // A reroll hides the old buttons during the confirmation frame.
+                            if next.is_empty() {
+                                bars = Bars { windows: vec![], buttons: vec![] };
+                                if ack.send(Ok(())).is_err() { return; }
+                                continue;
+                            }
+                            let result = Bars::show(t, &next, send.clone(), || {
+                                visible() && remaining(sampled.elapsed()).is_some()
+                                    && matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+                            });
+                            match result {
+                                Ok(next) => bars = next,
+                                Err(e) => {
+                                    let _ = ack.send(Err(e));
+                                    return;
+                                }
+                            }
+                            if ack.send(Ok(())).is_err() { return; }
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }

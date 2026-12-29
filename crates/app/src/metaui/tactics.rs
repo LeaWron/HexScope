@@ -74,6 +74,7 @@ fn card_stats(
 }
 
 pub(crate) struct Context {
+    skills: Vec<overlay_ocr::companion::HudSkillOrder>,
     hero: ChampionMeta,
     pub(crate) card_stats: std::collections::HashMap<i64, String>,
     pick_rates: std::collections::HashMap<i64, f64>,
@@ -383,9 +384,30 @@ impl Context {
         let data = data.filter(|_| compatible);
         let card_stats = data.map(|x| card_stats(h, d, s, x)).unwrap_or_default();
         Self {
-            pick_rates: h.augments.iter().filter_map(|a| {
-                Some((a.id, super::native_card(data?, a)?.pick_rate))
-            }).collect(),
+            skills: data
+                .map(|d| {
+                    let mut rows = d.skills.iter().collect::<Vec<_>>();
+                    rows.sort_by(|a, b| {
+                        b.pick_rate
+                            .total_cmp(&a.pick_rate)
+                            .then(b.win_rate.total_cmp(&a.win_rate))
+                    });
+                    rows.into_iter()
+                        .take(3)
+                        .map(|r| overlay_ocr::companion::HudSkillOrder {
+                            order: r.order.clone(),
+                            win_rate: r.win_rate,
+                            pick_rate: r.pick_rate,
+                            games: r.games,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            pick_rates: h
+                .augments
+                .iter()
+                .filter_map(|a| Some((a.id, super::native_card(data?, a)?.pick_rate)))
+                .collect(),
             stages: data.map(|x| x.stages.clone()).unwrap_or_default(),
             combos: data.map(|x| x.combos.clone()).unwrap_or_default(),
             card_stats,
@@ -1073,4 +1095,120 @@ fn displayed_rates_rank_before_rounding() {
     assert!(!check(&s).contains_key(&1));
     s.assets.retain(|x| x.id != 3);
     assert!(!check(&s).contains_key(&3));
+}
+
+impl Context {
+    pub(crate) fn hero_id(&self) -> i64 {
+        self.hero.id
+    }
+
+    pub(crate) fn hud_loadout(
+        &self,
+        view: &mut overlay_ocr::companion::GameHudView,
+        owned: &[i64],
+        joint: &crate::joint::Stats,
+        names: &std::collections::HashMap<i64, String>,
+        icons: &crate::icons::HudIconProvider,
+    ) {
+        use overlay_ocr::companion::{HudAugmentChip, HudBuildRow, HudItemChip, HudSynergyRow};
+        if !self.compatible {
+            return;
+        }
+        view.skill_orders = self.skills.clone();
+        let item = |id, win_rate, games| HudItemChip {
+            id,
+            name: names
+                .get(&id)
+                .or_else(|| joint.items.get(&id))
+                .cloned()
+                .unwrap_or_else(|| format!("#{id}")),
+            owned: owned.contains(&id),
+            win_rate,
+            games,
+            icon: icons.get("item", id),
+        };
+        // The legacy gear list hides owned rows and drops duplicate triggers.
+        // Merge the underlying recommendations before either display filter.
+        let mut merged = std::collections::BTreeMap::<i64, HudSynergyRow>::new();
+        let mut add = |aug, id, rate: f64, games| {
+            let Some(a) = view.held.iter().find(|a| a.id == aug) else {
+                return;
+            };
+            if games == 0 || id <= 0 || !(0.0..=100.).contains(&rate) {
+                return;
+            }
+            let row = merged.entry(id).or_insert_with(|| HudSynergyRow {
+                item: item(id, None, 0),
+                ..Default::default()
+            });
+            if !row.triggers.iter().any(|t| t.id == aug) {
+                row.triggers.push(HudAugmentChip {
+                    id: aug,
+                    name: a.name.clone(),
+                    rarity: a.rarity,
+                    icon: a.icon.clone(),
+                });
+            }
+            // Keep the largest single sample, never pool overlapping populations.
+            if games > row.games {
+                row.games = games;
+                row.win_rate = rate;
+                row.item.games = games;
+                row.item.win_rate = Some(rate)
+            }
+        };
+        for (&(aug, id), &(rate, games, _)) in &joint.public {
+            add(aug, id, rate, games)
+        }
+        for (&(aug, id), n) in &joint.gear {
+            if n.games > 0 {
+                add(aug, id, 100. * n.wins as f64 / n.games as f64, n.games)
+            }
+        }
+        for r in &self.items {
+            if r.games == 0
+                || r.ids.is_empty()
+                || r.ids.iter().any(|&id| id <= 0)
+                || !(0.0..=100.).contains(&r.win_rate)
+            {
+                continue;
+            }
+            if let Some(aug) = r.augment {
+                for &id in &r.ids {
+                    add(aug, id, r.win_rate, r.games)
+                }
+                continue;
+            }
+            if r.group == "海克斯专属出装" {
+                continue;
+            }
+            let chips = r
+                .ids
+                .iter()
+                .map(|&id| item(id, (r.ids.len() == 1).then_some(r.win_rate), r.games));
+            if ShopPage::Starter.contains(r) || ShopPage::Core.contains(r) {
+                let row = HudBuildRow {
+                    items: chips.collect(),
+                    win_rate: r.win_rate,
+                    games: r.games,
+                };
+                if ShopPage::Starter.contains(r) {
+                    view.starters.push(row)
+                } else {
+                    view.cores.push(row)
+                }
+            } else if ShopPage::Boots.contains(r) {
+                view.boots.extend(chips)
+            } else {
+                view.popular.extend(chips)
+            }
+        }
+        view.synergies = merged.into_values().collect();
+        view.synergies.sort_by(|a, b| {
+            b.win_rate
+                .total_cmp(&a.win_rate)
+                .then(b.games.cmp(&a.games))
+        });
+        view.synergy_count = view.synergies.len();
+    }
 }

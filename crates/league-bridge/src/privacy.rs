@@ -818,6 +818,7 @@ pub(super) fn publish_names(
     // New requests are already queued by the gameflow tick. Only consume
     // results here so one completion cannot schedule the other requests twice.
     st.privacy.complete(&mut next, &mut view, true);
+    history_names(&mut next, &view, &st.games);
     st.privacy.roster(&next);
     st.privacy.sustain(&next, &st.denied, true);
     if next == *registered && &view == seats {
@@ -2371,4 +2372,72 @@ mod tests {
         }
         Ok(())
     }
+}
+
+// Display fallback only. It cannot create a lease, resolve a hidden seat,
+// or suppress a pending authoritative profile lookup.
+pub(super) fn history_names(
+    live: &mut MatchRecord,
+    seats: &[LiveSeat],
+    games: &[Arc<(MatchRecord, core_model::Details)>],
+) {
+    if seats.len() != live.participants.len() { return; }
+    for (i, seat) in seats.iter().enumerate() {
+        let p = &live.participants[i];
+        let id = &p.puuid;
+        if !matches!(seat.identity, SeatIdentity::Pending | SeatIdentity::Public)
+            || !p.riot_name.is_empty() || !roster::ordinary_id(id)
+            || (!p.platform_id.is_empty() && !core_model::same_platform(&p.platform_id, &live.platform_id))
+            || live.participants.iter().filter(|q| q.puuid == *id).count() != 1
+        { continue; }
+        let latest = games.iter().filter_map(|entry| {
+            let game = &entry.0;
+            if game.game_id == live.game_id || game.game_creation <= 0
+                || (live.game_creation > 0 && game.game_creation >= live.game_creation)
+                || !core_model::same_platform(&game.platform_id, &live.platform_id)
+            { return None; }
+            let mut rows = game.participants.iter().filter(|q| q.puuid == *id);
+            let q = rows.next()?;
+            (rows.next().is_none() && q.game_id == game.game_id
+                && core_model::same_platform(&q.platform_id, &live.platform_id)
+                && profile_source::visible(&q.riot_name)
+                && !q.riot_tag.contains(char::is_control))
+                .then_some(((game.game_creation, game.game_id), q))
+        }).max_by_key(|(key, _)| *key);
+        if let Some((_, q)) = latest {
+            let p = &mut live.participants[i];
+            p.riot_name.clone_from(&q.riot_name);
+            p.riot_tag.clone_from(&q.riot_tag);
+        }
+    }
+}
+
+impl LiveSnapshot {
+    pub fn fill_history_names(&self, live: &mut MatchRecord) {
+        history_names(live, &self.seats, &self.games);
+    }
+}
+
+#[test]
+fn history_names_use_latest_unique_same_region_seat() -> Result<()> {
+    let mut live = parse_sgp_match_json("HN1", br#"{"gameId":4,"participants":[{"puuid":"abc"},{"puuid":"def"}]}"#)?;
+    let seats = [LiveSeat{identity:SeatIdentity::Pending,is_self:false}, LiveSeat{identity:SeatIdentity::Hidden,is_self:false}];
+    let mut games = vec![];
+    for (id, region) in [(2,"HN1"),(1,"HN1"),(3,"HN2")] {
+        let raw = serde_json::json!({"gameId":id,"gameCreation":id,"participants":[
+            {"puuid":"abc","riotIdGameName":"Known","riotIdTagline":id.to_string()},
+            {"puuid":"def","riotIdGameName":"Other"}]});
+        games.push(Arc::new((parse_sgp_match_json(region, &serde_json::to_vec(&raw)?)?, Default::default())));
+    }
+    history_names(&mut live, &seats, &games);
+    assert_eq!(live.participants[0].riot_tag, "2");
+    assert!(live.participants[1].riot_name.is_empty());
+    live.participants[0].riot_name = "Current".into();
+    history_names(&mut live, &seats, &games);
+    assert_eq!(live.participants[0].riot_name, "Current");
+    live.participants[0].riot_name.clear();
+    live.participants[1].puuid = "abc".into();
+    history_names(&mut live, &seats, &games);
+    assert!(live.participants[0].riot_name.is_empty());
+    Ok(())
 }

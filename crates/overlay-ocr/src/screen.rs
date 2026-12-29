@@ -69,6 +69,9 @@ mod unavailable {
         pub fn capture(&mut self) -> Result<Vec<OcrLine>, String> {
             Err(ERROR.into())
         }
+        pub fn shop_open(&self) -> Option<bool> {
+            None
+        }
         pub fn capture_band(&mut self) -> Result<(Vec<OcrLine>, f32), String> {
             Err(ERROR.into())
         }
@@ -100,14 +103,12 @@ fn game(path: &[u16]) -> bool {
     };
     String::from_utf16_lossy(name).eq_ignore_ascii_case("League of Legends.exe")
 }
-#[cfg(any(windows, test))]
 pub(crate) fn rgba_len(w: i32, h: i32) -> Option<usize> {
     usize::try_from(w)
         .ok()?
         .checked_mul(usize::try_from(h).ok()?)?
         .checked_mul(4)
 }
-#[cfg(any(windows, test))]
 fn crop(w: i32, h: i32) -> Option<[i32; 4]> {
     if w < 640 || h < 360 {
         return None;
@@ -355,13 +356,18 @@ mod placement {
                     let p = plan(&f, &Position::default(), w, h, dpi).unwrap();
                     let r = p.tiles[0].rect;
                     let ph = h - p.limits.1;
-                    assert!(r.x >= 0 && r.y == 0 && r.x + r.w <= w && ph <= h);
+                    assert_eq!(r.x, (p.limits.0 as f32 * 0.98).round() as i32);
+                    assert!((0..=(p.limits.1 as f32 * 0.058).round() as i32).contains(&r.y));
+                    assert!(r.x + r.w <= w && r.y + ph <= h);
                     assert!(p.tiles[0].lines[0].text.contains("第1轮"));
                     let bottom = if n == 3 { 182 } else { 170 };
                     let card_top = ((bottom + 10) * h + 540) / 1080;
                     // Ultrawide HUDs can extend below the card tops in the side gutter.
-                    let card_left = w / 2 - (n as i32 * 184 - 6) * h / 1080;
-                    assert!(ph < card_top || r.x + r.w < card_left);
+                    let card_right = w / 2 + (n as i32 * 184 + 6) * h / 1080;
+                    assert!(
+                        r.y + ph < card_top || r.x > card_right,
+                        "{w} {h} {dpi} {n} {r:?} {card_top}"
+                    );
                     for lines in [5, 6, 7, 8, 9] {
                         let hints: Vec<_> = (0..n)
                             .map(|i| Hint {
@@ -382,10 +388,10 @@ mod placement {
                         let y = bar_top(h, hints[0].y, height).unwrap();
                         assert!(y >= 0 && y + height < card_top && row.width >= 12 * row.font);
                         assert!(row.font >= 9);
-                        let mut end = r.x + r.w;
+                        let mut end = -h / 120;
                         for (i, &x) in row.left.iter().enumerate() {
                             let cx = (hints[i].x * w as f32).round() as i32;
-                            assert!(x >= end + h / 120 && x + row.width <= w);
+                            assert!(x >= end + h / 120 && x + row.width + h / 120 <= r.x);
                             assert!(
                                 (x + row.width / 2 - cx).abs() < 184 * h / 1080,
                                 "{w} {h} {n} {lines} {x} {} {cx}",
@@ -434,17 +440,18 @@ mod placement {
                         let row = badge_row(w, h, &hints, dpi, Default::default()).unwrap();
                         let gap = (h / 120).max(4);
                         let panel = crate::companion::choice_metrics(w, h, dpi, hints.len()).2;
-                        let mut end = panel + ((w - panel) as f32 * 0.02).round() as i32;
+                        let hud_left = ((w - panel) as f32 * 0.98).round() as i32;
+                        let mut end = -gap;
                         let height = badge_height(row.font, lines as i32);
                         let top = bar_top(h, hints[0].y, height).unwrap();
                         assert!(top >= 0 && top + height < 192 * h / 1080);
                         for &x in &row.left {
-                            assert!(x >= end + gap && x + row.width <= w);
+                            assert!(x >= end + gap && x + row.width + gap <= hud_left);
                             end = x + row.width;
                         }
                         if (w, h, dpi, n, lines) == (1920, 1080, 96, 3, 5) {
-                            assert_eq!(row.left, [459, 827, 1195]);
-                            assert_eq!((row.width, row.font, top, height), (278, 22, 6, 176));
+                            assert_eq!(row.left, [471, 839, 1207]);
+                            assert_eq!((row.width, row.font, top, height), (254, 21, 17, 165));
                         }
                     }
                 }
@@ -643,4 +650,83 @@ fn missing_titles_require_face_change() {
     pixels.fill(140);
     face.update(400, 100, &pixels, &[]);
     assert!(!face.retained);
+}
+
+/// Use the same central strip as card recognition. The shop's vertical rails
+/// are roughly one viewport height apart, independent of horizontal offset.
+pub fn detect_shop_open(width: i32, height: i32, rgba: &[u8]) -> bool {
+    if rgba_len(width, height) != Some(rgba.len()) {
+        return false;
+    }
+    let Some([x, y, w, h]) = crop(width, height) else {
+        return false;
+    };
+    shop_strip(
+        height,
+        width,
+        &rgba[(y as usize * width as usize + x as usize) * 4..],
+        w,
+        h,
+    )
+}
+
+fn shop_strip(height: i32, stride: i32, data: &[u8], w: i32, h: i32) -> bool {
+    let pixel = |x: i32, i: i32| {
+        let at = 4 * (((i * 2 + 1) * h / 24) as usize * stride as usize + x as usize);
+        (data[at], data[at + 1], data[at + 2])
+    };
+    let rail = |x| {
+        let mut hits = 0;
+        for i in 0..12 {
+            let (r, g, b) = pixel(x, i);
+            if (70..=195).contains(&r)
+                && r > g
+                && g > b.saturating_add(8)
+                && r > b.saturating_add(28)
+            {
+                hits += 1
+            } else if i - hits >= 3 {
+                return false;
+            }
+        }
+        hits >= 9
+    };
+    let panel = |x| {
+        (0..12)
+            .filter(|&i| {
+                let (r, g, b) = pixel(x, i);
+                r < 35 && g < 80 && b < 100 && g > r + 8 && b > g
+            })
+            .count()
+            >= 8
+    };
+    let span = height * 96 / 100;
+    let inset = height / 100;
+    (0..w - span).any(|left| {
+        rail(left)
+            && panel(left + inset)
+            && (left + span..w.min(left + height * 106 / 100)).any(|right| {
+                rail(right) && panel(right - inset) && panel(left + (right - left) * 3 / 4)
+            })
+    })
+}
+
+#[test]
+fn shop_geometry() {
+    for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440)] {
+        let mut data = vec![0; rgba_len(w, h).unwrap()];
+        let left = (w - h) / 2;
+        for y in h / 4..h * 3 / 5 {
+            for x in left..=left + h {
+                let at = ((y * w + x) * 4) as usize;
+                data[at..at + 3].copy_from_slice(if x == left || x == left + h {
+                    &[120, 100, 63]
+                } else {
+                    &[6, 26, 35]
+                });
+            }
+        }
+        assert!(detect_shop_open(w, h, &data));
+        assert!(!detect_shop_open(w, h, &data[1..]));
+    }
 }
