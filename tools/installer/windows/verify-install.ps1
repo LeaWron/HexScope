@@ -107,6 +107,20 @@ if ($Precheck) {
     $directory = [IO.Directory]::GetParent($root)
     $resolved = (Resolve-Path -LiteralPath $directory.FullName).ProviderPath
     Write-Host "Precheck TEMP=[$env:TEMP] root=[$root] length=$($root.Length) Resolve-Path(parent)=[$resolved]"
+    Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class VolumeProbe {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern uint QueryDosDeviceW(string drive, [Out] char[] buffer, int capacity);
+    public static string Query(string drive) {
+        var buffer = new char[1024];
+        uint count = QueryDosDeviceW(drive, buffer, buffer.Length);
+        int error = Marshal.GetLastWin32Error();
+        return $"QueryDosDeviceW({drive}) count={count} lastError={error}";
+    }
+}
+'@
+    Write-Host ([VolumeProbe]::Query($root.Substring(0, 2)))
     while ($directory) {
         Write-Host "Parent=[$($directory.FullName)] Attributes=$($directory.Attributes) mask=$([int]$directory.Attributes -band 0x410)"
         $directory = $directory.Parent

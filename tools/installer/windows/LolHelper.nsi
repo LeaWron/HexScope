@@ -28,6 +28,7 @@ VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 !ifdef CI_DIAGNOSTIC
 Var ciStep
 Var ciCheck
+Var ciDosError
 Var ciFile
 !define FAILURE "$ciStep"
 !else
@@ -44,6 +45,7 @@ Var ciFile
   StrCpy $ciCheck "${name}"
 !endif
 !macroend
+Var volumeError
 Var targetHandle
 !include FileFunc.nsh
 Var directoryText
@@ -127,7 +129,7 @@ Function ${prefix}ReportFailure
   FileWriteUTF16LE $9 "step=$ciStep check=$ciCheck commit=$commitPath choice=[$choice] parent=[$parent]$\r$\n"
   StrCmp $ciCheck section reasonOnly
   StrCmp $ciCheck restore reasonOnly
-  FileWriteUTF16LE $9 "component=[$R1] leaf=[$leaf] r0=[$0] r1=[$1] r2=[$2] r3=[$3]$\r$\n"
+  FileWriteUTF16LE $9 "component=[$R1] leaf=[$leaf] r0=[$0] r1=[$1] r2=[$2] r3=[$3] lastError=[$volumeError] dosDeviceError=[$ciDosError]$\r$\n"
 reasonOnly:
   FileWriteUTF16LE $9 "reason=$reason$\r$\n"
   FileClose $9
@@ -205,8 +207,39 @@ FunctionEnd
   StrCmp $1 3 0 ${failure}
   !insertmacro check dos-device
   StrCpy $1 ${path} 2
-  System::Call 'kernel32::QueryDosDeviceW(w r1, w .r2, i ${NSIS_MAX_STRLEN}) i.r3'
-  StrCmp $3 0 ${failure}
+  ; Capacity is in WCHARs. Only the first (current) MULTI_SZ mapping matters.
+  System::Call 'kernel32::QueryDosDeviceW(w r1, w .r2, i ${NSIS_MAX_STRLEN}) i.r3 ?e'
+  Pop $volumeError
+!ifdef CI_DIAGNOSTIC
+  StrCpy $ciDosError 0
+!endif
+  ${If} $3 == 0
+!ifdef CI_DIAGNOSTIC
+    StrCpy $ciDosError $volumeError
+!endif
+    StrCmp $volumeError 5 0 ${failure}
+    !insertmacro check open-volume-root
+    System::Call 'kernel32::CreateFileW(w r0,i 0x80,i 7,p 0,i 3,i 0x02000000,p 0) p.r1 ?e'
+    Pop $volumeError
+    StrCmp $1 -1 ${failure}
+    !insertmacro check final-volume-path
+    System::Call 'kernel32::GetFinalPathNameByHandleW(p r1,w .r2,i ${NSIS_MAX_STRLEN},i 2) i.r3 ?e'
+    Pop $volumeError
+    System::Call 'kernel32::CloseHandle(p r1)'
+    IntCmpU $3 0 ${failure}
+    IntCmpU $3 ${NSIS_MAX_STRLEN} ${failure} 0 ${failure}
+    ; A SUBST root resolves below the volume. Allow only one nonempty segment.
+    !insertmacro check volume-root
+    StrCpy $1 $2 1 -1
+    ${If} $1 == "\"
+      StrCpy $2 $2 -1
+    ${EndIf}
+    StrCpy $1 $2 "" 8
+    StrCmp $1 "" ${failure}
+    System::Call 'kernel32::FindStringOrdinal(i 0x400000,w r1,i -1,w "\",i 1,i 0) i.r3'
+    StrCmp $3 -1 0 ${failure}
+  ${EndIf}
+  StrCpy $volumeError 0
   !insertmacro check device-prefix
   StrCpy $2 $2 8
   StrCmp $2 "\Device\" 0 ${failure}
