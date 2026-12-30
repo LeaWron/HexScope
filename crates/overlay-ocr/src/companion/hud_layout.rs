@@ -625,19 +625,11 @@ const ROUND: Rect = Rect {
     w: 78,
     h: 22,
 };
-fn wrap(text: &str, max: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    let mut width = 0;
-    for ch in text.chars() {
-        let n = if ch.is_ascii() { 1 } else { 2 };
-        if width + n > max {
-            lines.push(String::new());
-            width = 0;
-        }
-        lines.last_mut().unwrap().push(ch);
-        width += n;
-    }
-    lines
+fn wrap(text: &str, max: i32) -> Vec<String> {
+    crate::screen::wrap_line(text, max, |ch| if ch.is_ascii() { 1 } else { 2 })
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 pub struct Layout {
     menu: Option<usize>,
@@ -800,9 +792,10 @@ impl Layout {
                 let n = (start + i) as u8;
                 return Some(Event::SetRound((n != 0).then_some(n)));
             }
-            return None;
-        }
-        if self.round_at(x, y) {
+            if self.round_at(x, y) {
+                return None;
+            }
+        } else if self.round_at(x, y) {
             self.menu = Some(self.selected.saturating_sub(2).min(self.rounds - 5));
             return None;
         }
@@ -1002,6 +995,39 @@ mod tests {
         assert!(!l.dismiss());
     }
     #[test]
+    fn subtitle_breaks_between_metrics() {
+        let text = "第2轮: C #111 · 选5.4% · 胜44.2%(-1.5%)";
+        for width in 23..=32 {
+            assert_eq!(
+                wrap(text, width),
+                ["第2轮: C #111 · 选5.4%", "胜44.2%(-1.5%)"]
+            );
+        }
+        assert_eq!(wrap("黄金·白银", 4), ["黄金", "白银"]);
+    }
+    #[test]
+    fn round_menu_dispatches_outside_clicks() {
+        let mut l = make(&GameHudView {
+            held: vec![HudAugmentSlot {
+                slot: 7,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for (x, y, event) in [
+            (200, 15, None),
+            (200, 55, Some(Event::SetRound(Some(1)))),
+            (40, 60, Some(Event::OpenSlot(7))),
+            (100, 60, Some(Event::OpenAddSlot)),
+            (290, 15, Some(Event::ToggleExpand)),
+        ] {
+            assert_eq!(l.click(200, 15), None);
+            assert!(l.menu_open());
+            assert_eq!(l.click(x, y), event);
+            assert!(!l.menu_open());
+        }
+    }
+    #[test]
     fn message_drag() {
         let drag = Drag::default();
         assert!(!drag.moving(1));
@@ -1053,8 +1079,15 @@ mod tests {
         let mut l = make(&v);
         l.refresh(&v, true);
         assert!(l.search_at(40, 120));
+        for i in 0..4 {
+            let x = 30 + 78 * i;
+            assert!(!l.needs_activation(x, 155));
+            assert_eq!(l.click(x, 155), Some(Event::SearchTier(i as usize)));
+        }
+        assert!(!l.needs_activation(40, l.top + 10));
+        assert_eq!(l.click(40, l.top + 10), Some(Event::SearchPick(0)));
         assert!(l.body.hits[0].0.h >= 54);
-        let lines: String = l
+        let lines: Vec<_> = l
             .body
             .nodes
             .iter()
@@ -1063,7 +1096,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(lines, subtitle);
+        assert_eq!(lines.join(" · "), subtitle);
     }
     #[test]
     fn long_names_keep_shop_indicator_before_round() {

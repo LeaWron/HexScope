@@ -6,6 +6,7 @@ include!("review_nav.rs");
 type GameKey = (String, i64);
 #[derive(Default)]
 pub(super) struct PlayerTabs {
+    previews: SearchPreviews,
     nav: Navigation,
     reviews: std::cell::RefCell<Reviews>,
     recent: Recent,
@@ -736,7 +737,7 @@ fn player_paging_clicks() -> Result<()> {
                 .filter_map(|(_, n)| {
                     n.label()
                         .or(n.value())
-                        .filter(|s| s.contains($token))
+                        .filter(|s| if $token == "#001" { *s == $token } else { s.contains($token) })
                         .and_then(|_| n.bounds())
                 })
                 .nth(
@@ -802,7 +803,7 @@ fn player_paging_clicks() -> Result<()> {
     click!("搜索玩家");
     view.0.submit_lookup("旅人".into(), String::new());
     draw!();
-    click!("旅人#001");
+    click!("#001");
     assert_eq!(view.0.selected.as_deref(), Some("fixture-1"));
     let restore = view.0.archive_navigation();
     fixture.game_id = 46;
@@ -831,7 +832,7 @@ fn player_paging_clicks() -> Result<()> {
     click!("搜索玩家");
     view.0.submit_lookup("旅人#001".into(), String::new());
     draw!();
-    click!("·  本地");
+    click!("#001");
     assert_eq!(view.0.players.parked.len(), 1);
     click!("×");
     assert_eq!(view.0.selected.as_deref(), Some("fixture-0"));
@@ -1395,8 +1396,17 @@ fn close_last_history_tab() -> Result<()> {
     app.players.lookup.name = "玩家1".into();
     click!("搜索", 0);
     assert_eq!(app.players.lookup.rows.len(), 2);
-    let hit = format!("2   玩家1#101  ·  {}  ·  本地", crate::region_label("HN1"));
-    click!(hit.as_str(), 0);
+    let tags = ctx.accessibility().nodes.iter()
+        .filter(|(_, n)| n.label().or(n.value()) == Some("#101"))
+        .filter_map(|(_, n)| n.bounds()).collect::<Vec<_>>();
+    let tags = &tags[tags.len() - 2..];
+    assert_eq!(tags[0].y0, tags[1].y0);
+    assert!((tags[0].x0 - tags[1].x0).abs() > 350.);
+    let region = crate::region_label("HN1");
+    let badges = ctx.accessibility().nodes.iter()
+        .filter(|(_, n)| n.label().or(n.value()) == Some(region) && n.bounds().is_some()).count();
+    click!(region, badges - 1);
+    assert_eq!(app.games[app.index].platform_id, "HN1");
     assert_eq!(app.selected.as_deref(), Some("player-1"));
     click!("玩家0#101", 0);
     assert_eq!(app.selected.as_deref(), Some("player-0"));

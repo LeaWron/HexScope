@@ -86,18 +86,27 @@ mod capture;
 static GAME_WINDOWS: std::sync::Mutex<(isize, isize)> = std::sync::Mutex::new((0, 0));
 #[cfg(windows)]
 pub fn game_foreground() -> isize {
+    foreground_target().unwrap_or_default()
+}
+
+/// None means Windows has no foreground window. An invalid HUD target is Some(0).
+#[cfg(windows)]
+pub fn foreground_target() -> Option<isize> {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     unsafe {
         let front = GetForegroundWindow() as isize;
         let (hud, game) = *GAME_WINDOWS.lock().unwrap();
-        if front == 0 || front != hud {
-            return front;
+        if front == 0 {
+            return None;
+        }
+        if front != hud {
+            return Some(front);
         }
         let h = game as _;
         if IsWindow(h) != 0 && IsWindowVisible(h) != 0 && IsIconic(h) == 0 {
-            game
+            Some(game)
         } else {
-            0
+            Some(0)
         }
     }
 }

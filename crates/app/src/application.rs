@@ -616,6 +616,7 @@ fn metric(ui: &mut Ui, label: &str, value: impl std::fmt::Display) {
 }
 impl Dashboard {
     fn revoke_live(&mut self) {
+        self.players.clear_previews();
         self.live_details.take();
         self.recent = None;
         self.joint = Default::default();
@@ -916,6 +917,7 @@ impl App for Dashboard {
             self.poll_picker();
             if let Some(worker) = &self.worker {
                 worker.finish_privacy_frame(std::time::Instant::now());
+                self.players.receive_previews(worker.pending_search_events());
                 let events = worker.pending_events().collect::<Vec<_>>();
                 self.apply_events(events);
             }
@@ -955,6 +957,7 @@ impl App for Dashboard {
         if let Some(w) = &self.worker {
             let wake = ui.waker();
             w.on_live_ready(move || wake.wake());
+            self.players.receive_previews(w.pending_search_events());
             let events = w.pending_events().collect::<Vec<_>>();
             self.apply_events(events);
             self.remember_live();

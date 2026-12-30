@@ -740,8 +740,11 @@ impl SgpClient {
         let region = core_model::cn_region(target_platform).ok_or("unsupported region")?;
         let sub = region.trim_start_matches("TENCENT_");
         let url = format!("{base}/summoner-ledge/v1/regions/{sub}/summoners/puuids");
-        Ok(self.http.post(url).bearer_auth(&self.session.sgp_token)
-            .json(puuids).send()?.error_for_status()?.json()?)
+        let response = self.http.post(url).bearer_auth(&self.session.sgp_token).json(puuids).send()?;
+        if response.status().as_u16() == 429 {
+            return Err(history::RetryAt(history::retry_at(&response)).into());
+        }
+        Ok(response.error_for_status()?.json()?)
     }
 
     fn summary_request(&self, request: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response> {
@@ -1049,7 +1052,9 @@ pub enum DraftResult {
     Failed(String),
 }
 
+pub use player_search::{SearchCardPreview, SearchEvent};
 pub enum Command {
+    SearchCardPreview { platform: String, puuid: String },
     DraftAction(i64, i64, DraftAction, mpsc::Sender<DraftResult>),
     Replay(replay::Request, mpsc::Sender<replay::State>),
     Configure(AutomationConfig),
@@ -1113,37 +1118,58 @@ fn draft_read_grace() {
     assert!(!retain_draft(true, false));
 }
 
-fn verified_draft(
-    cached: Option<Value>,
-    s: &Value,
-    me: &str,
+fn draft_phase(s: &Value) -> bool {
+    s["phase"].is_null() || matches!(s["phase"].as_str(), Some("" | "ChampSelect"))
+}
+
+#[test]
+fn session_phase_matrix() {
+    use serde_json::json;
+    assert!(draft_phase(&json!({})));
+    for phase in [Value::Null, json!(""), json!("ChampSelect")] {
+        assert!(draft_phase(&json!({"phase":phase})));
+    }
+    for phase in [json!(1), json!([]), json!({}), json!(false), json!("EndOfGame")] {
+        assert!(!draft_phase(&json!({"phase":phase})));
+    }
+}
+
+fn is_kiwi_mode(flow: &Value) -> bool {
+    flow["map"]["gameMode"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("KIWI"))
+}
+
+fn verified_draft(cached: Option<Value>, s: &Value, me: &str,
+    get: impl FnMut(&str) -> Option<Value>) -> Option<Draft> {
+    checked_draft(cached, s, me, get).ok()
+}
+
+fn checked_draft(
+    cached: Option<Value>, s: &Value, me: &str,
     mut get: impl FnMut(&str) -> Option<Value>,
-) -> Option<Draft> {
-    let team = s["myTeam"].as_array()?;
-    let cell = pick::strict_number(&s["localPlayerCellId"]).filter(|v| *v >= 0)?;
-    let mut players = team
-        .iter()
-        .filter(|p| pick::strict_number(&p["cellId"]) == Some(cell));
-    let local = players.next()?;
-    if me.is_empty()
-        || players.next().is_some()
-        || s["isSpectating"] == true
+) -> std::result::Result<Draft, String> {
+    if !draft_phase(s) || s["isSpectating"] == true {
+        return Err("选人阶段已变化".into());
+    }
+    let team = s["myTeam"].as_array().ok_or("选人阵容缺失")?;
+    let mut players = team.iter().filter(|p| pick::local_cell(s, p));
+    let local = players.next().ok_or("未匹配到本地玩家席位")?;
+    if me.is_empty() || players.next().is_some()
         || (!local["puuid"].is_null() && local["puuid"] != "" && local["puuid"] != me)
-        || team
-            .iter()
-            .any(|p| !std::ptr::eq(p, local) && p["puuid"] == me)
+        || team.iter().any(|p| !std::ptr::eq(p, local) && p["puuid"] == me)
     {
-        return None;
+        return Err("选人账号不匹配".into());
     }
-    let flow = cached.or_else(|| get("/lol-gameflow/v1/session"))?;
-    let queue = automation::queue_id(s, &flow)?;
-    diag::emit(DiagEvent::Queue(queue.into()));
-    if flow.get("phase").is_some_and(|p| !p.is_null() && p != "ChampSelect")
-        || !core_model::is_hex_queue(queue.into())
-    {
-        return None;
+    let flow = cached.or_else(|| get("/lol-gameflow/v1/session")).ok_or("对局会话读取失败")?;
+    if !draft_phase(&flow) { return Err("选人阶段已变化".into()); }
+    if let Some(queue) = automation::queue_proof(s, &flow).ok_or("选人队列信息不一致")? {
+        diag::emit(DiagEvent::Queue(queue.into()));
+        if !core_model::is_hex_display_queue(queue.into()) && !is_kiwi_mode(&flow) {
+            return Err(format!("当前模式（队列 {queue}）非海克斯大乱斗"));
+        }
+    } else if !is_kiwi_mode(&flow) {
+        return Err("未获取到选人队列".into());
     }
-    let game = automation::game_id(s, &flow)?.unwrap_or_default();
+    let game = automation::game_id(s, &flow).ok_or("选人局号不一致")?.unwrap_or_default();
     let inline = &s["inventoryDraft"]["subsetChampionIds"];
     let list = if s["allowSubsetChampionPicks"] == false || s["timer"]["phase"] == "FINALIZATION" {
         Value::Null
@@ -1185,7 +1211,7 @@ fn verified_draft(
         },
         _ => None,
     };
-    Some(Draft {
+    Ok(Draft {
         side,
         team,
         game,
@@ -1214,6 +1240,7 @@ pub struct CommandSender {
     picks: PickFeed,
     in_progress: Arc<std::sync::atomic::AtomicBool>,
     pick_status: Arc<std::sync::Mutex<&'static str>>,
+    preview_state: std::sync::Weak<std::sync::Mutex<history::State>>,
     pages: Option<Arc<mpsc::SyncSender<older::Work>>>,
     ranks: ranks::Shared,
     tx: Arc<mpsc::Sender<(u64, Command)>>,
@@ -1245,6 +1272,7 @@ impl CommandSender {
             Self {
                 tx: Arc::new(tx),
                 direct: Default::default(),
+                preview_state: Default::default(),
                 pages: None,
                 draft: Default::default(),
                 bench_at: Default::default(),
@@ -1260,6 +1288,10 @@ impl CommandSender {
         )
     }
     pub fn send(&self, cmd: Command) -> std::result::Result<(), mpsc::SendError<Command>> {
+        if let Command::SearchCardPreview { platform, puuid } = cmd {
+            return self.send_preview(&platform, &puuid)
+                .map_err(|_| mpsc::SendError(Command::SearchCardPreview { platform, puuid }));
+        }
         if matches!(cmd, Command::DraftAction(..)) {
             self.send_direct(cmd, || {});
             return Ok(());
@@ -1381,6 +1413,9 @@ pub enum PlayerFetchStatus {
     Ready,
 }
 impl BridgeWorker {
+    pub fn draft_issue(&self) -> Option<String> {
+        self.state.lock().unwrap().draft_issue.clone()
+    }
     pub fn player_fetch_status(&self, puuid: &str) -> PlayerFetchStatus {
         use PlayerFetchStatus::*;
         let st = self.state.lock().unwrap();
@@ -2287,6 +2322,10 @@ impl BridgeWorker {
                     // timeline or SUMMARY is waiting on the network.
                     let db = Storage::open(path);
                     let job = match work {
+                        older::Work::Preview(request) => {
+                            request.run(db.ok(), &cache);
+                            return;
+                        }
                         older::Work::Session(tx) => {
                             let result = db.map_err(|_| ReadSource::SessionOpen)
                                 .and_then(|db| db.load_valid_session_cache(now()).map_err(|_| ReadSource::SessionRead));
@@ -2342,6 +2381,7 @@ impl BridgeWorker {
                 });
             }
         });
+        commands.preview_state = Arc::downgrade(&state);
         commands.pages = Some(Arc::new(jobs.clone()));
         let (profile_tx, profiles) = mpsc::channel();
         let profile_tx = Arc::new(profile_tx);
@@ -2567,6 +2607,7 @@ impl BridgeWorker {
                 let mut draft_context = DraftContext::default();
                 let listener = draft.lock().unwrap().clone();
                 if !matches!(&ready,Some((_,phase,_)) if phase=="ChampSelect") {
+                    shared.lock().unwrap().draft_issue = None;
                     if let Some(feed) = &events { feed.clear(); }
                     if let Some(cb) = &listener {
                         cb(None);
@@ -2690,7 +2731,7 @@ impl BridgeWorker {
                     if select && flow.selection.is_none() && let Some(cb) = &listener {
                         let first = c.read("/lol-champ-select/v1/session");
                         if let Ok(s) = &first
-                            && s.get("phase").is_none_or(|v| v == "ChampSelect")
+                            && draft_phase(s)
                             && let Some(preview) = verified_draft(None, s, &id, |path| {
                                 let v = c.read(path).ok()?;
                                 if path == "/lol-gameflow/v1/session" {
@@ -2704,6 +2745,7 @@ impl BridgeWorker {
                             && draft.lock().unwrap().as_ref().is_some_and(|v| Arc::ptr_eq(v, cb))
                         {
                             direct.lock().unwrap().bind(Some(direct::from_draft(c, &preview)));
+                            shared.lock().unwrap().draft_issue = None;
                             cb(Some(preview));
                         }
                         flow.initial_draft = Some(first);
@@ -2779,7 +2821,7 @@ impl BridgeWorker {
                     );
                     if select && !flow.draft_read_failed && (listener.is_none() || flow.draft_session.is_none()) {
                         direct.lock().unwrap().bind(flow.draft_session.as_ref().and_then(|s| {
-                            let player = s["myTeam"].as_array()?.iter().find(|p| p["cellId"] == s["localPlayerCellId"])?;
+                            let player = s["myTeam"].as_array()?.iter().find(|p| pick::local_cell(s, p))?;
                             let mut targets = automation::bench_slots(s);
                             if s["allowSubsetChampionPicks"] != false && s["timer"]["phase"] != "FINALIZATION" {
                                 targets.extend(s["inventoryDraft"]["subsetChampionIds"].as_array()
@@ -2834,8 +2876,14 @@ impl BridgeWorker {
                         if let Some(latest) = flow.draft_flow.take() {
                             draft_context.flow = latest;
                         }
-                        let data = flow.draft_session.take().and_then(|s| {
-                            verified_draft((!draft_context.flow.is_null()).then(|| draft_context.flow.clone()), &s, &id, |path| {
+                        let data = flow.draft_session.take().ok_or_else(|| {
+                            let reason = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+                            match reason.as_str() {
+                                "选人阶段已变化" | "选人阵容缺失" | "选人账号不匹配" => reason,
+                                _ => "选人会话读取失败".into(),
+                            }
+                        }).and_then(|s| {
+                            checked_draft((!draft_context.flow.is_null()).then(|| draft_context.flow.clone()), &s, &id, |path| {
                                 if !valid() {
                                     return None;
                                 }
@@ -2851,8 +2899,11 @@ impl BridgeWorker {
                                 Some(value)
                             })
                         });
-                        let data = data.filter(|_| valid());
-                        let retain = retain_draft(failed, valid() && !changed && was_ready && previous_selection == flow.selection);
+                        if valid() {
+                            shared.lock().unwrap().draft_issue = data.as_ref().err().cloned();
+                        }
+                        let data = data.ok().filter(|_| valid());
+                        let retain = data.is_none() && retain_draft(failed, valid() && !changed && was_ready && previous_selection == flow.selection);
                         if let Some(d) = &data && !region.is_empty() && region != "TENCENT" {
                             draft_context.game = d.game;
                             draft_context.owner.clone_from(&id);
@@ -3922,4 +3973,21 @@ fn optional_riot_client_credentials() {
     }
     let cfg = parse_client_args(&format!(r#"{base} "--riotclient-app-port=456" --riotclient-auth-token="rc=""#)).unwrap();
     assert_eq!(cfg.riot_client, Some((456, "rc=".into())));
+}
+
+#[test]
+fn display_draft_modes_and_empty_ids() {
+    use serde_json::json;
+    for q in [0,2410,2450,3240,3270,3280,9999] {
+        for empty in [json!(""),json!("-1"),json!("0"),Value::Null] {
+            let mut s = json!({"phase":null,"localPlayerCellId":"0","myTeam":[{"cellId":0,"puuid":"me"}],
+                "gameId":empty,"queueId":empty});
+            let flow = json!({"phase":"","gameId":42,"queueId":q,"map":{"gameMode":if q==9999 || q==0 {"kiwi"}else{"ARAM"}}});
+            for phase in [json!(""),Value::Null,json!("EndOfGame")] {
+                s["phase"] = phase.clone();
+                let d = verified_draft(Some(flow.clone()),&s,"me", |_| None);
+                assert_eq!(d.map(|v|v.game), (phase!="EndOfGame").then_some(42));
+            }
+        }
+    }
 }

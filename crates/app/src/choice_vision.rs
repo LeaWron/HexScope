@@ -584,6 +584,6 @@ pub(crate) fn hit(cards: &[Choice], x: f32, y: f32) -> Option<i64> {
         .reduce(f32::min)?;
     cards
         .iter()
-        .find(|c| (x - c.cx()).abs() < pitch * 0.40 && (-0.12..0.135).contains(&(y - c.cy())))
+        .find(|c| (x - c.cx()).abs() < pitch * 0.44 && (-0.18..0.22).contains(&(y - c.cy())))
         .map(|c| c.id)
 }

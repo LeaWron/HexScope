@@ -55,6 +55,7 @@ struct Press {
 pub(in super::super) enum Evidence {
     #[default]
     Invalid,
+    Unread,
     Empty,
     Candidate(Vec<i64>),
     Stable(Vec<Choice>),
@@ -352,6 +353,15 @@ impl Session {
         }
         self.clicks.watching = matches!(frame, Evidence::Candidate(_) | Evidence::Stable(_));
         let cards = match frame {
+            // The title detector can lose the text during the closing animation.
+            // This is neither confirmation nor a different offer.
+            Evidence::Unread => {
+                self.clicks.cards.clear();
+                self.clicks.pending = self.clicks.pending.take().filter(|p| {
+                    p.revision == r && p.at.elapsed() < overlay_ocr::CHOICE_TTL
+                });
+                return;
+            }
             Evidence::Invalid => {
                 self.clicks = Clicks::default();
                 return;
@@ -424,7 +434,7 @@ impl Session {
                         !p.empty && p.row == ids
                     }
                 }
-                Evidence::Invalid => false,
+                Evidence::Invalid | Evidence::Unread => false,
             };
             if accept {
                 self.record_click(d, w, p)

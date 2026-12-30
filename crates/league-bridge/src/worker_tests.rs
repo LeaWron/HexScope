@@ -70,7 +70,7 @@ pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
     assert_eq!(port, bound);
     assert!(matches!(
         path,
-        PHASE | ME | REGION | TOKEN | CONFIG | SESSION | SEARCH | CHECK | ACCEPT | FLOW | SELECT | SPELLS
+        PHASE | ME | REGION | TOKEN | CONFIG | SESSION | SEARCH | CHECK | ACCEPT | FLOW | SELECT | SPELLS | "/lol-lobby-team-builder/champ-select/v1/subset-champion-list"
     ));
     assert_eq!(post, path == ACCEPT);
     format!("http://127.0.0.1:{bound}{path}")
@@ -836,6 +836,9 @@ fn kiwi_polls(slow: bool, verify: bool) -> Result<()> {
         "InProgress",
         "InProgress",
         "Lobby",
+        "ChampSelect",
+        "ChampSelect",
+        "Lobby",
     ]
     .into_iter()
     .enumerate()
@@ -904,6 +907,11 @@ fn kiwi_polls(slow: bool, verify: bool) -> Result<()> {
                     status = "408 Request Timeout";
                     Value::Null
                 },
+                ("GET","/lol-lobby-team-builder/champ-select/v1/subset-champion-list") => {
+                    assert_eq!(index,5);
+                    status="503 Service Unavailable";
+                    Value::Null
+                },
                 ("GET",SELECT)=>{
                     selections += 1;
                     let mut allies=team(5);
@@ -911,16 +919,17 @@ fn kiwi_polls(slow: bool, verify: bool) -> Result<()> {
                         allies[1]["spell2Id"]=json!(32);
                         allies[1]["puuid"]=json!("");
                     }
-                    json!({"gameId":0,"queueId":2400,"myTeam":allies,"theirTeam":vec![json!({"championId":0});5],
+                    if index == 5 { allies[1]["cellId"]=json!("6"); }
+                    json!({"gameId":"","phase":if index==5 {json!("")} else {Value::Null},"queueId":"","myTeam":allies,"theirTeam":vec![json!({"championId":0});5],
                     "localPlayerCellId":6,"benchEnabled":true,"benchChampions":[{"championId":1},{"championId":14},{"championId":497},{"championId":950},{"championId":107},{"championId":201}],
-                    "timer":{"phase":"FINALIZATION"},"allowSubsetChampionPicks":false})},
+                    "timer":{"phase":if index==5 {"PICK"}else{"FINALIZATION"}},"allowSubsetChampionPicks":index==5})},
                 ("GET",FLOW)=>{
                     reads += 1;
                     if slow && matches!(index,7|9|10|11) && reads == 1 {
                         thread::sleep(SLOW_POLL);
                     }
                     if slow && index == 10 && reads == 2 { status = "408 Request Timeout"; }
-                    json!({"phase":phase,"map":{"gameMode":"KIWI"},"queueId":2400,
+                    json!({"phase":phase,"map":{"gameMode":if index==13 {"ARAM"}else{"KIWI"}},"queueId":if index==13 {450}else if index==14 {3240}else{2400},
                     "gameData":{"gameId":91,"isCustomGame":false,"teamOne":team(0),"teamTwo":team(5),
                     "playerChampionSelections":[{"championId":777,"puuid":"demo6"}]}})},
                 ("PATCH",SPELLS)=>{
@@ -959,6 +968,11 @@ fn kiwi_polls(slow: bool, verify: bool) -> Result<()> {
                 return Ok(());
             }
         }
+        if index == 13 {
+            assert_eq!(worker.draft_issue().as_deref(), Some("当前模式（队列 450）非海克斯大乱斗"));
+        } else if index != 3 && !phase.is_empty() {
+            assert_eq!(worker.draft_issue(), None, "tick {index}");
+        }
         let updates: Vec<_> = drafts.try_iter().collect();
         if phase.is_empty() || index == 3 {
             assert!(updates.is_empty(), "temporary read must not clear the listener");
@@ -976,7 +990,7 @@ fn kiwi_polls(slow: bool, verify: bool) -> Result<()> {
     }
     assert_eq!((posts, patches), (1, 1));
     for (index, (phase, draft, hero)) in observed.into_iter().enumerate() {
-        if phase == "ChampSelect" && index != 3 {
+        if phase == "ChampSelect" && !matches!(index,3|13) {
             let d = draft.expect("missing draft");
             assert_eq!(d.side, Some(DraftSide::Red));
             assert_eq!(

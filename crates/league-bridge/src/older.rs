@@ -70,6 +70,7 @@ pub struct Page {
     pub archived: bool,
 }
 pub(super) enum Work {
+    Preview(player_search::Preview),
     Session(mpsc::Sender<std::result::Result<Option<SessionCache>, ReadSource>>),
     Auto(history::Job),
     Lookup(player_search::Summary),

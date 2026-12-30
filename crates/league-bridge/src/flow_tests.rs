@@ -244,7 +244,8 @@ fn manual_override_and_spells() -> Result<()> {
     };
     assert!(tick(&c, 3100).is_err());
     c.queue = json!({"gameData":{"queue":{"id":450}}});
-    assert!(tick(&c, 3200).is_err());
+    tick(&c, 3200)?;
+    c.queue = json!({"gameData":{"queue":{"id":2400}}});
     assert!(c.patches.borrow().is_empty());
     meta.bands.insert("high".into(), vec![hero]);
     db.save_meta_snapshot(&meta)?;
@@ -618,9 +619,9 @@ fn spell_queue_and_hero_changes() -> Result<()> {
         (true, 2400, 777, 1),
         (true, 2400, 777, 1),
         (true, 420, 67, 1),
-        (true, 450, 67, 2),
-        (false, 450, 67, 2),
-        (true, 450, 67, 3),
+        (true, 450, 67, 1),
+        (false, 450, 67, 1),
+        (true, 2400, 67, 2),
     ] {
         let cfg = AutomationConfig { spells: enabled, spell_strategy: 1, ..Default::default() };
         c.queue = json!({"phase":"ChampSelect","gameData":{"gameId":91,"queueId":queue}});

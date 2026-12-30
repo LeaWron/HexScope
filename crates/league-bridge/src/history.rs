@@ -66,6 +66,7 @@ pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
 pub(super) struct State {
     pub pipeline: Option<(SessionCache, AutomationConfig, Arc<std::sync::atomic::AtomicBool>)>,
+    pub draft_issue: Option<String>,
     pub prefer_sgp: bool,
     pub all_modes: bool,
     pub evidence: Arc<Vec<(String, MatchRecord)>>,
@@ -198,6 +199,7 @@ impl State {
         self.pick_frame = Default::default();
         if self.owner.is_none() {
             self.connection += 1;
+            self.search.clear_cards();
             self.sgp_until = 0;
             self.privacy.disconnect();
             self.denied.clear();

@@ -314,6 +314,44 @@ fn badge_row(
 }
 
 #[cfg(any(windows, test))]
+pub(crate) fn wrap_line(mut text: &str, limit: i32, cost: impl Fn(char) -> i32) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let edge = |c: char| c == '·' || c.is_whitespace();
+    let separated = text.contains('·');
+    if separated {
+        text = text.trim_matches(edge);
+    }
+    while !text.is_empty() {
+        let mut used = 0;
+        let mut end = text.len();
+        for (i, ch) in text.char_indices() {
+            used += cost(ch);
+            if i > 0 && used > limit {
+                end = i;
+                break;
+            }
+        }
+        if separated && end < text.len() {
+            // Keep the next metric together when the break falls inside it.
+            if !text[end..].trim_start().starts_with('·')
+                && let Some(dot) = text[..end].rfind('·')
+            {
+                end = dot;
+            }
+            lines.push(text[..end].trim_end_matches(edge));
+            text = text[end..].trim_start_matches(edge);
+        } else {
+            lines.push(&text[..end]);
+            text = &text[end..];
+        }
+    }
+    if lines.is_empty() {
+        lines.push("");
+    }
+    lines
+}
+
+#[cfg(any(windows, test))]
 fn fit_badge(text: &str, width: i32, height: i32, font: i32) -> Option<(String, i32, i32)> {
     for px in (1..=font).rev() {
         let mut out = String::new();
@@ -321,17 +359,10 @@ fn fit_badge(text: &str, width: i32, height: i32, font: i32) -> Option<(String, 
             if i > 0 {
                 out.push('\n')
             }
-            let mut used = 0;
-            let available = (width - 10) * 10;
-            for ch in line.chars() {
-                let cost = if ch.is_ascii() { 6 } else { 10 } * px;
-                if used > 0 && used + cost > available {
-                    out.push('\n');
-                    used = 0
-                }
-                out.push(ch);
-                used += cost;
-            }
+            let lines = wrap_line(line, (width - 10) * 10, |ch| {
+                if ch.is_ascii() { 6 * px } else { 10 * px }
+            });
+            out.push_str(&lines.join("\n"));
         }
         let size = badge_height(px, out.lines().count() as i32);
         if size <= height {
@@ -355,6 +386,25 @@ fn badge_height(font: i32, lines: i32) -> i32 {
 #[cfg(test)]
 mod placement {
     use super::*;
+    #[test]
+    fn badge_breaks_between_metrics() {
+        let text = "第2轮: C #111 · 选5.4% · 胜44.2%(-1.5%)";
+        for width in 230..=310 {
+            let (out, _, _) = fit_badge(text, width, 182, 20).unwrap();
+            assert!(
+                out.lines()
+                    .all(|s| !s.is_empty() && s == s.trim_matches([' ', '·']))
+            );
+            assert_eq!(
+                out.split([' ', '·', '\n']).collect::<String>(),
+                text.split([' ', '·']).collect::<String>()
+            );
+        }
+        assert_eq!(
+            fit_badge(text, 280, 182, 20).unwrap().0,
+            "第2轮: C #111 · 选5.4%\n胜44.2%(-1.5%)"
+        );
+    }
     #[test]
     fn wrapped_card_content() {
         let text = "推荐\n第2轮 胜率 53.4% (+2.2%) 整局 #7 配 长名称海克斯";

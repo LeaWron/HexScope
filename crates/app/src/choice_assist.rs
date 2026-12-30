@@ -259,6 +259,7 @@ impl Reader {
             Err(err) if err == "未读齐卡名" => {
                 self.view.status = "已定位选卡，未读齐卡名";
                 self.view.last_issue = Some(self.view.status);
+                self.view.evidence = session::pick::Evidence::Unread;
                 let cards = self.tracker.miss(now)?;
                 self.view.last_ids = cards.iter().map(|c| c.id).collect();
                 return Some(cards);
@@ -428,12 +429,13 @@ impl Work {
                 |cards| self.bars(cards),
                 || self.valid(),
                 |screen| {
-                    let win = session::foreground(screen);
+                    let observed = session::focus(screen);
+                    let win = observed.window();
                     let rev = {
                         let mut session = self.session.lock().unwrap();
                         if win.is_none() {
                             session.observe_shop(None);
-                            session.transition(None);
+                            session.observe_focus(observed);
                             sample.set(None);
                             return Err("未检测到前台游戏窗口".into());
                         }
@@ -450,7 +452,11 @@ impl Work {
                     }
                     let lines = screen.capture_band();
                     let mut session = self.session.lock().unwrap();
-                    if win != session::foreground(screen) || rev != session.revision
+                    let current = session::focus(screen);
+                    if win != current.window() {
+                        session.observe_focus(current);
+                    }
+                    if win != current.window() || rev != session.revision
                         || sample.get().is_none_or(|(at, _, _)| at.elapsed() >= overlay_ocr::CHOICE_TTL)
                     {
                         session.observe_shop(None);

@@ -80,20 +80,7 @@ impl Session {
                 me
             } else {
                 let row = if remote {
-                    ctx.cached_sgp()?.summoners_by_puuids(&target, std::slice::from_ref(&id))
-                        .map_err(|e| {
-                            let failure = diag::classify(e.as_ref());
-                            diag::report(ReadSource::RemoteProfile, failure);
-                            match failure {
-                                ReadFailure::Timeout => Timeout,
-                                ReadFailure::Http(401) => Unauthorized,
-                                ReadFailure::Http(403) => Forbidden,
-                                ReadFailure::Http(404) => NotFound,
-                                ReadFailure::Http(429) => RateLimited,
-                                ReadFailure::Decode => Malformed,
-                                _ => Unavailable,
-                            }
-                        })?.into_iter().find(|r| r["puuid"] == id).ok_or(NotFound)?
+                    ctx.regional_profiles(&ctx.cached_sgp()?, &target, std::slice::from_ref(&id))?.into_iter().find(|r| r["puuid"] == id).ok_or(NotFound)?
                 } else {
                     ctx.read(&format!("/lol-summoner/v2/summoners/puuid/{id}"), None)
                         .inspect_err(|e| report_read(ReadSource::LocalProfile, *e))?

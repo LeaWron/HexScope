@@ -40,6 +40,31 @@ fn alias_player(mut profile: Value, row: &Value, region: &str, n: &str, t: &str)
 }
 
 impl Session {
+    pub(super) fn regional_profiles(&self, sgp:&SgpClient, r:&str, ids:&[String]) -> Outcome<Vec<Value>> {
+        let key = core_model::canonical_platform_key(r);
+        if self.state.lock().unwrap().search.region_retry.get(&key).is_some_and(|t| *t > Instant::now()) {
+            return Err(RateLimited);
+        }
+        sgp.summoners_by_puuids(r, ids).map_err(|err| {
+            if let Some(history::RetryAt(end)) = err.downcast_ref() {
+                let mut st = self.state.lock().unwrap();
+                if self.check_scope(&st).is_err() { return Stale; }
+                st.search.region_retry.entry(key).and_modify(|t| *t = (*t).max(*end)).or_insert(*end);
+            }
+            let failure = diag::classify(err.as_ref());
+            diag::report(ReadSource::RemoteProfile, failure);
+            match failure {
+                ReadFailure::Timeout => Timeout,
+                ReadFailure::Http(401) => Unauthorized,
+                ReadFailure::Http(403) => Forbidden,
+                ReadFailure::Http(404) => NotFound,
+                ReadFailure::Http(429) => RateLimited,
+                ReadFailure::Decode => Malformed,
+                _ => Unavailable,
+            }
+        })
+    }
+
     pub(super) fn sgp(&self, cache: SessionCache) -> Outcome<SgpClient> {
         self.check(&self.state.lock().unwrap())?;
         if cache.puuid != self.owner
@@ -179,7 +204,7 @@ impl Session {
         if !remote && !known_local && (!t.is_empty() || cn_region(local).is_none()) {
             players = lcu()?;
             if !scan {
-                return Ok(players);
+                return Ok(merge_players(players));
             }
         }
         let sgp = match self.cached_sgp() {
@@ -194,17 +219,20 @@ impl Session {
             if !self.valid() {
                 return Err(Stale);
             }
-            let profiles = sgp.summoners_by_puuids(r, &ids).map_err(|_| Unavailable)?;
+            let profiles = self.regional_profiles(&sgp,r,&ids)?;
             Ok(profiles
                 .into_iter()
                 .filter_map(|profile| {
                     let row = aliases.get(profile["puuid"].as_str()?)?;
-                    alias_player(profile, row, r, n, t)
+                    let level = positive(&profile["level"]).and_then(|n| n.try_into().ok());
+                    let mut p = alias_player(profile, row, r, n, t)?;
+                    p.level = level.or(p.level);
+                    Some(p)
                 })
                 .collect())
         };
         if remote {
-            return batch(region);
+            return batch(region).map(merge_players);
         }
         if t.is_empty() && !known_local {
             players = match batch(local) {
@@ -237,7 +265,7 @@ impl Session {
                 Ok(())
             })?;
         }
-        Ok(players)
+        Ok(merge_players(players))
     }
 }
 
@@ -348,8 +376,11 @@ mod tests {
                         if fail {
                             status = 503;
                             Value::Null
+                        } else if p.contains("/TJ101/") {
+                            status = 429;
+                            Value::Null
                         } else if p.contains("/HN1/") || p.contains("/NJ100/") {
-                            json!([{"puuid":"other","profileIconId":89,"privacy":"PUBLIC"}])
+                            json!([{"puuid":"other","profileIconId":89,"privacy":"PUBLIC","level":23,"lastGameDate":1700000000}])
                         } else {
                             json!([])
                         }
@@ -378,7 +409,7 @@ mod tests {
                     _ => panic!("unexpected path {path}"),
                 }
                 .to_string();
-                write!(socket,"HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                write!(socket,"HTTP/1.1 {status} Reply\r\nRetry-After: 90\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
         });
         (worker, rx)
@@ -393,6 +424,20 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(6));
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn rate_limit_only_cools_the_affected_region() {
+        let (w, requests) = fixture(true);
+        for _ in 0..2 {
+            let mut search = w.search_players("owner","GZ100","MMP、、、天禄","68717").unwrap();
+            assert_eq!(wait(||search.poll()).players.len(),2);
+        }
+        let paths:Vec<_> = requests.try_iter().collect();
+        assert_eq!(paths.iter().filter(|p|p.contains("/TJ101/")).count(),1);
+        assert_eq!(paths.iter().filter(|p|p.contains("/HN1/")).count(),2);
+        assert!(w.state.lock().unwrap().search.region_retry[&canonical_platform_key("TJ101")] > Instant::now()+Duration::from_secs(80));
+        assert_eq!(w.search_cooldown_secs(),0);
     }
 
     #[test]
@@ -440,6 +485,8 @@ mod tests {
             .search_players("owner", "GZ100", "MMP、、、天禄", "68717")
             .unwrap();
         let found = wait(|| search.poll()).players;
+        assert_eq!((found[0].profile_icon_id,found[0].level,found[0].private,found[0].last_game_date),
+            (Some(89),Some(23),Some(false),Some(1700000000000)));
         assert_eq!(
             found
                 .iter()

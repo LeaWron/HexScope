@@ -1,6 +1,15 @@
 use super::*;
 
 // Strict read-only live metadata. Do not coerce automation inputs.
+pub(super) fn placeholder(v: &Value) -> bool {
+    v.is_null() || v == "" || v.as_i64().is_some_and(|n| n <= 0)
+        || v.as_str().is_some_and(|s| s.parse::<i64>().is_ok_and(|n| n <= 0))
+}
+
+pub(super) fn local_cell(s: &Value, row: &Value) -> bool {
+    strict_number(&s["localPlayerCellId"]).is_some_and(|id| strict_number(&row["cellId"]) == Some(id))
+}
+
 pub(super) fn strict_number(v: &Value) -> Option<i64> {
     let n = if let Some(s) = v.as_str() {
         if s.len() > 19

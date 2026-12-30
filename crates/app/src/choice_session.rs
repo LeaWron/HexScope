@@ -16,8 +16,28 @@ pub(super) mod rates;
 #[path = "choice_round.rs"]
 mod rounds;
 type Window = (usize, i32, i32);
-#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(super) enum Focus {
+    Game(Window),
+    TransientNull,
+    OtherWindow,
+}
+
+impl Focus {
+    pub(super) fn window(self) -> Option<Window> {
+        if let Self::Game(win) = self { Some(win) } else { None }
+    }
+}
+
 pub(super) fn foreground(screen: &Screen) -> Option<Window> {
+    focus(screen).window()
+}
+
+#[cfg(windows)]
+pub(super) fn focus(screen: &Screen) -> Focus {
+    let Some(win) = overlay_ocr::foreground_target() else {
+        return Focus::TransientNull;
+    };
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetClientRect(hwnd: isize, rect: *mut i32) -> i32;
@@ -27,9 +47,8 @@ pub(super) fn foreground(screen: &Screen) -> Option<Window> {
     unsafe {
         let old = SetThreadDpiAwarenessContext(-4);
         if old == 0 {
-            return None;
+            return Focus::OtherWindow;
         }
-        let win = overlay_ocr::game_foreground();
         let mut r = [0; 4];
         let valid = win != 0
             && overlay_ocr::game_active(screen, win as usize)
@@ -38,12 +57,12 @@ pub(super) fn foreground(screen: &Screen) -> Option<Window> {
             && r[3] > 0
             && overlay_ocr::game_foreground() == win;
         SetThreadDpiAwarenessContext(old);
-        valid.then_some((win as usize, r[2], r[3]))
+        if valid { Focus::Game((win as usize, r[2], r[3])) } else { Focus::OtherWindow }
     }
 }
 #[cfg(not(windows))]
-pub(super) fn foreground(_: &Screen) -> Option<Window> {
-    None
+pub(super) fn focus(_: &Screen) -> Focus {
+    Focus::TransientNull
 }
 
 fn window_exists(win: Window) -> bool {
@@ -128,6 +147,7 @@ pub(super) struct Session {
     active_tab: HudTabKind,
     index: search::Index,
     editor: Option<Editor>,
+    editor_blur_since: Option<Instant>,
 
     mark: Option<pick::Mark>,
     clicks: pick::Clicks,
@@ -376,6 +396,20 @@ impl Session {
         self.shop_options = options;
         self.selected_tab = None;
     }
+    fn drain_editor_events(
+        &mut self,
+        d: &MetaSnapshot,
+        win: Window,
+        mut poll: impl FnMut() -> Option<overlay_ocr::companion::Event>,
+        valid: impl Fn() -> bool,
+    ) {
+        while self.window == Some(win) {
+            let Some(event) = poll() else { break };
+            if !valid() { break; }
+            self.edit_event(d, win, event);
+        }
+    }
+
     fn edit_event(&mut self, d: &MetaSnapshot, win: Window, event: overlay_ocr::companion::Event) {
         use overlay_ocr::companion::Event::*;
         if self.window != Some(win) {
@@ -426,12 +460,7 @@ impl Session {
                     return;
                 }
                 Tab(i) if (FILTER..FILTER + 4).contains(&i) => {
-                    if !e
-                        .original
-                        .is_some_and(|id| self.index.target(id) != Quality::All)
-                    {
-                        e.tier = Quality::OPTIONS[i - FILTER].0
-                    }
+                    e.tier = Quality::OPTIONS[i - FILTER].0;
                 }
                 SearchChar(ch) if !ch.is_control() => e.query.push(ch.to_ascii_lowercase()),
                 SearchKey(8) => {
@@ -465,6 +494,7 @@ impl Session {
             if (SLOT..SLOT + MAX_HELD).contains(&i) && i - SLOT <= held.len() {
                 let slot = i - SLOT;
                 let original = held.get(slot).copied();
+                self.editor_blur_since = None;
                 self.editor = Some(Editor {
                     slot,
                     original,
@@ -714,28 +744,29 @@ impl Work {
         let screen = Screen::new();
         while self.valid() {
             let start = Instant::now();
-            let window = foreground(&screen);
+            let observed = focus(&screen);
+            let window = observed.window();
             poll.tick(&self.job, &self.title, window);
-            {
+            let target = {
                 let mut s = self.session.lock().unwrap();
-                s.transition(window);
+                s.observe_focus(observed);
                 if window.is_none() {
                     s.validate_window();
                 }
-            }
-            if let Some(win) = window {
-                while let Some(event) = hud.poll() {
-                    if self.valid() && foreground(&screen) == Some(win) {
-                        self.session
-                            .lock()
-                            .unwrap()
-                            .edit_event(&self.dict, win, event);
-                    }
+                s.window
+            };
+            if let Some(win) = target {
+                self.session.lock().unwrap().drain_editor_events(
+                    &self.dict, win, || hud.poll(), || self.valid(),
+                );
+                if window.is_none() {
+                    wait_for_hud(start);
+                    continue;
                 }
                 let frame = self.frame(win, context);
                 if (frame.game_hud.is_some() || !frame.rows.is_empty() || !frame.tabs.is_empty())
                     && self.valid()
-                    && foreground(&screen) == Some(win)
+                    && self.session.lock().unwrap().window == Some(win)
                 {
                     hud.update_sized(frame, (win.1, win.2))
                 } else {
@@ -743,6 +774,7 @@ impl Work {
                 }
             } else {
                 hud.clear();
+                while hud.poll().is_some() {}
             }
             wait_for_hud(start)
         }
@@ -831,9 +863,7 @@ impl Work {
             .map(|(e, frame)| HudSearchPanel {
                 slot: e.slot,
                 editing_existing: e.original.is_some(),
-                locked_tier: e
-                    .original
-                    .is_some_and(|id| s.index.target(id) != Quality::All),
+                locked_tier: false,
                 active_tier: e.tier as usize,
                 query: e.query.clone(),
                 candidates: frame
@@ -1426,6 +1456,7 @@ impl Session {
         self.wake_hud();
         self.mark = None;
         self.recall = None;
+        self.editor = None;
         self.transition(None);
         self.clicks = Default::default();
         self.auto = Default::default();
@@ -1441,6 +1472,20 @@ impl Session {
         self.provisional = None;
     }
     pub(super) fn transition(&mut self, window: Option<Window>) {
+        self.observe_focus(window.map_or(Focus::OtherWindow, Focus::Game));
+    }
+    pub(super) fn observe_focus(&mut self, focus: Focus) {
+        self.transition_at(focus, Instant::now());
+    }
+    fn transition_at(&mut self, focus: Focus, now: Instant) {
+        let window = focus.window();
+        if matches!(focus, Focus::TransientNull) && self.editor.is_some() && self.window.is_some() {
+            let since = *self.editor_blur_since.get_or_insert(now);
+            if now.saturating_duration_since(since) <= Duration::from_millis(450) {
+                return;
+            }
+        }
+        self.editor_blur_since = None;
         if self
             .recall
             .as_ref()
@@ -1548,6 +1593,79 @@ mod tests {
         s.input(Some((false, x, y)), Instant::now());
         s.input(Some((true, x, y)), Instant::now());
     }
+    #[test]
+    fn editor_focus_and_polled_events() {
+        use overlay_ocr::companion::Event::*;
+        let work = fixture();
+        let mut s = Session::default();
+        let now = Instant::now();
+        s.transition(Some(WIN));
+        s.edit_event(&work.dict, WIN, OpenAddSlot);
+        s.transition_at(Focus::TransientNull, now);
+        for (i, (tier, _)) in Quality::OPTIONS.into_iter().enumerate() {
+            s.transition_at(Focus::TransientNull, now + Duration::from_millis(450));
+            s.edit_event(&work.dict, WIN, SearchTier(i));
+            assert_eq!(s.editor.as_ref().unwrap().tier, tier);
+        }
+        s.transition_at(Focus::Game(WIN), now + Duration::from_secs(1));
+        s.transition_at(Focus::TransientNull, now + Duration::from_secs(2));
+        let mut events = [SearchChar('A'), SearchChar('B'), SearchKey(8)].into_iter();
+        s.drain_editor_events(&work.dict, WIN, || events.next(), || true);
+        assert!(events.next().is_none());
+        assert_eq!(s.editor.as_ref().unwrap().query, "a");
+        s.transition_at(Focus::TransientNull, now + Duration::from_millis(2451));
+        assert!(s.window.is_none() && s.editor.is_none());
+        s.transition(Some(WIN));
+        s.edit_event(&work.dict, WIN, OpenAddSlot);
+        s.observe_focus(Focus::Game(WIN));
+        assert!(s.editor.is_some());
+        s.observe_focus(Focus::TransientNull);
+        s.observe_focus(Focus::OtherWindow);
+        s.edit_event(&work.dict, WIN, OpenAddSlot);
+        assert!(s.editor.is_none() && s.window.is_none());
+        s.transition(Some(WIN));
+        s.edit_event(&work.dict, WIN, OpenAddSlot);
+        s.close();
+        assert!(s.editor.is_none() && s.window.is_none());
+        s.transition(Some(WIN));
+        s.edit_event(&work.dict, WIN, OpenAddSlot);
+        s.transition(Some((2, 1920, 1080)));
+        assert!(s.editor.is_none());
+    }
+
+    #[test]
+    fn click_survives_disappearing_titles() {
+        let mut work = fixture();
+        let mut asset = work.dict.assets[0].clone();
+        for id in 2000..2012 {
+            asset.id = id;
+            asset.name = format!("测试{id}");
+            work.dict.assets.push(asset.clone());
+        }
+        pulse(&work, 1, 1., 3, false);
+        pulse(&work, 1, 3., 3, false);
+        let d = &work.dict;
+        for round in 1..=4u8 {
+            if round > 1 {
+                pulse(&work, 1, round as f64 * 60., 3 + 4 * (round - 1), false);
+            }
+            let mut s = work.session.lock().unwrap();
+            let id = 2000 + 3 * i64::from(round - 1);
+            let ids = [id, id + 1, id + 2];
+            assert_eq!(s.estimate(WIN, &ids), Some(round));
+            pick_frame(&mut s, d, &ids);
+            press(&mut s, 0.5, 0.64);
+            s.update_offer(None);
+            let sample = Some((Instant::now(), WIN, s.revision));
+            s.evidence(d, sample, &pick::Evidence::Unread);
+            pick_frame(&mut s, d, &[]);
+            assert!(!s.current.held.contains(&ids[1]));
+            pick_frame(&mut s, d, &[]);
+            assert_eq!(s.current.held.last(), Some(&ids[1]));
+        }
+        assert_eq!(work.session.lock().unwrap().current.held, [2001, 2004, 2007, 2010]);
+    }
+
     #[test]
     fn click_replay_rejects_ambiguous_evidence() {
         let d = fixture().dict.clone();
@@ -1993,6 +2111,11 @@ mod tests {
         assert_eq!(s.current.held, [1047]);
         s.undo();
         assert_eq!(s.current.held, [8001, 1047]);
+        s.edit_event(&d, WIN, OpenSlot(0));
+        let tier = Quality::OPTIONS.iter().position(|(q, _)| *q == Quality::Prismatic).unwrap();
+        s.edit_event(&d, WIN, SearchTier(tier));
+        s.edit_event(&d, WIN, SearchPick(8004));
+        assert_eq!(s.current.held, [8004, 1047]);
     }
     #[test]
     fn choice_refresh_keeps_game_context() {

@@ -659,6 +659,9 @@ impl Dashboard {
                 }
                 let current_name = self.champion_personal_name(d.current).map(str::to_owned);
                 let folded = self.draft.folded;
+                let issue = self.worker.as_ref().filter(|_| live.is_none()).and_then(|w| {
+                    draft_issue(w.match_stage(), || w.draft_issue())
+                });
                 let mut detail = |ui: &mut Ui, id, label: &str, current: bool| {
                     let h = book.heroes.get(&id);
                     ui.column()
@@ -763,7 +766,7 @@ impl Dashboard {
                 if live.is_some() {
                     detail(ui, d.current, current_name.as_deref().unwrap_or("当前英雄"), true);
                 } else {
-                    ui.text("进入海克斯大乱斗选人后同步备选席")
+                    ui.text(issue.as_deref().unwrap_or("进入海克斯大乱斗选人后同步备选席"))
                         .muted()
                         .text_size(13);
                 }
@@ -1164,4 +1167,17 @@ fn draft_feed_yone_offscreen() -> crate::Result<()> {
         }
     }
     Ok(())
+}
+
+fn draft_issue(stage: league_bridge::MatchStage, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    (stage == league_bridge::MatchStage::Draft).then(read).flatten()
+}
+
+#[test]
+fn draft_issue_only_in_draft() {
+    use league_bridge::MatchStage::*;
+    let reason = "当前模式（队列 450）非海克斯大乱斗";
+    assert_eq!(draft_issue(Draft, || Some(reason.into())).as_deref(), Some(reason));
+    assert_eq!(draft_issue(Draft, || None), None);
+    assert_eq!(draft_issue(Idle, || panic!()), None);
 }

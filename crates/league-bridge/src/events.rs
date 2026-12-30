@@ -33,7 +33,7 @@ impl Updates {
             || self
                 .flow
                 .as_ref()
-                .is_some_and(|v| !v["phase"].is_null() && v["phase"] != "ChampSelect")
+                .is_some_and(|v| !draft_phase(v))
             || self.session.as_ref().is_some_and(Value::is_null)
         {
             self.binding = None;
@@ -51,7 +51,7 @@ impl Updates {
         let s = self.session.as_ref()?;
         if self.other
             || self.phase.as_ref().is_some_and(|p| p != "ChampSelect")
-            || s.get("phase").is_some_and(|p| p != "ChampSelect")
+            || !draft_phase(s)
             || context.owner.is_empty()
             || !s["myTeam"]
                 .as_array()?
@@ -116,7 +116,7 @@ impl Feed {
             && pending
                 .flow
                 .as_ref()
-                .is_none_or(|f| f["phase"].is_null() || f["phase"] == "ChampSelect")
+                .is_none_or(|f| draft_phase(f))
         {
             pending.binding = Some((context, cb));
         }
@@ -330,7 +330,7 @@ fn newest_swap_is_bound_to_account_and_game() {
     updates.binding = Some((ctx.clone(), Arc::new(move |d| tx.send(d.unwrap()).unwrap())));
     for hero in [1, 2] {
         assert_eq!(updates.put("/lol-champ-select/v1/session", json!({
-            "gameId":91,"localPlayerCellId":0,"allowSubsetChampionPicks":false,
+            "gameId":91,"localPlayerCellId":"0","phase":if hero==1 {Value::Null}else{json!("")},"allowSubsetChampionPicks":false,
             "myTeam":[{"cellId":0,"puuid":"me","championId":7},{"cellId":1,"championId":hero}]
         })), hero == 1);
     }
@@ -339,6 +339,11 @@ fn newest_swap_is_bound_to_account_and_game() {
         [1, 2]
     );
     assert_eq!(updates.preview(&ctx).unwrap().team[1], (2, false));
+    for phase in [Value::Null, json!(""), json!(1), json!([]), json!({}), json!("EndOfGame"), json!("ChampSelect")] {
+        updates.phase = Some(phase.clone());
+        assert_eq!(updates.preview(&ctx).is_some(), phase == "ChampSelect");
+    }
+    updates.phase = None;
     updates.session.as_mut().unwrap()["gameId"] = json!(0);
     assert_eq!(updates.preview(&ctx).unwrap().game, 91);
     let zero = DraftContext { game: 0, flow: json!({"gameId":0,"queueId":2400}), ..ctx.clone() };

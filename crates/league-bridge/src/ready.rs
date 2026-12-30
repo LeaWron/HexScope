@@ -89,6 +89,10 @@ pub(super) struct Pending {
 // Only explicit numeric queue IDs (including decimal JSON strings) identify
 // a rule. Zero means the client has not populated that copy yet.
 pub(crate) fn queue_id(search: &Value, session: &Value) -> Option<u32> {
+    queue_proof(search, session).flatten()
+}
+
+pub(crate) fn queue_proof(search: &Value, session: &Value) -> Option<Option<u32>> {
     let data = &session["gameData"];
     let mut queue = None;
     for field in [
@@ -99,7 +103,7 @@ pub(crate) fn queue_id(search: &Value, session: &Value) -> Option<u32> {
         &session["queueId"],
         &session["queue"]["id"],
     ] {
-        if field.is_null() || field.as_i64().is_some_and(|v| v <= 0) {
+        if pick::placeholder(field) {
             continue;
         }
         let id = u32::try_from(pick::strict_number(field)?).ok()?;
@@ -111,7 +115,7 @@ pub(crate) fn queue_id(search: &Value, session: &Value) -> Option<u32> {
         }
         queue = Some(id);
     }
-    queue
+    Some(queue)
 }
 
 fn unanswered(check: &Value) -> bool {
@@ -162,6 +166,7 @@ fn snapshot(
     let Some(rule) = cfg.active(mode(queue)) else {
         return Ok(None);
     };
+    if rule.accept && !core_model::is_hex_queue(queue.into()) { return Ok(None); }
     if !matches!(
         session["phase"].as_str(),
         Some("ReadyCheck" | "Matchmaking")
@@ -683,7 +688,10 @@ mod tests {
                 )
             };
         }
-        for q in [0, 3140, 3240, 9999, 420, 2450] {
+        for q in [2410,2450,420] {
+            cfg.ready.entry(q).or_default().accept = true;
+        }
+        for q in [0, 3140, 3240, 9999, 420, 2410, 2450] {
             c.queue.set(q);
             tick!(0)?;
             tick!(2200)?;

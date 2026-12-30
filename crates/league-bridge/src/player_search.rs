@@ -43,13 +43,60 @@ pub struct Player {
     pub riot_name: String,
     pub platform: String,
     pub source: Source,
+    pub profile_icon_id: Option<i64>,
+    pub level: Option<u32>,
+    pub private: Option<bool>,
+    pub last_game_date: Option<i64>,
 }
+fn merge_players(rows: impl IntoIterator<Item = Player>) -> Vec<Player> {
+    let mut players: Vec<Player> = Vec::new();
+    let mut indices = std::collections::HashMap::new();
+    for mut p in rows {
+        p.last_game_date = p.last_game_date.and_then(activity_millis).filter(|_| p.private != Some(true));
+        let key = (core_model::canonical_platform_key(&p.platform), p.puuid.clone());
+        let i = *indices.entry(key).or_insert(players.len());
+        if let Some(old) = players.get_mut(i) {
+            old.profile_icon_id = old.profile_icon_id.or(p.profile_icon_id);
+            old.level = old.level.or(p.level);
+            old.private = old.private.max(p.private);
+            old.last_game_date = old.last_game_date.max(p.last_game_date).filter(|_| old.private != Some(true));
+        } else {
+            players.push(p);
+        }
+    }
+    players
+}
+
+fn positive(v: &Value) -> Option<i64> {
+    pick::strict_number(v).filter(|n| *n > 0)
+}
+
+fn millis(v: &Value) -> Option<i64> {
+    positive(v).and_then(activity_millis)
+}
+
+pub fn activity_millis(n: i64) -> Option<i64> {
+    let date = match n {
+        1_230_768_000..10_000_000_000 => n * 1000,
+        1_230_768_000_000.. => n,
+        _ => return None,
+    };
+    (date <= now()).then_some(date)
+}
+
+#[path = "search_preview.rs"]
+mod preview;
+pub use preview::{SearchCardPreview, SearchEvent};
+pub(super) use preview::Preview;
+
 pub struct Results {
     pub players: Vec<Player>,
     pub warning: Option<Error>,
 }
 #[derive(Default)]
 pub(super) struct Gate {
+    previews: preview::Cards,
+    region_retry: std::collections::HashMap<String, Instant>,
     #[cfg(test)]
     friend_requests: usize,
     #[cfg(test)]
@@ -66,6 +113,7 @@ pub(super) struct Gate {
     serial: u64,
 }
 impl Gate {
+    pub(super) fn clear_cards(&mut self) { self.previews = Default::default(); }
     fn header_retry(&mut self, path: &str) -> Option<&mut Option<Instant>> {
         if path == "/lol-summoner/v1/current-summoner" {
             Some(&mut self.owner_retry)
@@ -533,6 +581,14 @@ fn candidate(v: &Value, r: &str, source: Source, n: &str, t: &str) -> Option<Pla
         riot_name: riot_id(name, tag),
         platform: r.into(),
         source,
+        profile_icon_id: positive(&v["profileIconId"]),
+        level: positive(&v["summonerLevel"]).and_then(|n| n.try_into().ok()),
+        private: match v["privacy"].as_str() {
+            Some("PRIVATE") => Some(true),
+            Some("PUBLIC") => Some(false),
+            _ => None,
+        },
+        last_game_date: millis(&v["lastGameDate"]).filter(|_| v["privacy"] != "PRIVATE"),
     })
 }
 impl LiveTarget {
@@ -667,6 +723,10 @@ impl BridgeWorker {
             platform: region.into(),
             riot_name: label.into(),
             source: Source::Current,
+            profile_icon_id: None,
+            level: None,
+            private: None,
+            last_game_date: None,
         };
         let session = Session {
             missing_lcu_route: Default::default(),
@@ -751,6 +811,10 @@ impl BridgeWorker {
             platform: game.platform_id.clone(),
             riot_name: riot_id(&p.riot_name, &p.riot_tag),
             source: Source::Current,
+            profile_icon_id: None,
+            level: None,
+            private: None,
+            last_game_date: None,
         };
         session.allowed(id)?;
         let seed = session
@@ -910,11 +974,7 @@ fn submit_region(
             }
         }
         if !hits.is_empty() {
-            for p in hits {
-                if !players.iter().any(|q| q.puuid == p.puuid && same_platform(&q.platform, &p.platform)) {
-                    players.push(p);
-                }
-            }
+            players.extend(hits);
         } else {
             match ctx.read("/lol-chat/v1/friends", None) {
                 Ok(Value::Array(rows)) => {
@@ -923,9 +983,7 @@ fn submit_region(
                         warning = None;
                     }
                     for v in rows {
-                        if let Some(p) = candidate(&v, r, Source::Friend, &n, &t)
-                            && !players.iter().any(|q| q.puuid == p.puuid && same_platform(&q.platform, &p.platform))
-                        {
+                        if let Some(p) = candidate(&v, r, Source::Friend, &n, &t) {
                             players.push(p)
                         }
                     }
@@ -950,9 +1008,8 @@ fn submit_region(
             warning = None;
         }
         ctx.me()?;
-        let mut seen = HashSet::new();
-        players.retain(|p| target.as_deref().is_none_or(|r| same_platform(r, &p.platform))
-            && seen.insert((p.puuid.clone(), core_model::canonical_platform_key(&p.platform))));
+        players.retain(|p| target.as_deref().is_none_or(|r| same_platform(r, &p.platform)));
+        let players = merge_players(players);
         Ok(Results { players, warning })
     })?;
     Ok(Search {
@@ -966,8 +1023,11 @@ impl Search {
         self.job.session.valid()
     }
     pub fn poll(&mut self) -> Option<Outcome<Results>> {
-        let result = self.job.poll()?;
-        if let Ok(rows) = &result {
+        let mut result = self.job.poll()?;
+        if let Ok(rows) = &mut result {
+            let mut st = self.job.session.state.lock().unwrap();
+            if self.job.session.check(&st).is_err() { return Some(Err(Stale)); }
+            for p in &mut rows.players { st.search.previews.remember(p); }
             self.choices = rows.players.clone()
         }
         Some(result)
@@ -1879,7 +1939,7 @@ mod tests {
     fn server(script: Vec<(&'static str, u16, Value)>) -> history::Shared {
         regional_server("LAB", script)
     }
-    fn regional_server(region: &str, script: Vec<(&'static str, u16, Value)>) -> history::Shared {
+    pub(super) fn regional_server(region: &str, script: Vec<(&'static str, u16, Value)>) -> history::Shared {
         scripted_server(region, script, |_| {})
     }
     fn scripted_server(
@@ -1915,6 +1975,7 @@ mod tests {
                     assert!(n > 0);
                     bytes.extend(&buf[..n]);
                     if bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                        && (!path.contains("champion-mastery/top") || bytes.ends_with(b"}"))
                         && (path != ALIAS || bytes.ends_with(b"]"))
                     {
                         break;
@@ -1942,8 +2003,14 @@ mod tests {
                 };
                 assert!(req.starts_with(&format!(
                     "{} {path} HTTP/",
-                    if path == ALIAS { "POST" } else { "GET" }
+                    if path == ALIAS || path.contains("champion-mastery/top") { "POST" } else { "GET" }
                 )));
+                if path.ends_with("/SUMMARY?startIndex=0&count=5") {
+                    assert!(req.contains(if status == 200 { "Bearer alternate" } else { "Bearer league" }));
+                }
+                if path.contains("champion-mastery/top") {
+                    assert!(req.ends_with(r#"{"skipCache":false}"#));
+                }
                 if path == ALIAS {
                     assert_eq!(
                         serde_json::from_str::<Value>(req.split_once("\r\n\r\n").unwrap().1)
@@ -2954,7 +3021,7 @@ mod tests {
 
     #[test]
     fn page_disclosure_at_both_levels() {
-        let p = Player { puuid:"other".into(), riot_name:"New User".into(), platform:"HN1".into(), source:Source::Name };
+        let p = Player { puuid:"other".into(), riot_name:"New User".into(), platform:"HN1".into(), source:Source::Name, profile_icon_id: None, level: None, private: None, last_game_date: None };
         for root in [true, false] {
             for (key, value) in [("privacy", json!("PRIVATE")), ("profilePrivacy", json!("PRIVATE")),
                 ("private", json!(true)), ("visibility", json!("HIDDEN"))] {
@@ -2973,7 +3040,7 @@ mod tests {
 
     #[test]
     fn oversized_lcu_page_preserves_cursor_and_unknown_results() {
-        let p = Player { puuid:"other".into(), riot_name:"New User".into(), platform:"HN1".into(), source:Source::Name };
+        let p = Player { puuid:"other".into(), riot_name:"New User".into(), platform:"HN1".into(), source:Source::Name, profile_icon_id: None, level: None, private: None, last_game_date: None };
         let mut games: Vec<_> = (1..=22).map(|i| json!({"gameId":i,"gameDuration":0,
             "participantIdentities":[{"player":{"puuid":"other"},"participantId":2}],
             "participants":[{"participantId":2,"stats":null}]})).collect();
@@ -2989,8 +3056,7 @@ mod tests {
             puuid: "other".into(),
             riot_name: "New User".into(),
             platform: "HN1".into(),
-            source: Source::Name,
-        };
+            source: Source::Name, profile_icon_id: None, level: None, private: None, last_game_date: None };
         for (end, early, code) in [
             ("Abort_Test", true, 4),
             ("GameComplete", true, 3),
@@ -3713,7 +3779,7 @@ pub(super) fn local_page(client: &LcuClient, uid: &str, platform: &str, start: u
     };
     let data = read(&format!(
         "/lol-match-history/v1/products/lol/{uid}/matches?begIndex={start}&endIndex={}", start + size - 1))?;
-    let p = Player { puuid: uid.into(), platform: platform.into(), riot_name: String::new(), source: Source::Current };
+    let p = Player { puuid: uid.into(), platform: platform.into(), riot_name: String::new(), source: Source::Current, profile_icon_id: None, level: None, private: None, last_game_date: None };
     let rows = data["games"]["games"].as_array().ok_or("战绩列表格式错误")?;
     let mut games = Vec::new();
     decode_matches(&data, &p, |raw| games.push(raw.clone())).map_err(|_| "战绩列表解析失败")?;
@@ -3762,5 +3828,37 @@ fn renamed_cn_players_and_mayhem_history() {
     }
     for mask in ["A\u{200b}", "A#B"] {
         assert!(!input(mask, "一区1"));
+    }
+}
+
+#[test]
+fn card_fields_merge_by_platform_and_identity() {
+    use serde_json::json;
+    let mut v = json!({"puuid":"other","gameName":"New User","tagLine":"00X","unnamed":true,
+        "profileIconId":7,"summonerLevel":0,"revisionDate":1700000000000i64,"lastGameDate":1700000000});
+    let read = |v: &Value| candidate(v,"HN1",Source::Name,"New User","00X").unwrap();
+    let a = read(&v);
+    assert_eq!((a.profile_icon_id,a.level,a.private,a.last_game_date),(Some(7),None,None,Some(1700000000000)));
+    v["privacy"]=json!("PRIVATE");
+    v["profileIconId"]=json!(-1);
+    v["summonerLevel"]=json!(54);
+    let mut b = read(&v);
+    assert_eq!(b.profile_icon_id,None);
+    assert_eq!(b.last_game_date,None);
+    b.platform="CN_HN1".into();
+    b.last_game_date=millis(&json!(1700000000000i64));
+    v["privacy"]=json!("PUBLIC");
+    let mut c=read(&v);
+    assert_eq!(c.private,Some(false));
+    c.platform="NJ100".into();
+    let out=merge_players([a,b,c]);
+    assert_eq!(out.len(),2);
+    let p=&out[0];
+    assert_eq!((p.profile_icon_id,p.level,p.private,p.last_game_date),(Some(7),Some(54),Some(true),None));
+    for bad in [-1, 0, 1_230_767_999, 9_999_999_999, 10_000_000_000, 1_230_767_999_999, now()+86400000] {
+        assert_eq!(activity_millis(bad), None);
+    }
+    for date in [1230768000, 1230768000000] {
+        assert_eq!(activity_millis(date), Some(1230768000000));
     }
 }

@@ -833,9 +833,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                     game = None;
                 }
                 if game.is_some()
-                    && (!live(stamp.elapsed(), false)
-                        || mail.lock().unwrap().revision != revision
-                        || size.is_some_and(|s| s != (t.w, t.h)))
+                    && (!live(stamp.elapsed(), false) || size.is_some_and(|s| s != (t.w, t.h)))
                 {
                     return Some(());
                 }
@@ -845,18 +843,25 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                 if t.w <= 24 || t.h <= 0 {
                     return None;
                 }
-                let Some(view) = f.game_hud.as_ref() else {
+                if f.game_hud.is_none() {
                     return game.as_ref().filter(|g| g.dragging()).map(|_| ());
-                };
+                }
                 if let Some(g) = &game {
                     for (context, event) in g.drain() {
-                        if context != f.context || mail.lock().unwrap().epoch != epoch {
-                            continue;
-                        }
-                        if let Event::OpenSlot(slot) | Event::RemoveSlot(slot) = event
-                            && !g.same_slot(view, slot)
                         {
-                            continue;
+                            let m = mail.lock().unwrap();
+                            if context != f.context || m.epoch != epoch {
+                                continue;
+                            }
+                            // A post during message dispatch may have replaced this slot.
+                            if let Event::OpenSlot(slot) | Event::RemoveSlot(slot) = event
+                                && !m.latest
+                                    .as_ref()
+                                    .and_then(|(_, latest)| latest.game_hud.as_ref())
+                                    .is_some_and(|v| g.same_slot(v, slot))
+                            {
+                                continue;
+                            }
                         }
                         match event {
                             Event::Hide => {
@@ -882,6 +887,10 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                         }
                         send(event);
                     }
+                }
+                // A newer frame supersedes painting, not input from the same session.
+                if mail.lock().unwrap().revision != revision {
+                    return Some(());
                 }
                 shortcut(
                     t,
@@ -1472,6 +1481,12 @@ mod tests {
         worker.post(Some(f.clone()), None);
         let epoch = worker.mail.lock().unwrap().epoch;
         let actions = [
+            Event::OpenAddSlot,
+            Event::OpenSlot(7),
+            Event::SearchTier(2),
+            Event::SearchPick(42),
+            Event::RemoveSlot(7),
+            Event::SearchBack,
             Event::ToggleExpand,
             Event::SelectHudTab(HudTabKind::Synergy),
         ];
@@ -1711,6 +1726,35 @@ mod tests {
                 );
                 SendMessageW(h, WM_LBUTTONDOWN, 1, point(g.px(200), g.px(140)));
                 assert_eq!(g.drain(), [(frame.context, Event::SetRound(Some(8)))]);
+                SendMessageW(h, WM_LBUTTONDOWN, 1, point(g.px(200), g.px(16)));
+                SendMessageW(h, WM_LBUTTONDOWN, 1, point(g.px(40), g.px(60)));
+                assert_eq!(g.drain(), [(frame.context, Event::OpenSlot(7))]);
+                assert!(GetCapture().is_null());
+                assert_eq!(GetFocus(), h);
+                let mut search = (*frame).clone();
+                search.game_hud.as_mut().unwrap().search = Some(HudSearchPanel {
+                    slot: 7,
+                    editing_existing: true,
+                    candidates: vec![HudSearchCandidate {
+                        id: 42,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                g.update(t, &Arc::new(search), false).unwrap();
+                for (x, y, event) in [
+                    (180, 155, Event::SearchTier(2)),
+                    (40, 190, Event::SearchPick(42)),
+                    (300, 120, Event::RemoveSlot(7)),
+                    (350, 120, Event::SearchBack),
+                ] {
+                    SendMessageW(h, WM_LBUTTONDOWN, 1, point(g.px(x), g.px(y)));
+                    assert_eq!(g.drain(), [(frame.context, event)]);
+                    assert_eq!(GetFocus(), h);
+                    assert_eq!(GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE as i32, 0);
+                }
+                g.update(t, &frame, false).unwrap();
+                assert_ne!(GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE as i32, 0);
                 SendMessageW(h, WM_LBUTTONDOWN, 1, point(6, 6));
                 ReleaseCapture();
                 assert!(!g.dragging());

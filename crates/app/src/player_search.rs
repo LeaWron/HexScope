@@ -3,6 +3,106 @@ use league_bridge::player_search as lookup;
 type SavedHistories<T> = std::collections::HashMap<(String, String), T>;
 
 #[derive(Default)]
+struct SearchPreviews {
+    retry: SavedHistories<std::time::Instant>,
+    cards: SavedHistories<league_bridge::SearchCardPreview>,
+    requested: std::collections::HashSet<(String, String)>,
+    query: String,
+}
+
+impl PlayerTabs {
+    pub(super) fn clear_previews(&mut self) {
+        self.previews = Default::default();
+    }
+
+    pub(super) fn receive_previews(&mut self, events: impl Iterator<Item = league_bridge::SearchEvent>) {
+        for league_bridge::SearchEvent::SearchPreview(mut card) in events {
+            let key = (core_model::canonical_platform_key(&card.platform), card.puuid.clone());
+            let cache = &mut self.previews;
+            if let Some(old) = cache.cards.get(&key) {
+                card.private = old.private.max(card.private);
+                card.last_game_date = old.last_game_date.and_then(lookup::activity_millis)
+                    .max(card.last_game_date.and_then(lookup::activity_millis));
+                if card.top_champions.is_empty() { card.top_champions.clone_from(&old.top_champions); }
+            }
+            cache.retry.remove(&key);
+            if card.private == Some(true) {
+                card.last_game_date = None;
+                card.top_champions.clear();
+            } else if let Some(at) = card.retry_at.take() {
+                cache.defer(key.clone(), at);
+            }
+            cache.cards.insert(key, card);
+        }
+    }
+}
+
+impl SearchPreviews {
+    fn begin(&mut self, query: &str) {
+        if self.query != query {
+            self.query = query.into();
+            self.requested.clear();
+        }
+    }
+
+    fn defer(&mut self, key: (String, String), at: std::time::Instant) {
+        self.requested.remove(&key);
+        self.retry.insert(key, at);
+    }
+
+    fn card(&mut self, h: &Hit) -> league_bridge::SearchCardPreview {
+        let key = (core_model::canonical_platform_key(&h.region), h.id.clone());
+        let mut card = self.cards.get(&key).cloned().unwrap_or_default();
+        card.last_game_date = card.last_game_date.and_then(lookup::activity_millis);
+        if let Some(p) = &h.online {
+            card.profile_icon_id = card.profile_icon_id.or(p.profile_icon_id);
+            card.level = card.level.or(p.level);
+            card.private = if p.private == Some(true) { p.private } else { card.private.or(p.private) };
+            card.last_game_date = card.last_game_date.max(p.last_game_date.and_then(lookup::activity_millis));
+        }
+        if card.private == Some(true) {
+            card.top_champions.clear();
+            card.last_game_date = None;
+            self.retry.remove(&key);
+            self.cards.insert(key, card.clone());
+        }
+        card
+    }
+
+    fn request(&mut self, h: &Hit, private: Option<bool>) -> Option<(String, String)> {
+        let platform = h.region.to_ascii_uppercase();
+        let puuid = h.id.clone();
+        let key = (core_model::canonical_platform_key(&platform), puuid.clone());
+        if self.retry.get(&key).is_some_and(|at| *at > std::time::Instant::now()) {
+            return None;
+        }
+        self.retry.remove(&key);
+        (private != Some(true) && self.requested.insert(key))
+            .then_some((platform, puuid))
+    }
+}
+
+fn search_columns(width: f32) -> usize {
+    if width >= 720. { 2 } else { 1 }
+}
+
+fn last_active(date: i64, now: chrono::DateTime<chrono::Local>) -> Option<String> {
+    use chrono::Datelike;
+    let date = lookup::activity_millis(date)?;
+    if date > now.timestamp_millis() { return None; }
+    let at = chrono::DateTime::from_timestamp_millis(date)?.with_timezone(&chrono::Local);
+    let age = now - at;
+    Some(match age.num_minutes() {
+        ..=0 => "刚刚".into(),
+        m @ 1..60 => format!("{m}分钟前"),
+        60..1440 => format!("{}小时前", age.num_hours()),
+        1440..10080 => format!("{}天前", age.num_days()),
+        _ if at.year() == now.year() => at.format("%m/%d").to_string(),
+        _ => at.format("%Y/%m/%d").to_string(),
+    })
+}
+
+#[derive(Default)]
 struct Lookup {
     open: bool,
     target: &'static str,
@@ -770,21 +870,82 @@ impl Dashboard {
             ui.heading("未找到匹配玩家");
             if ui.button("清空搜索").clicked() { l.name.clear(); l.tag.clear(); self.queries[1].clear(); }
         }
-        let mut pick = None;
-        ui.scroll().both_axes().fill().gap(6).children(|ui| {
-            for (i, h) in l.rows.iter().enumerate() {
-                if ui
-                    .button(format!(
-                        "{}   {}  ·  {}  ·  {}",
-                        i + 1,
-                        h.label,
-                        crate::region_label(&h.region),
-                        h.source
-                    ))
-                    .clicked()
+        if l.rows.is_empty() { return true; }
+        ui.text(format!("搜索结果共 {} 个", l.rows.len())).muted().text_size(13);
+        let previews = &mut self.players.previews;
+        previews.begin(&self.queries[1]);
+        let cards: Vec<_> = l.rows.iter().map(|h| previews.card(h)).collect();
+        if let Some(w) = &self.worker {
+            for (h, card) in l.rows.iter().zip(&cards) {
+                let key = (core_model::canonical_platform_key(&h.region), h.id.clone());
+                let private = card.private;
+                if let Some((platform, puuid)) = previews.request(h, private)
+                    && let Err(error) = w.commands.send_preview(&platform, &puuid)
                 {
-                    pick = Some(h.clone())
+                    if error == lookup::Error::Busy {
+                        previews.defer(key.clone(), queue_retry());
+                    } else {
+                        previews.requested.remove(&key);
+                    }
                 }
+                if let Some(at) = previews.retry.get(&key) {
+                    ui.request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
+                }
+            }
+        }
+        let rows = &self.players.lookup.rows;
+        let client = &self.players.lookup.client_region;
+        let mut pick = None;
+        let width = ui.available_width();
+        let columns = search_columns(width);
+        let size = ((width - 10. * (columns - 1) as f32) / columns as f32) as i32;
+        let now = chrono::Local::now();
+        ui.scroll().fill().gap(8).children(|ui| {
+            for (row, cards) in rows.chunks(columns).zip(cards.chunks(columns)) {
+                ui.row().gap(10).children(|ui| {
+                    for (h, card) in row.iter().zip(cards) {
+                        let current = client.as_ref().map_or(h.source == "当前区服", |c| {
+                            core_model::same_platform(c, &h.region)
+                        });
+                        let t = ui.theme();
+                        let (_, response) = ui.row().w(size).h(58).p(8).gap(7).items_center()
+                            .rounded(8).border(1, t.border).bg(t.surface)
+                            .hover(|s| s.bg(t.muted).border(1, t.accent))
+                            .children_with_response(|ui| {
+                                if let Some(id) = card.profile_icon_id.filter(|&id| id > 0) {
+                                    self.icons.profile_icon(ui, id, 40);
+                                } else {
+                                    ui.row().w(40).h(40).rounded(8).bg(t.muted).children(|_| {});
+                                }
+                                ui.column().w_fill().gap(3).children(|ui| {
+                                    ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                        let (name, tag) = h.label.split_at(h.label.find(['#','＃']).unwrap_or(h.label.len()));
+                                        ui.text(name).font_bold().text_size(14).w_fill().truncate();
+                                        if !tag.is_empty() { ui.text(tag).muted().text_size(12); }
+                                        ui.row().rounded(4).p(2).bg(if current { t.accent.alpha(0.16) } else { t.muted })
+                                            .children(|ui| { ui.text(crate::region_label(&h.region)).text_size(11); });
+                                    });
+                                    ui.row().gap(5).items_center().children(|ui| {
+                                        if card.private == Some(true) {
+                                            ui.row().rounded(4).p(2).bg(t.danger.alpha(0.12)).children(|ui| {
+                                                ui.text("生涯隐藏").text_color(t.danger).text_size(11);
+                                            });
+                                        }
+                                        if let Some(level) = card.level.filter(|&v| v > 0) {
+                                            ui.text(format!("Lv. {level}")).muted().text_size(12);
+                                        }
+                                        if let Some(time) = card.last_game_date.and_then(|v| last_active(v, now)) {
+                                            ui.text(time).muted().text_size(12);
+                                        }
+                                    });
+                                });
+                                for &id in card.top_champions.iter().filter(|&&id| id > 0).take(3) {
+                                    self.icon(ui, "champion", id, 26);
+                                }
+                            });
+                        if response.clicked() { pick = Some(h.clone()); }
+                    }
+                });
             }
         });
         if let Some(h) = pick {
@@ -872,6 +1033,7 @@ fn player_lookup_remote_view() -> Result<()> {
     assert_eq!(v.0.queries[1], "测试！#00A");
     let p = lookup::Player {
         puuid: "never-met".into(),
+        profile_icon_id: None, level: Some(32), private: None, last_game_date: None,
         platform: "HN1".into(),
         riot_name: "远方#00A".into(),
         source: lookup::Source::Friend,
@@ -890,7 +1052,7 @@ fn player_lookup_remote_view() -> Result<()> {
         warning: None,
     });
     assert_eq!(l.rows.len(), 1);
-    click!("好友");
+    click!("#00A");
     assert_eq!(v.0.players.lookup.chosen.as_ref().unwrap().id, "never-met");
     assert!(v.0.games.is_empty() && v.0.profile.is_none());
     for (error, label) in [
@@ -1189,6 +1351,7 @@ fn cn_search_scope_and_cache() {
     l.merge(lookup::Results {
         players: ["HN1", "GZ100", "CN_HN1"].map(|platform| lookup::Player {
             platform: platform.into(),
+            profile_icon_id: None, level: None, private: None, last_game_date: None,
             puuid: "shared".into(),
             riot_name: "旅人#001".into(),
             source: lookup::Source::Alias,
@@ -1202,4 +1365,69 @@ fn cn_search_scope_and_cache() {
     }
     assert_eq!(saved[&("shared".into(), "HN1".into())], "当前区服");
     assert_eq!(saved[&("shared".into(), "GZ100".into())], "跨区");
+}
+
+#[test]
+fn search_grid_and_previews() -> Result<()> {
+    assert_eq!((search_columns(719.), search_columns(720.)), (1, 2));
+    let now = chrono::Local::now();
+    assert_eq!(last_active(0, now), None);
+    assert_eq!(last_active(now.timestamp_millis()+60000, now), None);
+    assert_eq!(last_active((now - chrono::Duration::hours(3)).timestamp_millis(), now).as_deref(), Some("3小时前"));
+    let mut app = Dashboard::demo_fixture()?;
+    app.apply_events([BridgeEvent::Account("owner".into())]);
+    let tabs = &mut app.players;
+    tabs.lookup.merge(lookup::Results {
+        players: vec![lookup::Player {
+            platform: "HN1".into(), puuid: "one".into(), riot_name: "昵称#123".into(),
+            source: lookup::Source::Name, profile_icon_id: Some(12), level: Some(1),
+            private: None, last_game_date: None,
+        }],
+        warning: None,
+    });
+    let h = tabs.lookup.rows[0].clone();
+    let cache = &mut tabs.previews;
+    assert_eq!(cache.card(&h).level, Some(1));
+    cache.begin("昵称");
+    assert!(cache.request(&h, Some(true)).is_none());
+    assert!(cache.request(&h, None).is_some());
+    assert!(cache.request(&h, None).is_none());
+    let key = (core_model::canonical_platform_key(&h.region),h.id.clone());
+    cache.defer(key.clone(), queue_retry());
+    assert!(!cache.requested.contains(&key));
+    assert!(cache.request(&h, None).is_none());
+    cache.defer(key, std::time::Instant::now());
+    assert!(cache.request(&h, None).is_some());
+    cache.begin("昵称#123");
+    assert!(cache.request(&h, None).is_some());
+    tabs.receive_previews(std::iter::once(league_bridge::SearchEvent::SearchPreview(
+        league_bridge::SearchCardPreview {
+            platform: "hn1".into(), puuid: "one".into(), level: Some(99),
+            last_game_date: Some(1700000000), top_champions: vec![1,2,3], ..Default::default()
+        }
+    )));
+    let card = tabs.previews.card(&h);
+    assert_eq!((card.profile_icon_id, card.level, card.top_champions), (Some(12), Some(99), vec![1,2,3]));
+    let mut changed = h.clone();
+    let player = changed.online.as_mut().unwrap();
+    player.last_game_date = Some(1700000001000);
+    assert_eq!(tabs.previews.card(&changed).last_game_date, Some(1700000001000));
+    changed.online.as_mut().unwrap().private = Some(true);
+    for row in [&changed, &h] {
+        let hidden = tabs.previews.card(row);
+        assert_eq!((hidden.private, hidden.last_game_date), (Some(true), None));
+        assert!(hidden.top_champions.is_empty());
+    }
+    tabs.previews.cards.clear();
+    tabs.receive_previews(std::iter::once(league_bridge::SearchEvent::SearchPreview(
+        league_bridge::SearchCardPreview {
+            platform: "HN1".into(), puuid: "one".into(), private: Some(true),
+            last_game_date: Some(1700000000), top_champions: vec![7], ..Default::default()
+        }
+    )));
+    let hidden = tabs.previews.cards.values().next().unwrap();
+    assert!(hidden.last_game_date.is_none() && hidden.top_champions.is_empty());
+    app.apply_events([BridgeEvent::Account("other".into())]);
+    assert!(app.players.previews.cards.is_empty() && app.players.previews.requested.is_empty());
+    Ok(())
 }

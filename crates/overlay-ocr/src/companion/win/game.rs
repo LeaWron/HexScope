@@ -14,8 +14,6 @@ struct Tracking {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetCapture() -> HWND;
-    fn GetActiveWindow() -> HWND;
-    fn SetActiveWindow(hwnd: HWND) -> HWND;
     fn GetFocus() -> HWND;
     fn SetFocus(hwnd: HWND) -> HWND;
     fn TrackMouseEvent(event: *mut Tracking) -> i32;
@@ -75,9 +73,6 @@ impl Input {
             }
             if restore && GetForegroundWindow() == h {
                 SetForegroundWindow(self.target.get().win);
-            }
-            if restore && GetActiveWindow() == h {
-                SetActiveWindow(null_mut());
             }
         }
     }
@@ -142,10 +137,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 if let Some(input) = ptr.as_ref()
                     && GetCursorPos(&mut p) != 0
                     && ScreenToClient(h, &mut p) != 0
-                    && input.layout.borrow().needs_activation(p.x, p.y)
-                    && input.enable_activation(h)
                 {
-                    return MA_ACTIVATE as _;
+                    let activate = input.layout.borrow().needs_activation(p.x, p.y);
+                    if activate && input.enable_activation(h) {
+                        return MA_ACTIVATE as _;
+                    }
                 }
                 return MA_NOACTIVATE as _;
             }
@@ -174,14 +170,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     }
                 }
                 WM_LBUTTONDOWN => {
-                    if input.layout.borrow().search_at(x, y) {
-                        input.focus(h, true);
-                        return 0;
-                    }
                     let menu = input.layout.borrow().menu_open();
                     let hit = input.layout.borrow_mut().click(x, y);
+                    let field = hit.is_none() && input.layout.borrow().search_at(x, y);
+                    let typing =
+                        field || matches!(hit, Some(Event::OpenAddSlot | Event::OpenSlot(_)));
                     if menu {
-                        input.close_menu(h, true)
+                        if typing || hit == Some(Event::Moved) {
+                            // Transfer capture without returning focus to the game in between.
+                            if GetCapture() == h {
+                                ReleaseCapture();
+                            }
+                        } else {
+                            input.close_menu(h, true)
+                        }
                     } else if input.layout.borrow().menu_open() {
                         if !input.focused.get() {
                             input.focus(h, false)
@@ -205,21 +207,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         }
 
                         Some(e) => {
-                            if matches!(e, Event::OpenAddSlot | Event::OpenSlot(_)) {
+                            input.send(e);
+                            if typing {
                                 input.focus(h, true)
-                            }
-                            if matches!(
-                                e,
-                                Event::SearchBack
-                                    | Event::RemoveSlot(_)
-                                    | Event::SearchPick(_)
-                                    | Event::Hide
-                                    | Event::Collapsed(true)
-                            ) {
+                            } else if matches!(e, Event::Hide | Event::Collapsed(true)) {
                                 input.blur(h, true)
                             }
-                            input.send(e)
                         }
+                        None if field => input.focus(h, true),
                         None => {}
                     }
                     return 0;
@@ -254,9 +249,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 WM_KEYDOWN if input.focused.get() => {
                     if matches!(w, 8 | 13 | 27) {
                         input.send(Event::SearchKey(w as u8));
-                        if w == 27 {
-                            input.blur(h, true)
-                        }
                     }
                     return 0;
                 }
