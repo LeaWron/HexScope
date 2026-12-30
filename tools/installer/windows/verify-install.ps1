@@ -50,6 +50,7 @@ public static class StandardUser {
         return new Group { Sid=p, Attributes=attributes };
     }
     public static int Run(IntPtr source,string user,string exe,string encoded,string cwd) {
+        const int CREATE_NO_WINDOW = 0x08000000;
         var admin=Sid("S-1-5-32-544",0);
         var medium=Sid("S-1-16-8192",32);
         var owner=Sid(user,0);
@@ -60,7 +61,7 @@ public static class StandardUser {
             if(!CreateRestrictedToken(source,1,1,ref admin,0,IntPtr.Zero,0,IntPtr.Zero,out token) ||
                !SetTokenInformation(token,4,ref owner,IntPtr.Size) ||
                !SetTokenInformation(token,25,ref medium,Marshal.SizeOf<Group>()+12) ||
-               !CreateProcessAsUser(token,exe,args,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,cwd,ref startup,out var child))
+               !CreateProcessAsUser(token,exe,args,IntPtr.Zero,IntPtr.Zero,false,CREATE_NO_WINDOW,IntPtr.Zero,cwd,ref startup,out var child))
                 throw new Win32Exception();
             CloseHandle(child.Thread);
             try {
@@ -144,6 +145,13 @@ $shell = New-Object -ComObject Shell.Application
 function Assert-Condition($Condition, $Reason) {
     if (!$Condition) { throw $Reason }
 }
+function Start-InstallerProcess([string]$Path, [string]$Arguments = '') {
+    # Preserve NSIS's raw argument tail, including unquoted paths with spaces.
+    $start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Path).Path,$Arguments)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    return [Diagnostics.Process]::Start($start)
+}
 function Invoke-Setup($Path, [string]$Arguments, [int]$ExpectedExit = 0, [string]$Scenario = 'silent') {
     $context = "$Scenario line=$($MyInvocation.ScriptLineNumber) package=$(Split-Path $Path -Leaf) expected=$ExpectedExit"
     Write-Host "Setup $context"
@@ -155,7 +163,7 @@ function Invoke-Setup($Path, [string]$Arguments, [int]$ExpectedExit = 0, [string
             $diagnostic = [IO.Path]::GetTempFileName()
             $env:HEXSCOPE_PRECHECK_LOG = $diagnostic
         }
-        $proc = Start-Process -FilePath (Resolve-Path -LiteralPath $Path).Path -ArgumentList $Arguments -PassThru
+        $proc = Start-InstallerProcess $Path $Arguments
         if (!$proc.WaitForExit(180000)) {
             $proc.Kill()
             throw "Timeout $context"
@@ -308,6 +316,7 @@ function Invoke-InstalledOcr([string]$Stage, [string]$Case = 'installed_cpu') {
         $start = [Diagnostics.ProcessStartInfo]::new($probeExe)
         $start.WorkingDirectory = $root
         $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
         $start.RedirectStandardInput = $true
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
@@ -316,7 +325,17 @@ function Invoke-InstalledOcr([string]$Stage, [string]$Case = 'installed_cpu') {
         foreach ($arg in '--ignored','--exact',$filter,'--format','pretty') {
             $start.ArgumentList.Add($arg)
         }
-        $proc = [Diagnostics.Process]::Start($start)
+        try {
+            $proc = [Diagnostics.Process]::Start($start)
+        } catch {
+            $cause = $_.Exception.GetBaseException()
+            $code = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode } else { 'N/A' }
+            $details = foreach ($path in $probeExe,$root) {
+                try { "$path SDDL=$((Get-Acl -LiteralPath $path -ErrorAction Stop).Sddl)" }
+                catch { "$path SDDL unavailable: $($_.Exception.Message)" }
+            }
+            throw "OCR $Stage ($filter) start failed: $($cause.Message) NativeErrorCode=$code`n$($details -join [Environment]::NewLine)"
+        }
         try {
             $proc.StandardInput.Close()
             $outTask = $proc.StandardOutput.ReadToEndAsync()
@@ -829,7 +848,7 @@ function Invoke-Wizard($ExpectedRoot, [switch]$Custom, $Package = $UpgradeSetup,
     $linked = $false
     $altered = $false
     $expectedExit = 0
-    $proc = Start-Process -FilePath (Resolve-Path -LiteralPath $Package).Path -PassThru
+    $proc = Start-InstallerProcess $Package
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $edited = $false
     $stage = 'welcome'
@@ -1015,6 +1034,7 @@ function Test-ReleaseLayout {
         $start = [Diagnostics.ProcessStartInfo]::new("$root\Update-$seq\Update.exe",'--check-installation')
         $start.WorkingDirectory = $root
         $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
         $start.RedirectStandardOutput = $true
         $proc = [Diagnostics.Process]::Start($start)
         try {
@@ -1122,6 +1142,7 @@ function Test-ReleaseWindow {
     Assert-Absent $temp
     $start = [Diagnostics.ProcessStartInfo]::new($app)
     $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
     $start.WorkingDirectory = $root
     foreach ($var in 'LOCALAPPDATA','APPDATA') {
         $start.Environment[$var] = [IO.Directory]::CreateDirectory("$temp\$var").FullName
@@ -1583,13 +1604,24 @@ foreach ($mode in 'quiet','default','purge','linked') {
         $entry.QuietUninstallString -ceq ('"'+$exe+'" /S')) 'Unexpected HKCU uninstall commands'
     Assert-Invoker $exe
     if ($mode -eq 'quiet') {
-        $process = Start-Process -FilePath $entry.UninstallString.Trim('"') -ArgumentList '/S' -Wait -PassThru
+        # NSIS relaunches from TEMP. Keep Start-Process -Wait for the entire process tree.
+        $command = {
+            $proc = Start-Process -FilePath $env:HEXSCOPE_UNINSTALLER -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop
+            exit $proc.ExitCode
+        }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command.ToString()))
+        $start = [Diagnostics.ProcessStartInfo]::new("$PSHOME\pwsh.exe","-NoProfile -NonInteractive -EncodedCommand $encoded")
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.Environment['HEXSCOPE_UNINSTALLER'] = $entry.UninstallString.Trim('"')
+        $process = [Diagnostics.Process]::Start($start)
+        $process.WaitForExit()
         Assert-Condition ($process.ExitCode -eq 0) 'Registered silent uninstall failed'
     } else {
         # Run the registered image from a copy to keep the UI process ID stable.
         $copy = Join-Path $env:TEMP ("uninstall-" + [guid]::NewGuid() + '.exe')
         [IO.File]::Copy($entry.UninstallString.Trim('"'),$copy,$false)
-        $process = Start-Process -FilePath $copy -ArgumentList "_?=$defaultRoot" -PassThru
+        $process = Start-InstallerProcess $copy "_?=$defaultRoot"
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $confirmed = $false
         $rejected = $false
