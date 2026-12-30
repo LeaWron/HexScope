@@ -160,7 +160,7 @@ public sealed class DetachedProcess {
     },TaskCreationOptions.LongRunning);
 
     public static DetachedProcess Run(string exe,string arguments,string cwd,int timeout) {
-        const int DETACHED_PROCESS=8, STARTF_USESTDHANDLES=0x100;
+        const int CREATE_NO_WINDOW=0x08000000, STARTF_USESTDHANDLES=0x100;
         var timer=Stopwatch.StartNew();
         int Remaining() => (int)Math.Max(0L,timeout-timer.ElapsedMilliseconds);
         var sa=new Security { Size=Marshal.SizeOf<Security>(), Inherit=1 };
@@ -175,7 +175,7 @@ public sealed class DetachedProcess {
             var start=new Startup { Size=Marshal.SizeOf<Startup>(), Flags=STARTF_USESTDHANDLES,
                 Input=input.DangerousGetHandle(), Output=writer.DangerousGetHandle(), Error=errWriter.DangerousGetHandle() };
             var args=new StringBuilder("\""+exe+"\" "+arguments);
-            if (!CreateProcessW(exe,args,IntPtr.Zero,IntPtr.Zero,true,DETACHED_PROCESS,IntPtr.Zero,cwd,ref start,out var child))
+            if (!CreateProcessW(exe,args,IntPtr.Zero,IntPtr.Zero,true,CREATE_NO_WINDOW,IntPtr.Zero,cwd,ref start,out var child))
                 throw Error("CreateProcessW "+exe);
             try {
                 input.Dispose(); writer.Dispose(); errWriter.Dispose();
