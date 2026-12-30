@@ -2223,7 +2223,7 @@ mod tests {
         work.context.card_stats.insert(
             2116,
             metaui::tactics::CardStats {
-                overall: "总榜数据".into(),
+                overall: "整局数据".into(),
                 ..Default::default()
             },
         );
@@ -2243,7 +2243,7 @@ mod tests {
                     .text
                     .starts_with("第1名 · 首选\n第1轮 A #37 · 选2.4% · 胜45.7%(")
             );
-            assert!(bars[1].text.ends_with(" · 16.0万\n总榜数据"));
+            assert!(bars[1].text.ends_with(" · 16.0万\n整局数据"));
             assert!(bars[1].preferred && !bars[2].preferred && !bars[2].text.contains("首选"));
             let bottom = if n == 3 { 182. } else { 170. };
             assert!(bars.iter().all(|b| (b.y * 1080.).round() == bottom));
@@ -2717,7 +2717,7 @@ mod tests {
         work.context.card_stats.insert(
             12,
             metaui::tactics::CardStats {
-                overall: "总榜 S #1 · 选4.1% · 胜55.0%(+5.0%)\n金色 1/3 · 100场".into(),
+                overall: "整局 S #1 · 选4.1% · 胜55.0%(+5.0%)\n金色 1/3 · 100场".into(),
                 ..Default::default()
             },
         );

@@ -121,8 +121,17 @@ impl Target {
     }
     fn read(self, screen: &mut Screen) -> R<(Vec<OcrLine>, bool)> {
         let [x, y, w, h] = crop(self.w, self.h).ok_or("游戏窗口尺寸不支持")?;
-        let pixels = self.region([x, y, w, h])?;
-        let shop = super::shop_strip(self.h, w, &pixels, w, h);
+        let top = super::shop_top(self.h);
+        let mut pixels = self.region([0, top, self.w, y + h - top])?;
+        let shop = super::shop_strip(self.h, self.w, &pixels);
+        // Repack only the original card crop in place for OCR and face sampling.
+        let stride = self.w as usize * 4;
+        let row = w as usize * 4;
+        for i in 0..h as usize {
+            let start = ((y - top) as usize + i) * stride + x as usize * 4;
+            pixels.copy_within(start..start + row, i * row);
+        }
+        pixels.truncate(row * h as usize);
         let mut lines = screen.pipe.read(w as _, h as _, &pixels)?;
         self.uncovered()?;
         screen.face.update(w as usize, h as usize, &pixels, &lines);

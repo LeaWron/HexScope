@@ -13,7 +13,7 @@ Name "${PRODUCT}"
 Caption "${PRODUCT} ${APP_VERSION} 安装程序"
 OutFile "${OUTPUT_FILE}"
 ; Leave INSTDIR empty until .onInit unless NSIS supplied /D=.
-RequestExecutionLevel admin
+RequestExecutionLevel user
 ManifestSupportedOS all
 VIProductVersion "${FIXED_VERSION}"
 VIFileVersion "${FIXED_VERSION}"
@@ -64,7 +64,7 @@ Page custom ShortcutPage ShortcutLeave
 !define MUI_FINISHPAGE_RUN_FUNCTION Launch
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishShow
 !insertmacro MUI_PAGE_FINISH
-!insertmacro MUI_UNPAGE_CONFIRM
+UninstPage custom un.Confirm un.ConfirmLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
@@ -96,7 +96,14 @@ Var ownsNotice
 Var oldRuntime
 Var objectId
 
-Var root64
+Var programsRoot
+Var userSid
+Var sidText
+Var securityKind
+Var securityMode
+Var legacyImage
+Var legacyPath
+Var legacyPending
 Var registered
 Var reason
 Var recommended
@@ -107,47 +114,19 @@ Function FinishShow
   System::Call 'user32::SetWindowLongW(p "$mui.FinishPage.Run", i -12, i 1203)'
 FunctionEnd
 
-; x86 STARTUPINFO and PROCESS_INFORMATION. Never fall back to our token.
 Function Launch
   IfSilent end
   StrCmp $committed 1 0 end
   Call Registration
   IfErrors end
   StrCmpS $registered $INSTDIR 0 end
-  System::Call 'user32::GetShellWindow() p.r0'
-  StrCmp $0 0 end
-  System::Call 'user32::GetWindowThreadProcessId(p r0,*i .r1) i.r2'
-  StrCmp $2 0 end
-  System::Call 'kernel32::OpenProcess(i 0x1000,i 0,i r1) p.r2'
-  StrCmp $2 0 end
-  System::Call 'advapi32::OpenProcessToken(p r2,i 11,*p .r3) i.r4'
-  System::Call 'kernel32::CloseHandle(p r2)'
-  StrCmp $4 1 0 end
-  System::Call 'advapi32::GetTokenInformation(p r3,i 20,*i .r4,i 4,*i .r5) i.r6'
-  StrCmp $6 1 0 close
-  StrCmp $4 0 0 close
-  System::Call 'userenv::CreateEnvironmentBlock(*p .r5,p r3,i 0) i.r6'
-  StrCmp $6 1 0 close
-  System::Call 'kernel32::GlobalAlloc(i 64,i 84) p.r6'
-  StrCmp $6 0 cleanup
-  System::Call '*$6(i 68)'
-  IntOp $7 $6 + 68
-  System::Call 'advapi32::CreateProcessWithTokenW(p r3,i 0,w "$registered\LolHelper.exe",p 0,i 0x400,p r5,w "$registered",p r6,p r7) i.r8'
-  StrCmp $8 1 0 free
-  System::Call '*$7(p .r8,p .r9)'
-  System::Call 'kernel32::CloseHandle(p r8)'
-  System::Call 'kernel32::CloseHandle(p r9)'
-free:
-  System::Call 'kernel32::GlobalFree(p r6)'
-cleanup:
-  System::Call 'userenv::DestroyEnvironmentBlock(p r5)'
-close:
-  System::Call 'kernel32::CloseHandle(p r3)'
+  SetOutPath "$INSTDIR"
+  Exec '"$INSTDIR\LolHelper.exe"'
 end:
 FunctionEnd
 
 Function ShortcutPage
-  !insertmacro MUI_HEADER_TEXT "快捷方式" "选择要为所有用户创建的快捷方式。"
+  !insertmacro MUI_HEADER_TEXT "快捷方式" "选择要创建的快捷方式"
   nsDialogs::Create 1018
   Pop $0
   StrCmp $0 error 0 +2
@@ -172,7 +151,7 @@ FunctionEnd
 !macro loadLink id folder
   StrCpy $${id}Want 1
   ${If} $previous != ""
-    ReadRegStr $${id}Old HKLM "${KEY}" "${id}Stamp"
+    ReadRegStr $${id}Old HKCU "${KEY}" "${id}Stamp"
     StrCpy $stamp $${id}Old
     StrCpy $linkPath "${folder}\$sourceLink"
     Call InspectLink
@@ -180,29 +159,229 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro validateVolume path failure
+  StrCpy $reason "请选择本地固定盘的绝对路径，长度不超过 210 个字符。"
+  StrLen $0 ${path}
+  IntCmp $0 210 +1 +1 ${failure}
+  StrCpy $0 ${path} 2 1
+  StrCmpS $0 ":\" 0 ${failure}
+  StrCpy $0 ${path} 1
+  System::Call 'kernel32::FindStringOrdinal(i 0x400000,w "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",i -1,w r0,i 1,i 0) i.r1'
+  StrCmp $1 -1 ${failure}
+  StrCpy $0 ${path} 3
+  System::Call 'kernel32::GetDriveTypeW(w r0) i.r1'
+  StrCmp $1 3 0 ${failure}
+  StrCpy $1 ${path} 2
+  System::Call 'kernel32::QueryDosDeviceW(w r1, w .r2, i ${NSIS_MAX_STRLEN}) i.r3'
+  StrCmp $3 0 ${failure}
+  StrCpy $2 $2 8
+  StrCmp $2 "\Device\" 0 ${failure}
+  StrCpy $reason "磁盘必须支持文件访问权限（如 NTFS）。"
+  System::Call 'kernel32::GetVolumeInformationW(w r0,p 0,i 0,p 0,p 0,*i .r2,p 0,i 0) i.r1'
+  StrCmp $1 1 0 ${failure}
+  IntOp $2 $2 & 8
+  StrCmp $2 8 0 ${failure}
+!macroend
+
+; $9 carries the wait result through handle cleanup.
+!macro waitLegacy handle cleanup
+  System::Call 'kernel32::WaitForSingleObject(p ${handle},i -1) i.r8'
+  StrCmp $8 0 0 ${cleanup}
+  System::Call 'kernel32::GetExitCodeProcess(p ${handle},*i .r8) i.r2'
+  StrCmp $2 1 0 ${cleanup}
+  StrCmp $8 0 +3
+  StrCpy $9 failed
+  Goto ${cleanup}
+  StrCpy $9 ok
+!macroend
+
+; Keep the process handle until its temporary NSIS child has been identified.
+; SHELLEXECUTEINFOW is 60 bytes in the x86 installer.
+Function RunLegacy
+  System::Call 'shlwapi::SHStrDupW(w "runas",*p .r0) i.r4'
+  StrCmp $4 0 0 failed
+  System::Call 'shlwapi::SHStrDupW(w "$legacyPath\Uninstall.exe",*p .r1) i.r4'
+  StrCmp $4 0 0 failed
+  System::Call 'shlwapi::SHStrDupW(w "/S",*p .r2) i.r4'
+  StrCmp $4 0 0 failed
+  System::Call '*(i 60,i 0x540,p $HWNDPARENT,p r0,p r1,p r2,p 0,i 1,p 0,p 0,p 0,p 0,i 0,p 0,p 0) p.r3'
+  StrCmp $3 0 failed
+  System::Call 'shell32::ShellExecuteExW(p r3) i.r4'
+  ; Release only once the shell has started the verified image.
+  System::Call 'kernel32::CloseHandle(p "$legacyImage")'
+  System::Call 'kernel32::CloseHandle(p "$targetHandle")'
+  System::Call 'ole32::CoTaskMemFree(p r0)'
+  System::Call 'ole32::CoTaskMemFree(p r1)'
+  System::Call 'ole32::CoTaskMemFree(p r2)'
+  IntOp $5 $3 + 56
+  System::Call '*$5(p .r6)'
+  System::Free $3
+  StrCmp $4 1 0 failed
+  StrCpy $9 wait
+  StrCmp $6 0 failed
+  System::Call 'kernel32::GetProcessId(p r6) i.r7'
+  StrCmp $7 0 finish
+  !insertmacro waitLegacy r6 finish
+  StrCpy $9 wait
+  System::Call 'kernel32::CreateToolhelp32Snapshot(i 2,i 0) p.r0'
+  StrCmp $0 -1 finish
+  System::Alloc 556
+  Pop $1
+  StrCmp $1 0 closeSnapshot
+  System::Call '*$1(i 556)'
+  System::Call 'kernel32::Process32FirstW(p r0,p r1) i.r2'
+  StrCmp $2 1 0 freeEntry
+scan:
+  System::Call '*$1(i,i,i .r3,i,i,i,i .r4)'
+  StrCmp $4 $7 0 next
+  ; SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+  System::Call 'kernel32::OpenProcess(i 0x101000,i 0,i r3) p.r5'
+  StrCmp $5 0 freeEntry
+  !insertmacro waitLegacy r5 closeChild
+closeChild:
+  System::Call 'kernel32::CloseHandle(p r5)'
+  StrCmp $9 ok 0 freeEntry
+  StrCpy $9 wait
+next:
+  System::Call 'kernel32::Process32NextW(p r0,p r1) i.r2 ?e'
+  Pop $3
+  StrCmp $2 1 scan
+  ; ERROR_NO_MORE_FILES. A short-lived child may already have exited.
+  StrCmp $3 18 0 freeEntry
+  StrCpy $9 ok
+freeEntry:
+  System::Free $1
+closeSnapshot:
+  System::Call 'kernel32::CloseHandle(p r0)'
+finish:
+  System::Call 'kernel32::CloseHandle(p r6)'
+  StrCmp $9 ok 0 failed
+  ClearErrors
+  Return
+failed:
+  SetErrors
+FunctionEnd
+
+Function DetectLegacy
+  StrCpy $legacyPending 0
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000002,w "${KEY}",i 0,i 0x101,*p .r0) i.r1'
+  StrCmp $1 2 done
+  StrCmp $1 0 0 failed
+  System::Call 'advapi32::RegCloseKey(p r0)'
+  IfSilent failed
+  ClearErrors
+  ReadRegStr $legacyPath HKLM "${KEY}" "InstallLocation"
+  ReadRegStr $oldVersion HKLM "${KEY}" "DisplayVersion"
+  ReadRegStr $oldSeq HKLM "${KEY}" "BuildSeq"
+  IfErrors failed
+  StrCmp $legacyPath "" failed
+  StrCpy $legacyPending 1
+  Call CheckUpgrade
+  IfErrors 0 done
+  MessageBox MB_ICONSTOP "无法核实旧版信息或安装包版本过低，请下载最新安装包。"
+  SetErrorLevel 3
+  Abort
+failed:
+  MessageBox MB_ICONSTOP "请先在 Windows 已安装的应用中卸载旧版 HexScope，再重新安装。" /SD IDOK
+  SetErrorLevel ${FAILURE}
+  Abort
+done:
+  ClearErrors
+FunctionEnd
+
+Function LegacyInstall
+  ClearErrors
+  ReadRegStr $0 HKLM "${KEY}" "UninstallString"
+  ReadRegStr $1 HKLM "${KEY}" "Owner"
+  ReadRegStr $2 HKLM "${KEY}" "InstallLocation"
+  ReadRegStr $3 HKLM "${KEY}" "DisplayVersion"
+  ReadRegStr $4 HKLM "${KEY}" "BuildSeq"
+  IfErrors failed
+  StrCmpS $1 "LolHelper.Archive.1" 0 failed
+  StrCmpS $2 $legacyPath 0 failed
+  StrCmpS $3 $oldVersion 0 failed
+  StrCmpS $4 $oldSeq 0 failed
+  StrCmpS $0 '"$legacyPath\Uninstall.exe"' 0 failed
+  !insertmacro validateVolume $legacyPath failed
+  GetFullPathName $0 "$legacyPath"
+  StrCmpS $0 $legacyPath 0 failed
+  ${GetParent} "$legacyPath" $R3
+  ClearErrors
+  Call PinAncestors
+  IfErrors failed
+  StrCpy $R3 $legacyPath
+  Call Pin
+  IfErrors failed
+  StrCpy $securityKind 16
+  StrCpy $securityMode 5
+  Call SecureObject
+  IfErrors failed
+  StrCpy $R3 "$legacyPath\Uninstall.exe"
+  System::Call 'kernel32::CreateFileW(w "$R3",i 128,i 1,p 0,i 3,i 0x00200000,p 0) p.r0'
+  StrCmp $0 -1 failed
+  StrCpy $legacyImage $0
+  StrCpy $securityKind 0
+  Call SecureObject
+  IfErrors failed
+  MessageBox MB_YESNO|MB_ICONQUESTION "卸载旧版需要管理员授权。将保留战绩和设置。$\r$\n现在卸载 $legacyPath 中的旧版？" IDNO cancel
+  StrCpy $9 launch
+  Call RunLegacy
+  IfErrors 0 verify
+  StrCmp $9 wait waitError
+  StrCmp $9 failed exitError
+  MessageBox MB_ICONSTOP "无法启动旧版卸载程序，请重新安装并允许管理员授权。"
+  Goto cancel
+verify:
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000002,w "${KEY}",i 0,i 0x101,*p .r0) i.r1'
+  StrCmp $1 2 done
+  StrCmp $1 0 0 failed
+  System::Call 'advapi32::RegCloseKey(p r0)'
+  MessageBox MB_ICONSTOP "旧版安装登记仍存在，请在 Windows 已安装的应用中卸载旧版后重试。"
+  Goto cancel
+waitError:
+  MessageBox MB_ICONSTOP "无法等待旧版卸载程序完成，请检查卸载状态后重试。"
+  Goto cancel
+exitError:
+  MessageBox MB_ICONSTOP "旧版卸载失败（退出码 $8），请退出 HexScope 后重试。"
+  Goto cancel
+failed:
+  MessageBox MB_ICONSTOP "无法核实旧版安装，请在 Windows 已安装的应用中卸载旧版后重试。"
+cancel:
+  SetErrorLevel ${FAILURE}
+  Abort
+done:
+  ClearErrors
+FunctionEnd
+
 !macro initialize prefix callback
 Function ${callback}
   !insertmacro step 4
   SetRegView 64
-  SetShellVarContext all
+  SetShellVarContext current
   ${IfNot} ${RunningX64}
     SetErrorLevel ${FAILURE}
     Abort
   ${EndIf}
-  ; Read the native view even in the x86 installer.
-  ClearErrors
+  StrCpy $programsRoot "$LOCALAPPDATA\Programs"
   !insertmacro step 5
-  ReadRegStr $root64 HKLM "Software\Microsoft\Windows\CurrentVersion" "ProgramFilesDir"
-  IfErrors badRoot
-  StrCmp $root64 "" badRoot
-  System::Call 'kernel32::GetFileAttributesW(w "$root64") i.r0'
-  IntOp $0 $0 & 0x410
-  IntCmp $0 16 rootOK badRoot badRoot
-badRoot:
-  MessageBox MB_ICONSTOP "无法访问系统的 64 位程序目录。$\r$\n$root64" /SD IDOK
+  System::Alloc 80
+  Pop $0
+  StrCmp $0 0 tokenError
+  System::Call 'advapi32::GetTokenInformation(p -4,i 1,p r0,i 80,*i .r1) i.r2'
+  StrCmp $2 1 0 tokenError
+  System::Call '*$0(p .r1)'
+  StrCpy $userSid $1
+  System::Call 'advapi32::ConvertSidToStringSidW(p r1,*p .r2) i.r3'
+  StrCmp $3 1 0 tokenError
+  System::Call 'kernel32::lstrcpynW(w .r1,p r2,i 128)'
+  StrCpy $sidText $1
+  System::Call 'kernel32::LocalFree(p r2)'
+  Goto tokenOK
+tokenError:
+  MessageBox MB_ICONSTOP "无法读取当前用户，请重新登录后重试。" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
-rootOK:
+tokenOK:
   !insertmacro step 6
   Call ${prefix}Registration
   IfErrors 0 loaded
@@ -213,6 +392,8 @@ loaded:
   StrCpy $previous $registered
 !if "${prefix}" == ""
   !insertmacro step 7
+  StrCmp $previous "" 0 +2
+  Call DetectLegacy
   StrCpy $directoryText "选择盘根或父目录后会补上 HexScope。"
   StrCmp $previous "" +2
   StrCpy $directoryText "升级请保留原安装位置。$\r$\n$previous"
@@ -220,8 +401,8 @@ loaded:
   StrCpy $INSTDIR $previous
   StrCpy $sourceLink "${LINK}"
   ${If} $previous != ""
-    ReadRegStr $oldName HKLM "${KEY}" "DisplayName"
-    ReadRegStr $oldPublisher HKLM "${KEY}" "Publisher"
+    ReadRegStr $oldName HKCU "${KEY}" "DisplayName"
+    ReadRegStr $oldPublisher HKCU "${KEY}" "Publisher"
     ${If} $oldName == "${LEGACY}"
       StrCpy $sourceLink "${LEGACY}.lnk"
     ${EndIf}
@@ -274,10 +455,8 @@ occupiedOriginal:
   StrCpy $directoryText "新目录不可用，将在原位置升级。$\r$\n$previous"
   Goto ready
 fresh:
-  StrCpy $INSTDIR "$root64\HexScope"
-  IfSilent 0 +2
-  StrCpy $INSTDIR "$root64\LolHelper"
-  StrCpy $suggestionRoot $root64
+  StrCpy $INSTDIR "$programsRoot\HexScope"
+  StrCpy $suggestionRoot $programsRoot
   IfSilent ready
   Call Recommend
   StrCmp $recommended "" ready
@@ -332,19 +511,19 @@ Function ${prefix}Registration
   StrCpy $registered ""
   StrCpy $ownsNotice ""
   StrCpy $oldRuntime ""
-  System::Call 'advapi32::RegOpenKeyExW(p 0x80000002, w "${KEY}", i 0, i 0x20119, *p .r1) i.r0'
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "${KEY}", i 0, i 0x20119, *p .r1) i.r0'
   StrCmp $0 2 ok
   StrCmp $0 0 0 bad
   System::Call 'advapi32::RegCloseKey(p r1)'
-  ReadRegStr $oldRuntime HKLM "${KEY}" "OcrFileIds"
-  ReadRegStr $ownsNotice HKLM "${KEY}" "NoticeOwned"
+  ReadRegStr $oldRuntime HKCU "${KEY}" "OcrFileIds"
+  ReadRegStr $ownsNotice HKCU "${KEY}" "NoticeOwned"
   ClearErrors
-  ReadRegStr $registered HKLM "${KEY}" "InstallLocation"
+  ReadRegStr $registered HKCU "${KEY}" "InstallLocation"
   IfErrors bad
   StrCmp $registered "" bad
   StrCpy $reason "安装登记的 Owner 缺失或不匹配。"
   ClearErrors
-  ReadRegStr $0 HKLM "${KEY}" "Owner"
+  ReadRegStr $0 HKCU "${KEY}" "Owner"
   IfErrors bad
   StrCmpS $0 "LolHelper.Archive.1" ok
 bad:
@@ -363,27 +542,7 @@ Function ${prefix}Validate
   StrCmpS $registered $previous 0 invalid
   StrCpy $registrationOK 1
   StrCpy $suggestionRoot ""
-  StrCpy $reason "请选择本地固定盘的绝对路径，长度不超过 210 个字符。"
-  StrLen $0 $choice
-  IntCmp $0 210 +1 +1 invalid
-  StrCpy $0 $choice 2 1
-  StrCmpS $0 ":\" 0 invalid
-  StrCpy $0 $choice 1
-  System::Call 'kernel32::FindStringOrdinal(i 0x400000,w "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",i -1,w r0,i 1,i 0) i.r1'
-  StrCmp $1 -1 invalid
-  StrCpy $0 $choice 3
-  System::Call 'kernel32::GetDriveTypeW(w r0) i.r1'
-  StrCmp $1 3 0 invalid
-  StrCpy $1 $choice 2
-  System::Call 'kernel32::QueryDosDeviceW(w r1, w .r2, i ${NSIS_MAX_STRLEN}) i.r3'
-  StrCmp $3 0 invalid
-  StrCpy $2 $2 8
-  StrCmp $2 "\Device\" 0 invalid
-  StrCpy $reason "磁盘必须支持文件访问权限（如 NTFS）。"
-  System::Call 'kernel32::GetVolumeInformationW(w r0,p 0,i 0,p 0,p 0,*i .r2,p 0,i 0) i.r1'
-  StrCmp $1 1 0 invalid
-  IntOp $2 $2 & 8
-  StrCmp $2 8 0 invalid
+  !insertmacro validateVolume $choice invalid
 !if "${prefix}" == ""
   ${If} $previous != ""
   ${AndIf} $explicitPath == 1
@@ -437,7 +596,7 @@ reserved:
   Goto invalid
 ancestor:
   StrCpy $parent "$parent\$R1"
-  StrCmp $parent $WINDIR unsafe
+  StrCmp $parent $WINDIR notWritable
   System::Call 'kernel32::GetFileAttributesW(w "$parent") i.r0 ?e'
   Pop $1
   StrCmp $0 -1 missing
@@ -451,7 +610,7 @@ newParent:
   StrCmp $previous "" 0 unsafe
   StrCpy $R3 $parent
   Call ${prefix}CreatePrivate
-  StrCmp $0 1 0 unsafe
+  StrCmp $0 1 0 notWritable
 lockParent:
   StrCmp $commitPath 1 0 advance
   StrCpy $R3 $parent
@@ -459,6 +618,9 @@ lockParent:
   IfErrors unsafe
 advance:
   StrCmp $R0 "" appendLeaf component
+notWritable:
+  StrCpy $reason "所选目录需要管理员权限或无法写入，请改选其他目录。"
+  Goto invalid
 unsafe:
   StrCpy $reason "父目录不可访问、不是普通目录或包含重解析点。$\r$\n$parent"
   Goto invalid
@@ -472,12 +634,6 @@ appendLeaf:
 !endif
   StrCpy $reason "补全后的路径超过 210 个字符。"
   StrCpy $leaf HexScope
-!if "${prefix}" == ""
-  IfSilent legacyLeaf
-  StrCmp $explicitPath 1 0 +2
-legacyLeaf:
-  StrCpy $leaf LolHelper
-!endif
   StrCpy $R1 $leaf
   StrCpy $choice "$parent\$R1"
   StrLen $0 $choice
@@ -537,7 +693,7 @@ found:
   StrCpy $2 $2 "" 1
   Goto nextChar
 pathOK:
-  StrCpy $reason "无法访问此位置，请检查目录和权限。"
+  StrCpy $reason "所选目录需要管理员权限或无法写入，请改选其他目录。"
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0 ?e'
   Pop $1
 !if "${prefix}" == ""
@@ -597,16 +753,7 @@ FunctionEnd
 
 ; SECURITY_ATTRIBUTES for the 32-bit installer. Never reset an existing ACL.
 Function ${prefix}CreatePrivate
-  StrCpy $2 ""
-!if "${prefix}" == ""
-  StrCmp $R3 "$INSTDIR\.lh-stage\fixed" adminOwner
-  StrCmp $R3 $INSTDIR adminOwner
-  StrCmp $R3 "$INSTDIR\.lh-stage" 0 descriptor
-adminOwner:
-  StrCpy $2 "O:BA"
-descriptor:
-!endif
-  System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w "$2D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",i 1,*p .r4,p 0) i.r0'
+  System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sidText)",i 1,*p .r4,p 0) i.r0'
   StrCmp $0 1 0 finish
   System::Call '*(i 12,p r4,i 0) p.r5'
   StrCpy $0 0
@@ -697,10 +844,6 @@ invalid:
 FunctionEnd
 
 Function CheckUpgrade
-  ClearErrors
-  ReadRegStr $oldVersion HKLM "${KEY}" "DisplayVersion"
-  ReadRegStr $oldSeq HKLM "${KEY}" "BuildSeq"
-  IfErrors reject
   StrCpy $installedPart $oldSeq
   StrCpy $incomingPart "${BUILD_SEQ}"
   Call ComparePart
@@ -796,7 +939,6 @@ comparePrerelease:
   IfErrors reject decided
 decided:
   StrCmp $versionOrder 1 reject
-accept:
   ClearErrors
   Return
 reject:
@@ -841,6 +983,26 @@ Function DirectoryLeave
   StrCpy $R9 $choice
   Call Validate
   IfErrors rejected
+  ${If} $previous == ""
+    ; Check the closest existing parent before leaving the directory page.
+    StrCpy $R3 $parent
+probeParent:
+    StrLen $0 $R3
+    IntCmp $0 2 parentOK parentOK
+    System::Call 'kernel32::CreateFileW(w "$R3",i 4,i 7,p 0,i 3,i 0x02200000,p 0) p.r0 ?e'
+    Pop $1
+    StrCmp $0 -1 0 writable
+    StrCmp $1 2 higher
+    StrCmp $1 3 higher
+    MessageBox MB_ICONSTOP "所选目录需要管理员权限或无法写入，请改选其他目录。"
+    Goto stay
+higher:
+    ${GetParent} "$R3" $R3
+    Goto probeParent
+writable:
+    System::Call 'kernel32::CloseHandle(p r0)'
+parentOK:
+  ${EndIf}
   StrCmpS $R9 $choice done
   MessageBox MB_OKCANCEL|MB_ICONINFORMATION "确认安装到以下位置？$\r$\n$choice" IDOK done
   Goto stay
@@ -875,13 +1037,7 @@ FunctionEnd
   Goto ${fail}
 !macroend
 !macro verifyOriginal file count failure
-  ; v0.2.4 normalized the two binaries, but NSIS-created files may
-  ; retain the elevated installer's user SID. Never repair an original.
-!if ${count} <= 2
-  !insertmacro secure "$previous\${file}" 0 0 ${failure}
-!else
-  !insertmacro secure "$previous\${file}" 0 3 ${failure}
-!endif
+  !insertmacro secure "$previous\${file}" 0 ${failure}
 !macroend
 
 !macro inspectOriginal file count
@@ -947,7 +1103,7 @@ Var savedMoved
 !else if "${action}" == "extract"
   File "${INPUT_DIR}\${file}"
 !else if "${action}" == "normalize"
-  !insertmacro secure "$INSTDIR\.lh-stage\${file}" 0 1 failed
+  !insertmacro secure "$INSTDIR\.lh-stage\${file}" 0 failed
   StrCpy $newRuntime "$newRuntime$objectId"
 !else if "${action}" == "backup"
   !insertmacro step 4${count}
@@ -959,7 +1115,7 @@ Var savedMoved
     StrCmp $1 2 0 failed
   ${Else}
     StrCpy $securityKind 0
-    StrCpy $repairOwner 0
+    StrCpy $securityMode 0
 !ifdef UNINSTALL_BACKUP
     Call un.SecureObject
 !else
@@ -1149,7 +1305,7 @@ Var keepFixed
 ; from BuildSeq alone. RRF_SUBKEY_WOW6464KEY | RRF_RT_REG_SZ.
 !macro readUpdate name dest code
   ; Query stored bytes exactly. RegGetValueW can reserve an extra terminator.
-  System::Call 'advapi32::RegOpenKeyExW(p 0x80000002,w "${KEY}",i 0,i 0x101,*p .r3) i.r0'
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001,w "${KEY}",i 0,i 0x101,*p .r3) i.r0'
   StrCmp $0 0 0 failed
   System::Call 'advapi32::RegQueryValueExW(p r3,w "${name}",p 0,*i .r2,p 0,*i .r1) i.r0'
   System::Call 'advapi32::RegCloseKey(p r3)'
@@ -1162,7 +1318,7 @@ Var keepFixed
   IntCmp $1 42 +1 +1 failed
   !insertmacro step ${code}2
   ClearErrors
-  ReadRegStr ${dest} HKLM "${KEY}" "${name}"
+  ReadRegStr ${dest} HKCU "${KEY}" "${name}"
   IfErrors failed
   StrLen $2 ${dest}
   IntOp $2 $2 + 1
@@ -1178,7 +1334,7 @@ Var keepFixed
   ; Only registered, private, single-payload directories may be moved.
   StrCpy $R3 "$previous\Update-${seq}"
   StrCpy $securityKind 16
-  StrCpy $repairOwner 0
+  StrCpy $securityMode 0
   Call ${prefix}SecureObject
   IfErrors failed
   ClearErrors
@@ -1214,13 +1370,13 @@ Var keepFixed
     ; Verify the original ACL even when the running image is read-locked.
     StrCpy $R3 "$7"
     StrCpy $securityKind 0
-    StrCpy $repairOwner 4
+    StrCpy $securityMode 4
     Call ${prefix}SecureObject
     IfErrors failed
     StrCpy $7 "$R3"
 !else if "${prefix}" == ""
     ${If} $migrate == 1
-      !insertmacro secure "$7" 0 0 failed
+      !insertmacro secure "$7" 0 failed
       StrCpy $7 "$R3"
     ${EndIf}
 !endif
@@ -1289,18 +1445,18 @@ Var keepFixed
 
 !macro prepareUpdates prefix
   !insertmacro step 37
-  System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "FixedUpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
+  System::Call 'advapi32::RegGetValueW(p 0x80000001,w "${KEY}",w "FixedUpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
   ${If} $0 != 2
     !insertmacro readUpdate FixedUpdateSeq $fixedSeq 7
     StrCmp $fixedSeq "" failed
     !insertmacro readUpdate PendingFixedSeq $fixedPending 8
   ${Else}
-    System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "PendingFixedSeq",i 0x10002,p 0,p 0,p 0) i.r0'
+    System::Call 'advapi32::RegGetValueW(p 0x80000001,w "${KEY}",w "PendingFixedSeq",i 0x10002,p 0,p 0,p 0) i.r0'
     StrCmp $0 2 0 failed
   ${EndIf}
-  System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "UpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
+  System::Call 'advapi32::RegGetValueW(p 0x80000001,w "${KEY}",w "UpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
   ${If} $0 == 2
-    System::Call 'advapi32::RegGetValueW(p 0x80000002,w "${KEY}",w "PendingUpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
+    System::Call 'advapi32::RegGetValueW(p 0x80000001,w "${KEY}",w "PendingUpdateSeq",i 0x10002,p 0,p 0,p 0) i.r0'
     StrCmp $fixedSeq "" 0 failed
     !insertmacro step 90
     StrCmp $0 2 0 failed
@@ -1308,7 +1464,7 @@ Var keepFixed
     !insertmacro readUpdate UpdateSeq $currentUpdate 7
     !insertmacro readUpdate PendingUpdateSeq $pendingUpdate 8
     !insertmacro step 91
-    ReadRegStr $incomingPart HKLM "${KEY}" "BuildSeq"
+    ReadRegStr $incomingPart HKCU "${KEY}" "BuildSeq"
     IfErrors failed
     !insertmacro step 92
     StrCmpS $currentUpdate $incomingPart 0 failed
@@ -1366,9 +1522,7 @@ Var keepFixed
 !macroend
 
 ; Match the protected installer DACL exactly on directories. Files inherit
-; these three ACEs without OI/CI. Only the owner may need changing.
-Var securityKind
-Var repairOwner
+; these three ACEs without OI/CI. Never rewrite an existing ACL or owner.
 Var securityOK
 
 !macro checkAllow index sid mask
@@ -1385,26 +1539,28 @@ Var securityOK
   ${EndIf}
   IntCmp $6 ${mask} +1 releaseSD releaseSD
   IntOp $4 $4 + 8
+!if ${sid} == 0
+  System::Call 'advapi32::EqualSid(p r4,p "$userSid") i.r0'
+!else
   System::Call 'advapi32::IsWellKnownSid(p r4,i ${sid}) i.r0'
+!endif
   StrCmp $0 1 0 releaseSD
 !macroend
 
 !macro objectCheck prefix
 Function ${prefix}SecureObject
   StrCpy $securityOK 0
-  ; READ_CONTROL | FILE_READ_ATTRIBUTES, plus WRITE_OWNER for repairs.
+  ; READ_CONTROL | FILE_READ_ATTRIBUTES.
   StrCpy $0 0x20080
   StrCpy $1 3
   StrCmp $securityKind 16 +3
-  StrCmp $repairOwner 4 +2
+  StrCmp $securityMode 4 +2
   StrCpy $1 0
   ; Probe exclusive write access on the same no-follow handle.
   ${If} $migrate == 1
   ${AndIf} $securityKind == 0
     StrCpy $0 0x40020080
   ${EndIf}
-  StrCmp $repairOwner 1 0 +2
-  StrCpy $0 0xa0080
   System::Call 'kernel32::CreateFileW(w "$R3",i r0,i r1,p 0,i 3,i 0x02200000,p 0) p.r8'
   StrCmp $8 -1 denied
   System::Alloc 52
@@ -1442,35 +1598,18 @@ inspect:
   StrCmp $5 3 0 releaseSD
   !insertmacro checkAllow 0 22 0x1f01ff
   !insertmacro checkAllow 1 26 0x1f01ff
-  !insertmacro checkAllow 2 27 0x1200a9
+  ${If} $securityMode == 5
+    !insertmacro checkAllow 2 27 0x1200a9
+  ${Else}
+    !insertmacro checkAllow 2 0 0x1f01ff
+  ${EndIf}
   System::Call 'advapi32::IsWellKnownSid(p r1,i 22) i.r0'
   StrCmp $0 1 verified
   System::Call 'advapi32::IsWellKnownSid(p r1,i 26) i.r0'
   StrCmp $0 1 verified
-  ; Mode 3 accepts only the current process user in addition to SY/BA.
-  ; TOKEN_USER fits in 80 bytes (32-bit SID_AND_ATTRIBUTES + 68-byte SID).
-  ${If} $repairOwner == 3
-    System::Alloc 80
-    Pop $6
-    StrCmp $6 0 releaseSD
-    System::Call 'advapi32::GetTokenInformation(p -4,i 1,p r6,i 80,*i .r5) i.r0'
-    ${If} $0 == 1
-      System::Call '*$6(p .r7)'
-      System::Call 'advapi32::EqualSid(p r1,p r7) i.r0'
-    ${EndIf}
-    System::Free $6
-    StrCmp $0 1 verified releaseSD
-  ${EndIf}
-  StrCmp $repairOwner 2 verified
-  StrCmp $repairOwner 1 0 releaseSD
-  StrCpy $repairOwner 0
-  System::Call 'advapi32::ConvertStringSidToSidW(w "S-1-5-32-544",*p .r7) i.r0'
+  StrCmp $securityMode 5 releaseSD
+  System::Call 'advapi32::EqualSid(p r1,p "$userSid") i.r0'
   StrCmp $0 1 0 releaseSD
-  System::Call 'advapi32::SetSecurityInfo(p r8,i 1,i 1,p r7,p 0,p 0,p 0) i.r9'
-  System::Call 'kernel32::LocalFree(p r7) p'
-  StrCmp $9 0 0 releaseSD
-  System::Call 'kernel32::LocalFree(p r3) p'
-  Goto inspect
 verified:
   StrCpy $securityOK 1
 releaseSD:
@@ -1489,17 +1628,17 @@ FunctionEnd
 !insertmacro objectCheck ""
 !insertmacro objectCheck "un."
 
-!macro secure path kind repair failure
+!macro secure path kind failure
   StrCpy $R3 "${path}"
   StrCpy $securityKind ${kind}
-  StrCpy $repairOwner ${repair}
+  StrCpy $securityMode 0
   Call SecureObject
   IfErrors ${failure}
 !macroend
 
 Var oldIcon
 Var oldQuiet
-Section
+Section "Install"
   !insertmacro step 10
   Call Validate
   IfErrors pathError
@@ -1519,8 +1658,13 @@ validated:
     StrCpy $originalHandle $targetHandle
   ${EndIf}
   ${If} $previous != ""
+    ClearErrors
+    ReadRegStr $oldVersion HKCU "${KEY}" "DisplayVersion"
+    ReadRegStr $oldSeq HKCU "${KEY}" "BuildSeq"
+    IfErrors versionError
     Call CheckUpgrade
     IfErrors 0 accepted
+versionError:
     MessageBox MB_ICONSTOP "无法核实已安装版本，或安装包的版本或构建序号过低。" /SD IDOK
     SetErrorLevel 3
     Abort
@@ -1531,21 +1675,30 @@ accepted:
   ${If} $previous != ""
     ClearErrors
     !insertmacro step 23
-    ReadRegStr $0 HKLM "${KEY}" "UninstallString"
+    ReadRegStr $0 HKCU "${KEY}" "UninstallString"
     IfErrors stop
     StrCmpS $0 '"$previous\Uninstall.exe"' 0 stop
-    ; Mode 2 checks the old protected DACL without changing the owner.
     !insertmacro step 24
     ${If} $migrate == 1
-      !insertmacro secure "$previous" 16 0 stop
+      !insertmacro secure "$previous" 16 stop
       !insertmacro files inspectOriginal
       ClearErrors
-      ReadRegStr $oldIcon HKLM "${KEY}" "DisplayIcon"
-      ReadRegStr $oldQuiet HKLM "${KEY}" "QuietUninstallString"
+      ReadRegStr $oldIcon HKCU "${KEY}" "DisplayIcon"
+      ReadRegStr $oldQuiet HKCU "${KEY}" "QuietUninstallString"
       IfErrors stop
     ${Else}
-      !insertmacro secure "$previous" 16 2 stop
+      !insertmacro secure "$previous" 16 stop
     ${EndIf}
+  ${EndIf}
+  ${If} $legacyPending == 1
+    StrCpy $R3 $parent
+    StrLen $0 $R3
+    StrCmp $0 2 0 +2
+    StrCpy $R3 "$R3\"
+    System::Call 'kernel32::CreateFileW(w "$R3",i 4,i 7,p 0,i 3,i 0x02200000,p 0) p.r0'
+    StrCmp $0 -1 createFailed
+    System::Call 'kernel32::CloseHandle(p r0)'
+    Call LegacyInstall
   ${EndIf}
   ${If} $previous == ""
   ${OrIf} $migrate == 1
@@ -1559,7 +1712,7 @@ accepted:
     Call Pin
     IfErrors createFailed
     !insertmacro step 22
-    !insertmacro secure "$INSTDIR" 16 0 removeEmpty
+    !insertmacro secure "$INSTDIR" 16 removeEmpty
   ${EndIf}
   !insertmacro step 25
   StrCpy $R3 "$INSTDIR\.lh-stage"
@@ -1567,7 +1720,7 @@ accepted:
   StrCmp $0 1 +2
   Goto removeEmpty
   !insertmacro step 26
-  !insertmacro secure "$INSTDIR\.lh-stage" 16 0 emptyStage
+  !insertmacro secure "$INSTDIR\.lh-stage" 16 emptyStage
   ClearErrors
   !insertmacro step 27
   SetOutPath "$INSTDIR\.lh-stage"
@@ -1583,23 +1736,23 @@ accepted:
   WriteUninstaller "$OUTDIR\Uninstall.exe"
   IfErrors failed
   !insertmacro step 29
-  !insertmacro secure "$INSTDIR\.lh-stage\app.exe" 0 1 failed
+  !insertmacro secure "$INSTDIR\.lh-stage\app.exe" 0 failed
   StrCpy $newRuntime ""
   !insertmacro runtimeFiles normalize
   !insertmacro step 30
-  !insertmacro secure "$INSTDIR\.lh-stage\LolHelper.exe" 0 1 failed
+  !insertmacro secure "$INSTDIR\.lh-stage\LolHelper.exe" 0 failed
   !insertmacro step 31
-  !insertmacro secure "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe" 0 1 failed
+  !insertmacro secure "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe" 0 failed
   StrCpy $R3 "$INSTDIR\.lh-stage\fixed"
   Call CreatePrivate
   StrCmp $0 1 0 failed
   StrCpy $fixedCreated 1
-  !insertmacro secure "$INSTDIR\.lh-stage\fixed" 16 0 failed
+  !insertmacro secure "$INSTDIR\.lh-stage\fixed" 16 failed
   SetOutPath "$INSTDIR\.lh-stage\fixed"
   IfErrors failed
   File /oname=Update.exe "${INPUT_DIR}\LolHelper.exe"
   IfErrors failed
-  !insertmacro secure "$INSTDIR\.lh-stage\fixed\Update.exe" 0 1 failed
+  !insertmacro secure "$INSTDIR\.lh-stage\fixed\Update.exe" 0 failed
   !insertmacro step 32
   SetOutPath "$INSTDIR"
   IfErrors failed
@@ -1607,10 +1760,9 @@ accepted:
   ${AndIf} $migrate != 1
     !insertmacro prepareUpdates ""
     !insertmacro files backup
-    ; Only after all registered originals passed backup. Owner-only
-    ; hardening survives rollback, never propagate a DACL to children.
+    ; Recheck the pinned root before placing files.
     !insertmacro step 33
-    !insertmacro secure "$INSTDIR" 16 1 failed
+    !insertmacro secure "$INSTDIR" 16 failed
   ${EndIf}
   !insertmacro step 50
   !insertmacro move "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe" "$INSTDIR\Update-${BUILD_SEQ}.exe" failed
@@ -1635,35 +1787,35 @@ accepted:
   StrCpy $reason "安装登记已变化，请关闭并重新打开安装程序。"
   StrCmpS $registered $previous 0 registrationFailed
   ClearErrors
-  WriteRegStr HKLM "${KEY}" "DisplayName" "${PRODUCT}"
-  WriteRegStr HKLM "${KEY}" "Publisher" "HexScope Project"
-  WriteRegStr HKLM "${KEY}" "DesktopStamp" "$DesktopNew"
-  WriteRegStr HKLM "${KEY}" "MenuStamp" "$MenuNew"
+  WriteRegStr HKCU "${KEY}" "DisplayName" "${PRODUCT}"
+  WriteRegStr HKCU "${KEY}" "Publisher" "HexScope Project"
+  WriteRegStr HKCU "${KEY}" "DesktopStamp" "$DesktopNew"
+  WriteRegStr HKCU "${KEY}" "MenuStamp" "$MenuNew"
   ${If} $previous == ""
-    WriteRegStr HKLM "${KEY}" "Owner" "LolHelper.Archive.1"
+    WriteRegStr HKCU "${KEY}" "Owner" "LolHelper.Archive.1"
   ${EndIf}
   ${If} $previous == ""
   ${OrIf} $migrate == 1
-    WriteRegStr HKLM "${KEY}" "DisplayIcon" "$INSTDIR\LolHelper.ico"
-    WriteRegStr HKLM "${KEY}" "InstallLocation" "$INSTDIR"
-    WriteRegStr HKLM "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-    WriteRegStr HKLM "${KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+    WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\LolHelper.ico"
+    WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+    WriteRegStr HKCU "${KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   ${EndIf}
   ${If} $previous == ""
-    WriteRegDWORD HKLM "${KEY}" "NoModify" 1
-    WriteRegDWORD HKLM "${KEY}" "NoRepair" 1
+    WriteRegDWORD HKCU "${KEY}" "NoModify" 1
+    WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
   ${EndIf}
-  WriteRegStr HKLM "${KEY}" "DisplayVersion" "${APP_VERSION}"
-  WriteRegStr HKLM "${KEY}" "BuildSeq" "${BUILD_SEQ}"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "${KEY}" "BuildSeq" "${BUILD_SEQ}"
   IfErrors regFailed
-  WriteRegStr HKLM "${KEY}" "UpdateSeq" "${BUILD_SEQ}"
-  WriteRegStr HKLM "${KEY}" "PendingUpdateSeq" "$keepUpdate"
-  WriteRegStr HKLM "${KEY}" "FixedUpdateSeq" "${BUILD_SEQ}"
-  WriteRegStr HKLM "${KEY}" "PendingFixedSeq" "$keepFixed"
+  WriteRegStr HKCU "${KEY}" "UpdateSeq" "${BUILD_SEQ}"
+  WriteRegStr HKCU "${KEY}" "PendingUpdateSeq" "$keepUpdate"
+  WriteRegStr HKCU "${KEY}" "FixedUpdateSeq" "${BUILD_SEQ}"
+  WriteRegStr HKCU "${KEY}" "PendingFixedSeq" "$keepFixed"
   IfErrors regFailed
-  WriteRegStr HKLM "${KEY}" "OcrFileIds" "$newRuntime"
+  WriteRegStr HKCU "${KEY}" "OcrFileIds" "$newRuntime"
   IfErrors regFailed
-  WriteRegStr HKLM "${KEY}" "NoticeOwned" "1"
+  WriteRegStr HKCU "${KEY}" "NoticeOwned" "1"
   IfErrors regFailed
   !insertmacro finishLink Desktop "$DESKTOP" 0
   !insertmacro finishLink Menu "$SMPROGRAMS" 0
@@ -1683,34 +1835,34 @@ registrationFailed:
 regFailed:
   ClearErrors
   ${If} $previous == ""
-    DeleteRegKey HKLM "${KEY}"
+    DeleteRegKey HKCU "${KEY}"
   ${Else}
     ${If} $migrate == 1
-      WriteRegStr HKLM "${KEY}" "DisplayIcon" "$oldIcon"
-      WriteRegStr HKLM "${KEY}" "InstallLocation" "$previous"
-      WriteRegStr HKLM "${KEY}" "UninstallString" '"$previous\Uninstall.exe"'
-      WriteRegStr HKLM "${KEY}" "QuietUninstallString" "$oldQuiet"
+      WriteRegStr HKCU "${KEY}" "DisplayIcon" "$oldIcon"
+      WriteRegStr HKCU "${KEY}" "InstallLocation" "$previous"
+      WriteRegStr HKCU "${KEY}" "UninstallString" '"$previous\Uninstall.exe"'
+      WriteRegStr HKCU "${KEY}" "QuietUninstallString" "$oldQuiet"
     ${EndIf}
-    WriteRegStr HKLM "${KEY}" "OcrFileIds" "$oldRuntime"
-    WriteRegStr HKLM "${KEY}" "DisplayName" "$oldName"
-    WriteRegStr HKLM "${KEY}" "Publisher" "$oldPublisher"
-    WriteRegStr HKLM "${KEY}" "DesktopStamp" "$DesktopOld"
-    WriteRegStr HKLM "${KEY}" "MenuStamp" "$MenuOld"
-    WriteRegStr HKLM "${KEY}" "DisplayVersion" "$oldVersion"
-    WriteRegStr HKLM "${KEY}" "BuildSeq" "$oldSeq"
+    WriteRegStr HKCU "${KEY}" "OcrFileIds" "$oldRuntime"
+    WriteRegStr HKCU "${KEY}" "DisplayName" "$oldName"
+    WriteRegStr HKCU "${KEY}" "Publisher" "$oldPublisher"
+    WriteRegStr HKCU "${KEY}" "DesktopStamp" "$DesktopOld"
+    WriteRegStr HKCU "${KEY}" "MenuStamp" "$MenuOld"
+    WriteRegStr HKCU "${KEY}" "DisplayVersion" "$oldVersion"
+    WriteRegStr HKCU "${KEY}" "BuildSeq" "$oldSeq"
     ${If} $fixedSeq == ""
-      DeleteRegValue HKLM "${KEY}" "FixedUpdateSeq"
-      DeleteRegValue HKLM "${KEY}" "PendingFixedSeq"
+      DeleteRegValue HKCU "${KEY}" "FixedUpdateSeq"
+      DeleteRegValue HKCU "${KEY}" "PendingFixedSeq"
     ${Else}
-      WriteRegStr HKLM "${KEY}" "FixedUpdateSeq" "$fixedSeq"
-      WriteRegStr HKLM "${KEY}" "PendingFixedSeq" "$fixedPending"
+      WriteRegStr HKCU "${KEY}" "FixedUpdateSeq" "$fixedSeq"
+      WriteRegStr HKCU "${KEY}" "PendingFixedSeq" "$fixedPending"
     ${EndIf}
     ${If} $currentUpdate == ""
-      DeleteRegValue HKLM "${KEY}" "UpdateSeq"
-      DeleteRegValue HKLM "${KEY}" "PendingUpdateSeq"
+      DeleteRegValue HKCU "${KEY}" "UpdateSeq"
+      DeleteRegValue HKCU "${KEY}" "PendingUpdateSeq"
     ${Else}
-      WriteRegStr HKLM "${KEY}" "UpdateSeq" "$currentUpdate"
-      WriteRegStr HKLM "${KEY}" "PendingUpdateSeq" "$pendingUpdate"
+      WriteRegStr HKCU "${KEY}" "UpdateSeq" "$currentUpdate"
+      WriteRegStr HKCU "${KEY}" "PendingUpdateSeq" "$pendingUpdate"
     ${EndIf}
   ${EndIf}
   IfErrors 0 failed
@@ -1718,7 +1870,7 @@ regFailed:
 failed:
   !insertmacro finishLink Desktop "$DESKTOP" 1
   !insertmacro finishLink Menu "$SMPROGRAMS" 1
-  SetOutPath "$root64"
+  SetOutPath "$TEMP"
   ${If} $fixedPlaced == 1
     ClearErrors
     Delete "$INSTDIR\Update-${BUILD_SEQ}\Update.exe"
@@ -1749,7 +1901,7 @@ removeEmpty:
   ${EndIf}
   Goto stop
 createFailed:
-  MessageBox MB_ICONSTOP "无法创建目录，位置已被占用或没有写入权限。$\r$\n$INSTDIR" /SD IDOK
+  MessageBox MB_ICONSTOP "所选目录需要管理员权限或无法写入，请改选其他目录。$\r$\n$INSTDIR" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
 stop:
@@ -1764,11 +1916,132 @@ done:
 SectionEnd
 
 !macro removeLink folder stamp
-  ReadRegStr $stamp HKLM "${KEY}" "${stamp}"
+  ReadRegStr $stamp HKCU "${KEY}" "${stamp}"
   StrCpy $linkPath "${folder}\${LINK}"
   Call un.InspectLink
   StrCmp $owned 1 0 +2
   Delete "$linkPath"
+!macroend
+
+Var purge
+Var purgeCheck
+Var purgeFailed
+
+Function un.Confirm
+  !insertmacro MUI_HEADER_TEXT "卸载 HexScope" "$INSTDIR"
+  nsDialogs::Create 1018
+  Pop $0
+  StrCmp $0 error 0 +2
+  Abort
+  ${NSD_CreateLabel} 0 10u 100% 16u "确定卸载 HexScope？"
+  Pop $0
+  ${NSD_CreateCheckbox} 0 34u 100% 20u "同时删除两处 lolhelper 目录中的全部战绩、设置与缓存"
+  Pop $purgeCheck
+  System::Call 'user32::SetWindowLongW(p "$purgeCheck",i -12,i 1204)'
+  ${NSD_SetState} $purgeCheck ${BST_UNCHECKED}
+  nsDialogs::Show
+FunctionEnd
+
+Function un.ConfirmLeave
+  ${NSD_GetState} $purgeCheck $purge
+FunctionEnd
+
+; Pin from the drive down. Never follow a redirected known folder.
+!macro pinAncestors prefix
+Function ${prefix}PinAncestors
+  StrLen $0 $R3
+  IntCmp $0 3 done done
+  Push $R3
+  ${GetParent} "$R3" $R3
+  Call ${prefix}PinAncestors
+  Pop $R3
+  IfErrors done
+  Call ${prefix}Pin
+done:
+FunctionEnd
+!macroend
+!insertmacro pinAncestors ""
+!insertmacro pinAncestors "un."
+
+; The parent stays pinned while each child is opened without following links.
+; Delete by handle, so a path swap cannot redirect the deletion.
+Function un.RemoveDataEntry
+  System::Call 'kernel32::CreateFileW(w "$R3",i 0x10080,i 3,p 0,i 3,i 0x02200000,p 0) p.r0'
+  StrCmp $0 -1 failed
+  System::Call 'kernel32::GetFileInformationByHandleEx(p r0,i 9,*l .r1,i 8) i.r2'
+  StrCmp $2 1 0 reject
+  IntOp $1 $1 & 0x410
+  StrCmp $1 0 dispose
+  StrCmp $1 16 0 reject
+  ClearErrors
+  FindFirst $2 $3 "$R3\*"
+  IfErrors reject
+next:
+  StrCmp $3 "." advance
+  StrCmp $3 ".." advance
+  StrLen $4 $R3
+  StrLen $5 $3
+  IntOp $4 $4 + $5
+  IntOp $4 $4 + 2
+  IntCmp $4 ${NSIS_MAX_STRLEN} descend descend tooLong
+tooLong:
+  StrCpy $purgeFailed 1
+  Goto advance
+descend:
+  Push $0
+  Push $2
+  Push $R3
+  StrCpy $R3 "$R3\$3"
+  Call un.RemoveDataEntry
+  Pop $R3
+  Pop $2
+  Pop $0
+advance:
+  ClearErrors
+  FindNext $2 $3
+  IfErrors 0 next
+  FindClose $2
+dispose:
+  System::Call 'kernel32::SetFileInformationByHandle(p r0,i 4,*i 1,i 4) i.r1'
+  StrCmp $1 1 close
+reject:
+  StrCpy $purgeFailed 1
+close:
+  System::Call 'kernel32::CloseHandle(p r0)'
+  Return
+failed:
+  StrCpy $purgeFailed 1
+FunctionEnd
+
+Function un.RemoveData
+  StrCpy $0 $R3 2 1
+  StrCmp $0 ":\" 0 failed
+  ClearErrors
+  Call un.PinAncestors
+  IfErrors failed
+  StrCpy $R3 "\\?\$R3\lolhelper"
+  System::Call 'kernel32::GetFileAttributesW(w "$R3") i.r0 ?e'
+  Pop $1
+  StrCmp $0 -1 0 exists
+  StrCmp $1 2 done failed
+exists:
+  IntOp $0 $0 & 0x410
+  StrCmp $0 16 0 failed
+  Call un.RemoveDataEntry
+  Return
+failed:
+  StrCpy $purgeFailed 1
+done:
+FunctionEnd
+
+!macro checkRemoved file count
+  !if "${file}" == "NOTICE.txt"
+    ${If} $ownsNotice == 1
+      IfFileExists "$INSTDIR\${file}" cleanupError
+    ${EndIf}
+  !else
+    IfFileExists "$INSTDIR\${file}" cleanupError
+  !endif
 !macroend
 
 Section "Uninstall"
@@ -1779,6 +2052,11 @@ Section "Uninstall"
   MessageBox MB_ICONSTOP "$reason$\r$\n$choice" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
+  StrCpy $R3 $INSTDIR
+  StrCpy $securityKind 16
+  StrCpy $securityMode 0
+  Call un.SecureObject
+  IfErrors stop
   !insertmacro step 25
   StrCpy $R3 "$INSTDIR\.lh-stage"
   Call un.CreatePrivate
@@ -1796,9 +2074,66 @@ Section "Uninstall"
   RMDir "$INSTDIR\.lh-stage"
   !insertmacro removeLink "$DESKTOP" DesktopStamp
   !insertmacro removeLink "$SMPROGRAMS" MenuStamp
-  DeleteRegKey HKLM "${KEY}"
+  ClearErrors
+  DeleteRegKey HKCU "${KEY}"
+  IfErrors stop
   System::Call 'kernel32::CloseHandle(p "$targetHandle")'
+  ClearErrors
   RMDir "$INSTDIR"
+  IfErrors 0 removed
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0 ?e'
+  Pop $1
+  ${If} $0 == -1
+    StrCmp $1 2 removed
+    StrCmp $1 3 removed cleanupError
+  ${EndIf}
+  IntOp $0 $0 & 0x410
+  StrCmp $0 16 0 cleanupError
+  IfFileExists "$INSTDIR\.lh-stage" cleanupError
+  !insertmacro files checkRemoved
+  ${If} $currentSaved == 1
+    IfFileExists "$INSTDIR\Update-$currentUpdate.exe" cleanupError
+  ${EndIf}
+  ${If} $pendingSaved == 1
+    IfFileExists "$INSTDIR\Update-$pendingUpdate.exe" cleanupError
+  ${EndIf}
+  ${If} $fixedSaved == 1
+    IfFileExists "$INSTDIR\Update-$currentUpdate" cleanupError
+  ${EndIf}
+  ${If} $pendingDirSaved == 1
+    IfFileExists "$INSTDIR\Update-$pendingUpdate" cleanupError
+  ${EndIf}
+  FindFirst $0 $1 "$INSTDIR\*"
+  StrCmp $0 "" cleanupError
+scanRoot:
+  StrCmp $1 "" emptyRoot
+  StrCmp $1 "." nextRoot
+  StrCmp $1 ".." nextRoot
+  FindClose $0
+  Goto removed
+nextRoot:
+  FindNext $0 $1
+  Goto scanRoot
+emptyRoot:
+  FindClose $0
+  MessageBox MB_ICONSTOP "无法删除空的安装目录，请关闭占用该目录的程序后手动删除。$\r$\n$INSTDIR" /SD IDOK
+  Goto cleanupFailed
+cleanupError:
+  MessageBox MB_ICONSTOP "无法清理安装目录，请关闭占用文件的程序后手动清理。$\r$\n$INSTDIR" /SD IDOK
+cleanupFailed:
+  SetErrorLevel ${FAILURE}
+  Abort
+removed:
+  ClearErrors
+  IfSilent done
+  StrCmp $purge ${BST_CHECKED} 0 done
+  StrCpy $R3 "$APPDATA"
+  Call un.RemoveData
+  StrCpy $R3 "$LOCALAPPDATA"
+  Call un.RemoveData
+  StrCmp $purgeFailed 1 0 done
+  MessageBox MB_ICONSTOP "部分数据被占用或路径包含链接，请检查 AppData 下的 lolhelper 目录。"
+  SetErrorLevel 1
   Goto done
 failed:
   !insertmacro finishUpdates 1

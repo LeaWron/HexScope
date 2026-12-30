@@ -293,6 +293,9 @@ struct Dashboard {
     sync_rx: Option<std::sync::mpsc::Receiver<sync::Event>>,
     #[cfg(any(windows, test))]
     tray: tray::State,
+    auto_open_live_tab: bool,
+    #[cfg(any(windows, test))]
+    live_tab_seen: Option<i64>,
     client: client::Settings,
     network: network::Settings,
     sync_status: String,
@@ -432,6 +435,9 @@ impl Dashboard {
                 .map(|s| (s.platform_id.clone(), s.expires_at)),
             #[cfg(any(windows, test))]
             tray: tray::State::load(&db),
+            auto_open_live_tab: db.setting("auto_open_live_tab")?.as_deref() != Some("0"),
+            #[cfg(any(windows, test))]
+            live_tab_seen: None,
             client: client::Settings::load(&db),
             network: network::Settings::load(&db),
             statistics_failed: false,
@@ -565,7 +571,7 @@ fn main() -> Result<()> {
     )?);
     overlay_ocr::NativeOverlay.present(&Default::default());
     cpui::run(
-        Options::new(local_profile::TITLE)
+        Options::new(local_profile::TITLE).decorations(false)
             .themes(palette(false), palette(true))
             .size(1500, 920)
             .min_size(920, 600),
@@ -796,6 +802,83 @@ impl Dashboard {
             && self.visual_error.is_none()
     }
 }
+fn title_icon(ui: &mut Ui) {
+    static ICON: std::sync::OnceLock<cpui::Bitmap> = std::sync::OnceLock::new();
+    let bitmap = ICON.get_or_init(|| {
+        // The installer ICO stores bottom-up 32-bit BGRA DIBs.
+        let ico = include_bytes!("../../../tools/installer/windows/LolHelper.ico");
+        let entry = ico[6..]
+            .chunks_exact(16)
+            .take(ico[4] as usize)
+            .find(|e| e[0] == 24 && e[7] == 0 && e[6] == 32)
+            .unwrap();
+        let start = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize + 40;
+        let rgba = ico[start..start + 24 * 24 * 4]
+            .chunks_exact(96)
+            .rev()
+            .flat_map(|row| row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]))
+            .collect::<Vec<_>>();
+        cpui::Bitmap::from_rgba(24, 24, rgba).unwrap()
+    });
+    ui.image(bitmap).size(20, 20);
+}
+
+#[cfg(any(windows, test))]
+impl Dashboard {
+    fn follow_match(&mut self, (stage, game, lobby): (league_bridge::MatchStage, Option<i64>, bool)) {
+        use league_bridge::MatchStage::*;
+        if lobby || matches!(stage, Ended | Queue | Ready | Accepted) {
+            self.live_tab_seen = None;
+        } else if matches!(stage, Draft | Playing) {
+            // Zero marks a draft seen before the client assigns its game ID.
+            let first = self.live_tab_seen.is_none_or(|old| old > 0 && game.is_some_and(|id| id != old));
+            self.live_tab_seen = game.or(self.live_tab_seen).or(Some(0));
+            if first && self.auto_open_live_tab {
+                let previous = self.page;
+                self.page = 1;
+                self.on_page_change(previous);
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_live_once_per_game() -> Result<()> {
+    use league_bridge::MatchStage::*;
+    let mut app = Dashboard::demo_fixture()?;
+    app.page = 0;
+    app.follow_match((Draft, None, false));
+    assert_eq!(app.page, 1);
+    app.page = 0;
+    app.follow_match((Draft, None, false));
+    app.follow_match((Playing, Some(10), false));
+    assert_eq!(app.page, 0);
+    app.follow_match((Idle, None, false));
+    app.follow_match((Playing, Some(10), false));
+    assert_eq!(app.page, 0);
+    app.follow_match((Playing, Some(11), false));
+    assert_eq!(app.page, 1);
+    app.page = 0;
+    app.follow_match((Draft, Some(12), false));
+    assert_eq!(app.page, 1);
+    app.page = 0;
+    app.follow_match((Draft, Some(13), false));
+    assert_eq!(app.page, 1);
+    for reset in [Ended, Idle] {
+        app.page = 0;
+        app.follow_match((reset, None, reset == Idle));
+        app.follow_match((Draft, None, false));
+        assert_eq!(app.page, 1);
+    }
+    app.auto_open_live_tab = false;
+    app.page = 0;
+    app.follow_match((Ended, None, false));
+    app.follow_match((Draft, None, false));
+    app.follow_match((Playing, Some(14), false));
+    assert_eq!(app.page, 0);
+    Ok(())
+}
+
 impl App for Dashboard {
     #[cfg(windows)]
     fn close_requested(&mut self, window: cpui::Window) -> bool {
@@ -818,6 +901,9 @@ impl App for Dashboard {
             self.stop_draft();
             self.assist.reset();
             return;
+        }
+        if let Some(worker) = &self.worker {
+            self.follow_match(worker.match_state());
         }
         self.manage_draft(app);
         self.release.updates.tick(std::time::Instant::now());
@@ -885,79 +971,114 @@ impl App for Dashboard {
         let width = ui.available_width();
         let nav_width = (width * 0.13).clamp(168., 184.);
         let content_width = width - nav_width;
-        ui.row().fill().bg(t.background).children(|ui| {
-            self.navigation(ui, nav_width);
-            let inset = if self.page == 4 {
-                ((content_width - 960.) / 2.).max(16.)
-            } else {
-                14.
-            };
-            ui.column()
-                .fill()
-                .max_w(content_width)
-                .gap(12)
-                .px(inset)
-                .py(12)
+        ui.column().fill().bg(t.background).children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(36)
+                .drag_window()
+                .bg(t.surface)
+                .items_center()
+                .pl(12)
+                .gap(8)
                 .children(|ui| {
-                    if self.origin.is_some() || matches!(self.page, 0 | 4) {
-                        ui.row()
-                            .w_fill()
-                            .h(36)
-                            .items_center()
-                            .gap(10)
-                            .children(|ui| {
-                                if self.origin.is_some()
-                                    && ui
-                                        .button(if self.from_live {
-                                            "返回实时"
-                                        } else {
-                                            "返回对局"
-                                        })
-                                        .clicked()
-                                {
-                                    self.from_live = false;
-                                    self.back();
-                                }
-                                if matches!(self.page, 0 | 4) {
-                                    ui.text(if self.page == 4 {
-                                        "偏好设置"
-                                    } else {
-                                        "英雄榜单"
-                                    })
-                                    .font_semibold()
-                                    .text_size(22);
-                                }
-                                ui.spacer();
-                                if self.page == 4 {
-                                    self.settings_nav.search(ui);
-                                } else if self.page == 0 {
-                                    ui.text_input(&mut self.queries[0])
-                                        .icon(I::Search)
-                                        .placeholder("搜索英雄")
-                                        .clearable()
-                                        .w(220)
-                                        .response();
-                                }
-                            });
+                    title_icon(ui);
+                    ui.text(local_profile::TITLE).font_semibold();
+                    ui.text(self.connected.as_ref().map_or_else(
+                        || "等待连接".to_owned(),
+                        |card| format!("● {}", region_label(&card.region)),
+                    ))
+                    .muted()
+                    .text_size(12);
+                    ui.spacer();
+                    if ui.button("—").ghost().clicked() {
+                        ui.minimize_window();
                     }
-                    if let Some(msg) = &self.save_error {
-                        ui.text(msg).text_color(t.danger);
+                    let maximized = ui.window_maximized();
+                    if ui
+                        .button(if maximized { "❐" } else { "□" })
+                        .ghost()
+                        .clicked()
+                    {
+                        ui.set_window_maximized(!maximized);
                     }
-                    self.data_reminder(ui);
-                    if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
-                        self.release.banner(ui);
+                    if ui.button("×").ghost().clicked() {
+                        ui.request_close();
                     }
-                    let mut enable = false;
-                    match self.page {
-                        0 => self.heroes(ui, content_width - 28.),
-                        3 => self.mage.show(ui, &self.dict.assets),
-                        4 => self.settings(ui),
-                        1 => enable = self.match_page(ui),
-                        5 => self.full_review(ui),
-                        _ => self.review(ui),
-                    }
-                    self.automation.history |= enable;
                 });
+            ui.row().fill().bg(t.background).children(|ui| {
+                self.navigation(ui, nav_width);
+                let inset = if self.page == 4 {
+                    ((content_width - 960.) / 2.).max(16.)
+                } else {
+                    14.
+                };
+                ui.column()
+                    .fill()
+                    .max_w(content_width)
+                    .gap(12)
+                    .px(inset)
+                    .py(12)
+                    .children(|ui| {
+                        if self.origin.is_some() || matches!(self.page, 0 | 4) {
+                            ui.row()
+                                .w_fill()
+                                .h(36)
+                                .items_center()
+                                .gap(10)
+                                .children(|ui| {
+                                    if self.origin.is_some()
+                                        && ui
+                                            .button(if self.from_live {
+                                                "返回实时"
+                                            } else {
+                                                "返回对局"
+                                            })
+                                            .clicked()
+                                    {
+                                        self.from_live = false;
+                                        self.back();
+                                    }
+                                    if matches!(self.page, 0 | 4) {
+                                        ui.text(if self.page == 4 {
+                                            "偏好设置"
+                                        } else {
+                                            "英雄榜单"
+                                        })
+                                        .font_semibold()
+                                        .text_size(22);
+                                    }
+                                    ui.spacer();
+                                    if self.page == 4 {
+                                        self.settings_nav.search(ui);
+                                    } else if self.page == 0 {
+                                        ui.text_input(&mut self.queries[0])
+                                            .icon(I::Search)
+                                            .placeholder("搜索英雄")
+                                            .clearable()
+                                            .w(220)
+                                            .response();
+                                    }
+                                });
+                        }
+                        if let Some(msg) = &self.save_error {
+                            ui.text(msg).text_color(t.danger);
+                        }
+                        self.data_reminder(ui);
+                        if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
+                            self.release.banner(ui);
+                        }
+                        let mut enable = false;
+                        match self.page {
+                            0 => self.heroes(ui, content_width - 28.),
+                            3 => self.mage.show(ui, &self.dict.assets),
+                            4 => self.settings(ui),
+                            1 => enable = self.match_page(ui),
+                            5 => self.full_review(ui),
+                            _ => self.review(ui),
+                        }
+                        self.automation.history |= enable;
+                    });
+            });
         });
         if let Some(worker) = &self.worker {
             worker.finish_privacy_frame(privacy_frame);

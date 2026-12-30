@@ -4,7 +4,6 @@ use super::*;
 pub(super) struct Navigation {
     pub(super) ready_mode: u32,
     pub(super) ocr: bool,
-    about: bool,
     details: bool,
     pub(super) group: usize,
     query: String,
@@ -14,7 +13,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         0,
         "工具箱",
-        "局内浮窗 浮窗位置 背景透明度 拖动 识别详情 补录 全屏 无边框 视频设置 局内海克斯推荐 商店 出门装 热门装备 鞋子 核心组合 默认打开 出装页签 自动化 恢复 快捷键 F9 F10 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动打开独立窗口 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 自动加载双方战绩 显示闪现异位标签 归档 同队 场次",
+        "局内浮窗 浮窗位置 背景透明度 拖动 识别详情 补录 全屏 无边框 视频设置 局内海克斯推荐 商店 出门装 热门装备 鞋子 核心组合 默认打开 出装页签 自动化 恢复 快捷键 F9 F10 对局流程 极地大乱斗 快速匹配 征召 盲选 单排 双排 灵活排位 巅峰赛 经典模式版 进入对局时自动切换到对局页 自动接受对局 自动拒绝对局 暂停 延迟 赛后自动点赞 开黑队友 kda 随机 自动续局 返回房间 重新匹配 海克斯大乱斗 选人时自动打开独立窗口 套路 备战席一键快速换人 自动抢选心仪英雄池 保留 优先级 自动同步大乱斗双召 闪现 雪球 分段 客户端与数据联动 sgp 自动加载双方战绩 显示闪现异位标签 归档 同队 场次",
     ),
     (
         1,
@@ -34,7 +33,7 @@ const GROUPS: &[(usize, &str, &str)] = &[
     (
         4,
         "关于",
-        "外观主题 颜色 强调色 默认 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 接收测试版更新 立即更新 帮助 许可 关于与致谢 riot games",
+        "外观主题 颜色 强调色 默认 蓝色 青绿 紫色 深色 浅色 亮色 暗色 跟随系统 同步提醒 助手升级 github 获取新版 当前版本 自动检查更新 接收测试版更新 立即更新 帮助",
     ),
 ];
 
@@ -104,21 +103,6 @@ impl Dashboard {
                                 self.visual_settings(ui);
                             });
                             self.release.show(ui, &self.db);
-                            if ui.button("关于与致谢").clicked() {
-                                self.settings_nav.about ^= true;
-                            }
-                            if !self.settings_nav.about {
-                                return;
-                            }
-                            ui.card().w_fill().p(16).gap(8).children(|ui| {
-                                for line in include_str!("../../../NOTICE.txt")
-                                    .lines()
-                                    .skip(3)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    ui.text(line).w_fill().text_sm().muted().selectable();
-                                }
-                            });
                             return;
                         }
                         if id == 1 {
@@ -332,6 +316,10 @@ fn settings_navigation_offscreen() -> Result<()> {
                 locate!("检测服务未启动");
             }
             if group == "工具箱" {
+                for expected in ["0", "1"] {
+                    click!("进入对局时自动切换到对局页");
+                    assert_eq!(app.db.setting("auto_open_live_tab")?.as_deref(), Some(expected));
+                }
                 locate!("背景透明度");
                 let slider = ctx
                     .accessibility()
@@ -438,8 +426,6 @@ fn settings_navigation_offscreen() -> Result<()> {
             locate!("检查更新");
         }
         click!("青绿");
-        click!("关于与致谢");
-        locate!("《英雄联盟》游戏文本版权归 Riot Games, Inc. 所有。");
         click!("搜索设置");
         ctx.input.text = "X".into();
         settle!();

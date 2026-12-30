@@ -336,7 +336,7 @@ mod placement {
     use super::*;
     #[test]
     fn wrapped_card_content() {
-        let text = "推荐\n第2轮 胜率 53.4% (+2.2%) 总榜 #7 配 长名称海克斯";
+        let text = "推荐\n第2轮 胜率 53.4% (+2.2%) 整局 #7 配 长名称海克斯";
         for w in [254, 304] {
             let (out, _, height) = fit_badge(text, w, 182, 24).unwrap();
             assert!(height <= 182 && out.lines().count() > 2);
@@ -690,34 +690,45 @@ fn missing_titles_require_face_change() {
     assert!(!face.retained);
 }
 
-/// Use the same central strip as card recognition. The shop's vertical rails
-/// are roughly one viewport height apart, independent of horizontal offset.
+// Capture the title area above the OCR band as well as both outer rails.
+fn shop_top(height: i32) -> i32 {
+    height / 7
+}
+
 pub fn detect_shop_open(width: i32, height: i32, rgba: &[u8]) -> bool {
     if rgba_len(width, height) != Some(rgba.len()) {
         return false;
     }
-    let Some([x, y, w, h]) = crop(width, height) else {
+    let Some([_, y, _, h]) = crop(width, height) else {
         return false;
     };
+    let row = width as usize * 4;
     shop_strip(
         height,
         width,
-        &rgba[(y as usize * width as usize + x as usize) * 4..],
-        w,
-        h,
+        &rgba[shop_top(height) as usize * row..(y + h) as usize * row],
     )
 }
 
-fn shop_strip(height: i32, stride: i32, data: &[u8], w: i32, h: i32) -> bool {
-    let [height, stride, w, h] = [height, stride, w, h].map(i64::from);
-    let pixel = |x: i64, i: i64| {
-        let at = (4 * (((i * 2 + 1) * h / 24) * stride + x)) as usize;
+fn shop_strip(height: i32, width: i32, data: &[u8]) -> bool {
+    let Some([_, y, _, h]) = crop(width, height) else {
+        return false;
+    };
+    let header = y - shop_top(height);
+    if rgba_len(width, header + h) != Some(data.len()) {
+        return false;
+    }
+    let [height, w, header, h] = [height, width, header, h].map(i64::from);
+    let pixel = |x: i64, y: i64| {
+        let at = (4 * (y * w + x)) as usize;
         (data[at], data[at + 1], data[at + 2])
     };
+    let sample = |x, i: i64| pixel(x, header + (i * 2 + 1) * h / 24);
+    let teal = |(r, g, b): (u8, u8, u8)| r < 35 && g < 80 && b < 100 && g > r + 8 && b > g;
     let rail = |x| {
         let mut hits = 0;
         for i in 0..12 {
-            let (r, g, b) = pixel(x, i);
+            let (r, g, b) = sample(x, i);
             if (70..=195).contains(&r)
                 && r > g
                 && g > b.saturating_add(8)
@@ -730,27 +741,41 @@ fn shop_strip(height: i32, stride: i32, data: &[u8], w: i32, h: i32) -> bool {
         }
         hits >= 9
     };
-    let panel = |x| {
-        (0..12)
-            .filter(|&i| {
-                let (r, g, b) = pixel(x, i);
-                r < 35 && g < 80 && b < 100 && g > r + 8 && b > g
-            })
-            .count()
-            >= 8
-    };
+    let panel = |x| (0..12).filter(|&i| teal(sample(x, i))).count() >= 8;
     let span = height * 96 / 100;
     let inset = height / 100;
     (0..w - span).any(|left| {
         rail(left)
-            && panel(left + inset)
             && (left + span..w.min(left + height * 106 / 100)).any(|right| {
-                // Item icons can occlude one column of the build tree.
-                rail(right)
-                    && panel(right - inset)
-                    && [12, 11, 13]
-                        .into_iter()
-                        .any(|k| panel(left + (right - left) * k / 16))
+                if !rail(right) {
+                    return false;
+                }
+                // Vote across both margins and the interior. A build tree or tooltip
+                // can cover individual columns, or the title when dragged upwards.
+                let col = |k: i64| left + (right - left) * k / 16;
+                let margins = [
+                    left + inset,
+                    left + 2 * inset,
+                    right - inset,
+                    right - 2 * inset,
+                ]
+                .into_iter()
+                .filter(|&x| panel(x))
+                .count();
+                if margins < 2 {
+                    return false;
+                }
+                let interior = [1, 4, 6, 10, 12, 14, 15]
+                    .into_iter()
+                    .filter(|&k| panel(col(k)))
+                    .count();
+                let title = (0..12).any(|i| {
+                    (1..16)
+                        .filter(|&k| teal(pixel(col(k), header * i / 12)))
+                        .count()
+                        >= 10
+                });
+                interior >= 3 && margins + interior + usize::from(title) >= 7
             })
     })
 }
@@ -758,28 +783,38 @@ fn shop_strip(height: i32, stride: i32, data: &[u8], w: i32, h: i32) -> bool {
 #[test]
 fn shop_extreme_height() {
     for height in [22_369_622, i32::MAX] {
-        assert!(!shop_strip(height, 640, &[], 640, height));
+        assert!(!shop_strip(height, 640, &[]));
     }
 }
 
 #[test]
 fn shop_geometry() {
-    for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440)] {
-        let mut data = vec![0; rgba_len(w, h).unwrap()];
-        let left = (w - h) / 2;
-        for y in h / 4..h * 3 / 5 {
-            for x in left..=left + h {
-                let at = ((y * w + x) * 4) as usize;
-                data[at..at + 3].copy_from_slice(if (x - left - h * 3 / 4).abs() < h / 30 {
-                    &[250, 240, 150]
-                } else if x == left || x == left + h {
-                    &[120, 100, 63]
-                } else {
-                    &[6, 26, 35]
-                });
+    for (w, h) in [
+        (1280, 720),
+        (1920, 1080),
+        (2560, 1440),
+        (3840, 2160),
+        (3440, 1440),
+    ] {
+        for left in [0, (w - h) / 2, w - h - 1] {
+            let mut data = vec![0; rgba_len(w, h).unwrap()];
+
+            for y in h / 4..h * 3 / 5 {
+                for x in left..=left + h {
+                    let at = ((y * w + x) * 4) as usize;
+                    data[at..at + 3].copy_from_slice(
+                        if x == left + h - h / 100 || (x - left - h * 3 / 4).abs() < h / 30 {
+                            &[250, 240, 150]
+                        } else if x == left || x == left + h {
+                            &[120, 100, 63]
+                        } else {
+                            &[6, 26, 35]
+                        },
+                    );
+                }
             }
+            assert!(detect_shop_open(w, h, &data));
+            assert!(!detect_shop_open(w, h, &data[1..]));
         }
-        assert!(detect_shop_open(w, h, &data));
-        assert!(!detect_shop_open(w, h, &data[1..]));
     }
 }

@@ -136,6 +136,11 @@ impl Dashboard {
                 .muted();
         });
         skin::section(ui, I::Users, "海克斯大乱斗 · 局内浮窗", |ui| {
+            if ui.switch(&mut self.auto_open_live_tab, "进入对局时自动切换到对局页").changed()
+                && let Err(error) = self.db.save_setting("auto_open_live_tab", if self.auto_open_live_tab { "1" } else { "0" }) {
+                self.auto_open_live_tab ^= true;
+                self.save_error = Some(format!("设置保存失败，请重试 · {error}"));
+            }
             self.idle_assist_switch(ui);
             action(
                 ui,

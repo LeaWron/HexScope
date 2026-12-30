@@ -3,6 +3,31 @@
 //! Coordinates are physical pixels relative to the foreground client origin.
 #[cfg(any(windows, test))]
 mod hud_layout;
+
+#[cfg(any(windows, test))]
+fn card_color(i: usize, s: &str, color: u32) -> u32 {
+    if i == 0 {
+        color
+    } else if s.contains("冲突") || s.contains("(-") {
+        0x8080ff
+    } else if s.contains("配 ") {
+        0xff94db
+    } else if s.contains("第") && s.contains("轮") {
+        0x56caff
+    } else if s.contains("整局") {
+        0xffce79
+    } else if s.contains("(+") {
+        0xade35c
+    } else {
+        0xfff6ed
+    }
+}
+
+#[test]
+fn whole_game_card_color() {
+    assert_eq!(card_color(1, "整局 51.2%", 0), 0xffce79);
+    assert_eq!(card_color(0, "整局", 123), 123);
+}
 #[cfg(any(windows, test))]
 mod hud_pixels;
 #[cfg(windows)]

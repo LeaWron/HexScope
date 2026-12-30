@@ -13,7 +13,8 @@ pub(crate) enum Cue {
 #[derive(Default, Clone, Copy)]
 pub(super) struct Signals {
     pub phase: i8,
-    pub round_delta: f64,
+    pub round_delta: Option<f64>,
+    pub combo: (f64, u64),
     pub linked: bool,
     pub gear: bool,
     pub conflict: bool,
@@ -179,29 +180,43 @@ impl Profile {
 }
 
 // Keep OCR slots intact. The prior contributes 200 games at the hero's mean.
-pub(super) fn rank(hero: &ChampionMeta, picks: &mut [Pick], signals: &[Signals],
-    rates: &HashMap<i64, f64>) -> Vec<usize> {
+pub(super) fn rank(hero: &ChampionMeta, picks: &mut [Pick], signals: &[Signals]) -> Vec<usize> {
     let mut scores = Vec::new();
     for (i, p) in picks.iter().enumerate() {
-        let Some(a) = hero.augments.iter().find(|a| a.id == p.id && p.games > 0
-            && (0.0..=100.).contains(&a.win_rate)) else { continue };
+        let Some(a) = hero
+            .augments
+            .iter()
+            .find(|a| a.id == p.id && p.games > 0 && (0.0..=100.).contains(&a.win_rate))
+        else {
+            continue;
+        };
         let confidence = a.games as f64 / (a.games as f64 + 200.);
-        let affinity = rates.get(&p.id).copied().unwrap_or_default().clamp(0., 100.);
-        let delta = (a.win_rate - hero.win_rate) * confidence
-            + signals[i].round_delta * 0.25 + affinity.sqrt() * 0.15;
-        let score = if a.low_sample { delta * 0.25 - 2. } else { delta }
-            + 2. * signals[i].support() as f64
-            + match p.cue { Cue::First => 1., Cue::Reroll => -2., _ => 0. };
+        let signal = signals[i];
+        let overall = (a.win_rate - hero.win_rate) * confidence;
+        let mut score = signal
+            .round_delta
+            .map_or(overall, |round| 0.4 * overall + 0.6 * round);
+        let (sum, games) = signal.combo;
+        if games > 0 {
+            let weight = 0.3 * games as f64 / (games as f64 + 200.);
+            score += weight * (sum / games as f64 - hero.win_rate - score);
+        }
         scores.push((i, score));
     }
-    scores.sort_by(|a,b| b.1.total_cmp(&a.1));
+    scores.sort_by(|a, b| {
+        signals[a.0]
+            .conflict
+            .cmp(&signals[b.0].conflict)
+            .then_with(|| b.1.total_cmp(&a.1))
+    });
     let mut order = Vec::new();
     for (r, &(i, score)) in scores.iter().enumerate() {
         order.push(i);
         picks[i].rank = r + 1;
         picks[i].recommendation = match r {
+            _ if signals[i].conflict => "建议重随",
             0 => "首选",
-            _ if signals[i].conflict || scores[0].1 - score >= 6. => "建议重随",
+            _ if scores[0].1 - score >= 6. => "建议重随",
             1 => "次选",
             _ => "可选",
         };
@@ -257,6 +272,67 @@ mod tests {
         };
         (s, dict)
     }
+    #[test]
+    fn t_0300s_second_round_beats_engine_timing_bonus() {
+        let (mut s, mut dict) = data();
+        s.source = "aramkit".into();
+        let h = &mut s.champions[0];
+        h.games = 3_000_000;
+        h.win_rate = 55.7;
+        let kit = s
+            .kit
+            .bands
+            .entry("all".into())
+            .or_default()
+            .entry(h.id)
+            .or_default();
+        for (id, name, tier, rank, rate, games, round_rank, round_rate, round_games) in [
+            (1373, "缩小引擎", "B", 43, 56., 100_000, 52, 55.2, 21_000),
+            (2132, "术士果汁盒", "A", 18, 58., 433_000, 24, 56.6, 91_000),
+        ] {
+            let mut asset = dict.assets[0].clone();
+            asset.id = id;
+            asset.name = name.into();
+            asset.description = if id == 1373 {
+                "参与击杀获得技能急速和移动速度，阵亡时损失".into()
+            } else {
+                String::new()
+            };
+            dict.assets.push(asset.clone());
+            s.assets.push(asset);
+            h.augments.push(AugmentMeta {
+                id,
+                games,
+                win_rate: rate,
+                low_sample: false,
+            });
+            let row = core_model::KitAugment {
+                id,
+                tier: tier.into(),
+                rank,
+                games,
+                win_rate: rate,
+                pick_rate: 5.,
+            };
+            kit.augments.push(row.clone());
+            kit.stages
+                .entry(2)
+                .or_default()
+                .push(core_model::KitAugment {
+                    rank: round_rank,
+                    games: round_games,
+                    win_rate: round_rate,
+                    ..row
+                });
+        }
+        let result =
+            Context::new(&s.champions[0], &dict, &s).advise(&[1373, 2132, 1068], &[], Some(2), None);
+        assert!(result.picks[1].reason.contains("56.6"));
+        assert_eq!(result.picks[0].label, "早期成长");
+        assert_eq!(result.picks[1].rank, 1);
+        assert_eq!(result.order[0], 1);
+    }
+
     fn cues(
         s: &MetaSnapshot,
         d: &MetaSnapshot,

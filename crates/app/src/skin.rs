@@ -74,10 +74,6 @@ impl Dashboard {
             .gap(6)
             .bg(t.surface)
             .children(|ui| {
-                ui.row().items_center().gap(6).px(8).h(44).children(|ui| {
-                    ui.icon(I::Layers).size(24).text_color(t.accent);
-                    ui.text("HexScope").font_bold().text_size(18);
-                });
                 for (id, icon, label) in [
                     (2, I::Archive, "战绩"),
                     (1, I::Users, "对局"),
@@ -223,6 +219,11 @@ fn sidebar_keyboard() -> Result<()> {
     let mut ctx = cpui::Context::new(palette(false));
     let mut buf = cpui::Offscreen::new(1080., 640., 1.25)?;
     ctx.frame(&mut buf, &mut app);
+    // The three window controls precede navigation in the tab order.
+    for _ in 0..3 {
+        ctx.input.keys.push(cpui::Key::Tab);
+        ctx.frame(&mut buf, &mut app);
+    }
     for (page, key) in [
         (2, cpui::Key::Enter),
         (1, cpui::Key::Space),

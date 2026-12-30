@@ -1,5 +1,6 @@
 use super::*;
 mod board;
+pub(crate) use board::balance_lines;
 
 fn stats_source(source: &str) -> bool {
     matches!(source, "aramkit")

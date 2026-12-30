@@ -1334,6 +1334,7 @@ fn close_last_history_tab() -> Result<()> {
                 .iter()
                 .filter(|(_, n)| n.label().or(n.value()) == Some($label))
                 .filter_map(|(_, n)| n.bounds())
+                .filter(|r| r.y0 >= 36.)
                 .nth($index)
                 .expect($label);
             ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));

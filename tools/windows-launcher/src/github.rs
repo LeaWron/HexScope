@@ -529,7 +529,13 @@ fn discover<R: Request>(
 
 fn download(m: &Manifest, request: impl Request) -> Outcome<Vec<u8>> {
     let attempt = |source, budget| {
-        let (data, _) = bounded_fetch(request.clone(), source, SETUP, m.size, Instant::now() + budget)?;
+        let (data, _) = bounded_fetch(
+            request.clone(),
+            source,
+            SETUP,
+            m.size,
+            Instant::now() + budget,
+        )?;
         validate(m, &data).map_err(|_| "verify")?;
         Ok::<_, &'static str>(data)
     };
@@ -716,7 +722,7 @@ fn registered(actual: &str, owner: &str, location: &str, fixed: bool) -> bool {
 }
 
 #[cfg(windows)]
-fn custom_install(dir: &Path, require_fixed: bool) -> Option<(String, u64)> {
+fn custom_install(dir: &Path, require_fixed: bool) -> Option<(String, u64, bool)> {
     use std::ffi::c_void;
     type Key = *mut c_void;
     #[link(name = "advapi32")]
@@ -775,13 +781,22 @@ fn custom_install(dir: &Path, require_fixed: bool) -> Option<(String, u64)> {
     let fixed = unsafe { GetDriveTypeW(wide(&actual[..3]).as_ptr()) } == 3;
     let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LolHelper.Archive.x64");
     let mut key = std::ptr::null_mut();
-    // HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE | KEY_WOW64_64KEY.
-    if unsafe { RegOpenKeyExW(-2147483646isize as Key, subkey.as_ptr(), 0, 0x101, &mut key) } != 0 {
-        return None;
-    }
+    // Prefer HKCU. Only a missing key permits read-only legacy discovery.
+    let user = match unsafe {
+        RegOpenKeyExW(-2147483647isize as Key, subkey.as_ptr(), 0, 0x101, &mut key)
+    } {
+        0 => true,
+        2 if unsafe {
+            RegOpenKeyExW(-2147483646isize as Key, subkey.as_ptr(), 0, 0x101, &mut key)
+        } == 0 =>
+        {
+            false
+        }
+        _ => return None,
+    };
     let v = read(key, "DisplayVersion");
     let seq = read(key, "BuildSeq");
-    let managed = !require_fixed || read(key, "FixedUpdateSeq") == seq;
+    let managed = !require_fixed || (user && read(key, "FixedUpdateSeq") == seq);
     let owner = read(key, "Owner");
     let location = read(key, "InstallLocation");
     unsafe {
@@ -799,32 +814,15 @@ fn custom_install(dir: &Path, require_fixed: bool) -> Option<(String, u64)> {
     let resolved = dir.canonicalize().ok()?;
     (resolved == Path::new(&location).canonicalize().ok()?
         && same_path(drive_dir(resolved.to_str()?)?, actual))
-    .then_some((v?, seq))
+    .then_some((v?, seq, user))
 }
 
 #[cfg(any(test, windows))]
-fn installed(exe: &Path, root: &Path) -> bool {
-    #[cfg(test)]
-    let custom = |_: &Path| false;
-    #[cfg(all(windows, not(test)))]
-    let custom = |dir: &Path| custom_install(dir, false).is_some();
-    layout(exe, root, custom)
-}
-
-#[cfg(any(test, windows))]
-fn layout(exe: &Path, root: &Path, custom: impl FnOnce(&Path) -> bool) -> bool {
+fn layout(exe: &Path, registered: impl FnOnce(&Path) -> bool) -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
-    let Some(parent) = dir.parent() else {
-        return false;
-    };
-    // Canonicalize both parents so Win32 and verbatim drive paths compare alike.
-    let (Ok(parent), Ok(root)) = (parent.canonicalize(), root.canonicalize()) else {
-        return false;
-    };
-    let trusted = parent.as_os_str().eq_ignore_ascii_case(root.as_os_str());
-    (trusted || custom(dir))
+    registered(dir)
         && dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -929,7 +927,7 @@ fn installer_result(code: Option<i32>) -> Outcome<()> {
         _ => Err("pending"),
     }
 }
-// The elevated helper already reserves 2 for uncertain termination.
+// The apply helper already reserves 2 for uncertain termination.
 #[cfg(any(windows, test))]
 fn apply_error(code: &str) -> i32 {
     match code {
@@ -939,7 +937,7 @@ fn apply_error(code: &str) -> i32 {
     }
 }
 #[cfg(any(windows, test))]
-fn elevated_result(code: u32) -> Outcome<()> {
+fn apply_result(code: u32) -> Outcome<()> {
     match code {
         0 => Ok(()),
         1 => Err("install"),
@@ -948,14 +946,8 @@ fn elevated_result(code: u32) -> Outcome<()> {
     }
 }
 #[cfg(any(test, windows))]
-fn elevation_file(dir: &Path, seq: &str) -> Outcome<Vec<u16>> {
-    let file = dir.join(format!("Update-{seq}")).join("Update.exe");
-    Ok(file
-        .to_str()
-        .ok_or("unsupported")?
-        .encode_utf16()
-        .chain([0])
-        .collect())
+fn apply_file(dir: &Path, seq: &str) -> std::path::PathBuf {
+    dir.join(format!("Update-{seq}")).join("Update.exe")
 }
 #[cfg(windows)]
 pub use update::run;
@@ -977,6 +969,7 @@ mod update {
     const SEQ: &str = env!("LOLHELPER_GH_SEQUENCE");
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcess() -> H;
         fn CreateDirectoryW(path: *const u16, sa: *const Security) -> i32;
         fn CreateFileW(
             path: *const u16,
@@ -1024,32 +1017,16 @@ mod update {
             sacl: H,
             sd: *mut H,
         ) -> u32;
+        fn OpenProcessToken(process: H, access: u32, token: *mut H) -> i32;
+        fn GetTokenInformation(token: H, class: u32, data: H, size: u32, needed: *mut u32) -> i32;
+        fn EqualSid(a: H, b: H) -> i32;
+        fn ConvertSidToStringSidW(sid: H, text: *mut H) -> i32;
         fn GetAce(acl: H, index: u32, ace: *mut H) -> i32;
         fn IsWellKnownSid(sid: H, kind: i32) -> i32;
     }
     #[link(name = "shell32")]
     extern "system" {
         fn IsUserAnAdmin() -> i32;
-        fn ShellExecuteExW(info: *mut ShellInfo) -> i32;
-    }
-    // SHELLEXECUTEINFOW (the crate's binding requires an optional Registry feature).
-    #[repr(C)]
-    struct ShellInfo {
-        size: u32,
-        mask: u32,
-        window: H,
-        verb: *const u16,
-        file: *const u16,
-        args: *const u16,
-        dir: *const u16,
-        show: i32,
-        instance: H,
-        list: H,
-        class: H,
-        key: H,
-        hot: u32,
-        icon: H,
-        process: H,
     }
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -1100,9 +1077,52 @@ mod update {
             }
         }
     }
-    // The installer grants full control to SYSTEM and Administrators only.
-    // Reject null DACLs, unknown ACE formats and untrusted owners.
-    fn protected(file: &fs::File) -> bool {
+    // TOKEN_USER includes the SID in the caller's aligned buffer.
+    struct User(Box<[usize; 12]>);
+    impl User {
+        fn current() -> Outcome<Self> {
+            let mut token = nil();
+            let mut user = Self(Box::new([0; 12]));
+            unsafe {
+                if OpenProcessToken(GetCurrentProcess(), 8, &mut token) == 0 {
+                    return Err("unsupported");
+                }
+                let token = handle(token)?;
+                let mut size = 0;
+                if GetTokenInformation(
+                    token.as_raw_handle(),
+                    1,
+                    user.0.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&*user.0) as u32,
+                    &mut size,
+                ) == 0
+                {
+                    return Err("unsupported");
+                }
+            }
+            Ok(user)
+        }
+        fn sid(&self) -> H {
+            self.0[0] as H
+        }
+        fn security(&self) -> Outcome<Security> {
+            unsafe {
+                let mut raw = nil();
+                if ConvertSidToStringSidW(self.sid(), &mut raw) == 0 {
+                    return Err("unsupported");
+                }
+                let mut sid = String::new();
+                let mut p = raw.cast::<u16>();
+                while *p != 0 {
+                    sid.push(*p as u8 as char);
+                    p = p.add(1);
+                }
+                LocalFree(raw);
+                Security::new(&format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})"))
+            }
+        }
+    }
+    fn protected(file: &fs::File, user: Option<&User>) -> bool {
         unsafe {
             let (mut owner, mut acl, mut sd) = (nil(), nil(), nil());
             if GetSecurityInfo(
@@ -1118,11 +1138,15 @@ mod update {
             {
                 return false;
             }
-            let admin = |sid: H| {
-                !sid.is_null() && (IsWellKnownSid(sid, 22) != 0 || IsWellKnownSid(sid, 26) != 0)
+            let trusted = |sid: H| {
+                !sid.is_null()
+                    && (IsWellKnownSid(sid, 22) != 0
+                        || IsWellKnownSid(sid, 26) != 0
+                        || user.is_some_and(|u| EqualSid(sid, u.sid()) != 0))
             };
-            let ok = admin(owner)
+            let ok = trusted(owner)
                 && !acl.is_null()
+                && *acl.cast::<u16>().add(2) != 0
                 && (0..u32::from(*acl.cast::<u16>().add(2))).all(|i| {
                     let mut ace = nil();
                     if GetAce(acl, i, &mut ace) == 0 {
@@ -1132,7 +1156,7 @@ mod update {
                         1 => true,
                         0 => {
                             *ace.cast::<u32>().add(1) & !0x1200a9 == 0
-                                || admin(ace.cast::<u8>().add(8).cast())
+                                || trusted(ace.cast::<u8>().add(8).cast())
                         }
                         _ => false,
                     }
@@ -1141,7 +1165,7 @@ mod update {
             ok
         }
     }
-    fn pin(dir: &Path) -> Outcome<Vec<fs::File>> {
+    fn pin(dir: &Path, user: Option<&User>) -> Outcome<Vec<fs::File>> {
         let mut pins = vec![];
         for p in dir
             .ancestors()
@@ -1157,7 +1181,7 @@ mod update {
                 .open(p)
                 .map_err(|_| "unsupported")?;
             if f.metadata().map_err(|_| "unsupported")?.file_attributes() & 0x410 != 16
-                || (p == dir && !protected(&f))
+                || (p == dir && !protected(&f, user))
             {
                 return Err("unsupported");
             }
@@ -1175,7 +1199,7 @@ mod update {
         (unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) != 0 })
             && info[10] == 1
     }
-    fn files(dir: &Path, updater: Option<u64>) -> Outcome<()> {
+    fn files(dir: &Path, updater: Option<u64>, user: Option<&User>) -> Outcome<()> {
         let update = updater.map(|seq| format!("Update-{seq}.exe"));
         for name in ["LolHelper.exe", "app.exe"]
             .into_iter()
@@ -1189,7 +1213,7 @@ mod update {
                 .map_err(|_| "unsupported")?;
             if f.metadata().map_err(|_| "unsupported")?.file_attributes() & 0x410 != 0
                 || !single_link(&f)
-                || !protected(&f)
+                || !protected(&f, user)
             {
                 return Err("unsupported");
             }
@@ -1198,10 +1222,12 @@ mod update {
     }
     fn identity(dir: &Path) -> Outcome<(String, u64)> {
         let pair = custom_install(dir, true).ok_or("unsupported")?;
-        files(dir, Some(pair.1))?;
+        let user = User::current()?;
+        let user = Some(&user);
+        files(dir, Some(pair.1), user)?;
         let seq = pair.1;
         let folder = dir.join(format!("Update-{seq}"));
-        let _pins = pin(&folder)?;
+        let _pins = pin(&folder, user)?;
         let fixed = format!(r"Update-{seq}\Update.exe");
         let hash = |name: &str| -> Outcome<_> {
             let mut f = fs::File::options()
@@ -1211,7 +1237,7 @@ mod update {
                 .map_err(|_| "unsupported")?;
             if f.metadata().map_err(|_| "unsupported")?.file_attributes() & 0x410 != 0
                 || !single_link(&f)
-                || !protected(&f)
+                || !protected(&f, user)
             {
                 return Err("unsupported");
             }
@@ -1232,7 +1258,7 @@ mod update {
         {
             return Err("changed");
         }
-        Ok(pair)
+        Ok((pair.0, pair.1))
     }
     fn current(dir: &Path, seq: u64) -> Outcome<()> {
         if identity(dir)? != (V.to_owned(), seq) {
@@ -1295,8 +1321,7 @@ mod update {
     }
     fn publish(r: &Release, data: &[u8], id: &str) -> Outcome<(OwnedHandle, usize)> {
         let size = 68 + r.raw.len() + data.len();
-        // A different administrator may answer UAC. Grant SECTION_MAP_READ only.
-        let security = Security::new("D:P(A;;GA;;;OW)(A;;0x0004;;;BA)")?;
+        let security = Security::new("D:P(A;;GA;;;OW)")?;
         let name = mapping(id);
         unsafe {
             let raw = CreateFileMappingW(-1isize as H, &security, 4, 0, size as u32, name.as_ptr());
@@ -1346,40 +1371,20 @@ mod update {
             Ok(data)
         }
     }
-    fn elevate(dir: &Path, id: &str, size: usize, wanted: &str) -> Outcome<()> {
-        let verb = wide("runas");
-        let path = elevation_file(dir, SEQ)?;
-        let flag = if is_prerelease(wanted) {
-            " --include-rc"
-        } else {
-            ""
-        };
-        let args = wide(&format!("--apply {id} {size} {wanted}{flag}"));
-        let cwd = wide(dir.to_str().ok_or("unsupported")?);
-        unsafe {
-            let mut info: ShellInfo = std::mem::zeroed();
-            info.size = std::mem::size_of::<ShellInfo>() as u32;
-            info.mask = 0x40 | 0x100 | 0x400;
-            info.verb = verb.as_ptr();
-            info.file = path.as_ptr();
-            info.args = args.as_ptr();
-            info.dir = cwd.as_ptr();
-            info.show = 1;
-            if ShellExecuteExW(&mut info) == 0 {
-                return Err(
-                    if std::io::Error::last_os_error().raw_os_error() == Some(1223) {
-                        "cancel"
-                    } else {
-                        "install"
-                    },
-                );
-            }
-            // A successful shell call may already have started installation.
-            let child = handle(info.process).map_err(|_| "pending")?;
-            let code = exited(&child, u32::MAX).map_err(|_| "pending")?;
-            // Unexpected termination can leave a running installer behind.
-            elevated_result(code)
+    fn start_apply(dir: &Path, id: &str, size: usize, wanted: &str) -> Outcome<()> {
+        let mut child = Command::new(apply_file(dir, SEQ));
+        child
+            .current_dir(dir)
+            .arg("--apply")
+            .arg(id)
+            .arg(size.to_string())
+            .arg(wanted);
+        if is_prerelease(wanted) {
+            child.arg("--include-rc");
         }
+        let mut child = child.spawn().map_err(|_| "install")?;
+        let status = child.wait().map_err(|_| "pending")?;
+        apply_result(status.code().ok_or("pending")? as u32)
     }
     fn apply(dir: &Path, seq: u64, key: &[u8; 32], args: &[String]) -> Outcome<()> {
         let (args, include_rc) = options(args);
@@ -1394,8 +1399,8 @@ mod update {
         confirmed(&m, V, seq, wanted)?;
         current(dir, seq)?;
         let stage = dir.join(format!(".lh-{}", random()?));
-        // Set the owner atomically even when the elevated token defaults to a user SID.
-        let security = Security::new("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
+        let user = User::current()?;
+        let security = user.security()?;
         if unsafe {
             CreateDirectoryW(
                 wide(stage.to_str().ok_or("unsupported")?).as_ptr(),
@@ -1407,7 +1412,7 @@ mod update {
         }
         let path = stage.join(SETUP);
         let result = (|| {
-            let _stage_pins = pin(&stage)?;
+            let _stage_pins = pin(&stage, Some(&user))?;
             // GENERIC_WRITE, no sharing, CREATE_NEW.
             let raw = unsafe {
                 CreateFileW(
@@ -1431,9 +1436,18 @@ mod update {
             let locked = fs::File::options()
                 .read(true)
                 .share_mode(1)
+                .custom_flags(0x00200000)
                 .open(&path)
                 .map_err(|_| "install")?;
-            if !protected(&locked) {
+            if locked
+                .metadata()
+                .map_err(|_| "unsupported")?
+                .file_attributes()
+                & 0x410
+                != 0
+                || !single_link(&locked)
+                || !protected(&locked, Some(&user))
+            {
                 return Err("unsupported");
             }
             validate(&m, &bounded(&locked, m.size).ok_or("verify")?).map_err(|_| "verify")?;
@@ -1507,7 +1521,7 @@ mod update {
             }
         }
         let result = current(dir, seq)
-            .and_then(|_| elevate(dir, &id, size, wanted))
+            .and_then(|_| start_apply(dir, &id, size, wanted))
             .and_then(|_| {
                 if identity(dir)? == (r.manifest.version, r.manifest.sequence) {
                     Ok(())
@@ -1529,7 +1543,7 @@ mod update {
             }
             win::message(
                 if code == "cancel" {
-                    "已取消管理员授权，将重新启动原版本。"
+                    "已取消更新，将重新启动原版本。"
                 } else {
                     "未能确认更新成功。请关闭其他实例后重试，将尝试启动已安装的版本。"
                 },
@@ -1562,12 +1576,16 @@ mod update {
             parent
         };
         let dir = Path::new(drive_dir(root.to_str().ok_or("unsupported")?).ok_or("unsupported")?);
-        let _pins = pin(dir)?;
-        let _helper_pins = fixed.then(|| pin(parent)).transpose()?;
+        let (_, _, per_user) = custom_install(dir, false).ok_or("unsupported")?;
+        let user = per_user.then(User::current).transpose()?;
+        let _pins = pin(dir, user.as_ref())?;
+        let _helper_pins = fixed.then(|| pin(parent, user.as_ref())).transpose()?;
         if args.is_empty() && name.eq_ignore_ascii_case("LolHelper.exe") {
             // Startup still authenticates the installation and both product executables.
-            files(dir, None)?;
-            if custom_install(dir, false).ok_or("unsupported")? != (V.to_owned(), seq) {
+            files(dir, None, user.as_ref())?;
+            if !layout(&exe, |path| {
+                custom_install(path, false) == Some((V.to_owned(), seq, per_user))
+            }) {
                 return Err("changed");
             }
             command(dir, dir, seq, Status::Unchecked)
@@ -1577,7 +1595,7 @@ mod update {
                 .map_err(|_| "install")?;
             return Ok(());
         }
-        if !fixed || seq == 0 || version(V).is_none() {
+        if !per_user || !fixed || seq == 0 || version(V).is_none() {
             return Err("unsupported");
         }
         current(dir, seq)?;
@@ -1592,15 +1610,11 @@ mod update {
         for (i, b) in key.iter_mut().enumerate() {
             *b = u8::from_str_radix(&encoded[i * 2..i * 2 + 2], 16).map_err(|_| "unsupported")?
         }
-        let admin = unsafe { IsUserAnAdmin() != 0 };
-        if args.first().is_some_and(|s| s == "--apply") {
-            if !admin {
-                return Err("unsupported");
-            }
-            return apply(dir, seq, &key, args);
-        }
-        if admin {
+        if unsafe { IsUserAnAdmin() != 0 } {
             return Err("unsupported");
+        }
+        if args.first().is_some_and(|s| s == "--apply") {
+            return apply(dir, seq, &key, args);
         }
         coordinate(dir, seq, key, args)
     }
@@ -1629,6 +1643,9 @@ mod tests {
     #[test]
     fn rc_contract() {
         let ordered = [
+            "0.2.4",
+            "0.2.5",
+            "0.2.6",
             "0.2.7",
             "0.2.8-alpha.1",
             "0.2.8-alpha.65534.65534",
@@ -1640,6 +1657,11 @@ mod tests {
             "0.2.8-rc.10",
             "0.2.8",
             "0.2.9-rc.1",
+            "0.3.0-rc.1",
+            "0.3.0",
+            "0.3.1-beta.1",
+            "0.3.1-beta.4",
+            "0.3.1-beta.10",
         ];
         for p in ordered.windows(2) {
             assert!(version(p[0]).unwrap() < version(p[1]).unwrap());
@@ -1942,7 +1964,9 @@ mod tests {
             let trace = Arc::new(Mutex::new(Vec::new()));
             let log = trace.clone();
             let result = download(&m, move |src: Source, name, limit, end: Instant| {
-                log.lock().unwrap().push((src.url(name)?, limit, end, Instant::now()));
+                log.lock()
+                    .unwrap()
+                    .push((src.url(name)?, limit, end, Instant::now()));
                 Ok(if matches!(src, Source::Cnb(_)) {
                     first
                 } else {
@@ -2030,13 +2054,10 @@ mod tests {
     }
 
     #[test]
-    fn elevation_uses_fixed_filename_in_installed_sequence_directory() {
+    fn apply_uses_fixed_filename_in_installed_sequence_directory() {
         let root = Path::new("Program Files").join("测试 HexScope");
         for seq in ["19000001", "20000001"] {
-            let wide = elevation_file(&root, seq).unwrap();
-            let file = std::path::PathBuf::from(
-                String::from_utf16(wide.strip_suffix(&[0]).unwrap()).unwrap(),
-            );
+            let file = apply_file(&root, seq);
             assert_eq!(file.file_name().unwrap(), "Update.exe");
             assert_eq!(file, root.join(format!("Update-{seq}")).join("Update.exe"));
             assert_ne!(file, root.join(format!("Update-{seq}.exe")));
@@ -2053,10 +2074,10 @@ mod tests {
             (None, Err("pending")),
         ] {
             let exit = installer_result(status).err().map_or(0, apply_error);
-            assert_eq!(elevated_result(exit as u32), expected);
+            assert_eq!(apply_result(exit as u32), expected);
         }
-        assert_eq!(elevated_result(2), Err("pending"));
-        assert_eq!(elevated_result(u32::MAX), Err("pending"));
+        assert_eq!(apply_result(2), Err("pending"));
+        assert_eq!(apply_result(u32::MAX), Err("pending"));
     }
     #[test]
     fn offline_probe_arguments() {
@@ -2074,14 +2095,13 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let exe = dir.join("LOLHELPER.EXE");
         fs::write(&exe, b"test").unwrap();
-        assert!(!installed(&exe, &root));
-        assert!(!layout(&exe, &dir, |candidate| candidate == dir));
+        assert!(!layout(&exe, |_| false));
+        assert!(!layout(&exe, |candidate| candidate == dir));
         fs::write(dir.join("app.exe"), b"test").unwrap();
-        assert!(layout(&exe, &dir, |candidate| candidate == dir));
-        assert!(!layout(&exe, &dir, |candidate| candidate == root));
-        assert!(installed(&exe, &root.canonicalize().unwrap()));
-        assert!(!installed(&exe, root.parent().unwrap()));
-        assert!(!installed(&dir.join("app.exe"), &root));
+        assert!(layout(&exe, |candidate| candidate == dir));
+        assert!(!layout(&exe, |candidate| candidate == root));
+        assert!(!layout(&exe, |_| false));
+        assert!(!layout(&dir.join("other.exe"), |_| true));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

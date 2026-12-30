@@ -1,6 +1,72 @@
 use super::*;
 use crate::{bench::compact_name, palette};
 use cpui::Options;
+use league_bridge::{DraftAction, DraftResult};
+use std::sync::mpsc;
+
+#[derive(Default)]
+struct ManualActions {
+    scope: Option<(i64, i64)>,
+    pending: Vec<(DraftAction, mpsc::Receiver<DraftResult>)>,
+    failure: Option<(DraftAction, String)>,
+}
+
+impl ManualActions {
+    fn poll(&mut self, scope: Option<(i64, i64)>) {
+        if self.scope != scope {
+            *self = Self { scope, ..Default::default() };
+        }
+        self.pending.retain(|(action, rx)| {
+            let message = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => "客户端连接已断开".into(),
+                Ok(DraftResult::Stale) => "选人已变化，请重新选择".into(),
+                Ok(DraftResult::Failed(reason)) => reason,
+                Ok(DraftResult::Success) => return false,
+            };
+            self.failure = Some((*action, message));
+            false
+        });
+    }
+
+    fn submit(&mut self, scope: (i64, i64), action: DraftAction, send: impl FnOnce(league_bridge::Command) -> bool) {
+        self.poll(Some(scope));
+        if self.pending.iter().any(|(a, _)| *a == action) {
+            return;
+        }
+        self.failure = None;
+        let (tx, rx) = mpsc::channel();
+        if send(league_bridge::Command::DraftAction(scope.0, scope.1, action, tx)) {
+            self.pending.push((action, rx));
+        } else {
+            self.failure = Some((action, "客户端连接已断开".into()));
+        }
+    }
+}
+
+#[test]
+fn manual_clicks_retry_and_change_game() {
+    let mut state = ManualActions::default();
+    let mut replies = Vec::new();
+    let scope = (1, 77);
+    for action in [DraftAction::Swap(2), DraftAction::Swap(3), DraftAction::Spells([4, 7])] {
+        state.submit(scope, action, |cmd| {
+            let league_bridge::Command::DraftAction(_, _, _, tx) = cmd else { panic!() };
+            replies.push(tx);
+            true
+        });
+        state.submit(scope, action, |_| panic!("重复发送"));
+    }
+    assert_eq!(replies.len(), 3);
+    replies[0].send(DraftResult::Failed("拒绝换入".into())).unwrap();
+    state.poll(Some(scope));
+    assert_eq!(state.failure.as_ref().unwrap().1, "拒绝换入");
+    state.submit(scope, DraftAction::Swap(2), |_| false);
+    assert_eq!(state.failure.as_ref().unwrap().1, "客户端连接已断开");
+    state.poll(Some((2, 77)));
+    assert!(state.pending.is_empty() && state.failure.is_none());
+    assert!(replies[1].send(DraftResult::Stale).is_err());
+}
 #[cfg(windows)]
 use cpui::Window;
 
@@ -45,6 +111,7 @@ pub(crate) struct Assist {
     comparison: bool,
     request: bool,
     folded: bool,
+    manual: std::cell::RefCell<ManualActions>,
     expanded: Option<(f32, f32)>,
     focus: Option<i64>,
     balance: Option<i64>,
@@ -116,13 +183,67 @@ impl Assist {
         self.advance(game, auto);
     }
     fn options() -> Options {
-        Options::new("HexScope · 独立选人窗口")
+        Options::new("选人").decorations(false)
             .themes(palette(false), palette(true))
             .size(374, 632)
             .min_size(320, 172)
             .focused(false)
     }
 }
+fn top_spells(hero: &core_model::ChampionMeta) -> Vec<([i64; 2], &core_model::Recommendation)> {
+    let mut rows = hero
+        .spells
+        .iter()
+        .filter_map(|r| {
+            let &[a, b] = r.ids.as_slice() else {
+                return None;
+            };
+            (a > 0 && b > 0 && a != b && r.games > 0 && (0.0..=100.).contains(&r.win_rate))
+                .then_some((
+                    [a, b],
+                    r,
+                    crate::metaui::tactics::smoothed(r.win_rate, r.games, hero.win_rate),
+                ))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|&([a, b], _, _)| seen.insert((a.min(b), a.max(b))));
+    rows.into_iter()
+        .take(3)
+        .map(|(ids, row, _)| (ids, row))
+        .collect()
+}
+
+#[test]
+fn draft_spell_top_three() {
+    let mut hero = meta_data::sample().champions.remove(0);
+    hero.win_rate = 50.;
+    hero.spells = [
+        ([4, 7], 1, 100.),
+        ([4, 32], 10000, 60.),
+        ([32, 4], 10000, 59.),
+        ([6, 4], 10000, 55.),
+        ([4, 3], 10000, 52.),
+        ([4, 4], 10000, 80.),
+    ]
+    .into_iter()
+    .map(|(ids, games, win_rate)| core_model::Recommendation {
+        ids: ids.into(),
+        games,
+        win_rate,
+        ..Default::default()
+    })
+    .collect();
+    assert_eq!(
+        top_spells(&hero)
+            .into_iter()
+            .map(|(ids, _)| ids)
+            .collect::<Vec<_>>(),
+        [[4, 32], [6, 4], [4, 3]]
+    );
+}
+
 impl Dashboard {
     #[cfg(windows)]
     pub(crate) fn stop_draft(&mut self) {
@@ -323,7 +444,9 @@ impl Dashboard {
             ui.request_close();
             return;
         }
-        if self.draft.folded && self.draft.expanded.is_none() {
+        if self.draft.folded && ui.window_maximized() {
+            ui.set_window_maximized(false);
+        } else if self.draft.folded && self.draft.expanded.is_none() {
             let size = ui.window_size();
             self.draft.expanded = Some(size);
             ui.set_window_size(size.0, 172);
@@ -343,8 +466,60 @@ impl Dashboard {
         self.render_draft(ui, &cache.1, data.as_ref());
         self.draft.cache = Some(cache);
     }
+    fn send_draft_action(&self, draft: &Draft, action: league_bridge::DraftAction) {
+        self.draft.manual.borrow_mut().submit((draft.game, draft.current), action, |cmd| {
+            self.worker.as_ref().is_some_and(|w| w.commands.send(cmd).is_ok())
+        });
+    }
+
+    fn draft_spells(&self, ui: &mut Ui, draft: &Draft) {
+        let Some(hero) = self.band_rows().iter().find(|h| h.id == draft.current) else {
+            return;
+        };
+        let rows = top_spells(hero);
+        if rows.is_empty() {
+            return;
+        }
+        ui.text("召唤师技能").text_size(12).muted();
+        let t = ui.theme();
+        ui.row().w_fill().gap(4).children(|ui| {
+            for (ids, r) in rows {
+                let (_, response) = ui
+                    .column()
+                    .w_fill()
+                    .items_center()
+                    .rounded(6)
+                    .p(3)
+                    .gap(2)
+                    .bg(t.background)
+                    .hover(|s| s.bg(t.border))
+                    .children_with_response(|ui| {
+                        ui.row().gap(3).children(|ui| {
+                            for id in ids {
+                                self.icon(ui, "spell", id, 22);
+                            }
+                        });
+                        ui.text(format!("胜 {:.1}%", r.win_rate))
+                            .text_size(12)
+                            .font_semibold();
+                        if let Some(rate) = r.pick_rate {
+                            ui.text(format!("选 {rate:.1}%")).text_size(11).muted();
+                        }
+                    });
+                if response.clicked() {
+                    self.send_draft_action(draft, league_bridge::DraftAction::Spells(ids));
+                }
+            }
+        });
+    }
+
     fn render_draft(&mut self, ui: &mut Ui, book: &Book, live: Option<&Draft>) {
+        self.draft.manual.borrow_mut().poll(live.map(|d| (d.game, d.current)));
         let sheet = self.balance_sheet();
+        let adjustments = |id| {
+            crate::metaui::balance_lines(sheet.get(&id).map_or("", String::as_str))
+                .collect::<Vec<_>>().join("\n")
+        };
         ui.set_appearance(self.mode);
         let t = ui.theme();
         let preview;
@@ -385,16 +560,20 @@ impl Dashboard {
             .p(12)
             .gap(8)
             .children(|ui| {
-                ui.row().w_fill().drag_window().items_center().gap(8).children(|ui| {
+                ui.row().w_fill().h(36).drag_window().items_center().gap(4).children(|ui| {
+                    crate::title_icon(ui);
+                    ui.text("选人").font_semibold();
                     use league_bridge::DraftSide;
                     let side = live.filter(|_| self.automation.show_draft_side).and_then(|d| d.side);
-                    match side {
-                        Some(DraftSide::Blue) => ui.text("蓝方 · 左下").text_color(t.accent),
-                        Some(DraftSide::Red) => ui.text("红方 · 右上").text_color(t.danger),
-                        None => ui.text(if live.is_some() { "海克斯大乱斗" } else { "英雄速查" }),
+                    if ui.window_size().0 >= 370. {
+                        match side {
+                            Some(DraftSide::Blue) => ui.text("蓝方 · 左下").text_color(t.accent),
+                            Some(DraftSide::Red) => ui.text("红方 · 右上").text_color(t.danger),
+                            None => ui.text(if live.is_some() { "海克斯大乱斗" } else { "英雄速查" }),
+                        }
+                        .font_bold()
+                        .text_size(12);
                     }
-                    .font_bold()
-                    .text_size(17);
                     if live.is_some() && !self.draft.folded && !d.bench.is_empty() {
                         if ui
                             .button(if self.draft.comparison {
@@ -408,20 +587,44 @@ impl Dashboard {
                             self.draft.comparison ^= true;
                         }
                     }
-                    ui.text(crate::BAND_NAMES[self.band]).muted().text_size(12);
+                    if ui.window_size().0 >= 460. {
+                        ui.text(crate::BAND_NAMES[self.band]).muted().text_size(12);
+                    }
                     ui.spacer();
                     if ui
                         .button(if self.draft.folded {
-                            "展开"
+                            "+"
                         } else {
-                            "收起"
+                            "−"
                         })
-                        .ghost()
+                        .ghost().w(27)
                         .clicked()
                     {
                         self.draft.folded = !self.draft.folded
                     }
+                    if ui.button("—").ghost().w(27).clicked() {
+                        ui.minimize_window();
+                    }
+                    let maximized = ui.window_maximized();
+                    if ui.button(if maximized { "❐" } else { "□" }).ghost().w(27).clicked() {
+                        self.draft.folded = false;
+                        if let Some((w, h)) = self.draft.expanded.take() {
+                            ui.set_window_size(w, h);
+                        }
+                        ui.set_window_maximized(!maximized);
+                    }
+                    if ui.button("×").ghost().w(27).clicked() {
+                        self.draft.dismiss();
+                        ui.request_close();
+                    }
                 });
+                if let Some((action, reason)) = &self.draft.manual.borrow().failure {
+                    let label = match action {
+                        DraftAction::Swap(id) => format!("换入{}", self.hero_label(*id)),
+                        DraftAction::Spells(_) => "同步双召".into(),
+                    };
+                    ui.text(format!("{label}失败，{reason}")).text_size(12).text_color(t.danger);
+                }
                 if self.draft.comparison
                     && !self.draft.folded
                     && live.is_some()
@@ -439,6 +642,7 @@ impl Dashboard {
                     return;
                 }
                 let current_name = self.champion_personal_name(d.current).map(str::to_owned);
+                let folded = self.draft.folded;
                 let mut detail = |ui: &mut Ui, id, label: &str, current: bool| {
                     let h = book.heroes.get(&id);
                     ui.column()
@@ -490,7 +694,7 @@ impl Dashboard {
                             if let Some(h) = h
                                 && !self.draft.folded
                             {
-                                let balance = sheet.get(&id).map_or("", String::as_str);
+                                let balance = adjustments(id);
                                 if let Some(summary) = balance.lines().next() {
                                     ui.row().w_fill().items_center().gap(5).children(|ui| {
                                         let mut compact = t;
@@ -503,7 +707,7 @@ impl Dashboard {
                                         }
                                         ui.flow().w_fill().items_center().gap(7).children(|ui| {
                                             for part in summary.split(" · ") {
-                                                ui.text(part).text_size(12).tooltip(balance);
+                                                ui.text(part).text_size(12).tooltip(balance.as_str());
                                             }
                                         });
                                     });
@@ -535,6 +739,9 @@ impl Dashboard {
                                     });
                                 }
                             }
+                            if current && !self.draft.folded {
+                                self.draft_spells(ui,d);
+                            }
                         });
                 };
                 if live.is_some() {
@@ -544,7 +751,7 @@ impl Dashboard {
                         .muted()
                         .text_size(13);
                 }
-                if self.draft.folded {
+                if folded {
                     return;
                 }
                 if let Some(id) = focus {
@@ -630,6 +837,9 @@ impl Dashboard {
                                     if self.automation.pool.contains(&id) {
                                         ui.text("本命").text_color(t.accent).text_size(12);
                                     }
+                                    if live.is_some() && id != d.current && ui.button("换").ghost().clicked() {
+                                        self.send_draft_action(d, league_bridge::DraftAction::Swap(id));
+                                    }
                                     if preferred == Some(id) {
                                         ui.text("优选").text_color(t.accent).text_size(12);
                                     }
@@ -645,7 +855,7 @@ impl Dashboard {
             live.map_or(&[], |d| d.bench.as_slice()),
         );
         if let Some(id) = self.draft.balance {
-            let balance = sheet.get(&id).map_or("", String::as_str);
+            let balance = adjustments(id);
             if !self.draft.folded
                 && (d.current == id || focus == Some(id))
                 && !balance.is_empty()
@@ -781,11 +991,20 @@ fn draft_content_clicks() -> crate::Result<()> {
         let mut buf = cpui::Offscreen::new(w as f32, h as f32, 1.)?;
         let mut ctx = cpui::Context::new(palette(dark));
         ctx.set_themes(palette(false), palette(true));
-        for label in [app.1.heroes[&1].name.as_str(), "收起", "展开"].map(String::from) {
+        for label in [app.1.heroes[&1].name.as_str(), "−", "+"].map(String::from) {
             for _ in 0..4 {
                 ctx.frame(&mut buf, &mut app);
             }
-            if label == "收起"
+            if label == "−" {
+                let tree = ctx.accessibility();
+                for button in ["−", "—", "□", "×"] {
+                    let bounds = tree.nodes.iter()
+                        .find(|(_, n)| n.label().or(n.value()) == Some(button))
+                        .and_then(|(_, n)| n.bounds()).expect(button);
+                    assert!(bounds.x0 >= 0. && bounds.x1 <= w as f64, "{button} {bounds:?}");
+                }
+            }
+            if label == "−"
                 && let Ok(dir) = std::env::var("DRAFT_PREVIEW")
             {
                 let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -813,7 +1032,7 @@ fn draft_content_clicks() -> crate::Result<()> {
             ctx.input.released = true;
             ctx.frame(&mut buf, &mut app);
             assert_eq!(app.0.draft.focus, Some(1));
-            assert_eq!(app.0.draft.folded, label == "收起");
+            assert_eq!(app.0.draft.folded, label == "−");
         }
     }
     Ok(())

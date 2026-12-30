@@ -11,6 +11,17 @@ pub(crate) struct Board {
     restore: bool,
 }
 
+pub(crate) fn balance_lines(raw: &str) -> impl Iterator<Item = &str> + Clone {
+    raw.lines()
+        .filter(|l| !l.trim().is_empty() && !l.contains("无额外修正") && !l.contains("无修正"))
+}
+
+#[test]
+fn only_actual_adjustments() {
+    assert_eq!(balance_lines("无额外修正\n无修正").next(), None);
+    assert_eq!(balance_lines("无额外修正\n伤害 +5%").collect::<Vec<_>>(), ["伤害 +5%"]);
+}
+
 impl Comparison {
     pub(crate) fn overview(
         &mut self,
@@ -27,9 +38,7 @@ impl Comparison {
         } else {
             &h.balance
         };
-        let adjustments = raw
-            .lines()
-            .filter(|l| !l.trim().is_empty() && !l.contains("无额外修正") && !l.contains("无修正"));
+        let adjustments = balance_lines(raw);
         ui.card().w_fill().p(9).gap(5).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 app.icon(ui, "champion", h.id, 40);

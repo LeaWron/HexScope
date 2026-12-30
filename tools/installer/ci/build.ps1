@@ -84,15 +84,15 @@ try {
     foreach ($file in (@('LolHelper.exe','app.exe') + $ocrFiles)) {
         [IO.File]::WriteAllText("$probe/$file","fixture $file")
     }
-    New-Installer "$probe/previous setup.exe" '0.1.9' $oldSeq $probe -Diagnostic
-    New-Installer "$probe/current setup.exe" '0.2.2' $seq $probe -Diagnostic
+    New-Installer "$probe/previous setup.exe" '0.2.4' $oldSeq $probe -Diagnostic
+    New-Installer "$probe/current setup.exe" '0.2.8' $seq $probe -Diagnostic
     $cases = '0.2.7','0.2.8-alpha.1','0.2.8-beta.1','0.2.8-alpha.65534','0.2.8-beta.2.1','0.2.8-beta.2','0.2.8-rc.1','0.2.8-rc.2','0.2.8-rc.8','0.2.8-rc.8.1','0.2.8-rc.8.2',
-        '0.2.8-rc.8.1','0.2.8-rc.8.10','0.2.8-rc.8.2','0.2.8-rc.9','0.2.8-rc.10','0.2.8-rc.2','0.2.8','0.2.8-rc.10','0.2.8-rc.9','0.2.8'
+        '0.2.8-rc.8.1','0.2.8-rc.8.10','0.2.8-rc.8.2','0.2.8-rc.9','0.2.8-rc.10','0.2.8-rc.2','0.2.8','0.2.8-rc.10','0.2.8-rc.9','0.2.8','0.3.0-rc.1','0.3.0','0.3.1-beta.2','0.3.1-beta.10','0.3.1-beta.4'
     for ($i = 0; $i -lt $cases.Count; $i++) {
         New-Installer "$probe/order$i.exe" $cases[$i] (20000001 + $i) $probe -Diagnostic
     }
     & ./tools/installer/windows/verify-install.ps1 -Precheck -OrderCases $cases -Setup "$probe/previous setup.exe" -InputDir $probe `
-        -Version '0.1.9' -Sequence "$oldSeq" -UpgradeSetup "$probe/current setup.exe" -UpgradeVersion '0.2.2' -UpgradeSequence "$seq"
+        -Version '0.2.4' -Sequence "$oldSeq" -UpgradeSetup "$probe/current setup.exe" -UpgradeVersion '0.2.8' -UpgradeSequence "$seq"
 } finally {
     [IO.Directory]::Delete($probe,$true)
 }
@@ -125,7 +125,7 @@ cargo test @common @launcher github:: | Tee-Object "$out/tests.txt"
 if ($LASTEXITCODE -ne 0) { throw 'GitHub tests failed' }
 $results = Get-Content "$out/tests.txt"
 if (!($results -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) { throw 'Expected passing GitHub tests' }
-foreach ($required in 'app_manifest_hint','launcher_layout','startup_limits','redirects','package','strict_arguments','handoff','consent','signed_transfer') {
+foreach ($required in 'rc_contract','app_manifest_hint','launcher_layout','startup_limits','redirects','package','strict_arguments','handoff','consent','signed_transfer') {
     if ($results -cnotcontains "test github::tests::$required ... ok") { throw "Missing passing test $required" }
 }
 cargo build @common @launcher --release
@@ -229,8 +229,8 @@ $oldSetup = "$base/previous-$([guid]::NewGuid().ToString('N')).exe"
 $manualSetup = "$base/manual-$([guid]::NewGuid().ToString('N')).exe"
 try {
     New-Installer $manualSetup '0.3.0-rc.1' 29000001 $payload
-    New-Installer $oldSetup '0.1.9' $oldSeq $payload
-    & ./tools/installer/windows/verify-install.ps1 -OcrHarness $ocrHarness -ManualSetup $manualSetup -Setup $oldSetup -InputDir $payload -Version '0.1.9' -Sequence "$oldSeq" `
+    New-Installer $oldSetup '0.2.4' $oldSeq $payload
+    & ./tools/installer/windows/verify-install.ps1 -OcrHarness $ocrHarness -ManualSetup $manualSetup -Setup $oldSetup -InputDir $payload -Version '0.2.4' -Sequence "$oldSeq" `
         -UpgradeSetup $setup -UpgradeInputDir $payload -UpgradeVersion $version -UpgradeSequence "$seq" |
         Tee-Object "$out/verification.txt"
 } finally {

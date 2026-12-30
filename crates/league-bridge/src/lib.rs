@@ -928,7 +928,15 @@ fn live_jobs(
 
 pub use automation::AutomationConfig;
 pub mod replay;
+#[derive(Debug, PartialEq, Eq)]
+pub enum DraftResult {
+    Success,
+    Stale,
+    Failed(String),
+}
+
 pub enum Command {
+    DraftAction(i64, i64, DraftAction, mpsc::Sender<DraftResult>),
     Replay(replay::Request, mpsc::Sender<replay::State>),
     Configure(AutomationConfig),
     ResumeAutomation(u64),
@@ -942,6 +950,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftAction {
+    Swap(i64),
+    Spells([i64; 2]),
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftSide {
     Blue,
@@ -1178,6 +1191,9 @@ impl CommandContext {
 fn current_command(stamp: u64, epoch: u64, cmd: Command) -> Option<Command> {
     if stamp == epoch || matches!(cmd, Command::Configure(_) | Command::ResumeAutomation(_)) {
         return Some(cmd);
+    }
+    if let Command::DraftAction(_, _, _, reply) = &cmd {
+        let _ = reply.send(DraftResult::Stale);
     }
     if let Command::Replay(_, reply) = cmd {
         let _ = reply.send(replay::State::Offline);
@@ -2006,6 +2022,10 @@ impl BridgeWorker {
                 None
             }))
     }
+    pub fn match_state(&self) -> (MatchStage, Option<i64>, bool) {
+        let c = self.control.lock().unwrap();
+        (c.match_stage, c.match_game, c.in_lobby)
+    }
     pub fn match_stage(&self) -> MatchStage {
         self.control.lock().unwrap().match_stage
     }
@@ -2382,10 +2402,14 @@ impl BridgeWorker {
                         discovery::record_probe(stage, pending);
                     }
                     current.stage = stage;
+                    current.in_lobby = matches!(&ready, Some((_, phase, _)) if phase == "Lobby");
                     current.match_stage =
                         ready.as_ref().map_or(MatchStage::Idle, |(_, phase, _)| {
                             MatchStage::from_phase(phase)
                         });
+                    if !matches!(current.match_stage, MatchStage::Draft | MatchStage::Playing) {
+                        current.match_game = None;
+                    }
                 }
                 let mut next = vec![];
                 let mut live_request = None;
@@ -2805,6 +2829,18 @@ impl BridgeWorker {
                         game = fresh.inspect_err(|e| temporary = temporary_read(e.as_ref())).ok().flatten();
                         session = session.filter(|s| s.expires_at > now());
                     }
+                    let confirmed = if select {
+                        flow.selection.as_ref().and_then(automation::Selection::game_id)
+                            .or_else(|| automation::game_id(&Value::Null, &draft_context.flow).flatten())
+                    } else {
+                        game.as_ref().and_then(|g| automation::game_id(&Value::Null, g).flatten())
+                    };
+                    if let Some(game_id) = confirmed {
+                        let mut current = settings.lock().unwrap();
+                        if active.load(Ordering::Acquire) {
+                            current.match_game = Some(game_id);
+                        }
+                    }
                     if retain_draft(&mut live_misses, temporary) {
                         // Do not publish a replacement frame or renew the pick proof.
                         // Flow blocked writes before returning the failed selection.
@@ -3099,6 +3135,13 @@ impl BridgeWorker {
                                 shared.lock().unwrap().enabling = false;
                             }
                             cfg = v;
+                        }
+                        Some(Command::DraftAction(game, hero, action, reply)) => {
+                            if flow.selection.is_some() {
+                                flow.request = Some((game, hero, action, reply));
+                            } else {
+                                let _ = reply.send(DraftResult::Stale);
+                            }
                         }
                         Some(Command::Swap(id)) if flow.selection.is_some() && !flow.blocked => {
                             swap = Some(id)

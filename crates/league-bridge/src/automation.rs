@@ -191,6 +191,9 @@ pub(super) trait Actions {
     fn automation_paused(&self) -> bool {
         false
     }
+    fn manual_spells(&self, body: Value) -> Result<()> {
+        self.write("/lol-champ-select/v1/session/my-selection", reqwest::Method::PATCH, body)
+    }
     fn manual_swap(&self, id: i64, me: &str) -> Result<()> {
         self.swap_bench_champion(id, me)
     }
@@ -313,6 +316,9 @@ impl Actions for Guarded<'_> {
         }
         self.checked()?.swap_bench_champion(id)
     }
+    fn manual_spells(&self, body: Value) -> Result<()> {
+        self.0.write("/lol-champ-select/v1/session/my-selection", reqwest::Method::PATCH, body)
+    }
     fn manual_swap(&self, id: i64, me: &str) -> Result<()> {
         if self.0.current_summoner()?["puuid"] != me {
             return Err("当前账号已变化".into());
@@ -322,6 +328,7 @@ impl Actions for Guarded<'_> {
 }
 #[derive(Default)]
 pub(super) struct Flow {
+    pub(super) request: Option<(i64, i64, DraftAction, mpsc::Sender<DraftResult>)>,
     pub(super) watch_draft: bool,
     pub(super) lobby: Option<Value>,
     pub(super) draft_read_failed: bool,
@@ -422,6 +429,10 @@ pub(super) fn same_game(s: &Value, flow: &Value) -> bool {
 }
 
 impl Selection {
+    pub(super) fn game_id(&self) -> Option<i64> {
+        pick::number(&self.game).filter(|id| *id > 0)
+    }
+
     fn from_session(s: &Value) -> Self {
         let mut team: Vec<_> = s["myTeam"]
             .as_array()
@@ -483,6 +494,9 @@ impl Flow {
         self.selection = None;
         self.blocked = false;
         self.pending = None;
+        if let Some((_, _, _, reply)) = self.request.take() {
+            let _ = reply.send(DraftResult::Stale);
+        }
         self.patched = None;
         self.grabbed = None;
         self.manual = false;
@@ -509,6 +523,44 @@ impl Flow {
         swap: Option<i64>,
         next: &mut Vec<i64>,
         acted: &mut bool,
+    ) -> Result<()> {
+        let request = self.request.take();
+        let key = request.as_ref().map(|(g, h, a, _)| (*g, *h, *a));
+        let mut applied = false;
+        let result = self.tick_inner(c, time, cfg, phase, me, db, swap, next, acted, key, &mut applied);
+        if let Some((_, _, _, reply)) = request {
+            let outcome = match &result {
+                Ok(()) if applied => DraftResult::Success,
+                Ok(()) => DraftResult::Stale,
+                Err(e) => {
+                    let reason = match e.downcast_ref::<reqwest::Error>() {
+                        Some(err) if err.is_timeout() => "客户端响应超时".into(),
+                        Some(err) if err.status().is_some() => format!("客户端拒绝请求（{}）", err.status().unwrap().as_u16()),
+                        Some(err) if err.is_decode() => "客户端响应格式错误".into(),
+                        Some(_) => "客户端连接失败".into(),
+                        None => e.to_string(),
+                    };
+                    DraftResult::Failed(reason)
+                }
+            };
+            let _ = reply.send(outcome);
+            return Ok(());
+        }
+        result
+    }
+    fn tick_inner(
+        &mut self,
+        c: &impl Actions,
+        time: i64,
+        cfg: &AutomationConfig,
+        phase: &str,
+        me: &str,
+        db: &Storage,
+        swap: Option<i64>,
+        next: &mut Vec<i64>,
+        acted: &mut bool,
+        request: Option<(i64, i64, DraftAction)>,
+        applied: &mut bool,
     ) -> Result<()> {
         if !cfg.search
             || !cfg.auto_play_again
@@ -639,10 +691,6 @@ impl Flow {
                 self.selection = Some(selection);
                 self.draft_session = self.watch_draft.then(|| session.clone());
                 let swap = swap.filter(|id| *id > 0 && !changed && !self.blocked);
-                if swap.is_some() && cfg.bench_quick_swap {
-                    self.manual = true;
-                    self.pending = None;
-                }
                 let blocked = session["benchEnabled"] == false;
                 self.blocked = blocked;
                 *next = bench_slots(&session);
@@ -669,9 +717,33 @@ impl Flow {
                     self.manual = true;
                     self.pending = None;
                 }
-                let manual = swap.filter(|_| cfg.bench_quick_swap);
+                let mut manual_flow = None;
+                let action = if let Some((game, hero, action)) = request {
+                    if changed || current != hero {
+                        return Ok(());
+                    }
+                    let flow = c.read("/lol-gameflow/v1/session")?;
+                    if game_id(&session, &flow) != Some(Some(game))
+                        || flow.get("phase").is_some_and(|v| v != "ChampSelect") {
+                        return Ok(());
+                    }
+                    manual_flow = Some(flow);
+                    Some(action)
+                } else { None };
+                let manual = match action {
+                    Some(DraftAction::Swap(id)) => Some(id),
+                    _ => swap.filter(|_| cfg.bench_quick_swap),
+                };
+                if manual.is_some() {
+                    self.manual = true;
+                    self.pending = None;
+                }
+                let spells = match action {
+                    Some(DraftAction::Spells(ids)) => Some(ids),
+                    _ => None,
+                };
                 let auto = session["benchEnabled"] == true && cfg.grab && !self.manual;
-                let candidates = if !blocked
+                let candidates = if !blocked && spells.is_none()
                     && (manual.is_some() || (auto && !cfg.pool.is_empty()))
                 {
                     swappable(c, &session, next, manual, &cfg.pool)
@@ -687,18 +759,22 @@ impl Flow {
                     if blocked {
                         return Err("当前阶段不可换入".into());
                     }
+                    if let Some(error) = swap_error {
+                        return Err(error);
+                    }
                     if !candidates.contains(&id) {
                         return Err("目标当前不可换入".into());
                     }
                     self.pending = None;
                     if !c.selection_unchanged(&session, true)? {
-                        return Err("选人已变化，请重新选择".into());
+                        return Ok(());
                     }
                     c.manual_swap(id, me)?;
+                    *applied = true;
                     self.draft_session = None;
                     return Ok(());
                 }
-                if auto
+                if auto && spells.is_none()
                     && let Some(id) = cfg.target(current, &candidates)
                     && (self.grabbed != Some(current)
                         || cfg.pool.iter().position(|x| *x == id)
@@ -725,8 +801,11 @@ impl Flow {
                 if !cfg.spells && !c.automation_paused() {
                     self.patched = None;
                 }
-                if cfg.spells && self.patched != Some(key) {
-                    let q = c.read("/lol-gameflow/v1/session")?;
+                if spells.is_some() || (cfg.spells && self.patched != Some(key)) {
+                    let q = match manual_flow {
+                        Some(flow) => flow,
+                        None => c.read("/lol-gameflow/v1/session")?,
+                    };
                     if self.watch_draft {
                         self.draft_flow = Some(q.clone());
                     }
@@ -739,7 +818,7 @@ impl Flow {
                     if queue != 450 && !core_model::is_hex_queue(i64::from(queue)) {
                         return Ok(());
                     }
-                    let ids = if cfg.spell_strategy == 1 {
+                    let ids = if let Some(ids) = spells { ids.to_vec() } else if cfg.spell_strategy == 1 {
                         vec![4, 32]
                     } else {
                         db.kit_spell_ids(current, cfg.spell_band)?
@@ -751,6 +830,7 @@ impl Flow {
                         && *b > 0
                     {
                         if player["spell1Id"] == *a && player["spell2Id"] == *b {
+                            *applied = true;
                             self.patched = Some(key);
                             return Ok(());
                         }
@@ -760,11 +840,13 @@ impl Flow {
                             self.patched = Some(key);
                             return Ok(());
                         }
-                        c.write(
-                            "/lol-champ-select/v1/session/my-selection",
-                            reqwest::Method::PATCH,
-                            serde_json::json!({"spell1Id":a,"spell2Id":b}),
-                        )?;
+                        let body = serde_json::json!({"spell1Id":a,"spell2Id":b});
+                        if spells.is_some() {
+                            c.manual_spells(body)?;
+                            *applied = true;
+                        } else {
+                            c.write("/lol-champ-select/v1/session/my-selection", reqwest::Method::PATCH, body)?;
+                        }
                         self.patched = Some(key)
                     } else {
                         return Err("双召组合无效".into());

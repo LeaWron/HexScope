@@ -85,7 +85,7 @@ fn card_stats(
             a.win_rate - h.win_rate
         );
         let overall = format!(
-            "总榜 {tier_rank} · 选{:.1}% · 胜{rate}\n{quality} {rank}/{total} · {games}场",
+            "整局 {tier_rank} · 选{:.1}% · 胜{rate}\n{quality} {rank}/{total} · {games}场",
             native.pick_rate
         );
         out.insert(
@@ -714,12 +714,14 @@ impl Context {
                     {
                         if (0.0..=100.).contains(&row.win_rate) {
                             let confidence = row.games as f64 / (row.games as f64 + 200.);
-                            evidence.round_delta = (row.win_rate - h.win_rate) * confidence;
+                            if row.games > 0 { evidence.round_delta = Some((row.win_rate - h.win_rate) * confidence); }
                         }
                         reasons.push(format!("第{n}轮 · {}", super::kit_line(row)));
                     }
                     for &(other, name) in &known {
                         if let Some(row) = self.combo(id, other) {
+                            evidence.combo.0 += row.win_rate * row.games as f64;
+                            evidence.combo.1 += row.games;
                             reasons.push(format!("与{name}组合 · {}", super::combo_line(row)));
                         }
                     }
@@ -737,7 +739,7 @@ impl Context {
         } else {
             vec![]
         };
-        let order = priority::rank(h, &mut picks, &signals, &self.pick_rates);
+        let order = priority::rank(h, &mut picks, &signals);
         Advice { picks, order, equipment }
     }
     fn gear(
@@ -788,20 +790,19 @@ impl Context {
                     });
                 affinity.map_or((2, "通用".into()), |s| (1, s))
             };
-            rows.push(((priority, r.low_sample), r, reason));
+            rows.push((priority, r, reason));
         }
-        // Stable within each tier. Deduplicate by the missing items the shop
-        // actually displays, keeping the complete source row and its statistics.
-        rows.sort_by_key(|(key, r, _)| {
-            (
-                *key,
-                r.augment.map(|id| (std::cmp::Reverse(r.games), id, &r.ids)),
-            )
+        // Sort before deduplication so the best supported build survives.
+        rows.sort_by(|(ka, a, _), (kb, b, _)| {
+            ka.cmp(kb).then_with(|| {
+                smoothed(b.win_rate, b.games, self.hero.win_rate)
+                    .total_cmp(&smoothed(a.win_rate, a.games, self.hero.win_rate))
+            }).then(b.games.cmp(&a.games))
         });
         let mut seen = std::collections::BTreeSet::new();
         let mut depth = std::collections::BTreeMap::new();
         let mut ranked = vec![];
-        for ((priority, _), r, reason) in rows {
+        for (priority, r, reason) in rows {
             let mut key = r
                 .ids
                 .iter()
@@ -1106,6 +1107,40 @@ mod tests {
         );
     }
     #[test]
+    fn mainstream_starter_beats_sparse_outlier() {
+        let mut c = context();
+        c.hero.win_rate = 55.7;
+        c.items.clear();
+        for group in ["出门装", "鞋子", "核心三件套", "热门装备"] {
+            for (id, games, win_rate) in [(1, 117, 76.1), (2, 13759, 64.3)] {
+                c.items.push(Recommendation {
+                    group: group.into(),
+                    ids: vec![id],
+                    games,
+                    win_rate,
+                    ..Default::default()
+                });
+            }
+        }
+        let mut view = Default::default();
+        c.hud_loadout(
+            &mut view,
+            &[],
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        assert_eq!(view.starters[0].games, 13759);
+        assert_eq!(view.cores[0].games, 13759);
+        assert_eq!(view.boots[0].games, 13759);
+        assert_eq!(view.popular[0].games, 13759);
+        assert_eq!(
+            c.gear(&[], &[], &[], Some(ShopPage::Starter))[0].row.games,
+            13759
+        );
+    }
+
+    #[test]
     fn visible_shop() {
         let mut c = context();
         c.items.clear();
@@ -1380,6 +1415,14 @@ impl Context {
                 view.popular.extend(chips)
             }
         }
+        for rows in [&mut view.starters, &mut view.cores] {
+            rows.sort_by(|a,b| smoothed(b.win_rate,b.games,self.hero.win_rate)
+                .total_cmp(&smoothed(a.win_rate,a.games,self.hero.win_rate)));
+        }
+        for rows in [&mut view.boots, &mut view.popular] {
+            rows.sort_by(|a,b| smoothed(b.win_rate.unwrap_or(self.hero.win_rate),b.games,self.hero.win_rate)
+                .total_cmp(&smoothed(a.win_rate.unwrap_or(self.hero.win_rate),a.games,self.hero.win_rate)));
+        }
         view.synergies = merged.into_values().collect();
         view.synergies.sort_by(|a, b| {
             (a.games < 50)
@@ -1397,7 +1440,7 @@ impl Context {
     }
 }
 
-fn smoothed(rate: f64, games: u64, base: f64) -> f64 {
+pub(crate) fn smoothed(rate: f64, games: u64, base: f64) -> f64 {
     const PRIOR: f64 = 300.;
     (rate * games as f64 + base * PRIOR) / (games as f64 + PRIOR)
 }

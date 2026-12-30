@@ -55,7 +55,7 @@ jobs:
           workspaces: |
             . -> target/ux-next/ci/build
             tools/windows-launcher -> ../../target/ux-next/ci/launcher
-      - name: Build and verify installer
+      - name: Build and verify per-user installer and upgrades
         shell: pwsh
         run: |
           Remove-Item Env:LOL_LOCKFILE -ErrorAction SilentlyContinue

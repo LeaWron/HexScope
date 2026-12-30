@@ -13,6 +13,7 @@ struct Mock {
     returns: Cell<usize>,
     searches: Cell<usize>,
     fail_return: Cell<bool>,
+    reject_swap: bool,
     swaps: RefCell<Vec<i64>>,
     patches: RefCell<Vec<Value>>,
 }
@@ -61,6 +62,9 @@ impl Actions for Mock {
         panic!()
     }
     fn swap_bench_champion(&self, id: i64, _: &str) -> Result<()> {
+        if self.reject_swap {
+            return Err("客户端拒绝换入".into());
+        }
         self.swaps.borrow_mut().push(id);
         Ok(())
     }
@@ -474,6 +478,54 @@ fn bench_preserves_slots_without_expanding_actions() -> Result<()> {
     )?;
     assert!(next.is_empty());
     assert!(bench_slots(&json!({"championIds":[1,2]})).is_empty());
+    Ok(())
+}
+
+#[test]
+fn draft_actions_without_automation() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    for (phase, expected) in [("BAN_PICK", 245), ("FINALIZATION", 67)] {
+        let mut c = Mock {
+            queue: json!({"phase":"ChampSelect","gameData":{"gameId":91,"queueId":2400}}),
+            session: json!({"gameId":91,"benchEnabled":true,"timer":{"phase":phase},
+                "allowSubsetChampionPicks":true,"inventoryDraft":{"subsetChampionIds":[245]},
+                "benchChampions":[{"championId":67}],
+                "localPlayerCellId":0,"myTeam":[{"cellId":0,"puuid":"me","championId":777}]}),
+            ..Default::default()
+        };
+        let mut flow = Flow::default();
+        for request in [
+            None,
+            Some((90, 777, DraftAction::Swap(expected))),
+            Some((91, 67, DraftAction::Spells([4, 7]))),
+            Some((91, 777, DraftAction::Spells([4, 32]))),
+            Some((91, 777, DraftAction::Swap(expected))),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            flow.request = request.map(|(g, h, a)| (g, h, a, tx));
+            flow.tick(
+                &c,
+                0,
+                &Default::default(),
+                "ChampSelect",
+                "me",
+                &db,
+                None,
+                &mut vec![],
+                &mut false,
+            )?;
+            if let Some((g, h, _)) = request {
+                assert_eq!(rx.try_recv().unwrap(), if (g,h) == (91,777) { DraftResult::Success } else { DraftResult::Stale });
+            }
+        }
+        c.reject_swap = true;
+        let (tx, rx) = mpsc::channel();
+        flow.request = Some((91, 777, DraftAction::Swap(expected), tx));
+        flow.tick(&c, 0, &Default::default(), "ChampSelect", "me", &db, None, &mut vec![], &mut false)?;
+        assert_eq!(rx.try_recv().unwrap(), DraftResult::Failed("客户端拒绝换入".into()));
+        assert_eq!(*c.swaps.borrow(), [expected]);
+        assert_eq!(*c.patches.borrow(), [json!({"spell1Id":4,"spell2Id":32})]);
+    }
     Ok(())
 }
 

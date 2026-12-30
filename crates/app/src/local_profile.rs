@@ -9,9 +9,9 @@ pub const DIRECTORY: &str = if PREVIEW {
     "lolhelper"
 };
 pub const TITLE: &str = if PREVIEW {
-    "HexScope · 本地开发版"
+    "HexScope · 开发版"
 } else {
-    "HexScope · 海克斯大乱斗"
+    "HexScope"
 };
 
 #[test]
@@ -23,5 +23,5 @@ fn local_profile_paths() {
         "lolhelper"
     };
     assert_eq!(root.join(DIRECTORY), root.join(expected));
-    assert_eq!(TITLE.contains("本地开发版"), expected == "HexScope-Preview");
+    assert_eq!(TITLE.contains("开发版"), expected == "HexScope-Preview");
 }

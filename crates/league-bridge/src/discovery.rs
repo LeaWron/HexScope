@@ -143,6 +143,8 @@ pub(super) struct Control {
     pub active: Arc<AtomicBool>,
     pub stage: Stage,
     pub match_stage: super::MatchStage,
+    pub match_game: Option<i64>,
+    pub in_lobby: bool,
 }
 impl Control {
     pub fn new(dir: Option<PathBuf>) -> Self {
@@ -151,6 +153,8 @@ impl Control {
             active: Arc::new(AtomicBool::new(true)),
             stage: Stage::Searching,
             match_stage: Default::default(),
+            match_game: None,
+            in_lobby: false,
         }
     }
     pub fn replace(&mut self, dir: Option<PathBuf>) {

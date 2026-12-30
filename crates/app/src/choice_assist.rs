@@ -1498,7 +1498,7 @@ fn kit_card_replay() -> crate::Result<()> {
                 format!("选{overall}")
             };
             assert!(bars[0].text.contains(&expected), "{}", bars[0].text);
-            assert!(bars[1].text.contains("总榜"));
+            assert!(bars[1].text.contains("整局"));
             assert!(bars[1].text.contains(&format!("选{independent}")));
             println!(
                 "band={} round={round}\n{}\n{}",
@@ -1546,7 +1546,7 @@ fn kit_card_replay() -> crate::Result<()> {
         let lines = bars[0].text.lines().collect::<Vec<_>>();
         assert!(lines[1].contains("胜54.8%(") && lines[1].ends_with("8.8万"));
         assert_eq!(lines.len(), 4);
-        assert!(lines[2].starts_with("总榜"));
+        assert!(lines[2].starts_with("整局"));
         println!("{}", bars[0].text);
     }
     let gear = ctx.advise(&[], &[2132], None, None).equipment;
@@ -1588,6 +1588,7 @@ fn kit_card_replay() -> crate::Result<()> {
 #[test]
 fn shop_recording() {
     let Some(root) = std::env::var_os("HEXSCOPE_SHOP_SAMPLES") else {
+        eprintln!("跳过商店录屏测试，未设置 HEXSCOPE_SHOP_SAMPLES");
         return;
     };
     let root = std::path::PathBuf::from(root);
@@ -1602,6 +1603,9 @@ fn shop_recording() {
                 format!("video4/frames/t_{:04}s.png", 10 * n),
                 matches!(n, 26 | 27 | 71),
             )
+        }))
+        .chain((0..58).map(|n| {
+            (format!("video5/frames/t_{:04}s.png", 10 * n), matches!(n, 17 | 24 | 25))
         }))
         .chain([("hud_mock/shop_open.png".into(), true)]);
     for (path, expected) in frames {
@@ -1618,7 +1622,8 @@ fn shop_recording() {
         hits += u32::from(open);
         assert_eq!(open, expected, "{}", file.display());
     }
-    assert_eq!(hits, 4);
+    assert_eq!(count, 208);
+    assert_eq!(hits, 7);
     println!(
         "{count} frames, {hits} shops, mean {:?}, max {worst:?}",
         total / count

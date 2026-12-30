@@ -39,7 +39,10 @@ pub(super) fn valid_version(v: &str, include_rc: bool) -> bool {
         Some(_) => return false,
         None => v,
     };
-    core.split('.').count() == 3 && core.split('.').all(|p| canonical(p) && p.parse::<u16>().is_ok())
+    core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|p| canonical(p) && p.parse::<u16>().is_ok())
 }
 
 #[test]
@@ -112,11 +115,6 @@ fn matched(exe: &Path) -> Option<Manifest> {
     (file.limit() == 1 && hex(hash.finish().as_ref()) == m.sha256).then_some(m)
 }
 
-#[cfg(windows)]
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn SHGetFolderPathW(hwnd: isize, id: i32, token: isize, flags: u32, path: *mut u16) -> i32;
-}
 #[cfg(any(test, windows))]
 fn dedicated(name: &str) -> bool {
     let (base, suffix) = match name.split_once('-') {
@@ -243,15 +241,24 @@ fn custom_install(dir: &Path, helper_seq: Option<u64>) -> Option<()> {
     let fixed = unsafe { GetDriveTypeW(wide(&actual[..3]).as_ptr()) } == 3;
     let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LolHelper.Archive.x64");
     let mut key = std::ptr::null_mut();
-    // HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE | KEY_WOW64_64KEY.
-    if unsafe { RegOpenKeyExW(-2147483646isize as Key, subkey.as_ptr(), 0, 0x101, &mut key) } != 0 {
-        return None;
-    }
+    // Prefer HKCU. Only a missing key permits read-only legacy discovery.
+    let user = match unsafe {
+        RegOpenKeyExW(-2147483647isize as Key, subkey.as_ptr(), 0, 0x101, &mut key)
+    } {
+        0 => true,
+        2 if unsafe {
+            RegOpenKeyExW(-2147483646isize as Key, subkey.as_ptr(), 0, 0x101, &mut key)
+        } == 0 =>
+        {
+            false
+        }
+        _ => return None,
+    };
     let owner = read(key, "Owner");
     let location = read(key, "InstallLocation");
     let managed = helper_seq.is_none_or(|seq| {
         let expected = Some(seq.to_string());
-        read(key, "BuildSeq") == expected && read(key, "FixedUpdateSeq") == expected
+        user && read(key, "BuildSeq") == expected && read(key, "FixedUpdateSeq") == expected
     });
     unsafe {
         RegCloseKey(key);
@@ -267,28 +274,11 @@ fn custom_install(dir: &Path, helper_seq: Option<u64>) -> Option<()> {
 }
 
 #[cfg(any(test, windows))]
-fn installed(exe: &Path, root: &Path) -> bool {
-    #[cfg(test)]
-    let custom = |_: &Path| false;
-    #[cfg(all(windows, not(test)))]
-    let custom = |dir: &Path| custom_install(dir, None).is_some();
-    layout(exe, root, custom)
-}
-
-#[cfg(any(test, windows))]
-fn layout(exe: &Path, root: &Path, custom: impl FnOnce(&Path) -> bool) -> bool {
+fn layout(exe: &Path, registered: impl FnOnce(&Path) -> bool) -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
-    let Some(parent) = dir.parent() else {
-        return false;
-    };
-    // Canonicalize both parents so Win32 and verbatim drive paths compare alike.
-    let (Ok(parent), Ok(root)) = (parent.canonicalize(), root.canonicalize()) else {
-        return false;
-    };
-    let trusted = parent.as_os_str().eq_ignore_ascii_case(root.as_os_str());
-    (trusted || custom(dir))
+    registered(dir)
         && dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -384,31 +374,16 @@ fn dedicated_install_names() {
         assert!(!dedicated(bad));
     }
 }
-fn installed_here() -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStringExt;
-        let mut path = [0u16; 260];
-        // CSIDL_PROGRAM_FILES, independent of launcher environment.
-        if unsafe { SHGetFolderPathW(0, 0x26, 0, 0, path.as_mut_ptr()) } == 0
-            && let Some(end) = path.iter().position(|&c| c == 0)
-            && end > 0
-            && let Ok(exe) = std::env::current_exe()
-        {
-            let root = std::path::PathBuf::from(std::ffi::OsString::from_wide(&path[..end]));
-            return installed(&exe, &root);
-        }
-    }
-    false
-}
 pub(super) fn helper(seq: u64) -> Option<std::path::PathBuf> {
-    if cfg!(test) || !installed_here() {
-        return None;
-    }
     let exe = std::env::current_exe().ok()?;
     let root = exe.parent()?;
     #[cfg(all(windows, not(test)))]
-    custom_install(root, Some(seq))?;
+    let managed = layout(&exe, |dir| custom_install(dir, Some(seq)).is_some());
+    #[cfg(any(not(windows), test))]
+    let managed = false;
+    if !managed {
+        return None;
+    }
     fixed_helper(root, seq)
 }
 
@@ -563,13 +538,13 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("app.exe");
         fs::write(&exe, b"test").unwrap();
-        assert!(!installed(&exe, &root));
-        assert!(!layout(&exe, &dir, |candidate| candidate == dir));
+        assert!(!layout(&exe, |_| false));
+        assert!(!layout(&exe, |candidate| candidate == dir));
         fs::write(dir.join("LolHelper.exe"), b"test").unwrap();
-        assert!(layout(&exe, &dir, |candidate| candidate == dir));
-        assert!(!layout(&exe, &dir, |candidate| candidate == root));
-        assert!(installed(&exe, &root));
-        assert!(!installed(&exe, &dir));
+        assert!(layout(&exe, |candidate| candidate == dir));
+        assert!(!layout(&exe, |candidate| candidate == root));
+        assert!(!layout(&exe, |_| false));
+        assert!(!layout(&dir.join("other.exe"), |_| true));
         fs::remove_dir_all(root).unwrap();
     }
     fn sample(seq: u64) -> serde_json::Value {
@@ -686,7 +661,7 @@ mod tests {
                     ctx.input.pointer = Some((width as f32 - 100., 350.));
                     ctx.input.scroll_x = delta;
                     settle!();
-                    for name in ["外观主题", "浅色", "深色", "关于与致谢"] {
+                    for name in ["外观主题", "浅色", "深色"] {
                         locate!(name);
                     }
                 }
@@ -712,7 +687,7 @@ mod tests {
                 if dark {
                     locate!("发现测试版 v0.2.8-rc.10");
                 }
-                for label in [version, button, "关于与致谢"] {
+                for label in [version, button] {
                     assert!(labels.contains(label), "{labels}");
                 }
                 for hidden in [

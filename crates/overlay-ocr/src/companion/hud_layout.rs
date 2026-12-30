@@ -391,7 +391,7 @@ impl Scene {
                 MUTED,
                 true,
             );
-            y += 36;
+            y += 34;
             if v.skill_orders.len() > 1 {
                 for (i, b) in v.skill_orders.iter().skip(1).take(2).enumerate() {
                     self.pill(
@@ -400,7 +400,7 @@ impl Scene {
                         MUTED,
                     )
                 }
-                y += 30
+                y += 28
             }
         }
         let mut bottom = y;
@@ -426,16 +426,16 @@ impl Scene {
                     }
                 }
             }
-            bottom = bottom.max(y + 30 + n.min(3) as i32 * 38);
+            bottom = bottom.max(y + 26 + n.min(3) as i32 * 38);
         }
         y = bottom;
         if !v.cores.is_empty() {
-            let start = self.section(2, rect(12, y, 370, 41), "核心组合", v.cores.len(), 3);
+            let start = self.section(2, rect(12, y, 370, 38), "核心组合", v.cores.len(), 3);
             y += 26;
             for row in v.cores.iter().skip(start).take(3) {
-                self.chain(18, y + 2, 245, row, row.items.len());
-                self.stats(278, y + 2, 94, row.win_rate, row.games);
-                y += 41;
+                self.chain(18, y + 1, 245, row, row.items.len());
+                self.stats(278, y + 1, 94, row.win_rate, row.games);
+                y += 38;
             }
         }
         if !v.popular.is_empty() {
@@ -659,10 +659,18 @@ impl Layout {
             .clamp(0.75, 2.5)
             .min((w - 24).max(1) as f32 / 396.)
             .min(h as f32 / (top + total.min(70) + 8) as f32);
-        let viewport = total
-            .min(455)
-            .min((h as f32 / scale).floor() as i32 - top - 8)
-            .max(0);
+        let general = v.expanded && v.search.is_none() && v.active_tab == HudTabKind::General;
+        // Skills, two three-row sections and two rows of popular items.
+        const GENERAL_HEIGHT: i32 = 34 + 28 + 2 * (26 + 3 * 38) + 26 + 2 * 56;
+        let content = total.min(if general { GENERAL_HEIGHT } else { 455 });
+        // Leave the lower 40% for portraits and the minimap at the default anchor.
+        let scale = if general && !fold {
+            let available = 0.60 - GameStyle::default().xy().1;
+            scale.min(h as f32 * available / (top + content + 8) as f32)
+        } else {
+            scale
+        };
+        let viewport = content.min((h as f32 / scale).floor() as i32 - top - 8).max(0);
         let height = top + viewport + if fold { 0 } else { 8 };
         Self {
             menu: None,
@@ -896,6 +904,54 @@ mod tests {
         Layout::new(v, 1920, 1080, 96, false)
     }
     #[test]
+    fn full_general_shows_both_popular_rows() {
+        let v = GameHudView {
+            expanded: true,
+            skill_orders: ["QWE", "WEQ", "EQW"]
+                .map(|order| HudSkillOrder {
+                    order: order.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+            starters: vec![HudBuildRow::default(); 3],
+            boots: vec![HudItemChip::default(); 3],
+            cores: vec![HudBuildRow::default(); 3],
+            popular: vec![
+                HudItemChip {
+                    win_rate: Some(51.2),
+                    ..Default::default()
+                };
+                18
+            ],
+            ..Default::default()
+        };
+        let l = make(&v);
+        let (zone, _) = l.body.zones[3].unwrap();
+        assert_eq!(l.max_scroll, 0);
+        assert_eq!(zone.y + zone.h, 480);
+        assert_eq!(l.top + zone.y + zone.h + 8, l.height);
+        let second = l
+            .body
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.r.y >= zone.y + 26 + 56 && matches!(&n.paint,Paint::Text(t,..) if t=="51.2%")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(second.len(), 6);
+        assert!(second.iter().all(|n| l.top + n.r.y + n.r.h <= l.height - 8));
+        let bounds = l.bounds(1920, 1080, GameStyle::default());
+        assert!(bounds.y + bounds.h <= 648);
+        let mut v = v;
+        v.held = vec![HudAugmentSlot::default(); 6];
+        let low = Layout::new(&v, 854, 480, 96, false);
+        assert_eq!(low.top, 216);
+        assert_eq!(low.max_scroll, 0);
+        assert_eq!(low.height, low.top + 480 + 8);
+        let bounds = low.bounds(854, 480, GameStyle::default());
+        assert!(bounds.y + bounds.h <= 288);
+    }
+    #[test]
     fn independent_sections_and_popup() {
         let mut v = GameHudView {
             expanded: true,
@@ -916,7 +972,7 @@ mod tests {
         l.route(30, l.top + 46, -1200);
         assert_eq!(l.offsets, [8, 1, 1, 1]);
         l.route(30, l.top + 46, -120);
-        assert!(l.scroll.get() > 0);
+        assert_eq!(l.scroll.get(), 0);
         let mut next = make(&v);
         next.restore_scroll(&l, &v, &v);
         assert_eq!(next.offsets, l.offsets);

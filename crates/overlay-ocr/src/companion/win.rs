@@ -1293,22 +1293,7 @@ fn render(
                         bottom: y + h,
                     },
                     if let Some(color) = border {
-                        let s = &line.text;
-                        if i == 0 {
-                            color
-                        } else if s.contains("冲突") || s.contains("(-") {
-                            0x8080ff
-                        } else if s.contains("配 ") {
-                            0xff94db
-                        } else if s.contains("第") && s.contains("轮") {
-                            0x56caff
-                        } else if s.contains("总榜") {
-                            0xffce79
-                        } else if s.contains("(+") {
-                            0xade35c
-                        } else {
-                            0xfff6ed
-                        }
+                        card_color(i, &line.text, color)
                     } else {
                         match line.tone {
                             Tone::Blue => 0xffac77,
