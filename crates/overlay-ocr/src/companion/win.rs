@@ -790,7 +790,12 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                         return None;
                     }
                     let plan = Plan {
-                        tiles: vec![Tile { rect, lines }],
+                        tiles: vec![Tile {
+                            font: None,
+                            accent: false,
+                            rect,
+                            lines,
+                        }],
                         font,
                         pages: 1,
                         tabs: vec![],
@@ -955,6 +960,8 @@ pub(crate) fn badge(
     hover: bool,
 ) -> bool {
     let tile = Tile {
+        font: None,
+        accent: false,
         rect,
         lines: text
             .lines()
@@ -1178,6 +1185,13 @@ fn render(
             };
             let mut success =
                 !old.is_null() && !prev.is_null() && FillRect(dc, &bounds, brush) != 0;
+            if tile.accent {
+                let edge = CreateSolidBrush(0x91dc63);
+                success &= !edge.is_null() && FrameRect(dc, &bounds, edge) != 0;
+                if !edge.is_null() {
+                    DeleteObject(edge);
+                }
+            }
             SetBkMode(dc, TRANSPARENT as i32);
             let draw = |s: &str, mut b: RECT, color, align| {
                 SetTextColor(dc, color);
@@ -1255,7 +1269,10 @@ fn render(
             let h = bounds.bottom / tile.lines.len() as i32;
             for (i, line) in tile.lines.iter().enumerate() {
                 let y = i as i32 * h;
-                let mut accent = if i == 0 && border.is_some() {
+                let card_px = tile.font.map(|sz| if i == 0 { sz } else { sz * 78 / 100 });
+                let mut accent = if let Some(px) = card_px {
+                    make_font(px, if i == 0 { 700 } else { 500 })
+                } else if i == 0 && border.is_some() {
                     make_font(p.font * 6 / 5, 700)
                 } else if i + 1 == tile.lines.len() && border.is_some() {
                     // Leave room for both ranks, including three-digit denominators.
@@ -1280,7 +1297,9 @@ fn render(
                     let text: Vec<_> = line.text.encode_utf16().collect();
                     let mut size: SIZE = zeroed();
                     let available = bounds.right - bounds.left - if badge { 2 } else { 6 };
-                    let mut px = if badge && i == 1 {
+                    let mut px = if let Some(px) = card_px {
+                        px
+                    } else if badge && i == 1 {
                         (p.font * 4 / 5).max(9)
                     } else if badge || head || narrow_body {
                         p.font
@@ -1301,7 +1320,7 @@ fn render(
                             px,
                             if head {
                                 650
-                            } else if i == 0 && !badge {
+                            } else if i == 0 && (!badge || card_px.is_some()) {
                                 700
                             } else {
                                 500

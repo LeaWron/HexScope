@@ -1,4 +1,4 @@
-use super::super::draft_cards::{card_band, card_tiles, match_cards};
+use super::super::draft_cards::{align_rims, card_band, card_tiles, match_cards};
 use super::*;
 
 #[derive(PartialEq)]
@@ -50,7 +50,9 @@ impl Job {
         })
         .ok()?;
         let lines = crate::screen::recognize_draft_rgba(band.w as _, band.h as _, &pixels).ok()?;
-        match_cards(&self.cards, &lines, band, w, h)
+        let mut placements = match_cards(&self.cards, &lines, band, w, h)?;
+        align_rims(&mut placements, band, &pixels, h);
+        Some(placements)
     }
 }
 
@@ -83,7 +85,7 @@ impl Reader {
             cache.key = Some(key);
         }
         if !cache.placements.is_empty() {
-            return card_tiles(&cards, &cache.placements);
+            return card_tiles(&cards, &cache.placements, t.h);
         }
         let front = unsafe { GetForegroundWindow() };
         if cache.busy

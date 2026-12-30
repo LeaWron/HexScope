@@ -96,11 +96,11 @@ pub fn match_cards(
             return None;
         }
     }
-    let width = (w * 155 / 1000)
-        .clamp(124, 220)
-        .min(row.windows(2).map(|p| p[1].0 - p[0].0 - 1).min()?);
-    let height = (h * 56 / 1000).clamp(40, 68);
-    let y = (row.iter().map(|r| r.1).max()? + h * 90 / 1000).max(h * 710 / 1000);
+    let width = (w * 172 / 1000)
+        .clamp(148, 260)
+        .min(row.windows(2).map(|p| p[1].0 - p[0].0 - 8).min()?);
+    let height = (h * 66 / 1000).clamp(50, 82);
+    let y = (row.iter().map(|r| r.1).max()? + h * 62 / 1000).max(h * 682 / 1000);
     if width <= 0 || y + height > h {
         return None;
     }
@@ -123,7 +123,39 @@ pub fn match_cards(
         .collect()
 }
 
-pub fn card_tiles(cards: &[DraftCard], placements: &[(usize, Rect)]) -> Vec<Tile> {
+// The hovered frame can extend below its neighbours. Find the horizontal
+// rim in the existing title capture, sampling the middle half of each card.
+pub fn align_rims(placements: &mut [(usize, Rect)], band: Rect, pixels: &[u8], h: i32) {
+    for (_, rect) in placements {
+        let left = rect.x + rect.w / 4 - band.x;
+        let span = rect.w / 2;
+        if left < 0 || span == 0 || left + span > band.w {
+            continue;
+        }
+        let estimate = rect.y - band.y;
+        let rows = (estimate - h * 40 / 1000).max(0)..estimate.min(band.h);
+        let peak = rows
+            .filter_map(|y| {
+                let start = ((y * band.w + left) * 4) as usize;
+                let row = pixels.get(start..start + span as usize * 4)?;
+                let sum = row
+                    .chunks_exact(4)
+                    .map(|p| i32::from(p[0]) + i32::from(p[1]) + i32::from(p[2]))
+                    .sum::<i32>();
+                Some((sum, y))
+            })
+            .max();
+        if let Some((sum, y)) = peak
+            && sum >= span * 3 * 90
+        {
+            // The bright hover outline has no dark outer bevel.
+            let offset = if sum >= span * 3 * 150 { 12 } else { 16 };
+            rect.y = band.y + y + (h * offset + 500) / 1000;
+        }
+    }
+}
+
+pub fn card_tiles(cards: &[DraftCard], placements: &[(usize, Rect)], h: i32) -> Vec<Tile> {
     placements
         .iter()
         .filter_map(|&(i, rect)| {
@@ -151,7 +183,12 @@ pub fn card_tiles(cards: &[DraftCard], placements: &[(usize, Rect)]) -> Vec<Tile
                     text: text.into(),
                 })
                 .collect();
-            Some(Tile { rect, lines })
+            Some(Tile {
+                rect,
+                lines,
+                font: Some((h * 26 / 1000).clamp(16, 30)),
+                accent: card.preferred,
+            })
         })
         .collect()
 }
@@ -189,13 +226,59 @@ mod tests {
         ]
     }
     #[test]
+    fn staggered_rims() {
+        let band = card_band(1760, 986);
+        let mut pixels = vec![0; (band.w * band.h * 4) as usize];
+        let mut placements = [
+            (
+                0,
+                Rect {
+                    x: 450,
+                    y: 672,
+                    w: 260,
+                    h: 65,
+                },
+            ),
+            (
+                1,
+                Rect {
+                    x: 750,
+                    y: 672,
+                    w: 260,
+                    h: 65,
+                },
+            ),
+        ];
+        for (x, y, value) in [(580, 655, 116), (880, 660, 176)] {
+            let start = ((y - band.y) * band.w + x - band.x - 65) as usize * 4;
+            pixels[start..start + 130 * 4].fill(value);
+        }
+        align_rims(&mut placements, band, &pixels, 986);
+        assert_eq!(placements[0].1.y, 671);
+        assert_eq!(placements[1].1.y, 672);
+    }
+    #[test]
     fn visual_order_and_bounds() {
         let cards = cards();
         for (w, h) in [(1024, 576), (1280, 720), (1600, 900), (1920, 1080)] {
             let band = card_band(w, h);
             let p = match_cards(&cards, &three(), band, w, h).unwrap();
             assert_eq!(p.iter().map(|r| r.0).collect::<Vec<_>>(), [0, 2, 1]);
-            let tiles = card_tiles(&cards, &p);
+            let tiles = card_tiles(&cards, &p, h);
+            assert_eq!(
+                tiles.iter().map(|t| t.accent).collect::<Vec<_>>(),
+                [false, true, false]
+            );
+            assert!(
+                tiles
+                    .iter()
+                    .all(|t| t.font == Some((h * 26 / 1000).clamp(16, 30)))
+            );
+            assert!(p.windows(2).all(|r| r[1].1.x - r[0].1.x - r[0].1.w >= 8));
+            assert_eq!(
+                p[0].1.y,
+                band.y + (0.64 * band.h as f32).round() as i32 + h * 62 / 1000
+            );
             assert_eq!(tiles[1].lines[0].tone, Tone::Preferred);
             assert_eq!(tiles[1].lines[1].tone, Tone::Reference);
             let two = match_cards(
@@ -214,7 +297,12 @@ mod tests {
                         .all(|pair| pair[0].1.x + pair[0].1.w < pair[1].1.x)
                 );
                 for (_, r) in result {
-                    assert!(r.x >= 0 && r.x + r.w <= w && r.y > band.y + band.h && r.y + r.h <= h);
+                    assert!(
+                        r.x >= 0
+                            && r.x + r.w <= w
+                            && r.y > band.y + (band.h as f32 * 0.64).round() as i32
+                            && r.y + r.h <= h
+                    );
                 }
             }
         }

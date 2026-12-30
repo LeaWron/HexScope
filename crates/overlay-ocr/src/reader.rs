@@ -429,6 +429,32 @@ fn decode_with_evidence(
     Ok(None)
 }
 
+fn title_visible(band: &Band<'_>, hit: &Hit, outer_right: Option<bool>) -> bool {
+    let (pixels, width, _) = band.crop(hit.area, hit.pass);
+    let (a, b) = (&hit.pixels, pixels);
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut close = 0usize;
+    let mut total = 0usize;
+    let mut count = 0;
+    for (i, (a, b)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+        if outer_right.is_some_and(|right| (i % width >= width / 2) != right) {
+            continue;
+        }
+        count += 1;
+        let delta = (0..3).map(|i| a[i].abs_diff(b[i]) as usize).sum::<usize>();
+        total += delta;
+        close += usize::from(delta <= 24);
+    }
+    if outer_right.is_some() {
+        // Both outer halves must survive compression at the tooltip edges.
+        close * 100 >= count * 88 && total * 2 <= count * 27
+    } else {
+        close * 100 >= count * 92 && total <= count * 12
+    }
+}
+
 impl Reader {
     pub(crate) fn exact_trio(&self) -> bool {
         self.hits.len() == 3 && self.hits.iter().all(|h| h.exact)
@@ -603,6 +629,20 @@ impl Reader {
             self.size = (w, h);
             self.age += 1;
             break;
+        }
+        // A tooltip can hide two titles. Always prefer a newly decoded offer.
+        if self.hits.is_empty()
+            && !self.draft
+            && self.size == (w, h)
+            && old.len() >= 3
+            && old.iter().all(|o| o.confirmed && !o.pixels.is_empty())
+            && (old.iter().any(|o| title_visible(&band,o,None))
+                // A centered tooltip can also clip the inner ends of both outer titles.
+                || (title_visible(&band,&old[0],Some(false))
+                    && title_visible(&band,&old[old.len()-1],Some(true))))
+        {
+            self.hits = old;
+            self.missed_titles = false;
         }
         Ok(self
             .hits
@@ -819,6 +859,52 @@ mod tests {
         );
     }
     #[test]
+    fn hover_then_reroll_and_close() {
+        let mut r = Reader::default();
+        r.set_titles(&["利刃华尔兹".into(), "升级耀光".into()]);
+        let mut frame = vec![0u8; 1000 * 180 * 4];
+        for cx in [280, 500, 720] {
+            for y in 66..83 {
+                for x in (cx - 22..cx + 22).step_by(2) {
+                    let k = (y * 1000 + x) * 4;
+                    frame[k..k + 3].fill(255);
+                }
+            }
+        }
+        let read = |r: &mut Reader, frame: &[u8], name: &str| {
+            r.read(frame, 1000, 180, |_, width| {
+                let mut result = prediction(name);
+                result.resize(N * ((width + 3) / 8), 0.);
+                Ok(result)
+            })
+            .unwrap()
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+        };
+        let first = read(&mut r, &frame, "利刃华尔兹");
+        assert_eq!(first.len(), 3);
+        for end in [400, 600] {
+            let mut covered = frame.clone();
+            for row in covered.chunks_exact_mut(4000) {
+                row[..end * 4].fill(0);
+            }
+            assert_eq!(read(&mut r, &covered, "升级耀光"), first);
+            assert!(r.exact_trio() && !r.missed_titles);
+        }
+        let mut tooltip = frame.clone();
+        for row in tooltip.chunks_exact_mut(4000) {
+            row[280 * 4..720 * 4].fill(0);
+        }
+        assert_eq!(read(&mut r, &tooltip, "升级耀光"), first);
+        frame.iter_mut().for_each(|v| *v ^= 1);
+        assert_eq!(read(&mut r, &frame, "升级耀光"), ["升级耀光"; 3]);
+        frame.fill(0);
+        assert!(read(&mut r, &frame, "升级耀光").is_empty());
+        assert!(!r.missed_titles && r.hits.is_empty());
+    }
+
+    #[test]
     fn bordered_titles_survive_both_geometry_passes() {
         for n in [3, 4] {
             let (w, h) = (1000, 180);
@@ -935,7 +1021,7 @@ mod tests {
                 assert_eq!(count, expected);
             }
             // A changed frame cannot borrow the previous titles.
-            pixels.iter_mut().for_each(|p| *p ^= 1);
+            pixels.iter_mut().for_each(|p| *p ^= 16);
             let mut unmatched = 0;
             let partial = reader
                 .read(&pixels, w as u32, h as u32, |_, width| {

@@ -234,6 +234,7 @@ impl Reader {
                 let unknown = matches!(result, Err(Rejection::UnknownTitle));
                 let cards = result.ok();
                 if lines.is_empty() {
+                    self.tracker.reset();
                     self.view.evidence = session::pick::Evidence::Empty
                 } else if let Some(row) = &cards
                     && row.iter().all(|c| c.id > 0)
@@ -1469,8 +1470,10 @@ mod tests {
             roll[1].x = x;
             assert!(r.read(tick(), Ok(roll.clone())).is_none());
             assert!(r.view.last_ids.is_empty());
-            assert!(r.read(tick(), Ok(roll)).is_some());
-            assert!(r.read(tick(), Ok(vec![])).is_none());
+            let at = tick();
+            assert!(r.read(at, Ok(roll)).is_some());
+            assert!(r.read(at + Duration::from_millis(16), Ok(vec![])).is_none());
+            assert!(matches!(r.view.evidence, session::pick::Evidence::Empty));
             assert!(r.view.last_ids.is_empty());
         }
         assert!(r.read(tick(), Err("private".into())).is_none());

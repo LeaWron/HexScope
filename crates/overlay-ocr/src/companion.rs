@@ -562,6 +562,8 @@ pub(crate) mod layout {
     }
     #[derive(PartialEq, Debug)]
     pub struct Tile {
+        pub font: Option<i32>,
+        pub accent: bool,
         pub rect: Rect,
         pub lines: Vec<Row>,
     }
@@ -777,11 +779,17 @@ pub(crate) mod layout {
             let rect = match b.slot {
                 Slot::Bench(i) if i < 10 => Rect {
                     // Ten equal bench cells span 46.1% of the browser.
-                    // Clear the entire countdown below the portraits (bottom ~13.7%).
-                    x: (w * (2952 + 461 * i as i32) + 5000) / 10000 - x(86) / 2,
-                    y: y(164),
-                    w: x(86),
-                    h: y(25),
+                    // Inset the inner edges of slots 5 and 6 around the countdown.
+                    x: (w * (2952 + 461 * i as i32) + 5000) / 10000 - x(86) / 2
+                        + if i == 5 { x(18) } else { 0 },
+                    y: y(92),
+                    w: x(86)
+                        - match i {
+                            4 => x(24),
+                            5 => x(18),
+                            _ => 0,
+                        },
+                    h: y(24),
                 },
                 Slot::Team(i) if i < 5 => Rect {
                     x: x(350),
@@ -815,7 +823,12 @@ pub(crate) mod layout {
                     )
                 })
                 .collect();
-            tiles.push(Tile { rect, lines });
+            tiles.push(Tile {
+                font: None,
+                accent: false,
+                rect,
+                lines,
+            });
         }
         Some(Plan {
             tiles,
@@ -840,7 +853,7 @@ pub(crate) mod layout {
     #[test]
     fn draft_scale_replay() {
         let mut badges = vec![];
-        for i in [0, 2, 3, 4, 9] {
+        for i in [0, 2, 3, 4, 5, 9] {
             badges.push(DraftBadge {
                 slot: Slot::Bench(i),
                 text: "C 47.1%".into(),
@@ -863,12 +876,15 @@ pub(crate) mod layout {
             (2560, 1440),
         ] {
             let plan = draft_plan(&badges, w, h).unwrap();
-            assert_eq!(plan.tiles.len(), 10);
+            assert_eq!(plan.tiles.len(), 11);
             for (i, t) in plan.tiles.iter().enumerate() {
                 assert!(t.rect.x + t.rect.w <= w && t.rect.y + t.rect.h <= h);
                 assert!(!plan.tiles[..i].iter().any(|a| a.rect.intersects(t.rect)));
                 if matches!(badges[i].slot, Slot::Bench(_)) {
-                    assert!(t.rect.y * 100 > h * 14);
+                    let bottom = (89 * h + 560) / 1121;
+                    assert!((1..=4).contains(&(t.rect.y - bottom)));
+                    assert!(t.rect.y + t.rect.h < h * 14 / 100);
+                    assert!(t.rect.x + t.rect.w <= w / 2 - w / 100 || t.rect.x >= w / 2 + w / 100);
                     assert_eq!(t.rect.y, plan.tiles[0].rect.y);
                 }
                 if w == 1920 {
@@ -880,7 +896,7 @@ pub(crate) mod layout {
             let covered = clipped.tiles[1].rect;
             let edge = clipped.tiles[0].rect.x;
             trim_draft(&mut clipped, |r| r.x >= edge, &[covered]);
-            assert_eq!(clipped.tiles.len(), 4);
+            assert_eq!(clipped.tiles.len(), 5);
             assert!(clipped.tiles.iter().all(|t| !t.rect.intersects(covered)));
         }
         assert!(draft_plan(&badges, 0, 0).is_none());
@@ -934,6 +950,8 @@ pub(crate) mod layout {
                     && !labels.iter().any(|a: &Tile| a.rect.intersects(*r))
             }) {
                 labels.push(Tile {
+                    font: None,
+                    accent: false,
                     rect: Rect { h: line * 2, ..r },
                     lines: vec![row(name, tone), row(rate.into(), tone)],
                 });
@@ -1078,6 +1096,8 @@ pub(crate) mod layout {
             None => return None,
         };
         let mut tiles = vec![Tile {
+            font: None,
+            accent: false,
             rect: Rect {
                 h: line * 2,
                 ..rect
@@ -1096,6 +1116,8 @@ pub(crate) mod layout {
 
         if !p.folded && height > line * 2 {
             tiles.push(Tile {
+                font: None,
+                accent: false,
                 rect: Rect {
                     y: rect.y + 2 * line,
                     h: height - 2 * line,
