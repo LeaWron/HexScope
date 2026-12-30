@@ -55,6 +55,8 @@ pub struct Hint {
 #[path = "native.rs"]
 mod native;
 #[cfg(windows)]
+pub(crate) use native::{capture_band_pixels, recognize_draft_rgba};
+#[cfg(windows)]
 pub use native::{Screen, choice_button, recognize_rgba};
 
 #[cfg(not(windows))]

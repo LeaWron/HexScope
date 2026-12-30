@@ -89,12 +89,65 @@ impl Book {
         }
     }
     #[cfg(any(windows, test))]
+    fn card_rate(&self, id: i64) -> Option<f64> {
+        let (rate, games) = self.heroes.get(&id)?.stat?;
+        (games > 0 && (0.0..=100.).contains(&rate)).then_some(rate)
+    }
+    #[cfg(any(windows, test))]
+    fn preferred_card(&self, cards: &[i64]) -> Option<i64> {
+        let mut scores: Vec<_> = cards
+            .iter()
+            .filter_map(|&id| {
+                let rate = self.card_rate(id)?;
+                let rank = self.heroes[&id]
+                    .rank
+                    .filter(|r| (1..=self.total).contains(r))
+                    .unwrap_or(usize::MAX);
+                Some((((rate * 10.).round() as i32, std::cmp::Reverse(rank)), id))
+            })
+            .collect();
+        scores.sort_unstable();
+        let (score, id) = scores.pop()?;
+        (!scores.last().is_some_and(|x| x.0 == score)).then_some(id)
+    }
+    #[cfg(any(windows, test))]
     fn attached(&self, d: &Draft) -> overlay_ocr::companion::Frame {
-        use overlay_ocr::companion::{DraftBadge, Frame, Slot};
+        use overlay_ocr::companion::{DraftBadge, DraftCard, Frame, Slot};
         let mut frame = Frame {
             context: d.game as u64,
             ..Default::default()
         };
+        if d.current == 0 && d.cards.len() >= 2 {
+            let best = self.preferred_card(&d.cards);
+            for &id in &d.cards {
+                let preferred = best == Some(id);
+                let mut text = String::new();
+                if let Some(rate) = self.card_rate(id) {
+                    let h = &self.heroes[&id];
+                    if preferred {
+                        text.push_str("推荐 · ");
+                    }
+                    if matches!(h.tier.as_str(), "S" | "A" | "B" | "C" | "D") {
+                        text.push_str(&h.tier);
+                        text.push(' ');
+                    }
+                    text.push_str(&format!("{rate:.1}%"));
+                    if let Some(rank) = h.rank.filter(|r| (1..=self.total).contains(r)) {
+                        text.push_str(&format!("\n#{rank}/{}", self.total));
+                    }
+                }
+                frame.draft_cards.push(DraftCard {
+                    id,
+                    title: self
+                        .heroes
+                        .get(&id)
+                        .map(|h| h.name.clone())
+                        .unwrap_or_default(),
+                    text,
+                    preferred,
+                });
+            }
+        }
         let bench = d
             .bench
             .iter()
@@ -336,4 +389,34 @@ fn titles_without_band_or_dictionary() -> super::Result<()> {
     assert_eq!(app.champion_personal_name(11), Some("易"));
     assert_eq!(app.champion_personal_name(9999), None);
     Ok(())
+}
+
+#[test]
+fn initial_card_badges() {
+    let mut b = fixture();
+    let mut d = Draft {
+        side: None,
+        game: 9,
+        team: vec![],
+        current: 0,
+        bench: vec![],
+        cards: vec![1, 2, 3],
+    };
+    let f = b.attached(&d);
+    assert!(f.has_draft() && f.draft.is_empty());
+    assert_eq!(f.draft_cards.iter().filter(|c| c.preferred).count(), 1);
+    assert_eq!(f.draft_cards[2].text, "推荐 · B 48.0%\n#109/173");
+    d.bench.push(16);
+    b.heroes.get_mut(&2).unwrap().stat = Some((48., 1));
+    assert_eq!(b.preferred_card(&d.cards), Some(3));
+    b.heroes.get_mut(&2).unwrap().rank = Some(109);
+    assert_eq!(b.preferred_card(&d.cards), None);
+    b.heroes.get_mut(&2).unwrap().stat = Some((99., 0));
+    b.heroes.get_mut(&3).unwrap().tier.clear();
+    assert_eq!(b.attached(&d).draft_cards[2].text, "推荐 · 48.0%\n#109/173");
+    d.current = 3;
+    assert!(b.attached(&d).draft_cards.is_empty());
+    d.current = 0;
+    d.cards.clear();
+    assert!(b.attached(&d).draft_cards.is_empty());
 }

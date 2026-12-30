@@ -47,6 +47,7 @@ pub(crate) struct Reader {
     hits: Vec<Hit>,
     // Only expose whether a candidate row was located, never unverified text.
     pub(crate) missed_titles: bool,
+    pub(crate) draft: bool,
     age: u8,
 }
 
@@ -64,8 +65,8 @@ fn runs(it: impl Iterator<Item = usize>, gap: usize) -> Vec<(usize, usize)> {
 
 // Endpoints determine the pitch. The tolerance intervals for interior
 // centres are disjoint, so each can independently take its closest match.
-fn title_row(boxes: &[Box2], w: usize, dy: usize) -> Option<Vec<Box2>> {
-    for n in [4, 3] {
+fn title_row(boxes: &[Box2], w: usize, dy: usize, draft: bool) -> Option<Vec<Box2>> {
+    for n in if draft { [3, 2] } else { [4, 3] } {
         let mut best = None;
         for (i, first) in boxes.iter().enumerate() {
             for j in i + n - 1..boxes.len() {
@@ -118,7 +119,7 @@ struct Band<'a> {
 }
 impl Band<'_> {
     // Horizontal transitions of either polarity, in original capture coordinates.
-    fn locate(&self, start: usize, end: usize) -> Vec<Vec<Box2>> {
+    fn locate(&self, start: usize, end: usize, draft: bool) -> Vec<Vec<Box2>> {
         let (w, h) = (self.w, self.h);
         let mut edges = Vec::with_capacity(end - start);
         let mut columns = vec![0usize; w];
@@ -179,7 +180,7 @@ impl Band<'_> {
                     b: start + b,
                 });
             }
-            if let Some(row) = title_row(&boxes, w, dy) {
+            if let Some(row) = title_row(&boxes, w, dy, draft) {
                 rows.push(row);
             }
         }
@@ -461,10 +462,10 @@ impl Reader {
         let mut rows = vec![];
         if reuse {
             let p = old[0].area;
-            rows = band.locate(p.t.saturating_sub(p.h()), (p.b + p.h()).min(h));
+            rows = band.locate(p.t.saturating_sub(p.h()), (p.b + p.h()).min(h), self.draft);
         }
         if rows.is_empty() {
-            rows = band.locate(0, h);
+            rows = band.locate(0, h, self.draft);
             self.age = 0
         }
         self.missed_titles = !rows.is_empty();
@@ -495,7 +496,8 @@ impl Reader {
                             return Err("unexpected PP-OCRv5 sequence length".into());
                         }
                         let mut evidence = None;
-                        let Some(s) = decode_with_evidence(&scores, &self.titles, &mut evidence, &mut exact)?
+                        let Some(s) =
+                            decode_with_evidence(&scores, &self.titles, &mut evidence, &mut exact)?
                         else {
                             *weak = evidence.map(|text| Hit {
                                 area: p,
@@ -529,7 +531,7 @@ impl Reader {
                 let mut weak = None;
                 if let Some(hit) = read_title(i, pass, &mut weak)? {
                     hits.push(hit);
-                } else if !self.titles.is_empty() {
+                } else if self.draft || !self.titles.is_empty() {
                     missed.push((i, pass, weak));
                 } else {
                     continue 'row;
@@ -586,7 +588,10 @@ impl Reader {
                     },
                 );
             }
-            if gaps > 0 {
+            if self.draft && gaps > 1 {
+                continue;
+            }
+            if !self.draft && gaps > 0 {
                 let mut known = hits.iter().filter(|h| !h.text.is_empty());
                 let first = known.next().unwrap(); // At least one anchor above.
                 if !known.any(|h| h.text != first.text) {
@@ -619,6 +624,18 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_columns_only_in_draft() {
+        let boxes = [215, 385].map(|cx| Box2 {
+            l: cx - 30,
+            r: cx + 30,
+            t: 45,
+            b: 60,
+        });
+        assert!(title_row(&boxes, 600, 15, false).is_none());
+        assert_eq!(title_row(&boxes, 600, 15, true).unwrap().len(), 2);
+    }
+
     fn prediction(s: &str) -> Vec<f32> {
         let mut v = vec![];
         for c in s.chars() {
@@ -658,7 +675,8 @@ mod tests {
             let mut scores = prediction(title);
             scores[KEYS.iter().position(|k| *k == "春").unwrap()] = confidence;
             let mut exact = false;
-            let decoded = decode_with_evidence(&scores, &[title.into()], &mut None, &mut exact).unwrap();
+            let decoded =
+                decode_with_evidence(&scores, &[title.into()], &mut None, &mut exact).unwrap();
             assert_eq!(decoded.as_deref(), Some(title));
             assert_eq!(exact, expected);
         }
@@ -668,7 +686,8 @@ mod tests {
     fn fast_path_requires_confident_exact_dictionary_text() {
         for (text, expected) in [("珠光", true), ("珠光!", false), ("未知", false)] {
             let mut exact = false;
-            decode_with_evidence(&prediction(text), &["珠光".into()], &mut None, &mut exact).unwrap();
+            decode_with_evidence(&prediction(text), &["珠光".into()], &mut None, &mut exact)
+                .unwrap();
             assert_eq!(exact, expected);
         }
         assert!(!Reader::default().exact_trio());
@@ -771,7 +790,7 @@ mod tests {
                 }
             }
             let band = Band { data: &data, w, h };
-            let rows = band.locate(0, h);
+            let rows = band.locate(0, h, false);
             if height == 5 {
                 assert!(rows.is_empty());
             } else {
@@ -983,7 +1002,7 @@ mod tests {
                         }
                     }
                 }
-                let rows = Band { data: &data, w, h }.locate(0, h);
+                let rows = Band { data: &data, w, h }.locate(0, h, false);
                 if centers.len() < 3 {
                     assert!(rows.is_empty());
                     continue;
@@ -1011,7 +1030,7 @@ mod tests {
                 }
                 let band = Band { w, h, data: &data };
                 for (start, end) in [(0, h), (101 * scale, 161 * scale)] {
-                    let rows = band.locate(start, end);
+                    let rows = band.locate(start, end, false);
                     assert_eq!(rows.len(), 1);
                     assert_eq!(rows[0].len(), n);
                     for (i, b) in rows[0].iter().enumerate() {

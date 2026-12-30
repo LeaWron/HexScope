@@ -1,3 +1,4 @@
+mod cards;
 mod game;
 use super::{layout::*, *};
 use std::{
@@ -27,6 +28,7 @@ struct Mail {
     listener: Option<thread::Thread>,
     message_thread: u32,
     draft_window: isize,
+    cards: cards::Cache,
     size: Option<(i32, i32)>,
     latest: Option<(Instant, Arc<Frame>)>,
     epoch: u64,
@@ -73,7 +75,7 @@ impl Worker {
     pub fn post(&self, f: Option<Frame>, size: Option<(i32, i32)>) {
         let mut m = self.mail.lock().unwrap();
         if let (Some(next), Some((stamp, old))) = (&f, &mut m.latest)
-            && !next.draft.is_empty()
+            && next.has_draft()
             && next == old.as_ref()
         {
             *stamp = Instant::now();
@@ -94,11 +96,14 @@ impl Worker {
         if !same_session {
             m.epoch += 1;
         }
+        if !same_session || f.as_ref().is_none_or(|f| f.draft_cards.is_empty()) {
+            m.cards.clear();
+        }
         m.revision += 1;
         m.docked = false;
         m.size = size;
         m.latest = f.map(|a| (Instant::now(), Arc::new(a)));
-        if m.listener.is_some() && m.message_thread != 0 {
+        if m.message_thread != 0 {
             // A posted message wakes MsgWaitForMultipleObjectsEx for a new game frame.
             unsafe { PostThreadMessageW(m.message_thread, WM_NULL, 0, 0) };
         }
@@ -612,6 +617,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
         let mut chord = Chord::default();
         let mut rejected = None;
         let mut cached = None;
+        let mut card_reader = cards::Reader::default();
         let mut dock_plan: Option<Plan> = None;
         loop {
             MsgWaitForMultipleObjectsEx(
@@ -656,7 +662,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
             }
             let Some((stamp, f)) = latest.filter(|(s, frame)| {
                 // Draft lifetime is controlled by the bridge's explicit revocation.
-                !frame.draft.is_empty()
+                frame.has_draft()
                     || live(s.elapsed(), Some(*s) == rejected)
                     || game.as_ref().is_some_and(game::Game::dragging)
             }) else {
@@ -697,7 +703,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
             };
             if f.mode == Mode::Client {
                 let shown = (|| {
-                    if !f.draft.is_empty() {
+                    if f.has_draft() {
                         if Hud::hidden(f.mode) {
                             return None;
                         }
@@ -715,6 +721,9 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                         }) || resolve(bound) != Some(t)
                         {
                             return None;
+                        }
+                        if !f.draft_cards.is_empty() {
+                            plan.tiles.extend(card_reader.tiles(&mail, &f, t, revision));
                         }
                         trim_draft(&mut plan, |r| draft_on_screen(t, r), &above);
                         if prev
@@ -855,7 +864,8 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                             }
                             // A post during message dispatch may have replaced this slot.
                             if let Event::OpenSlot(slot) | Event::RemoveSlot(slot) = event
-                                && !m.latest
+                                && !m
+                                    .latest
                                     .as_ref()
                                     .and_then(|(_, latest)| latest.game_hud.as_ref())
                                     .is_some_and(|v| g.same_slot(v, slot))
@@ -1782,7 +1792,12 @@ mod tests {
                 let now = GetForegroundWindow();
                 assert_ne!(now, h, "HUD took foreground");
                 if now != foreground {
-                    eprintln!("foreground {foreground:p} -> {now:p}, HUD={h:p}, active={:p}, focus={:p}, capture={:p}", GetActiveWindow(), GetFocus(), GetCapture());
+                    eprintln!(
+                        "foreground {foreground:p} -> {now:p}, HUD={h:p}, active={:p}, focus={:p}, capture={:p}",
+                        GetActiveWindow(),
+                        GetFocus(),
+                        GetCapture()
+                    );
                 }
             }
             Hud::set_game_style(saved);

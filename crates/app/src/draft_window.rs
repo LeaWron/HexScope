@@ -345,7 +345,7 @@ impl Dashboard {
             let frame = self.attached_frame(d);
             let hud = self.draft.attached.get_or_insert_with(Hud::default);
             hud.set_draft_window(self.draft.feed.hwnd.load(Relaxed));
-            if frame.draft.is_empty() {
+            if !frame.has_draft() {
                 hud.clear()
             } else {
                 hud.update(frame)

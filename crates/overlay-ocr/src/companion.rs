@@ -2,6 +2,8 @@
 //! Change context on session changes and clear on revocation.
 //! Coordinates are physical pixels relative to the foreground client origin.
 #[cfg(any(windows, test))]
+pub mod draft_cards;
+#[cfg(any(windows, test))]
 mod hud_layout;
 
 #[cfg(any(windows, test))]
@@ -85,6 +87,13 @@ pub enum Slot {
     Team(usize),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftCard {
+    pub id: i64,
+    pub title: String,
+    pub text: String,
+    pub preferred: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftBadge {
     pub slot: Slot,
     pub text: String,
@@ -94,6 +103,7 @@ pub struct DraftBadge {
 pub struct Frame {
     pub game_hud: Option<GameHudView>,
     pub draft: Vec<DraftBadge>,
+    pub draft_cards: Vec<DraftCard>,
     pub mode: Mode,
     pub context: u64,
     pub choice_ids: Vec<i64>,
@@ -103,6 +113,11 @@ pub struct Frame {
     pub tabs: Vec<Tab>,
     pub tags: Vec<Tag>,
     pub reserved: Vec<Rect>,
+}
+impl Frame {
+    pub fn has_draft(&self) -> bool {
+        !self.draft.is_empty() || !self.draft_cards.is_empty()
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -802,7 +817,7 @@ pub(crate) mod layout {
                 .collect();
             tiles.push(Tile { rect, lines });
         }
-        (!tiles.is_empty()).then_some(Plan {
+        Some(Plan {
             tiles,
             font: x(18).min(y(19)).max(10),
             pages: 1,

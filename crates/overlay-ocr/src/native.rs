@@ -19,9 +19,18 @@ const FAIL: &str = "客户区截图失败";
 const DRAW: &str = "浮条显示失败";
 /// A top-down RGBA card band, with coordinates relative to that band.
 pub fn recognize_rgba(w: u32, h: u32, data: &[u8]) -> R<Vec<OcrLine>> {
+    recognize_band(w, h, data, false)
+}
+
+pub(crate) fn recognize_draft_rgba(w: u32, h: u32, data: &[u8]) -> R<Vec<OcrLine>> {
+    recognize_band(w, h, data, true)
+}
+
+fn recognize_band(w: u32, h: u32, data: &[u8], draft: bool) -> R<Vec<OcrLine>> {
     thread_local! {static PIPE:std::cell::RefCell<Pipeline>=Default::default();}
     PIPE.with(|pipe| {
         let mut pipe = pipe.borrow_mut();
+        pipe.reader.draft = draft;
         let result = pipe.read(w, h, data);
         pipe.reader.reset();
         result
@@ -697,74 +706,84 @@ impl Target {
         let sx = self.x.checked_add(x).ok_or(FAIL)?;
         let sy = self.y.checked_add(y).ok_or(FAIL)?;
         let area = crate::companion::Rect { x: sx, y: sy, w, h };
-        let len = super::rgba_len(w, h).ok_or(FAIL)?;
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(len).map_err(|_| FAIL)?;
-        pixels.resize(len, 0u8);
-        let mut drawn = Vec::new();
-        unsafe {
-            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            if sx < left
-                || sy < top
-                || sx.checked_add(w).ok_or(FAIL)?
-                    > left
-                        .checked_add(GetSystemMetrics(SM_CXVIRTUALSCREEN))
-                        .ok_or(FAIL)?
-                || sy.checked_add(h).ok_or(FAIL)?
-                    > top
-                        .checked_add(GetSystemMetrics(SM_CYVIRTUALSCREEN))
-                        .ok_or(FAIL)?
-            {
-                return Err(FAIL.into());
-            }
-            crate::capture::drawn::snapshot(&mut drawn);
-            let dc = GetDC(null_mut());
-            if dc.is_null() {
-                return Err(FAIL.into());
-            }
-            let mem = CreateCompatibleDC(dc);
-            let mut info: BITMAPINFO = zeroed();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = w;
-            info.bmiHeader.biHeight = -h;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            let mut bits = null_mut();
-            let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            let ok = if !mem.is_null() && !bmp.is_null() && !bits.is_null() {
-                let old = SelectObject(mem, bmp);
-                let success = !old.is_null()
-                    && self.visible_band(x, y, w, h)
-                    && BitBlt(mem, 0, 0, w, h, dc, sx, sy, SRCCOPY) != 0
-                    && GdiFlush() != 0
-                    && self.visible_band(x, y, w, h);
-                if success {
-                    std::ptr::copy_nonoverlapping(bits.cast(), pixels.as_mut_ptr(), pixels.len())
-                }
-                SelectObject(mem, old);
-                success
-            } else {
-                false
-            };
-            if !bmp.is_null() {
-                DeleteObject(bmp);
-            }
-            if !mem.is_null() {
-                DeleteDC(mem);
-            }
-            ReleaseDC(null_mut(), dc);
-            if !ok {
-                return Err(FAIL.into());
-            }
-        }
-        crate::capture::drawn::snapshot(&mut drawn);
-        if !crate::capture::rgba(&mut pixels, area, &drawn) {
-            return Err("游戏画面不可用".into());
-        }
+        let pixels = capture_band_pixels(area, || self.visible_band(x, y, w, h))?;
         self.check()?;
         Ok(pixels)
     }
+}
+
+pub(crate) fn capture_band_pixels(
+    area: crate::companion::Rect,
+    visible: impl Fn() -> bool,
+) -> R<Vec<u8>> {
+    let _dpi = Dpi::enter()?;
+    let crate::companion::Rect { x: sx, y: sy, w, h } = area;
+    let len = super::rgba_len(w, h).ok_or(FAIL)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).map_err(|_| FAIL)?;
+    pixels.resize(len, 0u8);
+    let mut drawn = Vec::new();
+    unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        if sx < left
+            || sy < top
+            || sx.checked_add(w).ok_or(FAIL)?
+                > left
+                    .checked_add(GetSystemMetrics(SM_CXVIRTUALSCREEN))
+                    .ok_or(FAIL)?
+            || sy.checked_add(h).ok_or(FAIL)?
+                > top
+                    .checked_add(GetSystemMetrics(SM_CYVIRTUALSCREEN))
+                    .ok_or(FAIL)?
+        {
+            return Err(FAIL.into());
+        }
+        crate::capture::drawn::snapshot(&mut drawn);
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return Err(FAIL.into());
+        }
+        let mem = CreateCompatibleDC(dc);
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let ok = if !mem.is_null() && !bmp.is_null() && !bits.is_null() {
+            let old = SelectObject(mem, bmp);
+            let success = !old.is_null()
+                && visible()
+                && BitBlt(mem, 0, 0, w, h, dc, sx, sy, SRCCOPY) != 0
+                && GdiFlush() != 0
+                && visible();
+            if success {
+                std::ptr::copy_nonoverlapping(bits.cast(), pixels.as_mut_ptr(), pixels.len())
+            }
+            SelectObject(mem, old);
+            success
+        } else {
+            false
+        };
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        if !mem.is_null() {
+            DeleteDC(mem);
+        }
+        ReleaseDC(null_mut(), dc);
+        if !ok {
+            return Err(FAIL.into());
+        }
+    }
+    crate::capture::drawn::snapshot(&mut drawn);
+    if !crate::capture::rgba(&mut pixels, area, &drawn) {
+        return Err("游戏画面不可用".into());
+    }
+    Ok(pixels)
 }
 
 #[link(name = "user32")]
