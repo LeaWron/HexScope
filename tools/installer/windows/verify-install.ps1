@@ -21,6 +21,8 @@ if ($env:GITHUB_WORKFLOW_REF -cnotlike "$env:GITHUB_REPOSITORY/.github/workflows
     $env:RUNNER_OS -ne 'Windows' -or ![Environment]::Is64BitProcess) {
     throw 'Requires x64 pwsh on a disposable GitHub-hosted Windows runner'
 }
+# Expand TEMP's 8.3 alias before comparing paths with Shell and junction targets.
+$tempRoot = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $env:TEMP).ProviderPath)
 # Hosted runners start elevated. Run the entire verification tree with the
 # same profile, a deny-only Administrators SID and medium integrity.
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -87,7 +89,7 @@ public static class StandardUser {
     }
 }
 '@
-    $log = Join-Path $env:TEMP ("verification-" + [guid]::NewGuid() + '.txt')
+    $log = Join-Path $tempRoot ("verification-" + [guid]::NewGuid() + '.txt')
     $bound = @{} + $PSBoundParameters
     $bound.Precheck = [bool]$Precheck
     $env:HEXSCOPE_RESTRICTED = @{script=$PSCommandPath;args=$bound;log=$log} | ConvertTo-Json -Depth 6 -Compress
@@ -199,8 +201,6 @@ public sealed class DetachedProcess {
 }
 '@
 $key = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LolHelper.Archive.x64'
-# Use the same spelling as Shell link targets when TEMP contains an 8.3 alias.
-$tempRoot = [IO.Path]::GetFullPath($env:TEMP)
 $root = Join-Path $tempRoot ("LolHelper-CI-" + [guid]::NewGuid().ToString('N'))
 if ($Precheck) {
     # The target must be absent. Resolve its existing parent.
@@ -687,7 +687,7 @@ if ((Get-InstallerOrder $Version) -lt (Get-InstallerOrder $UpgradeVersion) -or [
 }
 function Invoke-CheckedUninstall {
     # Run a copy synchronously so the installed uninstaller can be removed.
-    $copy = Join-Path $env:TEMP ("uninstall-" + [guid]::NewGuid().ToString('N') + '.exe')
+    $copy = Join-Path $tempRoot ("uninstall-" + [guid]::NewGuid().ToString('N') + '.exe')
     [IO.File]::Copy($uninstaller,$copy,$false)
     try { Invoke-Setup $copy "/S _?=$root" 0 uninstall } catch {
         Write-Host "Uninstall failure mask=$linkMask registered=$(Test-Path $key) stage=$(Test-Path -LiteralPath "$root\.lh-stage")"
@@ -1199,7 +1199,7 @@ function Invoke-ReleaseCloseDialog($proc, $hwnd, $timer) {
     }
     $command = "& {$driver} $($proc.Id) $($hwnd.ToInt64())"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    $helper = [DetachedProcess]::Run($windowsPowerShell,"-NoProfile -NonInteractive -InputFormat None -OutputFormat Text -EncodedCommand $encoded",$env:TEMP,[Math]::Max(0L,45000L-$timer.ElapsedMilliseconds))
+    $helper = [DetachedProcess]::Run($windowsPowerShell,"-NoProfile -NonInteractive -InputFormat None -OutputFormat Text -EncodedCommand $encoded",$tempRoot,[Math]::Max(0L,45000L-$timer.ElapsedMilliseconds))
     Assert-Condition ($helper.ExitCode -eq 0) "Close dialog UIA failed exit=$($helper.ExitCode) stdout=$($helper.Stdout) stderr=$($helper.Stderr)"
 }
 function Test-ReleaseWindow {
@@ -1360,7 +1360,7 @@ $linkMask = 3
 foreach ($case in 'ordinary','hidden','junction','empty') {
     Assert-Clean
     $token = [guid]::NewGuid().ToString('N')
-    $fixture = Join-Path $env:TEMP "LolHelper-CI-$token"
+    $fixture = Join-Path $tempRoot "LolHelper-CI-$token"
     Assert-Absent $fixture
     if ($case -eq 'junction') {
         $target = "$fixture-target"
@@ -1426,7 +1426,7 @@ foreach ($drive in $drives) {
     $base = $candidate
     break
 }
-if (!$base) { $base = [IO.Directory]::CreateTempSubdirectory('GameTools-CI-').FullName }
+if (!$base) { $base = [IO.Directory]::CreateDirectory((Join-Path $tempRoot "GameTools-CI-$token")).FullName }
 Assert-PlainDirectory $base
 $parentDir = Join-Path $base '游戏 工具'
 New-Item -ItemType Directory -Path $parentDir | Out-Null
@@ -1512,15 +1512,16 @@ foreach ($letter in 'E:\','D:\') {
         $_.Name -eq $letter -and $_.Name -ne $systemRoot -and $_.DriveType -eq 'Fixed' -and $_.IsReady
     }
     if (!$volume) { continue }
-    Assert-PlainDirectory $letter
     $candidate = Join-Path $letter "GameTools-CI-$token"
-    Assert-Absent $candidate
-    try { New-Item -ItemType Directory -Path $candidate | Out-Null }
-    catch { Write-Host "Cannot create $candidate error=$_"; continue }
+    try {
+        Assert-PlainDirectory $letter
+        Assert-Absent $candidate
+        New-Item -ItemType Directory -Path $candidate | Out-Null
+    } catch { Write-Host "Cannot create $candidate error=$_"; continue }
     $migrationBase = $candidate
     break
 }
-if (!$migrationBase) { $migrationBase = [IO.Directory]::CreateTempSubdirectory('Migration-CI-').FullName }
+if (!$migrationBase) { $migrationBase = [IO.Directory]::CreateDirectory((Join-Path $tempRoot "Migration-CI-$token")).FullName }
 Assert-PlainDirectory $migrationBase
 $migrationParent = Join-Path $migrationBase 'Program Files'
 New-Item -ItemType Directory -Path $migrationParent | Out-Null
@@ -1657,7 +1658,7 @@ foreach ($dir in $dataRoots) {
 }
 foreach ($mode in 'quiet','default','purge','linked') {
     if ($mode -eq 'linked') {
-        $outside = [IO.Directory]::CreateTempSubdirectory('UninstallGuard-').FullName
+        $outside = [IO.Directory]::CreateDirectory((Join-Path $tempRoot "UninstallGuard-$token")).FullName
         [IO.File]::WriteAllText("$outside\keep.txt",$token)
         foreach ($dir in $dataRoots) { Assert-Absent $dir }
         New-Item -ItemType Junction -Path $dataRoots[0] -Target $outside | Out-Null
@@ -1683,52 +1684,53 @@ foreach ($mode in 'quiet','default','purge','linked') {
         $previous = $env:HEXSCOPE_UNINSTALLER
         try {
             $env:HEXSCOPE_UNINSTALLER = $entry.UninstallString.Trim('"')
-            $process = [DetachedProcess]::Run("$PSHOME\pwsh.exe","-NoProfile -NonInteractive -InputFormat None -OutputFormat Text -EncodedCommand $encoded",$env:TEMP,180000)
+            $process = [DetachedProcess]::Run("$PSHOME\pwsh.exe","-NoProfile -NonInteractive -InputFormat None -OutputFormat Text -EncodedCommand $encoded",$tempRoot,180000)
         } finally { $env:HEXSCOPE_UNINSTALLER = $previous }
         Assert-Condition ($process.ExitCode -eq 0) 'Registered silent uninstall failed'
     } else {
         # Run the registered image from a copy to keep the UI process ID stable.
-        $copy = Join-Path $env:TEMP ("uninstall-" + [guid]::NewGuid() + '.exe')
+        $copy = Join-Path $tempRoot ("uninstall-" + [guid]::NewGuid() + '.exe')
         [IO.File]::Copy($entry.UninstallString.Trim('"'),$copy,$false)
         $process = Start-InstallerProcess $copy "_?=$defaultRoot"
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        $confirmed = $false
-        $rejected = $false
-        while (!$process.WaitForExit(100)) {
-            if ($timer.Elapsed.TotalSeconds -gt 180) { throw "Uninstall timeout $mode" }
-            foreach ($dialog in [InstallerUI]::Windows($process.Id,[IntPtr]::Zero)) {
-                if (![InstallerUI]::IsWindowEnabled($dialog)) { continue }
-                $warning = $false
-                $button = $check = [IntPtr]::Zero
-                foreach ($control in [InstallerUI]::Windows($process.Id,$dialog)) {
-                    if ([InstallerUI]::Class($control) -eq 'Static' -and [InstallerUI]::Read($process.Id,$control) -match '路径包含链接') {
-                        $warning = $true
+        try {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $confirmed = $false
+            $rejected = $false
+            while (!$process.WaitForExit(100)) {
+                if ($timer.Elapsed.TotalSeconds -gt 180) { throw "Uninstall timeout $mode" }
+                foreach ($dialog in [InstallerUI]::Windows($process.Id,[IntPtr]::Zero)) {
+                    if (![InstallerUI]::IsWindowEnabled($dialog)) { continue }
+                    $warning = $false
+                    $button = $check = [IntPtr]::Zero
+                    foreach ($control in [InstallerUI]::Windows($process.Id,$dialog)) {
+                        if ([InstallerUI]::Class($control) -eq 'Static' -and [InstallerUI]::Read($process.Id,$control) -match '路径包含链接') {
+                            $warning = $true
+                        }
+                        if ([InstallerUI]::Class($control) -ne 'Button') { continue }
+                        switch ([InstallerUI]::GetDlgCtrlID($control)) {
+                            1204 { $check = $control }
+                            1 { $button = $control }
+                        }
                     }
-                    if ([InstallerUI]::Class($control) -ne 'Button') { continue }
-                    switch ([InstallerUI]::GetDlgCtrlID($control)) {
-                        1204 { $check = $control }
-                        1 { $button = $control }
+                    if (!$button.ToInt64() -or ![InstallerUI]::IsWindowEnabled($button)) { continue }
+                    if ($warning) {
+                        Assert-Condition ($mode -eq 'linked' -and $confirmed) 'Unexpected cleanup error'
+                        $rejected = $true
+                        [InstallerUI]::DismissError($process.Id,$dialog,$button)
+                        continue
                     }
+                    if (!$confirmed -and $check.ToInt64()) {
+                        [InstallerUI]::Choose($process.Id,$check,1204,($mode -in 'purge','linked'),$false)
+                        $confirmed = $true
+                    } elseif (!$confirmed -or $check.ToInt64() -or (Test-Path $key)) { continue }
+                    [InstallerUI]::Click($process.Id,$dialog,$button)
                 }
-                if (!$button.ToInt64() -or ![InstallerUI]::IsWindowEnabled($button)) { continue }
-                if ($warning) {
-                    Assert-Condition ($mode -eq 'linked' -and $confirmed) 'Unexpected cleanup error'
-                    $rejected = $true
-                    [InstallerUI]::DismissError($process.Id,$dialog,$button)
-                    continue
-                }
-                if (!$confirmed -and $check.ToInt64()) {
-                    [InstallerUI]::Choose($process.Id,$check,1204,($mode -in 'purge','linked'),$false)
-                    $confirmed = $true
-                } elseif (!$confirmed -or $check.ToInt64() -or (Test-Path $key)) { continue }
-                [InstallerUI]::Click($process.Id,$dialog,$button)
             }
-        }
-        [IO.File]::Delete($copy)
-        $expected = if ($mode -eq 'linked') { 1 } else { 0 }
-        Assert-Condition ($confirmed -and $process.ExitCode -eq $expected -and $rejected -eq ($mode -eq 'linked')) "Interactive uninstall failed $mode"
+            [IO.File]::Delete($copy)
+            $expected = if ($mode -eq 'linked') { 1 } else { 0 }
+            Assert-Condition ($confirmed -and $process.ExitCode -eq $expected -and $rejected -eq ($mode -eq 'linked')) "Interactive uninstall failed $mode"
+        } finally { $process.Dispose() }
     }
-    $process.Dispose()
     Assert-Clean
     Assert-Absent $defaultRoot
     if ($mode -eq 'linked') {
