@@ -66,12 +66,8 @@ pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Optio
     if gid == 0 || !hex_display(queue_id) || !roster::ordinary_id(id) {
         return None;
     }
-    for obj in [game, d] {
-        if obj.get("phase").is_some_and(|v| v != "InProgress")
-            || obj.get("gameId").is_some_and(|v| number(v) != Some(gid))
-        {
-            return None;
-        }
+    if !current_game(game) {
+        return None;
     }
     let rows = |key: &str| match d.get(key) {
         None | Some(Value::Null) => Some(&[][..]),

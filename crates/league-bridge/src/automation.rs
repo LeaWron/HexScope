@@ -2,7 +2,7 @@ use super::*;
 #[path = "ready.rs"]
 mod ready;
 use ready::Rule;
-pub(super) use ready::{queue_id, queue_proof};
+pub(super) use ready::queue_id;
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AutomationConfig {
@@ -456,26 +456,29 @@ fn swappable(
 }
 
 // None rejects a malformed/conflicting proof. Some(None) is consistent but lacks a positive ID.
-pub(super) fn game_id(s: &Value, flow: &Value) -> Option<Option<i64>> {
-    let mut game = None;
-    for field in [&s["gameId"], &flow["gameData"]["gameId"], &flow["gameId"]] {
-        if pick::placeholder(field) {
-            continue;
-        }
-        let id = pick::strict_number(field)?;
-        if id > 0 && game.replace(id).is_some_and(|old| old != id) {
-            return None;
-        }
-    }
-    Some(game)
+pub(super) fn game_id(s: &Value, flow: &Value) -> Option<i64> {
+    [&s["gameId"], &flow["gameData"]["gameId"], &flow["gameId"]]
+        .into_iter()
+        .filter_map(pick::number)
+        .find(|&id| id > 0)
 }
-pub(super) fn same_game(s: &Value, flow: &Value) -> bool {
-    game_id(s, flow).is_some()
+
+pub(super) fn draft_queue_id(s: &Value, flow: &Value) -> Option<u32> {
+    let data = &flow["gameData"];
+    [
+        &data["queue"]["id"], &data["queueId"],
+        &s["queueId"], &s["queue"]["id"],
+        &flow["queueId"], &flow["queue"]["id"],
+    ]
+    .into_iter()
+    .filter_map(pick::number)
+    .filter_map(|id| u32::try_from(id).ok())
+    .find(|&id| id > 0)
 }
 
 impl Selection {
     pub(super) fn game_id(&self) -> Option<i64> {
-        pick::strict_number(&self.game).filter(|id| *id > 0)
+        pick::number(&self.game).filter(|id| *id > 0)
     }
 
     fn from_session(s: &Value) -> Self {
@@ -771,7 +774,7 @@ impl Flow {
                         return Ok(());
                     }
                     let flow = c.read("/lol-gameflow/v1/session")?;
-                    if game_id(&session, &flow) != Some(Some(game))
+                    if game_id(&session, &flow).unwrap_or_default() != game
                         || flow.get("phase").is_some_and(|v| v != "ChampSelect") {
                         return Ok(());
                     }
@@ -834,9 +837,8 @@ impl Flow {
                     if time - self.pending.unwrap().1 >= cfg.delay as i64 {
                         self.pending = None;
                         let flow = c.read("/lol-gameflow/v1/session")?;
-                        if !queue_id(&session, &flow).is_some_and(|q| core_model::is_hex_queue(q.into()))
+                        if !draft_queue_id(&session, &flow).is_some_and(|q| core_model::is_hex_queue(q.into()))
                             || flow.get("phase").is_some_and(|p| p != "ChampSelect")
-                            || !same_game(&session, &flow)
                             || c.read("/lol-summoner/v1/current-summoner")?["puuid"] != me
                             || !c.selection_unchanged(&session, Some(id))?
                         {
@@ -864,11 +866,10 @@ impl Flow {
                         self.draft_flow = Some(q.clone());
                     }
                     if q.get("phase").is_some_and(|p| p != "ChampSelect")
-                        || !same_game(&session, &q)
                     {
                         return Ok(());
                     }
-                    let queue = queue_id(&session, &q).ok_or("队列未知")?;
+                    let queue = draft_queue_id(&session, &q).ok_or("队列未知")?;
                     if spells.is_none() && !core_model::is_hex_queue(i64::from(queue)) {
                         return Ok(());
                     }

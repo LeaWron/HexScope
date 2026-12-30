@@ -487,7 +487,7 @@ fn draft_actions_without_automation() -> Result<()> {
     let db = Storage::open(":memory:")?;
     for (phase, expected) in [("BAN_PICK", 245), ("FINALIZATION", 67)] {
         let mut c = Mock {
-            queue: json!({"phase":"ChampSelect","gameData":{"gameId":91,"queueId":2400}}),
+            queue: json!({"phase":"ChampSelect","gameData":{"gameId":92,"queueId":2400}}),
             session: json!({"gameId":91,"benchEnabled":true,"timer":{"phase":phase},
                 "allowSubsetChampionPicks":true,"inventoryDraft":{"subsetChampionIds":[245]},
                 "benchChampions":[{"championId":67}],
@@ -624,8 +624,8 @@ fn spell_queue_and_hero_changes() -> Result<()> {
         (true, 2400, 67, 2),
     ] {
         let cfg = AutomationConfig { spells: enabled, spell_strategy: 1, ..Default::default() };
-        c.queue = json!({"phase":"ChampSelect","gameData":{"gameId":91,"queueId":queue}});
-        c.session = json!({"gameId":91,"localPlayerCellId":0,
+        c.queue = json!({"phase":"ChampSelect","gameData":{"gameId":92,"queueId":queue}});
+        c.session = json!({"gameId":91,"queueId":450,"localPlayerCellId":0,
             "myTeam":[{"cellId":0,"puuid":"me","championId":hero,"spell1Id":4,"spell2Id":6}]});
         f.tick(&c, 0, &cfg, "ChampSelect", "me", &db, None, &mut vec![], &mut false)?;
         assert_eq!(c.patches.borrow().len(), writes);
@@ -684,7 +684,7 @@ fn automatic_swap_uses_current_observation() -> Result<()> {
     };
     for (phase, target) in [("BAN_PICK", 245), ("FINALIZATION", 67)] {
         let session = |flag: Option<bool>| {
-            let mut s = json!({"queueId":2400,"gameId":91,"timer":{"phase":phase},"localPlayerCellId":0,
+            let mut s = json!({"queueId":450,"gameId":91,"timer":{"phase":phase},"localPlayerCellId":0,
                 "myTeam":[{"cellId":0,"puuid":"me","championId":777}],
                 "allowSubsetChampionPicks":true,"inventoryDraft":{"subsetChampionIds":[245]},
                 "benchChampions":[{"championId":67}]});
@@ -701,6 +701,7 @@ fn automatic_swap_uses_current_observation() -> Result<()> {
             (Some(true), Some(true)),
         ] {
             let c = Mock {
+                queue: json!({"gameData":{"gameId":92,"queue":{"id":2400}}}),
                 first_session: RefCell::new(Some(session(first))),
                 session: session(second),
                 ..Default::default()

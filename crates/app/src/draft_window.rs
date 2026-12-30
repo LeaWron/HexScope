@@ -207,6 +207,28 @@ impl Assist {
             .focused(false)
     }
 }
+fn lookup_order(heroes: &HashMap<i64, Hero>) -> Vec<i64> {
+    let mut rows: Vec<_> = heroes.iter()
+        .filter_map(|(&id, h)| Some((id, h.rank, h.stat?.0)))
+        .collect();
+    rows.sort_by(|a, b| {
+        (a.1.is_none(), a.1).cmp(&(b.1.is_none(), b.1))
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows.into_iter().map(|row| row.0).collect()
+}
+
+#[test]
+fn lookup_prefers_rank_then_unranked_win_rate() {
+    let heroes = [(1, Some(29), 52.79), (2, None, 61.), (3, Some(27), 52.75),
+        (4, Some(26), 52.8), (5, None, 61.01)]
+        .into_iter().map(|(id, rank, rate)| (id, Hero {
+            rank, stat: Some((rate, 100)), ..Default::default()
+        })).collect();
+    assert_eq!(lookup_order(&heroes), [4, 3, 1, 5, 2]);
+}
+
 fn top_spells(hero: &core_model::ChampionMeta) -> Vec<([i64; 2], &core_model::Recommendation)> {
     let mut rows = hero
         .spells
@@ -547,15 +569,7 @@ impl Dashboard {
         let d = if let Some(d) = live {
             d
         } else {
-            let mut bench: Vec<_> = book
-                .heroes
-                .keys()
-                .copied()
-                .filter(|id| book.heroes[id].stat.is_some())
-                .collect();
-            bench.sort_by_key(|id| {
-                std::cmp::Reverse(((book.heroes[id].stat.unwrap().0 * 10.) as i64, *id))
-            });
+            let bench = lookup_order(&book.heroes);
             preview = Draft {
                 side: None,
                 team: vec![],

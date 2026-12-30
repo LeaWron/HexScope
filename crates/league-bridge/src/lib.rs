@@ -1161,7 +1161,7 @@ fn checked_draft(
     }
     let flow = cached.or_else(|| get("/lol-gameflow/v1/session")).ok_or("对局会话读取失败")?;
     if !draft_phase(&flow) { return Err("选人阶段已变化".into()); }
-    if let Some(queue) = automation::queue_proof(s, &flow).ok_or("选人队列信息不一致")? {
+    if let Some(queue) = automation::draft_queue_id(s, &flow) {
         diag::emit(DiagEvent::Queue(queue.into()));
         if !core_model::is_hex_display_queue(queue.into()) && !is_kiwi_mode(&flow) {
             return Err(format!("当前模式（队列 {queue}）非海克斯大乱斗"));
@@ -1169,7 +1169,7 @@ fn checked_draft(
     } else if !is_kiwi_mode(&flow) {
         return Err("未获取到选人队列".into());
     }
-    let game = automation::game_id(s, &flow).ok_or("选人局号不一致")?.unwrap_or_default();
+    let game = automation::game_id(s, &flow).unwrap_or_default();
     let inline = &s["inventoryDraft"]["subsetChampionIds"];
     let list = if s["allowSubsetChampionPicks"] == false || s["timer"]["phase"] == "FINALIZATION" {
         Value::Null
@@ -1530,7 +1530,7 @@ fn current_game(game: &Value) -> bool {
         .iter()
         .all(|v| v.get("phase").is_none_or(|p| p == "InProgress"))
         && game.get("gameId").is_none_or(|id| {
-            pick::number(id).is_some_and(|n| Some(n) == pick::number(&data["gameId"]))
+            pick::placeholder(id) || pick::number(id).is_some_and(|n| n == 0 || Some(n) == pick::number(&data["gameId"]))
         })
 }
 
@@ -1543,6 +1543,12 @@ fn consistent_live_envelope() {
     g["gameData"]["phase"] = "ChampSelect".into();
     assert!(!current_game(&g));
     g["gameData"]["phase"] = "InProgress".into();
+    g["gameData"]["teamOne"] = serde_json::json!([{"puuid":"own","championId":7}]);
+    for id in [Value::Null, 0.into(), "".into(), "-1".into(), 0.0.into()] {
+        g["gameId"] = id;
+        assert!(current_game(&g));
+        assert_eq!(pick::resolve(&g, &Value::Null, "own", "HN1"), Some(7));
+    }
     g["gameId"] = 8.into();
     assert!(!current_game(&g));
 }
@@ -2992,8 +2998,7 @@ impl BridgeWorker {
                             .inspect_err(|e| temporary = temporary_read(e.as_ref())).ok()
                     });
                     if select && let Some(selection) = game.as_mut()
-                        && automation::queue_id(selection, &Value::Null).is_none()
-                        && let Some(queue) = automation::queue_id(&Value::Null, &draft_context.flow)
+                        && let Some(queue) = automation::draft_queue_id(selection, &draft_context.flow)
                     {
                         selection["queueId"] = queue.into();
                     }
@@ -3025,9 +3030,9 @@ impl BridgeWorker {
                     }
                     let confirmed = if select {
                         flow.selection.as_ref().and_then(automation::Selection::game_id)
-                            .or_else(|| automation::game_id(&Value::Null, &draft_context.flow).flatten())
+                            .or_else(|| automation::game_id(&Value::Null, &draft_context.flow))
                     } else {
-                        game.as_ref().and_then(|g| automation::game_id(&Value::Null, g).flatten())
+                        game.as_ref().and_then(|g| automation::game_id(&Value::Null, g))
                     };
                     if let Some(game_id) = confirmed {
                         let mut current = settings.lock().unwrap();
@@ -3794,7 +3799,6 @@ fn draft_sources_and_revocation() {
     assert!(verified_draft(None, &s, "other", |_| panic!()).is_none());
     for (key, val) in [
         ("/phase", json!("InProgress")),
-        ("/gameData/gameId", json!(92)),
         ("/gameData/queue/id", json!(450)),
     ] {
         let mut invalid = flow.clone();
@@ -3895,7 +3899,7 @@ fn hex_draft_and_local_binding_keep_raw_queue() {
         );
         let conflict =
             json!({"phase":"ChampSelect","gameId":91,"queueId":if q==2400 {2401}else{2400}});
-        assert!(verified_draft(Some(conflict), &s, "own", |_| panic!()).is_none());
+        assert_eq!(verified_draft(Some(conflict), &s, "own", |_| panic!()).is_some(), expected);
         let mut g = json!({"phase":"InProgress","gameData":{"gameId":91,"queueId":q,"teamOne":[{"puuid":"own","championId":7}],"teamTwo":[]}});
         let me = json!({"puuid":"own"});
         assert_eq!(
@@ -3956,12 +3960,23 @@ fn draft_placeholder_ids_and_optional_phase() {
         assert_eq!(check(&s, json!({"phase":null,"queueId":2400})), Some(0));
         s["gameId"] = json!(91);
         assert_eq!(check(&s, flow.clone()), Some(91));
-        assert_eq!(check(&s, json!({"gameData":{"gameId":92,"queueId":2400}})), None);
+        let other = json!({"gameData":{"gameId":92,"queue":{"id":2400}}});
+        s["queueId"] = json!(450);
+        assert_eq!(check(&s, other.clone()), Some(91));
+        for id in [json!(0), json!(""), json!(null), json!("noise")] {
+            s["gameId"] = id;
+            assert_eq!(check(&s, other.clone()), Some(92));
+        }
+        s["queueId"] = json!(2400);
+        let blocked = json!({"gameData":{"queue":{"id":450}}});
+        assert_eq!(checked_draft(Some(blocked), &s, "own", |_| panic!()).err().as_deref(),
+            Some("当前模式（队列 450）非海克斯大乱斗"));
+        s["gameId"] = json!(91.0);
         s["queue"]["id"] = json!(2401);
-        assert_eq!(check(&s, flow.clone()), None);
+        assert_eq!(check(&s, flow.clone()), Some(91));
         s["queue"]["id"] = json!(2400);
         s["gameId"] = json!(true);
-        assert_eq!(check(&s, flow), None);
+        assert_eq!(check(&s, flow), Some(0));
     }
 }
 

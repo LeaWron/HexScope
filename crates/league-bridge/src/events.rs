@@ -61,7 +61,7 @@ impl Updates {
             return None;
         }
         let flow = self.flow.as_ref().unwrap_or(&context.flow);
-        let game = automation::game_id(s, flow)?.unwrap_or_default();
+        let game = automation::game_id(s, flow).unwrap_or_default();
         if game > 0 && context.game > 0 && game != context.game {
             return None;
         }
@@ -344,7 +344,11 @@ fn newest_swap_is_bound_to_account_and_game() {
         assert_eq!(updates.preview(&ctx).is_some(), phase == "ChampSelect");
     }
     updates.phase = None;
+    updates.flow = Some(json!({"gameData":{"gameId":92,"queue":{"id":2400}}}));
+    assert_eq!(updates.preview(&ctx).unwrap().game, 91);
     updates.session.as_mut().unwrap()["gameId"] = json!(0);
+    assert_eq!(updates.preview(&DraftContext { game: 0, ..ctx.clone() }).unwrap().game, 92);
+    updates.flow = None;
     assert_eq!(updates.preview(&ctx).unwrap().game, 91);
     let zero = DraftContext { game: 0, flow: json!({"gameId":0,"queueId":2400}), ..ctx.clone() };
     assert_eq!(updates.preview(&zero).unwrap().game, 0);
