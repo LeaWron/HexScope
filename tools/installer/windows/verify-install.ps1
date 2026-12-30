@@ -561,7 +561,8 @@ if ($Precheck) {
         Write-Output "PASS $expected"
     }
     Test-Detached "$env:SystemRoot\System32\cmd.exe" '/c echo DETACHED_OK' DETACHED_OK
-    Test-Detached $windowsPowerShell '-NoProfile -NonInteractive -Command "Write-Output DETACHED_PS_OK"' DETACHED_PS_OK
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Write-Output DETACHED_PS_OK'))
+    Test-Detached $windowsPowerShell "-NoProfile -NonInteractive -InputFormat None -OutputFormat Text -EncodedCommand $encoded" DETACHED_PS_OK
 }
 $Sequence = (Get-ItemProperty $key).BuildSeq
 $fixed = "$root\Update-$Sequence"
@@ -1198,7 +1199,7 @@ function Invoke-ReleaseCloseDialog($proc, $hwnd, $timer) {
     }
     $command = "& {$driver} $($proc.Id) $($hwnd.ToInt64())"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    $helper = [DetachedProcess]::Run($windowsPowerShell,"-NoProfile -NonInteractive -EncodedCommand $encoded",$env:TEMP,[Math]::Max(0L,45000L-$timer.ElapsedMilliseconds))
+    $helper = [DetachedProcess]::Run($windowsPowerShell,"-NoProfile -NonInteractive -InputFormat None -OutputFormat Text -EncodedCommand $encoded",$env:TEMP,[Math]::Max(0L,45000L-$timer.ElapsedMilliseconds))
     Assert-Condition ($helper.ExitCode -eq 0) "Close dialog UIA failed exit=$($helper.ExitCode) stdout=$($helper.Stdout) stderr=$($helper.Stderr)"
 }
 function Test-ReleaseWindow {
@@ -1682,7 +1683,7 @@ foreach ($mode in 'quiet','default','purge','linked') {
         $previous = $env:HEXSCOPE_UNINSTALLER
         try {
             $env:HEXSCOPE_UNINSTALLER = $entry.UninstallString.Trim('"')
-            $process = [DetachedProcess]::Run("$PSHOME\pwsh.exe","-NoProfile -NonInteractive -EncodedCommand $encoded",$env:TEMP,180000)
+            $process = [DetachedProcess]::Run("$PSHOME\pwsh.exe","-NoProfile -NonInteractive -InputFormat None -OutputFormat Text -EncodedCommand $encoded",$env:TEMP,180000)
         } finally { $env:HEXSCOPE_UNINSTALLER = $previous }
         Assert-Condition ($process.ExitCode -eq 0) 'Registered silent uninstall failed'
     } else {
