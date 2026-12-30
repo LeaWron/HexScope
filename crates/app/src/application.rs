@@ -821,7 +821,7 @@ fn title_icon(ui: &mut Ui) {
             .collect::<Vec<_>>();
         cpui::Bitmap::from_rgba(24, 24, rgba).unwrap()
     });
-    ui.image(bitmap).size(20, 20);
+    ui.image(bitmap).size(24, 24);
 }
 
 #[cfg(any(windows, test))]
@@ -970,44 +970,59 @@ impl App for Dashboard {
                 .poll(ui, &self.dict.patch_version, self.network.saved.clone());
         }
         let width = ui.available_width();
-        let nav_width = (width * 0.13).clamp(168., 184.);
-        let content_width = width - nav_width;
-        ui.column().fill().bg(t.background).children(|ui| {
-            ui.row()
-                .w_fill()
-                .h(36)
-                .drag_window()
-                .bg(t.surface)
-                .items_center()
-                .pl(12)
-                .gap(8)
-                .children(|ui| {
-                    title_icon(ui);
-                    ui.text(local_profile::TITLE).font_semibold();
-                    ui.text(self.connected.as_ref().map_or_else(
-                        || "等待连接".to_owned(),
-                        |card| format!("● {}", region_label(&card.region)),
-                    ))
-                    .muted()
-                    .text_size(12);
-                    ui.spacer();
-                    if ui.button("—").ghost().clicked() {
+        let nav_width = (width * 0.165).clamp(176., 188.);
+        let content_width = width - nav_width - 1.;
+        let mut enable = false;
+        ui.row().fill().bg(t.background).children(|ui| {
+            self.navigation(ui, nav_width);
+            ui.column().w(1).h_fill().bg(t.border).children(|_| {});
+            ui.column().fill().max_w(content_width).bg(if t.is_dark() { t.background } else { t.surface }).children(|ui| {
+                ui.row().w_fill().h(44).drag_window().items_center().pl(12).gap(8).children(|ui| {
+                    if self.origin.is_some() && ui.button(if self.from_live { "返回实时" } else { "返回对局" }).small().clicked() {
+                        self.from_live = false;
+                        self.back();
+                    }
+                    match self.page {
+                        2 => self.history_title(ui),
+                        1 if content_width < 830. => {
+                            ui.scroll().both_axes().w_fill().h(36).children(|ui| {
+                                ui.row().items_center().gap(8).children(|ui| enable = self.match_title(ui));
+                            });
+                        }
+                        1 => enable = self.match_title(ui),
+                        4 => {
+                            ui.heading("偏好设置");
+                            if content_width >= 850. { self.settings_tabs(ui); }
+                            self.settings_nav.search(ui);
+                        }
+                        0 => {
+                            ui.heading("英雄榜单");
+                            ui.text_input(&mut self.queries[0]).icon(I::Search).placeholder("搜索英雄").clearable().w(220).response();
+                        }
+                        3 => { ui.heading("大法师计算器"); }
+                        _ => { ui.heading("复盘"); }
+                    }
+                    if self.page != 2 {
+                        if self.page != 1 || content_width >= 830. { ui.spacer(); }
+                        self.search_button(ui);
+                    }
+                    ui.column().w(1).h(18).bg(t.border).children(|_| {});
+                    if ui.button("—").ghost().w(32).clicked() {
                         ui.minimize_window();
                     }
                     let maximized = ui.window_maximized();
                     if ui
                         .button(if maximized { "❐" } else { "□" })
-                        .ghost()
+                        .ghost().w(32)
                         .clicked()
                     {
                         ui.set_window_maximized(!maximized);
                     }
-                    if ui.button("×").ghost().clicked() {
+                    if ui.button("×").ghost().w(32).clicked() {
                         ui.request_close();
                     }
                 });
-            ui.row().fill().bg(t.background).children(|ui| {
-                self.navigation(ui, nav_width);
+                ui.row().w_fill().h(1).bg(t.border).children(|_| {});
                 let inset = if self.page == 4 {
                     ((content_width - 960.) / 2.).max(16.)
                 } else {
@@ -1020,47 +1035,6 @@ impl App for Dashboard {
                     .px(inset)
                     .py(12)
                     .children(|ui| {
-                        if self.origin.is_some() || matches!(self.page, 0 | 4) {
-                            ui.row()
-                                .w_fill()
-                                .h(36)
-                                .items_center()
-                                .gap(10)
-                                .children(|ui| {
-                                    if self.origin.is_some()
-                                        && ui
-                                            .button(if self.from_live {
-                                                "返回实时"
-                                            } else {
-                                                "返回对局"
-                                            })
-                                            .clicked()
-                                    {
-                                        self.from_live = false;
-                                        self.back();
-                                    }
-                                    if matches!(self.page, 0 | 4) {
-                                        ui.text(if self.page == 4 {
-                                            "偏好设置"
-                                        } else {
-                                            "英雄榜单"
-                                        })
-                                        .font_semibold()
-                                        .text_size(22);
-                                    }
-                                    ui.spacer();
-                                    if self.page == 4 {
-                                        self.settings_nav.search(ui);
-                                    } else if self.page == 0 {
-                                        ui.text_input(&mut self.queries[0])
-                                            .icon(I::Search)
-                                            .placeholder("搜索英雄")
-                                            .clearable()
-                                            .w(220)
-                                            .response();
-                                    }
-                                });
-                        }
                         if let Some(msg) = &self.save_error {
                             ui.text(msg).text_color(t.danger);
                         }
@@ -1068,14 +1042,16 @@ impl App for Dashboard {
                         if self.live.is_none() && self.bench.is_empty() && self.page != 4 {
                             self.release.banner(ui);
                         }
-                        let mut enable = false;
                         match self.page {
                             0 => self.heroes(ui, content_width - 28.),
                             3 => self.mage.show(ui, &self.dict.assets),
-                            4 => self.settings(ui),
-                            1 => enable = self.match_page(ui),
+                            4 => {
+                                if content_width < 850. { self.settings_tabs(ui); }
+                                self.settings(ui);
+                            }
+                            1 => self.match_page(ui),
                             5 => self.full_review(ui),
-                            _ => self.review(ui),
+                            _ => self.history_content(ui),
                         }
                         self.automation.history |= enable;
                     });

@@ -625,6 +625,26 @@ impl Dashboard {
         }
     }
 
+    pub(super) fn live_mode_tabs(&mut self, ui: &mut Ui) {
+        ui.segmented(&mut self.automation.all_modes).small().children(|group| {
+            group.item(false, "当前模式");
+            group.item(true, "全部模式");
+        });
+    }
+
+    pub(super) fn live_mode_label(&self, ui: &mut Ui) {
+        if let Some(live) = &self.live {
+            let mut label = match_mode(live);
+            if self.automation.history {
+                label.push_str(&format!(" · 近 {} 场", self.automation.count));
+            }
+            let bg = ui.theme().muted;
+            ui.row().rounded(10).px(9).h(28).items_center().bg(bg).children(|ui| {
+                ui.text(label).muted().text_size(12);
+            });
+        }
+    }
+
     pub(super) fn live_view(&mut self, ui: &mut Ui) {
         let live = self.live.clone().unwrap_or_default();
         let snapshot = self
@@ -1011,40 +1031,26 @@ impl Dashboard {
                     ui.text("暂无实时阵容");
                     return;
                 }
-                let mut status = vec![match_mode(&live)];
-                if self.automation.history {
-                    status.push(format!("同区近 {} 场", self.automation.count));
-                } else {
-                    status.push("战绩自动加载已关".into());
-                }
-                ui.row().items_center().gap(10).children(|ui| {
-                    ui.text(status.join("    /    ")).muted();
-                    if self.automation.history {
-                        let mut mode = usize::from(self.automation.all_modes);
-                        ui.tabs(&mut mode, &[(0,"当前模式"),(1,"全部模式")]);
-                        self.automation.all_modes = mode == 1;
-                    }
-                    if let Some(worker) = &self.worker {
-                        let retry = seats
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, s)| {
-                                s.identity == SeatIdentity::Pending
-                                    && worker.can_retry_pending_name(
-                                        &self.account,
-                                        self.live_frame,
-                                        *i,
-                                    )
-                            })
-                            .map(|(i, _)| i)
-                            .collect::<Vec<_>>();
-                        if !retry.is_empty() && ui.button("重试姓名查询").clicked() {
-                            for i in retry {
-                                worker.retry_pending_name(&self.account, self.live_frame, i);
-                            }
+                if let Some(worker) = &self.worker {
+                    let retry = seats
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, s)| {
+                            s.identity == SeatIdentity::Pending
+                                && worker.can_retry_pending_name(
+                                    &self.account,
+                                    self.live_frame,
+                                    *i,
+                                )
+                        })
+                        .map(|(i, _)| i)
+                        .collect::<Vec<_>>();
+                    if !retry.is_empty() && ui.button("重试姓名查询").clicked() {
+                        for i in retry {
+                            worker.retry_pending_name(&self.account, self.live_frame, i);
                         }
                     }
-                });
+                }
                 let enabled = self.automation.history && !self.account.is_empty();
                 let games_version = std::sync::Arc::downgrade(&snapshot.games);
                 let evidence_version = std::sync::Arc::downgrade(&snapshot.evidence);

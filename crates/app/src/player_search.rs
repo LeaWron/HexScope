@@ -1,8 +1,12 @@
 use league_bridge::player_search as lookup;
 
+type SavedHistories<T> = std::collections::HashMap<(String, String), T>;
+
 #[derive(Default)]
 struct Lookup {
     open: bool,
+    target: &'static str,
+    client_region: Option<String>,
     live_origin: Option<(String, i64)>,
     name: String,
     tag: String,
@@ -17,7 +21,7 @@ struct Lookup {
     recovering: bool,
     retry_after: Option<std::time::Instant>,
     saved:
-        std::collections::HashMap<String, (lookup::History, Vec<MatchRecord>, &'static str, bool)>,
+        SavedHistories<(lookup::History, Vec<MatchRecord>, &'static str, bool)>,
     records: Vec<MatchRecord>,
     expanded: Option<usize>,
     offset: usize,
@@ -32,6 +36,28 @@ struct Hit {
     source: &'static str,
     online: Option<lookup::Player>,
 }
+impl Hit {
+    fn cache_key(&self) -> (String, String) {
+        (self.id.clone(), core_model::canonical_platform_key(&self.region))
+    }
+}
+
+fn history_reachable(client: &str, region: &str) -> bool {
+    core_model::same_platform(client, region) || lookup::same_cn_cluster(client, region)
+}
+
+fn search_regions() -> Vec<(&'static str, &'static str)> {
+    std::iter::once(("", "全部国服"))
+        .chain(lookup::CN_SEARCH_REGIONS.iter().map(|&code| (code, crate::region_label(code))))
+        .collect()
+}
+
+impl Lookup {
+    fn target_region(&self) -> Option<&'static str> {
+        (!self.target.is_empty()).then_some(self.target)
+    }
+}
+
 fn lookup_error(e: lookup::Error) -> &'static str {
     use lookup::Error::*;
     match e {
@@ -79,7 +105,7 @@ impl Lookup {
             Some(lookup::Error::Unavailable | lookup::Error::Malformed)
                 if !self.name.is_empty() && self.tag.is_empty() =>
             {
-                "查名服务异常，请试完整名字＃编号"
+                "查名失败，请输入名字#编号"
             }
             Some(e) => lookup_error(e),
             None => "",
@@ -87,6 +113,7 @@ impl Lookup {
         for p in result.players.into_iter().rev() {
             use lookup::Source::*;
             let source = match p.source {
+                _ if self.client_region.as_ref().is_some_and(|r| !core_model::same_platform(r, &p.platform)) => "跨区",
                 Friend => "好友",
                 Current => "本人",
                 Name | Alias => "当前区服",
@@ -218,7 +245,7 @@ impl Lookup {
             self.expanded = None;
             self.offset = 0;
             if let Some(h) = &self.chosen {
-                self.saved.remove(&h.id);
+                self.saved.remove(&h.cache_key());
             }
             self.history = None;
             self.reconnect = false;
@@ -255,6 +282,19 @@ impl Dashboard {
         }
         let mut submit = false;
         ui.row().w_fill().items_center().gap(8).children(|ui| {
+            if self.connected.as_ref().is_some_and(|c| core_model::cn_region(&c.region).is_some()) {
+                let old = l.target;
+                ui.select(&mut l.target, &search_regions()).w(114);
+                if old != l.target {
+                    l.search = None;
+                    l.pending = false;
+                    l.rows.clear();
+                    l.saved.clear();
+                    l.note = "";
+                    self.queries[1].clear();
+                    submit = true;
+                }
+            }
             let previous = l.name.chars().count();
             let a = ui
                 .text_input(&mut l.name)
@@ -277,7 +317,7 @@ impl Dashboard {
                 .clearable()
                 .w(110)
                 .response();
-            submit = ui.button("搜索").clicked() || a.submitted() || b.submitted();
+            submit |= ui.button("搜索").clicked() || a.submitted() || b.submitted();
         });
         if submit {
             let (n, t) = (l.name.clone(), l.tag.clone());
@@ -310,7 +350,7 @@ impl Dashboard {
             && let Some(history) = &current.history
             && (history.pending() || history.ended() || !current.records.is_empty())
             && self.sidebar_verified
-            && self.connected.as_ref().is_some_and(|c| core_model::same_platform(&c.region, &player.platform))
+            && self.connected.as_ref().is_some_and(|c| history_reachable(&c.region, &player.platform))
             && self.worker.as_ref().is_some_and(|w| history.matches_selection(w, &self.account, player))
         {
             return;
@@ -321,6 +361,11 @@ impl Dashboard {
         {
             return;
         }
+        let target = if self.connected.as_ref().is_some_and(|c| core_model::cn_region(&c.region).is_some()) {
+            current.target
+        } else {
+            ""
+        };
         if self.selected.is_some()
             || self.players.waiting
             || self.players.dirty
@@ -332,6 +377,8 @@ impl Dashboard {
         self.queries[1] = query;
         let l = &mut self.players.lookup;
         *l = Lookup {
+            target,
+            client_region: self.connected.as_ref().map(|c| c.region.clone()),
             name: n.into(),
             tag: t.into(),
             ..Default::default()
@@ -342,7 +389,7 @@ impl Dashboard {
         }
         let region = self.connected.as_ref().map(|c| c.region.as_str());
         if let (Some(w), Some(r), true) = (&self.worker, region, self.sidebar_verified) {
-            match w.search_players(&self.account, r, n, t) {
+            match w.search_players_in_region(&self.account, r, l.target_region(), n, t) {
                 Ok(s) => {
                     l.pending = true;
                     l.search = Some(s);
@@ -362,7 +409,10 @@ impl Dashboard {
             .chain(self.games.iter().map(|m| (m, "本地")))
         {
             let r = platform_code(&m.platform_id);
-            if region.is_some_and(|x| platform_code(x) != r) {
+            if l.target_region().map_or_else(
+                || region.is_some_and(|x| !history_reachable(x, &m.platform_id)),
+                |target| !core_model::same_platform(target, &m.platform_id),
+            ) {
                 continue;
             }
             for p in &m.participants {
@@ -449,7 +499,7 @@ impl Dashboard {
 
     fn open_hit(&mut self, h: Hit) {
         let Some(region) = concrete_platform(&h.region) else { return };
-        if self.connected.as_ref().is_some_and(|c| concrete_platform(&c.region).as_ref() != Some(&region))
+        if self.connected.as_ref().is_some_and(|c| !history_reachable(&c.region, &h.region))
             || !self.begin_player(&h.region, &h.id)
         {
             return;
@@ -461,7 +511,7 @@ impl Dashboard {
         let direct = self.sidebar_verified && self.connected.is_some() && self.worker.is_some()
             && region != "DEMO";
         if let Some(i) = local
-            && (h.id == self.account || !direct && h.online.is_none())
+            && (h.id == self.account && self.connected.as_ref().is_none_or(|c| core_model::same_platform(&c.region, &h.region)) || !direct && h.online.is_none())
         {
             self.inspect(i, h.id.clone());
             if self.players.lookup.rows.iter().any(|row| row.id == h.id && core_model::same_platform(&row.region, &h.region)) {
@@ -515,7 +565,7 @@ impl Dashboard {
         l.chosen = Some(h.clone());
         self.queries[1] = h.label.clone();
         if h.online.is_some()
-            && let Some((job, records, message, retryable)) = l.saved.remove(&h.id)
+            && let Some((job, records, message, retryable)) = l.saved.remove(&h.cache_key())
         {
             let access = job.access();
             l.history = Some(job);
@@ -539,9 +589,9 @@ impl Dashboard {
             }
         }
     }
-    fn lookup_body(&mut self, ui: &mut Ui) -> bool {
+    fn lookup_controls(&mut self, ui: &mut Ui) {
         if self.queries[1].is_empty() {
-            return false;
+            return;
         }
         let l = &mut self.players.lookup;
         if let Some(worker) = &self.worker {
@@ -571,7 +621,7 @@ impl Dashboard {
         let secs = self.worker.as_ref().map_or(0, |w| w.search_cooldown_secs());
         if let Some(h) = l.chosen.clone() {
             let mut back = false;
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.row().gap(6).items_center().children(|ui| {
                 if self.from_live && self.selected.is_none() && self.players.nav.trail.is_empty() {
                     if ui.button("返回对局").clicked() {
                         self.page = 1;
@@ -587,7 +637,8 @@ impl Dashboard {
                 } else if !self.players.dirty && !l.rows.is_empty() {
                     back = ui.button("重选玩家").clicked();
                 }
-                ui.text(format!("{} · {}", h.label, crate::region_label(&h.region)));
+
+                ui.text(crate::region_label(&h.region)).muted();
                 if secs > 0 && l.retry_after.is_some() {
                     l.history_error(lookup::Error::RateLimited);
                 }
@@ -601,7 +652,7 @@ impl Dashboard {
                 } else if !pending && !back && (l.history.is_some() || l.retryable) {
                     let clicked = ui
                         .button(if l.message.is_empty() {
-                            "加载更早战绩"
+                            "加载更早"
                         } else {
                             "重试"
                         })
@@ -622,7 +673,7 @@ impl Dashboard {
                             l.recovering = std::mem::take(&mut l.reconnect) && !clicked;
                             let start = if let Some(w) = &self.worker
                                 && self.sidebar_verified
-                                && self.connected.as_ref().is_some_and(|c| core_model::same_platform(&c.region, &h.region))
+                                && self.connected.as_ref().is_some_and(|c| history_reachable(&c.region, &h.region))
                             {
                                 if let Some((owner, game_id)) = &l.live_origin {
                                     if let Some(game) = &self.live
@@ -659,20 +710,20 @@ impl Dashboard {
                     let wait = countdown(ui, secs);
                     ui.text(wait).muted();
                 } else if !l.message.is_empty() {
-                    ui.text(l.message).muted();
+                    ui.text(l.message).w(180).truncate().tooltip(l.message).muted();
                 } else if let Some(&error) = l.expanded.and_then(|i| l.records.get(i))
                     .and_then(|m| l.detail_errors.get(&m.game_id)) {
                     ui.text(error).muted();
                 }
             });
             if self.page != 2 {
-                return true;
+                return;
             }
             if back {
                 l.cancel_queue();
                 if let Some(job) = l.history.take() {
                     l.saved.insert(
-                        h.id,
+                        h.cache_key(),
                         (job, std::mem::take(&mut l.records), l.message, l.retryable),
                     );
                 }
@@ -686,8 +737,16 @@ impl Dashboard {
                 self.profile = None;
                 self.detach();
                 self.players.pages = Paging::default();
-                return true;
+                return;
             }
+        }
+    }
+
+    fn lookup_body(&mut self, ui: &mut Ui) -> bool {
+        if self.queries[1].is_empty() { return false; }
+        let secs = self.worker.as_ref().map_or(0, |w| w.search_cooldown_secs());
+        let l = &mut self.players.lookup;
+        if let Some(h) = l.chosen.clone() {
             if !l.records.is_empty() {
                 let header = l.history.as_mut().and_then(lookup::History::header).cloned();
                 self.remote_history_panel(ui, &h, header);
@@ -698,7 +757,7 @@ impl Dashboard {
             return false;
         }
         if l.pending {
-            ui.text("正在查询当前区服…");
+            ui.text("正在查询…");
             return true;
         }
         if secs > 0 && l.note == lookup_error(lookup::Error::RateLimited) {
@@ -755,7 +814,7 @@ fn player_lookup_remote_view() -> Result<()> {
         BridgeEvent::Connected("HN1".into(), "本人".into()),
     ]);
     v.0.games.push(MatchRecord {
-        platform_id: "HN2".into(),
+        platform_id: "KR".into(),
         participants: vec![P {
             puuid: "wrong-region".into(),
             riot_name: "远方".into(),
@@ -798,6 +857,12 @@ fn player_lookup_remote_view() -> Result<()> {
             draw!();
         }};
     }
+    click!("全部国服");
+    click!("联盟二区");
+    assert_eq!(v.0.players.lookup.target_region(), Some("GZ100"));
+    click!("联盟二区");
+    click!("全部国服");
+    assert_eq!(v.0.players.lookup.target_region(), None);
     click!("搜索");
     assert_eq!(v.0.queries[1], "#00a");
     assert!(v.0.players.lookup.rows.is_empty());
@@ -1101,11 +1166,40 @@ fn participant_identity_scope() -> Result<()> {
     game.participants.pop();
     app.apply_events([
         BridgeEvent::Account("owner".into()),
-        BridgeEvent::Connected("HN2".into(), "本人".into()),
+        BridgeEvent::Connected("KR".into(), "本人".into()),
     ]);
     app.page = 1;
     app.open_player(&game, &valid);
     assert_eq!(app.page, 1);
     assert!(app.players.lookup.chosen.is_none());
     Ok(())
+}
+
+#[test]
+fn cn_search_scope_and_cache() {
+    assert_eq!(search_regions(), [
+        ("", "全部国服"), ("HN1", "艾欧尼亚"), ("HN10", "黑色玫瑰"),
+        ("NJ100", "联盟一区"), ("GZ100", "联盟二区"), ("CQ100", "联盟三区"),
+        ("TJ100", "联盟四区"), ("TJ101", "联盟五区"), ("BGP2", "峡谷之巅"),
+    ]);
+    assert!(history_reachable("CN_HN1", "GZ100"));
+    assert!(history_reachable("KR", "kr"));
+    assert!(!history_reachable("KR", "GZ100"));
+    let mut l = Lookup { client_region: Some("HN1".into()), ..Default::default() };
+    l.merge(lookup::Results {
+        players: ["HN1", "GZ100", "CN_HN1"].map(|platform| lookup::Player {
+            platform: platform.into(),
+            puuid: "shared".into(),
+            riot_name: "旅人#001".into(),
+            source: lookup::Source::Alias,
+        }).into(),
+        warning: None,
+    });
+    assert_eq!(l.rows.len(), 2);
+    let mut saved = SavedHistories::new();
+    for h in &l.rows {
+        assert!(saved.insert(h.cache_key(), h.source).is_none());
+    }
+    assert_eq!(saved[&("shared".into(), "HN1".into())], "当前区服");
+    assert_eq!(saved[&("shared".into(), "GZ100".into())], "跨区");
 }

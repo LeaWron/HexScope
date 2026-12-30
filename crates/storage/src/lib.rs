@@ -272,6 +272,25 @@ impl Storage {
         self.0.execute("insert or replace into players(puuid,riot_name,riot_tag,profile_icon_id,note,tag,encounter_count,last_seen_at) values(?,?,?,?,?,?,?,?)",params![v.puuid,v.riot_name,v.riot_tag,v.profile_icon_id,v.note,v.tag,v.encounter_count,v.last_seen_at])?;
         Ok(())
     }
+    pub fn save_profile_icon(&self, key: &str, legacy: Option<&str>, icon: i64) -> Result<()> {
+        if icon <= 0 {
+            return Ok(());
+        }
+        if let Some(id) = legacy {
+            self.0.execute(
+                "INSERT OR IGNORE INTO players(puuid,riot_name,riot_tag,profile_icon_id,note,tag,encounter_count,last_seen_at)
+                 SELECT ?,riot_name,riot_tag,?,note,tag,encounter_count,last_seen_at FROM players WHERE puuid=?",
+                params![key, icon, id],
+            )?;
+        }
+        self.0.execute(
+            "INSERT INTO players(puuid,profile_icon_id) VALUES(?,?)
+             ON CONFLICT(puuid) DO UPDATE SET profile_icon_id=excluded.profile_icon_id
+             WHERE players.profile_icon_id != excluded.profile_icon_id",
+            params![key, icon],
+        )?;
+        Ok(())
+    }
     fn read_session_cache(r: &rusqlite::Row) -> rusqlite::Result<SessionCache> {
         Ok(SessionCache {
             platform_id: r.get("platform_id")?,

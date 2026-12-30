@@ -35,7 +35,8 @@ pub(super) fn known_name(s: &str) -> bool {
 }
 
 pub(super) fn name_visible(p: &Value) -> bool {
-    visibility_matches(p, |_, _| false)
+    !matches!(p["visibility"].as_str(), Some("HIDDEN" | "MASKED" | "ANONYMOUS" | "OBFUSCATED"))
+        && visibility_matches(p, |_, _| false)
 }
 
 pub(super) fn visibility_matches(p: &Value, unknown: impl Fn(&str, &Value) -> bool) -> bool {
@@ -66,7 +67,9 @@ pub(super) fn visibility_matches(p: &Value, unknown: impl Fn(&str, &Value) -> bo
             "hidden",
         ]
         .iter()
-        .all(|k| p.get(*k).is_none_or(|x| x == false || unknown(k, x)))
+        .all(|k| p.get(*k).is_none_or(|x| x == false
+            || *k == "unnamed" && x == true && profile_source::current_riot_id(p)
+            || unknown(k, x)))
 }
 
 pub(super) fn parse(region: &str, v: &Value, select: bool) -> MatchRecord {
@@ -121,7 +124,7 @@ fn placeholder(s: &str) -> bool {
                 | "anonymized"
         )
         || s.chars()
-            .all(|c| c.is_whitespace() || "0-_*?？•".contains(c))
+            .all(|c| c.is_whitespace() || "0-_*?？•＊".contains(c))
 }
 
 const LABELS: [&str; 7] = [
@@ -149,6 +152,9 @@ pub(super) fn normalize_numbers(row: &mut Value) {
 }
 
 pub(super) fn checked_name(p: &Value, current: bool) -> Option<(&str, &str)> {
+    if !name_visible(p) {
+        return None;
+    }
     for key in [
         "gameName",
         "riotIdGameName",
@@ -164,7 +170,7 @@ pub(super) fn checked_name(p: &Value, current: bool) -> Option<(&str, &str)> {
             continue;
         }
         let (name, tag) = riot_id_parts(raw, "");
-        if placeholder(name)
+        if placeholder(name) || name.chars().any(profile_source::invalid_char)
             || (raw.contains('#') && tag.is_empty())
             || raw.chars().any(char::is_control)
         {
@@ -200,6 +206,7 @@ pub(super) fn checked_name(p: &Value, current: bool) -> Option<(&str, &str)> {
         p["riotIdGameName"].as_str().unwrap_or_default(),
         p["riotIdTagline"]
             .as_str()
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| p["riotIdTagLine"].as_str())
             .unwrap_or_default(),
     );
@@ -210,7 +217,7 @@ pub(super) fn checked_name(p: &Value, current: bool) -> Option<(&str, &str)> {
         .find(|(n, t)| !n.is_empty() && !t.is_empty())
         .unwrap_or_else(|| public_name(p, current));
     for (name, tag) in [game, riot, full] {
-        if !chosen.1.is_empty() && tag.is_empty() {
+        if tag.is_empty() && !full.1.is_empty() && game.1.is_empty() && riot.1.is_empty() {
             continue;
         }
         if !name.is_empty()
@@ -235,7 +242,7 @@ pub(super) fn checked_name(p: &Value, current: bool) -> Option<(&str, &str)> {
     {
         return None;
     }
-    if chosen.1.chars().any(char::is_control) {
+    if chosen.1.chars().any(profile_source::invalid_char) {
         return None;
     }
     Some(chosen)
@@ -796,6 +803,8 @@ mod live_tests {
     fn local_cell_and_denials() {
         let me = json!({"puuid":"mine","displayName":"Local"});
         let mut v = json!({"localPlayerCellId":0,"myTeam":[{"cellId":0,"championId":5},{"cellId":1,"championId":5}]});
+        let modern = json!({"puuid":"mine","gameName":"Local","tagLine":"001","unnamed":true});
+        assert!(parse_live("HN1", &v, true, Some(&modern)).1[0].is_self);
         let check = |v: &Value| parse_live("HN1", v, true, Some(&me)).1;
         assert_eq!(
             check(&v)[0],

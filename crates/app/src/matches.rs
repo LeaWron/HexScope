@@ -7,6 +7,33 @@ fn profile_key(platform: &str, id: &str) -> String {
     let platform = platform_code(platform);
     format!("region:{}:{platform}:{id}", platform.len())
 }
+fn history_icon(db: &Storage, platform: &str, id: &str, local: Option<i64>, online: Option<i64>, legacy: bool) -> Option<i64> {
+    let local = local.filter(|n| *n > 0);
+    let Some(icon) = online.filter(|n| *n > 0) else { return local };
+    if local != Some(icon) {
+        let key = profile_key(platform, id);
+        let _ = db.save_profile_icon(&key, legacy.then_some(id), icon);
+    }
+    Some(icon)
+}
+
+#[test]
+fn online_icon_preserves_notes() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let key = profile_key("HN1", "p");
+    db.upsert_player(&PlayerProfile {
+        puuid: key.clone(), profile_icon_id: 11, note: "备注".into(), tag: "好友".into(),
+        encounter_count: 3, last_seen_at: 77, ..Default::default()
+    })?;
+    assert_eq!(history_icon(&db,"HN1","p",Some(11),Some(0),false),Some(11));
+    assert_eq!(db.get_player(&key)?.unwrap().profile_icon_id,11);
+    assert_eq!(history_icon(&db,"HN1","p",Some(11),Some(23),false),Some(23));
+    let p = db.get_player(&key)?.unwrap();
+    assert_eq!((p.profile_icon_id,p.encounter_count,p.last_seen_at),(23,3,77));
+    assert_eq!((p.note.as_str(),p.tag.as_str()),("备注","好友"));
+    Ok(())
+}
+
 fn role_text(value: &str) -> String {
     let mut words = Vec::new();
     for token in value.split(['.', '/']).map(str::trim) {
@@ -1270,12 +1297,19 @@ impl Dashboard {
         }
     }
     fn verified_player(&self, m: &MatchRecord) -> Option<&str> {
+        self.verified_account(m, false)
+    }
+    fn timeline_account(&self, m: &MatchRecord) -> Option<&str> {
+        self.verified_account(m, true)
+    }
+    fn verified_account(&self, m: &MatchRecord, cross_region: bool) -> Option<&str> {
         let region = platform_code(&self.connected.as_ref()?.region);
         (self.sidebar_verified
             && !self.account.trim().is_empty()
             && !region.is_empty()
             && region != "DEMO"
-            && region == platform_code(&m.platform_id))
+            && (region == platform_code(&m.platform_id)
+                || cross_region && lookup::same_cn_cluster(&region, &m.platform_id)))
         .then_some(self.account.as_str())
     }
     fn mine(&self, m: &MatchRecord, p: &P) -> bool {
@@ -4054,14 +4088,6 @@ fn ui_preview() -> Result<()> {
                     )?;
                 }
             }
-            let shortcut = format!("自动化 {} 项", app.automation.enabled());
-            let bounds = ctx
-                .accessibility()
-                .nodes
-                .iter()
-                .find(|(_, n)| n.label().or(n.value()) == Some(&shortcut))
-                .and_then(|(_, n)| n.bounds())
-                .unwrap();
             let settings = ctx
                 .accessibility()
                 .nodes
@@ -4069,9 +4095,8 @@ fn ui_preview() -> Result<()> {
                 .find(|(_, n)| n.label() == Some("设置"))
                 .and_then(|(_, n)| n.bounds())
                 .unwrap();
-            assert!(bounds.x0 == settings.x0 && bounds.x1 == settings.x1);
-            assert!(settings.x1 < width as f64 && settings.y1 <= 680.);
-            assert!(bounds.y0 >= 0. && bounds.y1 <= settings.y0);
+            let bounds = settings;
+            assert!(bounds.x1 < width as f64 && bounds.y1 <= 680.);
             assert!(bounds.width() > 32. && bounds.height() >= 32.);
             ctx.input.pointer = Some((
                 (bounds.x0 + bounds.x1) as f32 / 2.,

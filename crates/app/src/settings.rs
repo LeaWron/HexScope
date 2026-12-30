@@ -44,7 +44,7 @@ impl Navigation {
             .icon(I::Search)
             .placeholder("搜索设置")
             .clearable()
-            .w(220)
+            .w(166)
             .changed()
         {
             self.group = 0;
@@ -53,7 +53,7 @@ impl Navigation {
 }
 
 impl Dashboard {
-    pub(super) fn settings(&mut self, ui: &mut Ui) {
+    pub(super) fn settings_tabs(&mut self, ui: &mut Ui) {
         let nav = &mut self.settings_nav;
         let tabs: Vec<_> = GROUPS.iter().map(|&(id, name, _)| (id, name)).collect();
         let mut selected = if nav.query.trim().is_empty() {
@@ -65,6 +65,10 @@ impl Dashboard {
             nav.group = selected;
             nav.query.clear();
         }
+    }
+
+    pub(super) fn settings(&mut self, ui: &mut Ui) {
+        let nav = &mut self.settings_nav;
         let query = nav.query.trim().to_lowercase();
         let visible = GROUPS
             .iter()
@@ -454,8 +458,7 @@ fn settings_navigation_offscreen() -> Result<()> {
         click!("网络");
         app.automation.honor = true;
         click!("对局");
-        let shortcut = format!("自动化 {} 项", app.automation.enabled());
-        click!(shortcut.as_str());
+        click!("设置");
         locate!("自动接受对局");
     }
     Ok(())

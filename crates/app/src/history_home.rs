@@ -480,8 +480,14 @@ impl Dashboard {
         };
         refresh(&h.filters, &mut h.applied, &mut h.matching, &mut h.wins, &mut h.losses, &mut h.remakes);
         let header = h.header.as_mut().and_then(lookup::HeaderRequest::current);
+        let icon = history_icon(&self.db, &g.platform_id, &p.puuid,
+            self.profile.as_ref().map(|v| v.profile_icon_id), header.and_then(|r| r.icon),
+            !self.ambiguous_profile(&p.puuid));
+        if let (Some(profile), Some(id)) = (&mut self.profile, icon) {
+            profile.profile_icon_id = id;
+        }
         ui.row().w_fill().items_center().gap(12).children(|ui| {
-            if let Some(icon) = header.and_then(|r| r.icon) {
+            if let Some(icon) = icon {
                 self.icons.profile_icon(ui, icon, 52);
             }
             ui.column().gap(2).children(|ui| {

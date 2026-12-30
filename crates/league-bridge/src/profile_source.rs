@@ -15,12 +15,19 @@ type Check<T = ()> = Result<T, Error>;
 pub(super) fn identity(id: &str) -> bool {
     id.len() <= 128 && roster::public_identity(id, id) && visible(id)
 }
+pub(super) fn invalid_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '#'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
 pub(super) fn visible(s: &str) -> bool {
     let base = s
         .trim()
         .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | '-' | '_'));
     roster::known_name(s)
-        && !s.chars().any(char::is_control)
+        && !s.chars().any(invalid_char)
         && !matches!(
             base.to_lowercase().as_str(),
             "召唤师"
@@ -37,7 +44,7 @@ pub(super) fn visible(s: &str) -> bool {
         )
         && !s
             .chars()
-            .all(|c| c.is_whitespace() || "0-_*?？•".contains(c))
+            .all(|c| c.is_whitespace() || "0-_*?？•＊".contains(c))
 }
 
 // Reject duplicate top-level fields before serde_json can overwrite a denial.
@@ -80,25 +87,29 @@ pub(super) fn local_region(v: &Value, region: &str) -> bool {
 
 // Only supplement an independently identified participant. Never infer a
 // current Riot ID from legacy names or accept conflicting aliases.
-fn current_riot_id(v: &Value) -> bool {
-    let (Some(name), Some(tag)) = (v["gameName"].as_str(), v["tagLine"].as_str()) else {
+pub(super) fn modern_pair(v: &Value) -> Option<(&str, &str)> {
+    let field = |key: &str| v[key].as_str().filter(|s| !s.is_empty());
+    field("gameName").zip(field("tagLine")).or_else(|| {
+        field("riotIdGameName").zip(field("riotIdTagline").or_else(|| field("riotIdTagLine")))
+    })
+}
+
+pub(super) fn current_riot_id(v: &Value) -> bool {
+    let Some((name, tag)) = modern_pair(v) else {
         return false;
     };
     visible(name)
         && name == name.trim()
         && name.len() <= 128
         && name.chars().any(char::is_alphanumeric)
-        // Match game_names::label's mask and invisible-character checks.
-        && !name.chars().any(|c| matches!(c, '#' | '*' | '?' | '？' | '•' | '＊'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{feff}'))
         && visible(tag)
         && tag.len() <= 16
         && tag.chars().all(char::is_alphanumeric)
-        && ["riotIdGameName", "game_name"]
+        && ["gameName", "riotIdGameName", "game_name"]
             .iter()
-            .all(|k| v.get(*k).is_none_or(|x| x == name))
+            .all(|k| v.get(*k).is_none_or(|x| x.is_null() || x == "" || x == name))
         && [
+            "tagLine",
             "riotIdTagLine",
             "riotIdTagline",
             "gameTag",
@@ -106,21 +117,33 @@ fn current_riot_id(v: &Value) -> bool {
             "tagline",
         ]
         .iter()
-        .all(|k| v.get(*k).is_none_or(|x| x == tag))
+        .all(|k| v.get(*k).is_none_or(|x| x.is_null() || x == "" || x == tag))
         && v.get("riotId")
-            .is_none_or(|x| x == &format!("{name}#{tag}"))
-        && ["displayName", "internalName"].iter().all(|k| {
-            v.get(*k).is_none_or(|x| x.is_null() || x == name || x.as_str().is_some_and(|s| s.trim().is_empty()))
+            .is_none_or(|x| x.is_null() || x == "" || x == &format!("{name}#{tag}"))
+        && ["displayName", "internalName", "name", "summonerName"].iter().all(|k| {
+            v.get(*k).is_none_or(|x| x.is_null() || x.as_str().is_some_and(|old| {
+                old.trim().is_empty() || (visible(core_model::riot_id_parts(old, "").0)
+                    && (old == name || !old.ends_with("***")))
+            }))
         })
-        && ["name", "summonerName"]
-            .iter()
-            .all(|k| v.get(*k).is_none_or(|x| x == "" || x == name))
 }
 
 pub(super) fn private(v: &Value) -> bool {
     v["privacy"] == "PRIVATE" || v["profilePrivacy"] == "PRIVATE" || v["isPrivate"] == true
 }
 pub(super) fn disclosure(v: &Value, id: &str) -> Check {
+    check_disclosure(v, id)
+}
+
+pub(super) fn riot_name_visible(v: &Value) -> bool {
+    roster::name_visible(v)
+}
+
+pub(super) fn header_disclosure(v: &Value, id: &str) -> Check {
+    check_disclosure(v, id)
+}
+
+fn check_disclosure(v: &Value, id: &str) -> Check {
     if !identity(id) {
         return Err(Ambiguous);
     }
@@ -133,10 +156,8 @@ pub(super) fn disclosure(v: &Value, id: &str) -> Check {
     if matches!(
         v["visibility"].as_str(),
         Some("HIDDEN" | "MASKED" | "ANONYMOUS" | "OBFUSCATED")
-    ) || !roster::visibility_matches(v, |key, x| {
-        // Strict name_visible above still makes this uncertain, never PUBLIC.
-        (key == "unnamed" && x == true && current_riot_id(v))
-            || x.is_null()
+    ) || !roster::visibility_matches(v, |_, x| {
+        x.is_null()
             || x.as_str()
                 .is_some_and(|s| s.trim().is_empty() || s == "UNKNOWN")
     }) {

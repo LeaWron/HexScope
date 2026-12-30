@@ -2093,7 +2093,7 @@ mod tests {
 
     #[test]
     fn modern_name_edges() -> Result<()> {
-        for name in ["小明·七", "Cafe\u{301}", "A. 2!", "Player", "123"] {
+        for name in ["小明·七", "Cafe\u{301}", "A. 2!", "Player", "123", "A*", "A•", "A？"] {
             for legacy in [json!(""), Value::Null, json!("   ")] {
                 let (w, _, m, _) = selected_fixture()?;
                 let mut v = modern_profile();
@@ -2112,9 +2112,9 @@ mod tests {
     fn modern_invalid_edges() -> Result<()> {
         for name in [
             "...",
-            "A*",
-            "A•",
-            "A？",
+            "＊*？",
+            "•0_",
+            "？？",
             "A#",
             " A",
             "A ",
@@ -2134,10 +2134,10 @@ mod tests {
     #[test]
     fn modern_unnamed_respects_identity_stops() -> Result<()> {
         let profile = modern_profile();
-        assert!(!roster::name_visible(&profile));
+        assert!(roster::name_visible(&profile));
         assert_eq!(
             decode_profile("p", "HN1", &serde_json::to_vec(&profile)?),
-            Outcome::Failure(Failure::ProfileInvalid)
+            Outcome::Known(false)
         );
         for (key, value) in [
             ("isAnonymous", json!(true)),

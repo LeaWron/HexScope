@@ -4,8 +4,14 @@
 use super::*;
 #[path = "history_header.rs"]
 mod header;
+#[path = "cross_region.rs"]
+mod cross_region;
+pub use cross_region::{CN_SEARCH_REGIONS, same_cn_cluster};
+pub(crate) use cross_region::reachable;
 pub use header::{Header, HeaderRequest};
 use std::{collections::HashSet, io::Read, time::Instant};
+const RC_LOOKUP: &str = "/player-account/aliases/v1/lookup";
+const LCU_LOOKUP: &str = "/lol-summoner/v1/alias/lookup";
 type Outcome<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -95,7 +101,7 @@ impl<T> Drop for Job<T> {
 pub struct Search {
     job: Job<Results>,
     choices: Vec<Player>,
-    used: HashSet<String>,
+    used: HashSet<(String, String)>,
 }
 type Metrics = std::collections::BTreeMap<i64, core_model::Details>;
 
@@ -153,6 +159,7 @@ struct Batch {
     end: bool,
 }
 pub struct History {
+    timeline_lease: Arc<()>,
     header: Option<HeaderRequest>,
     stats: std::cell::RefCell<core_model::Details>,
     details: Vec<(i64, Job<(MatchRecord, Metrics)>)>,
@@ -298,8 +305,18 @@ impl Session {
         }
         let c = &self.client;
         let scheme = if cfg!(test) { "http" } else { "https" };
-        let url = format!("{scheme}://127.0.0.1:{}{path}", c.c.port);
+        let (port, password) = if path == RC_LOOKUP {
+            let (port, token) = c.c.riot_client.as_ref().ok_or(Unavailable)?;
+            (*port, token)
+        } else {
+            (c.c.port, &c.c.password)
+        };
+        let url = format!("{scheme}://127.0.0.1:{port}{path}");
         let req = match query {
+            Some((name, tag)) if matches!(path, RC_LOOKUP | LCU_LOOKUP) => {
+                let req = c.http.get(url).query(&[("gameName", name)]);
+                if tag.is_empty() { req } else { req.query(&[("tagLine", tag)]) }
+            }
             Some((name, "")) => c.http.get(url).query(&[("name", name)]),
             Some((name, tag)) => c
                 .http
@@ -308,7 +325,7 @@ impl Session {
             None => c.http.get(url),
         };
         let response = req
-            .basic_auth("riot", Some(&c.c.password))
+            .basic_auth("riot", Some(password))
             .timeout(Duration::from_secs(4))
             .send()
             .map_err(|e| if e.is_timeout() { Timeout } else { Unavailable })?;
@@ -407,12 +424,10 @@ pub(super) fn same_region(v: &Value, r: &str) -> bool {
 }
 fn input(n: &str, t: &str) -> bool {
     (!n.is_empty() || !t.is_empty())
-        && (n.is_empty() || roster::known_name(n))
+        && (n.is_empty() || profile_source::visible(n))
         && n.len() <= 128
-        && !n.contains('#')
-        && !n.chars().any(char::is_control)
         && t.len() <= 16
-        && t.bytes().all(|b| b.is_ascii_alphanumeric())
+        && t.chars().all(char::is_alphanumeric)
 }
 fn summoner_name(v: &Value) -> Option<&str> {
     // Legacy SummonerInfo may carry only displayName. Never infer a tag.
@@ -427,28 +442,26 @@ fn summoner_name(v: &Value) -> Option<&str> {
 }
 fn summoner_shape(v: &Value) -> bool {
     v["puuid"].as_str().is_some_and(|x| !x.trim().is_empty())
-        && summoner_name(v).is_some()
-        && v.get("tagLine").is_none_or(Value::is_string)
+        && (profile_source::modern_pair(v).is_some()
+            || summoner_name(v).is_some() && v.get("tagLine").is_none_or(Value::is_string))
 }
 fn candidate(v: &Value, r: &str, source: Source, n: &str, t: &str) -> Option<Player> {
     let id = v["puuid"].as_str()?;
     let friend = source == Source::Friend;
-    let name = if friend {
-        v.get("gameName")
-            .unwrap_or(&v["game_name"])
-            .as_str()?
-            .trim()
-    } else if !t.is_empty() && !n.is_empty() {
-        v["gameName"].as_str()?.trim()
+    let (name, tag) = if friend {
+        let name = v.get("gameName").unwrap_or(&v["game_name"]).as_str()?;
+        let tag = v.get("gameTag").unwrap_or(&v["game_tag"]).as_str()?;
+        (name.trim(), tag.trim())
+    } else if profile_source::modern_pair(v).is_some() {
+        roster::checked_name(v, false)?
     } else {
-        summoner_name(v)?
+        let name = if !t.is_empty() && !n.is_empty() {
+            v["gameName"].as_str()?.trim()
+        } else {
+            summoner_name(v)?
+        };
+        (name, v.get("tagLine").map_or(Some(""), Value::as_str)?.trim())
     };
-    let tag = if friend {
-        v.get("gameTag").unwrap_or(&v["game_tag"]).as_str()?
-    } else {
-        v.get("tagLine").map_or(Some(""), Value::as_str)?
-    }
-    .trim();
     if !same_region(v, r)
         || (friend
             && !v
@@ -457,7 +470,7 @@ fn candidate(v: &Value, r: &str, source: Source, n: &str, t: &str) -> Option<Pla
                 .as_str()
                 .is_some_and(|x| same_platform(x, r)))
         || !roster::consistent_ids(v, id)
-        || !roster::name_visible(v)
+        || !profile_source::riot_name_visible(v)
         || !profile_source::visible(name)
         || !public_identity(id, name)
         || !input(name, tag)
@@ -465,13 +478,12 @@ fn candidate(v: &Value, r: &str, source: Source, n: &str, t: &str) -> Option<Pla
     {
         return None;
     }
-    if source != Source::Current
+    if friend
         && ["platformId", "currentPlatformId"].iter().any(|key| {
             v[*key]
                 .as_str()
                 .is_some_and(|x| x.eq_ignore_ascii_case("TENCENT"))
         })
-        && (friend || name.to_lowercase() != n.to_lowercase())
     {
         return None;
     }
@@ -580,19 +592,19 @@ impl BridgeWorker {
         name: &str,
         tag: &str,
     ) -> Outcome<Search> {
-        let mut search = submit(&self.state, account, platform, name.trim(), tag.trim())?;
-        search.job.session.queue = self
-            .commands
-            .pages
-            .as_ref()
-            .map(Arc::downgrade)
-            .unwrap_or_default();
-        Ok(search)
+        self.search_players_in_region(account, platform, None, name, tag)
+    }
+    pub fn search_players_in_region(
+        &self, account: &str, client_platform: &str, target_region: Option<&str>,
+        name: &str, tag: &str,
+    ) -> Outcome<Search> {
+        submit_region(&self.state, account, client_platform, name.trim(), tag.trim(),
+            target_region, self.commands.pages.as_ref().map(Arc::downgrade).unwrap_or_default())
     }
     pub fn player_connection_ready(&self, account: &str, region: &str) -> bool {
         let s = self.state.lock().unwrap();
         s.privacy.current().is_some_and(|c| {
-            same_platform(region, &c.c.platform_id)
+            reachable(region, &c.c.platform_id)
                 && s.owner
                     .as_ref()
                     .is_some_and(|(id, r)| id == account && core_model::same_platform(r, &c.c.platform_id))
@@ -611,13 +623,13 @@ impl BridgeWorker {
         }
         let state = self.state.lock().unwrap();
         let client = state.privacy.current().ok_or(Stale)?.clone();
-        if !same_platform(region, &client.c.platform_id) {
+        if !reachable(region, &client.c.platform_id) {
             return Err(Stale);
         }
         state.privacy.manual_access(id).map_err(|_| Hidden)?;
         let player = Player {
             puuid: id.into(),
-            platform: client.c.platform_id.clone(),
+            platform: region.into(),
             riot_name: label.into(),
             source: Source::Current,
         };
@@ -722,6 +734,7 @@ impl BridgeWorker {
             session.launch(false, move |s| s.matches(&target, 0))?
         };
         Ok(History {
+            timeline_lease: Default::default(),
             cached_batch,
             job,
             player,
@@ -738,6 +751,7 @@ impl BridgeWorker {
         })
     }
 }
+#[cfg(test)]
 fn submit(
     state: &history::Shared,
     account: &str,
@@ -745,6 +759,18 @@ fn submit(
     n: &str,
     t: &str,
 ) -> Outcome<Search> {
+    submit_region(state, account, platform, n, t, None, Default::default())
+}
+fn submit_region(
+    state: &history::Shared, account: &str, platform: &str, n: &str, t: &str,
+    target: Option<&str>, queue: std::sync::Weak<mpsc::SyncSender<older::Work>>,
+) -> Outcome<Search> {
+    let target = match target {
+        Some(r) if same_platform(platform, r) => Some(platform.to_owned()),
+        Some(r) if same_cn_cluster(platform, r) => cn_region(r),
+        Some(_) => return Err(Stale),
+        None => None,
+    };
     if !input(n, t)
         || account.is_empty()
         || platform.is_empty()
@@ -760,7 +786,7 @@ fn submit(
     let session = Session {
         missing_lcu_route: Default::default(),
         cancelled: Default::default(),
-        queue: Default::default(),
+        queue,
         state: state.clone(),
         client,
         owner: account.into(),
@@ -775,60 +801,94 @@ fn submit(
     let job = session.launch(true, move |ctx| {
         let me = ctx.me()?;
         let r = &ctx.client.c.platform_id;
+        if target.as_deref().is_some_and(|v| !same_platform(v, r)) {
+            let mut players = ctx.riot_players(&n, &t, target.as_deref())?;
+            let mut seen = HashSet::new();
+            players.retain(|p| same_platform(&p.platform, target.as_deref().unwrap()) && seen.insert(p.puuid.clone()));
+            ctx.me()?;
+            return Ok(Results { players, warning: None });
+        }
         // A complete Riot ID already verified by current-summoner is unique.
         if !n.is_empty()
             && !t.is_empty()
             && let Some(player) = candidate(&me, r, Source::Current, &n, &t)
         {
-            return Ok(Results {
-                players: vec![player],
-                warning: None,
-            });
+            let mut players = vec![player];
+            if target.is_none() && cn_region(r).is_some() {
+                players.extend(ctx.alias_players(&[me], &n, &t, None, true)?
+                    .into_iter().filter(|p| !same_platform(&p.platform, r)));
+                ctx.me()?;
+            }
+            return Ok(Results { players, warning: None });
         }
         let mut players = vec![];
         let mut warning = None;
-        let mut primary_hit = false;
-        let mut add = |v: &Value, source| {
-            if let Some(p) = candidate(v, r, source, &n, &t) {
-                primary_hit |= source != Source::Current;
-                if !players.iter().any(|q: &Player| q.puuid == p.puuid) {
-                    players.push(p)
-                }
-            }
-        };
-        add(&me, Source::Current);
+        if let Some(p) = candidate(&me, r, Source::Current, &n, &t) {
+            players.push(p);
+        }
+        let mut local_aliases = Vec::new();
+        let mut hits = vec![];
         if !n.is_empty() {
-            let path = if t.is_empty() {
-                "/lol-summoner/v1/summoners"
+            hits = ctx.riot_players(&n, &t, target.as_deref())?;
+            let paths: &[&str] = if t.is_empty() {
+                &["/lol-summoner/v1/summoners"]
             } else {
-                "/lol-summoner/v1/summoners/aliases"
+                &[LCU_LOOKUP, "/lol-summoner/v1/summoners/aliases"]
             };
-            match ctx.read(path, Some((&n, &t))) {
-                Err(NotFound) => (),
-                Ok(v) if t.is_empty() && summoner_shape(&v) => add(&v, Source::Name),
-                Ok(Value::Array(rows)) => {
-                    for v in rows {
-                        if summoner_shape(&v)
-                            && (t.is_empty()
-                                || v["tagLine"].as_str().is_some_and(|x| !x.is_empty()))
-                        {
-                            add(&v, Source::Alias)
-                        } else {
-                            warning = Some(Malformed)
+            for &path in paths {
+                if !hits.is_empty() { break; }
+                warning = None;
+                let rows = match ctx.read(path, Some((&n, &t))) {
+                    Ok(Value::Array(rows)) => rows,
+                    Ok(row) => vec![row],
+                    Err(NotFound) => continue,
+                    Err(e @ (Unavailable | Malformed | Timeout)) => {
+                        warning = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut aliases = Vec::new();
+                for v in rows {
+                    if cn_region(r).is_some() && (target.is_none() || path == LCU_LOOKUP)
+                        && v["puuid"].is_string() && !summoner_shape(&v)
+                    {
+                        aliases.push(v);
+                        continue;
+                    }
+                    if !summoner_shape(&v) || !t.is_empty() && profile_source::modern_pair(&v).is_none() {
+                        warning = Some(Malformed);
+                        continue;
+                    }
+                    let source = if t.is_empty() { Source::Name } else { Source::Alias };
+                    if let Some(p) = candidate(&v, r, source, &n, &t) {
+                        if source == Source::Alias && target.is_none() && cn_region(r).is_some() {
+                            local_aliases.push(v);
                         }
+                        hits.push(p);
                     }
                 }
-                Ok(_) => warning = Some(Malformed),
-                Err(e @ (Unavailable | Malformed | Timeout)) => warning = Some(e),
-                Err(e) => return Err(e),
+                if !aliases.is_empty() {
+                    hits.extend(ctx.alias_players(&aliases, &n, &t, target.as_deref(), false)?);
+                }
             }
         }
-        if !primary_hit {
+        if !hits.is_empty() {
+            for p in hits {
+                if !players.iter().any(|q| q.puuid == p.puuid && same_platform(&q.platform, &p.platform)) {
+                    players.push(p);
+                }
+            }
+        } else {
             match ctx.read("/lol-chat/v1/friends", None) {
                 Ok(Value::Array(rows)) => {
+                    // The app merges local matches independently of this lookup.
+                    if t.is_empty() && warning == Some(Unavailable) {
+                        warning = None;
+                    }
                     for v in rows {
                         if let Some(p) = candidate(&v, r, Source::Friend, &n, &t)
-                            && !players.iter().any(|q| q.puuid == p.puuid)
+                            && !players.iter().any(|q| q.puuid == p.puuid && same_platform(&q.platform, &p.platform))
                         {
                             players.push(p)
                         }
@@ -840,7 +900,23 @@ fn submit(
                 _ => warning = Some(FriendsUnavailable),
             }
         }
+        if target.is_none() && cn_region(r).is_some() {
+            // Current, name and friend hits may have bypassed the alias service.
+            local_aliases.extend(players.iter()
+                .filter(|p| p.source != Source::Alias && same_platform(&p.platform, r))
+                .map(|p| {
+                    let (name, tag) = p.riot_name.split_once('#').unwrap_or((&p.riot_name, ""));
+                    serde_json::json!({"puuid":p.puuid,"gameName":name,"tagLine":tag})
+                }));
+            players.extend(ctx.alias_players(&local_aliases, &n, &t, None, true)?);
+        }
+        if t.is_empty() && !players.is_empty() {
+            warning = None;
+        }
         ctx.me()?;
+        let mut seen = HashSet::new();
+        players.retain(|p| target.as_deref().is_none_or(|r| same_platform(r, &p.platform))
+            && seen.insert((p.puuid.clone(), core_model::canonical_platform_key(&p.platform))));
         Ok(Results { players, warning })
     })?;
     Ok(Search {
@@ -861,7 +937,8 @@ impl Search {
         Some(result)
     }
     pub fn history(&mut self, player: &Player) -> Outcome<History> {
-        if !self.choices.contains(player) || self.used.contains(&player.puuid) {
+        let key = (player.puuid.clone(), core_model::canonical_platform_key(&player.platform));
+        if !self.choices.contains(player) || self.used.contains(&key) {
             return Err(Forbidden);
         }
         let p = player.clone();
@@ -871,7 +948,7 @@ impl Search {
         session.missing_lcu_route = Default::default();
         session.transient = false;
         let history = History::start(session, player)?;
-        self.used.insert(player.puuid.clone());
+        self.used.insert(key);
         Ok(history)
     }
 }
@@ -881,6 +958,7 @@ impl History {
         let p = player.clone();
         let job = session.launch(false, move |s| s.matches(&p, 0))?;
         Ok(History {
+            timeline_lease: Default::default(),
             job,
             id: player.puuid.clone(),
             cached_batch: false,
@@ -931,12 +1009,39 @@ impl Session {
             _ => IdentityUnavailable,
         })
     }
+    fn summary_error(&self, id: &str, expiry: i64, err: &(dyn std::error::Error + 'static)) -> Error {
+        let mut st = self.state.lock().unwrap();
+        if self.check_scope(&st).is_err() {
+            return Stale;
+        }
+        if st.throttle(err) {
+            return RateLimited;
+        }
+        if err.is::<MissingSummaryRoute>() {
+            return NotFound;
+        }
+        if let Some(status) = history::denial(err) {
+            st.deny(id, status, expiry);
+            if status == 401 {
+                Unauthorized
+            } else {
+                Forbidden
+            }
+        } else {
+            Unavailable
+        }
+    }
+
     fn matches(&self, p: &Player, start: usize) -> Outcome<Batch> {
         self.allowed(&p.puuid)?;
+        let remote = !same_platform(&self.client.c.platform_id, &p.platform);
+        if remote && !same_cn_cluster(&self.client.c.platform_id, &p.platform) {
+            return Err(Stale);
+        }
         let warm = self.state.lock().unwrap().sgp_until > now()
             && same_platform(&self.client.c.platform_id, &p.platform);
         let prefer = self.state.lock().unwrap().prefer_sgp;
-        let direct = (prefer || (start > 0 && self.missing_lcu_route.load(Ordering::Acquire)))
+        let direct = remote || (prefer || (start > 0 && self.missing_lcu_route.load(Ordering::Acquire)))
             && self.queue.upgrade().is_some()
             && sgp_base_url(&p.platform).is_some();
         if !(warm && direct) {
@@ -978,6 +1083,7 @@ impl Session {
             let (tx, rx) = mpsc::channel();
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut work = older::Work::Lookup(Summary {
+                region: p.platform.clone(),
                 session: self.clone(),
                 id: p.puuid.clone(),
                 start,
@@ -1005,7 +1111,7 @@ impl Session {
                 self.check(&state)?;
                 self.missing_lcu_route.store(false, Ordering::Release);
             }
-            if direct && matches!(response, Err(NotFound | Unavailable | Timeout | Malformed)) {
+            if !remote && direct && matches!(response, Err(NotFound | Unavailable | Timeout | Malformed)) {
                 self.verify_owner()?;
                 self.allowed(&p.puuid)?;
                 result = lcu();
@@ -1044,6 +1150,7 @@ impl Session {
     }
 }
 pub(super) struct Summary {
+    region: String,
     deadline: Instant,
     session: Session,
     id: String,
@@ -1065,108 +1172,91 @@ impl Summary {
     fn fetch(&self, db: &Storage) -> Outcome<Batch> {
         let ctx = &self.session;
         ctx.check(&ctx.state.lock().unwrap())?;
-        let region = &ctx.client.c.platform_id;
+        let region = &self.region;
         let cache = db
             .load_valid_session_cache(now())
             .map_err(|_| Unavailable)?
             .ok_or(Unavailable)?;
-        if cache.puuid != ctx.owner || !core_model::same_platform(&cache.platform_id, &region) {
+        if !reachable(&cache.platform_id, region) {
             return Err(Stale);
         }
         let expiry = cache.expires_at;
         ctx.allowed(&self.id)?;
-        let client = SgpClient::new(cache).map_err(|_| Unavailable)?;
+        let client = ctx.sgp(cache)?;
         if Instant::now() >= self.deadline {
             return Err(Timeout);
         }
         let (games, end) = routes::retry(|| {
             if Instant::now() >= self.deadline { return Err("查询超时".into()); }
-            client.fetch_range(&self.id, self.start, 20)
+            client.fetch_range_for(region, &self.id, self.start, 20)
         })
-            .map_err(|err| {
-                let mut st = ctx.state.lock().unwrap();
-                if ctx.check_scope(&st).is_err() {
-                    return Stale;
-                }
-                if st.throttle(err.as_ref()) {
-                    return RateLimited;
-                }
-                if err.is::<MissingSummaryRoute>() {
-                    return NotFound;
-                }
-                if let Some(status) = history::denial(err.as_ref()) {
-                    st.deny(&self.id, status, expiry);
-                    if status == 401 {
-                        Unauthorized
-                    } else {
-                        Forbidden
-                    }
-                } else {
-                    Unavailable
-                }
-            })?;
+        .map_err(|err| ctx.summary_error(&self.id, expiry, err.as_ref()))?;
         ctx.allowed(&self.id)?;
         if games.len() > 20 || now() >= expiry {
             return Err(Malformed);
         }
-        let mut records = Vec::new();
-        let mut stats = Metrics::new();
-        let mut positions = Vec::with_capacity(games.len());
-        'games: for raw in &games {
-            let body: Value = serde_json::from_str(raw.get()).map_err(|_| Malformed)?;
-            let info = body
-                .get("json")
-                .or_else(|| body.get("info"))
-                .unwrap_or(&body);
-            positions.push(pick::number(&info["gameId"]).unwrap_or_default());
-            if !disclosed(info) || !disclosed(&body) || !disclosed(&body["metadata"]) {
-                continue;
-            }
-            let published = info["participants"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            for row in published.iter().filter(|p| p["puuid"] == self.id) {
-                if !participant_visible(row) {
-                    continue 'games;
-                }
-                if !same_region(row, region) {
-                    return Err(Stale);
-                }
-            }
-            let mut m = match older::checked_match(region, &self.id, raw.get().as_bytes()) {
-                Ok(m) => m,
-                Err(older::Error::CrossRegion) => return Err(Stale),
-                Err(_) => continue,
-            };
-            let mut ids = HashSet::new();
-            if !m.participants.iter().all(|q| ids.insert(q.puuid.clone())) {
-                continue;
-            }
-            m.participants.retain(|q| {
-                q.puuid == self.id
-                    || (public_identity(&q.puuid, &q.riot_name)
-                        && profile_source::visible(&q.riot_name)
-                        && q.champion_id > 0
-                        && q.team_id > 0
-                        && published
-                            .iter()
-                            .any(|row| row["puuid"] == q.puuid && participant_visible(row)))
-            });
-            if !m.participants.iter().any(|q| q.puuid == self.id) {
-                continue;
-            }
-            m.archived_at = 0;
-            stats.insert(m.game_id, metrics(&m, &body));
-            records.push(m);
-        }
-        Ok(Batch {
-            stats,
-            ids: positions,
-            rows: records,
-            end,
-        })
+        decode_summary(region, &self.id, games, end)
     }
+}
+
+fn decode_summary(region: &str, id: &str, games: Vec<Box<serde_json::value::RawValue>>, end: bool) -> Outcome<Batch> {
+    let mut records = Vec::new();
+    let mut stats = Metrics::new();
+    let mut positions = Vec::with_capacity(games.len());
+    'games: for raw in &games {
+        let body: Value = serde_json::from_str(raw.get()).map_err(|_| Malformed)?;
+        let info = body
+            .get("json")
+            .or_else(|| body.get("info"))
+            .unwrap_or(&body);
+        positions.push(pick::number(&info["gameId"]).unwrap_or_default());
+        if !disclosed(info) || !disclosed(&body) || !disclosed(&body["metadata"]) {
+            continue;
+        }
+        let published = info["participants"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for row in published.iter().filter(|p| p["puuid"] == id) {
+            if !participant_visible(row) {
+                continue 'games;
+            }
+            if !same_region(row, region) {
+                return Err(Stale);
+            }
+        }
+        let mut m = match older::checked_match(region, id, raw.get().as_bytes()) {
+            Ok(m) => m,
+            Err(older::Error::CrossRegion) => return Err(Stale),
+            Err(_) => continue,
+        };
+        let mut ids = HashSet::new();
+        if !m.participants.iter().all(|q| ids.insert(q.puuid.clone())) {
+            continue;
+        }
+        m.participants.retain(|q| {
+            q.puuid == id
+                || (public_identity(&q.puuid, &q.riot_name)
+                    && profile_source::visible(&q.riot_name)
+                    && q.champion_id > 0
+                    && q.team_id > 0
+                    && published
+                        .iter()
+                        .any(|row| row["puuid"] == q.puuid && participant_visible(row)))
+        });
+        if !m.participants.iter().any(|q| q.puuid == id) {
+            continue;
+        }
+        m.archived_at = 0;
+        stats.insert(m.game_id, metrics(&m, &body));
+        records.push(m);
+    }
+    Ok(Batch {
+        stats,
+        ids: positions,
+        rows: records,
+        end,
+    })
 }
 impl History {
     // Matches the archive reader's key, but these rows live only in this lookup.
@@ -1218,6 +1308,16 @@ impl History {
             ctx.allowed(&p.puuid)?;
             ctx.verify_owner()?;
             ctx.allowed(&p.puuid)?;
+            if !same_platform(&ctx.client.c.platform_id, &p.platform) {
+                let client = ctx.cached_sgp()?;
+                let raw = client.game_summary(&p.platform, game)
+                    .map_err(|err| ctx.summary_error(&p.puuid, client.session.expires_at, err.as_ref()))?;
+                ctx.verify_owner()?;
+                ctx.allowed(&p.puuid)?;
+                let mut batch = decode_summary(&p.platform, &p.puuid, vec![raw], true)?;
+                let record = batch.rows.pop().filter(|m| m.game_id == game).ok_or(Malformed)?;
+                return Ok((record, batch.stats));
+            }
             let reply = ctx.read(&format!("/lol-match-history/v1/games/{game}"), None);
             if let Err(e @ (Unauthorized | Forbidden)) = reply {
                 let mut state = ctx.state.lock().unwrap();
@@ -1358,6 +1458,14 @@ impl History {
                     }
                 }
                 self.prune(&mut rows);
+                let ctx = &self.job.session;
+                if !cached && !same_platform(&self.player.platform, &ctx.client.c.platform_id) {
+                    let mut state = ctx.state.lock().unwrap();
+                    ctx.check(&state)?;
+                    for game in &rows {
+                        state.timeline.grant_search(game, &self.id, &self.timeline_lease, ctx.attempt);
+                    }
+                }
                 // Live and archive rows carry no server positions, even after sorting.
                 if !cached {
                     self.offset += ids.len();
@@ -1457,7 +1565,7 @@ fn decode_matches(data: &Value, p: &Player, mut accept: impl FnMut(&Value)) -> O
     }
     let rows = data["games"]["games"].as_array().ok_or(Malformed)?;
     let mut out = vec![];
-    for game in rows.iter().take(20) {
+    for game in rows {
         if !profile_source::local_region(game, &p.platform) || !disclosed(game) {
             continue;
         }
@@ -1627,7 +1735,7 @@ mod tests {
     fn archived_header_alias_and_operator_boundary() {
         let mut worker = BridgeWorker {
             control: Arc::new(std::sync::Mutex::new(Control::new(None))),
-            state: regional_server("NA1", vec![me(), ("/lol-ranked/v1/ranked-stats/owner", 200, json!({})), me()]),
+            state: regional_server("NA1", vec![me(), ("/lol-ranked/v1/ranked-stats/owner", 200, json!({}))]),
             commands: CommandSender::channel().0,
             events: mpsc::channel().1,
         };
@@ -1642,12 +1750,18 @@ mod tests {
         let mut profile = me();
         profile.2["profileIconId"] = json!(29);
         worker.state = regional_server("NA1", vec![
-            profile.clone(), ("/lol-ranked/v1/ranked-stats/owner", 403, json!({})), me(),
+            profile.clone(), ("/lol-ranked/v1/ranked-stats/owner", 403, json!({})),
         ]);
         let mut req = worker.archived_header("owner", &game, "owner").unwrap();
-        assert_eq!(wait(|| req.current().cloned().map(Ok)).unwrap().icon, Some(29));
+        let header = wait(|| {
+            let header = req.current().cloned()?;
+            worker.state.lock().unwrap().rank_denied.contains("owner").then_some(Ok(header))
+        }).unwrap();
+        assert_eq!(header.icon, Some(29));
+        worker.state.lock().unwrap().search.serial += 1;
+        assert_eq!(req.current().unwrap().icon, Some(29));
         assert!(worker.state.lock().unwrap().rank_denied.contains("owner"));
-        worker.state = regional_server("NA1", vec![profile, me()]);
+        worker.state = regional_server("NA1", vec![profile]);
         {
             let mut state = worker.state.lock().unwrap();
             state.denied.insert("owner".into());
@@ -1713,6 +1827,8 @@ mod tests {
     ) -> history::Shared {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let c = LcuClient::new(LcuConfig {
+            riot_client: script.iter().any(|entry| entry.0.starts_with(RC_LOOKUP))
+                .then(|| (listener.local_addr().unwrap().port(), "rc".into())),
             port: listener.local_addr().unwrap().port(),
             password: "synthetic".into(),
             platform_id: region.into(),
@@ -1724,7 +1840,11 @@ mod tests {
         let state = Arc::new(std::sync::Mutex::new(s));
         let counts = state.clone();
         thread::spawn(move || {
-            for (path, status, body) in script {
+            let chinese = script.iter().any(|entry| entry.0.starts_with(LCU_LOOKUP));
+            for (path, status, body) in script.into_iter().flat_map(|entry| {
+                (entry.0 == ALIAS && !chinese).then_some(("/lol-summoner/v1/alias/lookup?gameName=New+User&tagLine=00X", 404, Value::Null))
+                    .into_iter().chain([entry])
+            }) {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut bytes = Vec::new();
                 loop {
@@ -1748,6 +1868,16 @@ mod tests {
                 if req.starts_with(&format!("GET {FRIENDS} ")) {
                     counts.lock().unwrap().search.friend_requests += 1;
                 }
+                if path.starts_with(RC_LOOKUP) {
+                    assert!(req.contains("Basic cmlvdDpyYw=="));
+                }
+                let (path, body) = if path == "regional-profile" {
+                    let path = req.split_whitespace().nth(1).unwrap();
+                    let id = path.strip_prefix("/lol-summoner/v2/summoners/puuid/").unwrap();
+                    (path, body.get(id).unwrap().clone())
+                } else {
+                    (path, body)
+                };
                 assert!(req.starts_with(&format!(
                     "{} {path} HTTP/",
                     if path == ALIAS { "POST" } else { "GET" }
@@ -1756,7 +1886,8 @@ mod tests {
                     assert_eq!(
                         serde_json::from_str::<Value>(req.split_once("\r\n\r\n").unwrap().1)
                             .unwrap(),
-                        json!([{"gameName":"New User","tagLine":"00X"}])
+                        if chinese { json!([{"gameName":"MMP、、、天禄","tagLine":"68717"}]) }
+                        else { json!([{"gameName":"New User","tagLine":"00X"}]) }
                     )
                 }
                 if path == GAMES {
@@ -1789,6 +1920,93 @@ mod tests {
         }
     }
     #[test]
+    fn riot_lookup_filters_region_and_deduplicates() {
+        let aliases = json!([
+            {"puuid":"other","alias":{"game_name":"大富翁sds","tag_line":"85763"}},
+            {"puuid":"other"},
+            {"puuid":"away","alias":{"game_name":"大富翁","tag_line":"001"}}
+        ]);
+        let profiles = json!({
+            "other":{"puuid":"other","platformId":"TENCENT","unnamed":true},
+            "away":{"puuid":"away","platformId":"HN2"}
+        });
+        let state = regional_server("HN1", vec![
+            me(), ("/player-account/aliases/v1/lookup?gameName=%E5%A4%A7%E5%AF%8C%E7%BF%81", 200, aliases),
+            ("regional-profile", 200, profiles.clone()), ("regional-profile", 200, profiles), me()
+        ]);
+        let mut q = submit(&state, "owner", "HN1", "大富翁", "").unwrap();
+        let result = wait(|| q.poll()).unwrap();
+        assert_eq!(result.players.len(), 1);
+        assert_eq!(result.players[0].riot_name, "大富翁sds#85763");
+        assert_eq!(result.warning, None);
+    }
+
+    #[test]
+    fn modern_exact_lookup_and_fallbacks() {
+        let name = "MMP、、、天禄";
+        let row = json!({"puuid":"other","platformId":"TENCENT","unnamed":true,"gameName":name,"tagLine":"68717"});
+        let rc = "/player-account/aliases/v1/lookup?gameName=MMP%E3%80%81%E3%80%81%E3%80%81%E5%A4%A9%E7%A6%84&tagLine=68717";
+        let get = "/lol-summoner/v1/alias/lookup?gameName=MMP%E3%80%81%E3%80%81%E3%80%81%E5%A4%A9%E7%A6%84&tagLine=68717";
+        for script in [
+            vec![me(), (rc, 200, json!([{"puuid":"other","alias":{"game_name":name,"tag_line":"68717"}}])), (PROFILE, 200, row.clone()), me()],
+            vec![me(), (rc, 503, Value::Null), (get, 200, row.clone()), me()],
+            vec![me(), (get, 404, Value::Null), (ALIAS, 200, row), me()],
+        ] {
+            let state = regional_server("HN1", script);
+            let mut q = submit(&state, "owner", "HN1", name, "68717").unwrap();
+            let result = wait(|| q.poll()).unwrap();
+            assert_eq!(result.players[0].riot_name, "MMP、、、天禄#68717");
+            assert_eq!(result.warning, None);
+        }
+    }
+
+    #[test]
+    fn modern_archived_header_keeps_icon_on_rank_failure() {
+        for status in [200, 503] {
+            let worker = BridgeWorker {
+                control: Arc::new(std::sync::Mutex::new(Control::new(None))),
+                state: regional_server("HN1", vec![me(),
+                    (PROFILE, 200, json!({"puuid":"other","gameName":"小魔女","tagLine":"68358","unnamed":true,"platformId":"TENCENT","profileIconId":29})),
+                    ("/lol-ranked/v1/ranked-stats/other", status, json!({"gameName":"小魔女","tagLine":"68358","unnamed":true,"queueMap":{
+                        "RANKED_SOLO_5x5":{"tier":"GOLD","division":"II","leaguePoints":15},
+                        "RANKED_FLEX_SR":{"tier":"DIAMOND","division":"I","leaguePoints":39}
+                    }})),
+                ]),
+                commands: CommandSender::channel().0,
+                events: mpsc::channel().1,
+            };
+            let game = MatchRecord {
+                platform_id: "HN1".into(), game_id: 7,
+                participants: vec![core_model::ParticipantRecord {
+                    puuid: "other".into(), riot_name: "小魔女".into(), ..Default::default()
+                }], ..Default::default()
+            };
+            let mut req = worker.archived_header("owner", &game, "other").unwrap();
+            worker.state.lock().unwrap().search.serial += 1;
+            let header = wait(|| req.current()
+                .filter(|h| status != 200 || h.solo != SoloRank::NotLoaded)
+                .cloned().map(Ok)).unwrap();
+            assert_eq!(header.icon, Some(29));
+            if status == 200 {
+                assert!(matches!(header.solo, SoloRank::Ranked { lp: 15, .. }));
+                assert!(matches!(header.flex, SoloRank::Ranked { lp: 39, .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn fuzzy_friend_hit_suppresses_unavailable_route() {
+        let state = server(vec![
+            me(), ("/lol-summoner/v1/summoners?name=New", 503, Value::Null),
+            (FRIENDS, 200, json!([friend()])), me(),
+        ]);
+        let mut q = submit(&state, "owner", "LAB", "New", "").unwrap();
+        let result = wait(|| q.poll()).unwrap();
+        assert_eq!(result.players[0].source, Source::Friend);
+        assert_eq!(result.warning, None);
+    }
+
+    #[test]
     fn name_without_tag_and_optional_chat() {
         const NAME: &str = "/lol-summoner/v1/summoners?name=%E6%B5%8B%E8%AF%95%EF%BC%81";
         {
@@ -1815,14 +2033,16 @@ mod tests {
             let mut history = search.history(&result.players[0]).unwrap();
             assert!(wait(|| history.poll()).unwrap().is_empty());
         }
-        let state = server(vec![
-            me(),
-            (NAME, 503, Value::Null),
-            (FRIENDS, 200, json!([])),
-            me(),
-        ]);
-        let mut search = submit(&state, "owner", "LAB", "测试！", "").unwrap();
-        assert_eq!(wait(|| search.poll()).unwrap().warning, Some(Unavailable));
+        for (friends, expected) in [(200, None), (503, Some(Unavailable))] {
+            let state = server(vec![
+                me(),
+                (NAME, 503, Value::Null),
+                (FRIENDS, friends, json!([])),
+                me(),
+            ]);
+            let mut search = submit(&state, "owner", "LAB", "测试！", "").unwrap();
+            assert_eq!(wait(|| search.poll()).unwrap().warning, expected);
+        }
     }
     #[test]
     fn new_search_overtakes_old_work_without_reviving_it() {
@@ -1975,7 +2195,8 @@ mod tests {
         }
         for (key, val) in [
             ("isMasked", json!(true)),
-            ("unnamed", json!(true)),
+            ("isAnonymous", json!(true)),
+            ("nameVisibilityType", json!("HIDDEN")),
             ("summonerPuuid", json!("different")),
             ("platformId", json!("OTHER")),
             ("gameName", json!("Anonymous 123")),
@@ -2037,6 +2258,26 @@ mod tests {
         assert!(result.players.is_empty() && result.warning.is_none());
     }
     #[test]
+    fn modern_summary_visibility() {
+        let mut player = json!({"puuid":"other","riotIdGameName":"Player","riotIdTagline":"123","unnamed":true});
+        let parse = |p: &Value| {
+            let raw = json!({"gameId":42,"gameCreation":123,"participants":[p]});
+            decode_summary("HN1","other",vec![serde_json::value::to_raw_value(&raw).unwrap()],true).unwrap().rows
+        };
+        let rows = parse(&player);
+        assert_eq!(rows[0].participants[0].riot_name,"Player");
+        assert_eq!(rows[0].participants[0].riot_tag,"123");
+        assert!(matches!(profile_source::disclosure(&player,"other"),Err(profile_source::Error::MissingPrivacy)));
+        player["privacy"] = json!("PUBLIC");
+        assert!(profile_source::disclosure(&player,"other").is_ok());
+        for (key, value) in [("isMasked",json!(true)),("nameVisibilityType",json!("HIDDEN")),("riotIdGameName",json!(""))] {
+            let mut masked = player.clone();
+            masked[key] = value;
+            assert!(parse(&masked).is_empty());
+        }
+    }
+
+    #[test]
     fn twenty_visible_games() {
         for source in [Source::Current, Source::Friend, Source::Name] {
             let mut script = vec![me()];
@@ -2055,7 +2296,7 @@ mod tests {
             };
             profile["privacy"] = "PUBLIC".into();
             let id = profile["puuid"].as_str().unwrap().to_owned();
-            let games:Vec<_>=(1..=20).map(|i|json!({"platformId":"LAB","gameId":i,"gameDuration":300,"gameCreation":1000,"participantIdentities":[{"player":{"puuid":id,"platformId":"LAB","currentPlatformId":"LAB","gameName":profile["gameName"],"tagLine":profile["tagLine"]},"participantId":2}],"participants":[{"participantId":1},{"participantId":2,"championId":11,"stats":{"kills":9,"win":true}}]})).collect();
+            let games:Vec<_>=(1..=20).map(|i|json!({"platformId":"LAB","gameId":i,"gameDuration":300,"gameCreation":1000,"participantIdentities":[{"player":{"puuid":id,"platformId":"LAB","currentPlatformId":"LAB","gameName":profile["gameName"],"tagLine":profile["tagLine"],"unnamed":true},"participantId":2}],"participants":[{"participantId":1},{"participantId":2,"championId":11,"stats":{"kills":9,"win":true}}]})).collect();
             if source != Source::Name {
                 script.push((FRIENDS, 200, json!([friend()])));
             }
@@ -2298,7 +2539,7 @@ mod tests {
             worker.live_history("owner", &game, "other").unwrap()
         } else {
             let mut search = worker
-                .search_players("owner", "HN1", "New User", "00X")
+                .search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X")
                 .unwrap();
             let player = wait(|| search.poll()).unwrap().players.remove(0);
             search.history(&player).unwrap()
@@ -2328,7 +2569,7 @@ mod tests {
         if !live {
             let select = || {
                 let mut search = worker
-                    .search_players("owner", "HN1", "New User", "00X")
+                    .search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X")
                     .unwrap();
                 let player = wait(|| search.poll()).unwrap().players.remove(0);
                 (search.history(&player).unwrap(), search)
@@ -2387,7 +2628,7 @@ mod tests {
         assert_eq!(h.poll().unwrap().unwrap()[0].game_id, 17);
         assert!(!h.ended());
         let mut next = worker
-            .search_players("owner", "HN1", "Local", "001")
+            .search_players_in_region("owner", "HN1", Some("HN1"), "Local", "001")
             .unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(next.poll().unwrap().is_ok());
@@ -2429,7 +2670,7 @@ mod tests {
             );
             worker.state.lock().unwrap().privacy.seed_public("other");
             let mut search = worker
-                .search_players("owner", "HN1", "New User", "00X")
+                .search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X")
                 .unwrap();
             let player = wait(|| search.poll()).unwrap().players.remove(0);
             let mut job = search.history(&player).unwrap();
@@ -2456,7 +2697,7 @@ mod tests {
         );
         worker.state.lock().unwrap().privacy.seed_public("other");
         let mut search = worker
-            .search_players("owner", "HN1", "New User", "00X")
+            .search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X")
             .unwrap();
         let p = wait(|| search.poll()).unwrap().players.remove(0);
         let job = search.history(&p).unwrap();
@@ -2489,7 +2730,7 @@ mod tests {
         state.lock().unwrap().privacy.seed_private("other");
         worker.state = state;
         let mut search = worker
-            .search_players("owner", "HN1", "New User", "00X")
+            .search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X")
             .unwrap();
         let p = wait(|| search.poll()).unwrap().players.remove(0);
         let mut job = search.history(&p).unwrap();
@@ -2576,7 +2817,7 @@ mod tests {
             st.privacy.seed_public("other");
         }
         let mut q = worker
-            .search_players("owner", "HN1", "New User", "00X")
+            .search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X")
             .unwrap();
         let p = wait(|| q.poll()).unwrap().players.remove(0);
         let mut job = q.history(&p).unwrap();
@@ -2602,7 +2843,7 @@ mod tests {
         let before = AutomationConfig::default();
         assert!(before.prefer_sgp);
         worker.configure_history(&before, AutomationConfig { prefer_sgp: false, ..before.clone() })?;
-        let mut next = worker.search_players("owner", "HN1", "New User", "00X").unwrap();
+        let mut next = worker.search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X").unwrap();
         let player = wait(|| next.poll()).unwrap().players.remove(0);
         let mut local = next.history(&player).unwrap();
         assert!(wait(|| local.poll()).unwrap().is_empty());
@@ -2819,7 +3060,6 @@ mod tests {
             (PROFILE, 200, profile),
             ("/lol-ranked/v1/ranked-stats/other", 200, ranks),
             me(),
-            me(),
             ("/lol-match-history/v1/games/9", 404, json!({})),
             me(),
             ("/lol-match-history/v1/games/7", 503, json!({})),
@@ -2837,7 +3077,8 @@ mod tests {
         let mut h = q.history(&p).unwrap();
         let mut rows = wait(|| h.poll()).unwrap();
         assert_eq!(rows[0].participants.len(), 1);
-        let header = wait(|| h.header().cloned().map(Ok)).unwrap();
+        let header = wait(|| h.header().filter(|h| h.solo != SoloRank::NotLoaded)
+            .cloned().map(Ok)).unwrap();
         assert_eq!(header.icon, Some(29));
         assert!(matches!(header.solo, SoloRank::Ranked { lp: 15, .. }));
         assert!(matches!(header.flex, SoloRank::Ranked { lp: 39, .. }));
@@ -2950,7 +3191,7 @@ mod tests {
             st.privacy.roster(&game);
         }
         let mut q = worker
-            .search_players("owner", "HN1", "New User", "00X")
+            .search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X")
             .unwrap();
         let p = wait(|| q.poll()).unwrap().players.remove(0);
         let mut existing = worker.selected_history("owner", &game, "other").unwrap();
@@ -2998,7 +3239,7 @@ mod tests {
             st.privacy.roster(&game);
         }
         let mut q = worker
-            .search_players("owner", "HN1", "New User", "00X")
+            .search_players_in_region("owner", "HN1", Some("HN1"), "New User", "00X")
             .unwrap();
         let p = wait(|| q.poll()).unwrap().players.remove(0);
         let mut cursor = worker.selected_history("owner", &game, "other").unwrap();
@@ -3371,4 +3612,35 @@ pub(super) fn local_page(client: &LcuClient, uid: &str, platform: &str, start: u
     }
     let end = rows.len() < size || games.is_empty();
     Ok((games.iter().map(serde_json::value::to_raw_value).collect::<std::result::Result<_,_>>()?, end))
+}
+
+#[test]
+fn renamed_cn_players_and_mayhem_history() {
+    use serde_json::json;
+    for name in ["你在干嘛？", "真的吗?", "星*辰", "•星辰•", "MMP、、、天禄", "星·辰"] {
+        let v = json!({"puuid":"real-user","gameName":name,"tagLine":"一区1",
+            "displayName":"旧名","internalName":"旧名","summonerName":"旧名","name":"旧名","unnamed":true});
+        assert!(profile_source::current_riot_id(&v));
+        let mut conflict = v.clone();
+        conflict["riotIdGameName"] = json!("另一人");
+        assert!(!profile_source::current_riot_id(&conflict));
+        assert!(roster::checked_name(&conflict, false).is_none());
+        assert_eq!(roster::checked_name(&v, false), Some((name, "一区1")));
+        assert!(roster::consistent_label(&v, (name, "一区1")));
+        assert_eq!(game_names::full_id(&format!("{name}#一区1")), Some((name, "一区1")));
+        assert!(candidate(&v, "HN10", Source::Name, name, "一区1").is_some());
+        let row = json!({"puuid":"real-user","riotIdGameName":name,"riotIdTagline":"一区1",
+            "summonerName":"旧名","teamId":100,"championId":51,"win":true});
+        assert!(summoner_shape(&row));
+        assert!(candidate(&row, "HN10", Source::Name, name, "一区1").is_some());
+        let game = json!({"metadata":{"product":"lol","tags":["normal","q_2400"],
+            "participants":["real-user"]},"json":{"gameId":8786879262_i64,"queueId":2400,
+            "platformId":"HN10","participants":[row]}});
+        let m = older::checked_match("HN10", "real-user", &serde_json::to_vec(&game).unwrap()).unwrap();
+        assert_eq!(m.queue_id, 2400);
+        assert_eq!(m.participants[0].riot_name, name);
+    }
+    for mask in ["＊?•0_", "匿名", "hidden", "A\u{200b}", "A#B"] {
+        assert!(!input(mask, "一区1"));
+    }
 }

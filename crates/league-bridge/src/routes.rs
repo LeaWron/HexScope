@@ -130,6 +130,7 @@ fn live_local_list_and_full_detail() -> Result<()> {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let c = LcuClient::new(LcuConfig {
+        riot_client: None,
         port: listener.local_addr()?.port(),
         password: "synthetic".into(),
         platform_id: "HN1".into(),

@@ -462,7 +462,7 @@ impl Dashboard {
                 .button(if loading {
                     "加载中…"
                 } else {
-                    "加载更早战绩"
+                    "加载更早"
                 })
                 .disabled(disabled)
                 .clicked()
@@ -573,7 +573,7 @@ fn live_with_history_off() -> Result<()> {
         ctx.frame(&mut buf, &mut app);
     }
     let tree = ctx.accessibility();
-    for token in ["实时阵容", "VisibleEnemy", "战绩自动加载已关", "自动加载双方战绩"] {
+    for token in ["实时阵容", "VisibleEnemy", "自动加载双方战绩"] {
         assert!(
             tree.nodes
                 .iter()
@@ -847,7 +847,7 @@ fn member_page_navigation() -> Result<()> {
     }
     let tree = ctx.accessibility();
     for text in [
-        "加载更早战绩",
+        "加载更早",
         "已到末页",
         "返回对局",
         "下页",
@@ -1358,7 +1358,7 @@ fn history_connection_recovery() -> Result<()> {
                 })
                 .unwrap_or_else(|| panic!("missing {s}"))
         };
-        let b = bounds("加载更早战绩");
+        let b = bounds("加载更早");
         let t = bounds(expected);
         assert!(
             t.x1 <= width as f64 && (t.y0 >= b.y1 || t.x0 >= b.x1),

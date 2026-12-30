@@ -69,12 +69,56 @@ fn url(kind: &str, id: i64, v: &str) -> Option<String> {
         _ => return None,
     })
 }
+#[path = "icon_decode.rs"]
+mod icon_decode;
+use icon_decode::decode_bitmap;
+
+const ICON_RETRY: Duration = Duration::from_secs(2);
+
+fn avatar_path(dir: &AssetCacheDir, kind: &str, id: i64) -> std::path::PathBuf {
+    if kind == "profileicon" {
+        dir.0.join(kind).join(format!("{id}.img"))
+    } else {
+        dir.0.join("portrait").join(format!("{id}.png"))
+    }
+}
+
+fn avatar(
+    path: &Path,
+    kind: &str,
+    id: i64,
+    version: impl FnOnce() -> Option<String>,
+    mut get: impl FnMut(String) -> Option<Vec<u8>>,
+) -> Option<Bitmap> {
+    cached_image(path, || {
+        let (first, fallback) = if kind == "profileicon" {
+            (
+                version().map(|v| format!("https://ddragon.leagueoflegends.com/cdn/{v}/img/profileicon/{id}.png")),
+                format!("{CD}/v1/profile-icons/{id}.jpg"),
+            )
+        } else {
+            let latest = url("champion", id, "")?;
+            (version().map(|v| latest.replace("/latest/", &format!("/{v}/"))), latest)
+        };
+        first.into_iter().chain([fallback]).find_map(|link| {
+            let bytes = get(link)?;
+            Some((decode_bitmap(&bytes)?, bytes))
+        })
+    })
+}
+
 fn cached(path: &Path, fetch: impl FnOnce() -> Option<Vec<u8>>) -> Option<Bitmap> {
-    if let Some(b) = fs::read(path).ok().and_then(|b| Bitmap::from_png(&b).ok()) {
+    cached_image(path, || {
+        let bytes = fetch()?;
+        Some((decode_bitmap(&bytes)?, bytes))
+    })
+}
+
+fn cached_image(path: &Path, fetch: impl FnOnce() -> Option<(Bitmap, Vec<u8>)>) -> Option<Bitmap> {
+    if let Some(b) = fs::read(path).ok().and_then(|b| decode_bitmap(&b)) {
         return Some(b);
     }
-    let bytes = fetch()?;
-    let b = Bitmap::from_png(&bytes).ok()?;
+    let (b, bytes) = fetch()?;
     if let Some(dir) = path.parent() {
         let tmp = path.with_extension(format!(
             "{}-{:?}.tmp",
@@ -154,7 +198,7 @@ impl IconStore {
         self.in_flight.borrow_mut().remove(&key);
         self.retry
             .borrow_mut()
-            .insert(key, std::time::Instant::now() + Duration::from_secs(8));
+            .insert(key, std::time::Instant::now() + ICON_RETRY);
     }
     fn enqueue(&self, ui: &mut Ui, job: Job) {
         let Some(tx) = &self.tx else { return };
@@ -170,23 +214,32 @@ impl IconStore {
         }
         if let Err(e) = tx.send(job) {
             self.failed(e.0.2);
-            ui.request_repaint_after(Duration::from_secs(8));
+            ui.request_repaint_after(ICON_RETRY);
         }
     }
     #[cfg(test)]
     pub(super) fn seed_profile_icon(&mut self, id: i64, bytes: &[u8]) {
         self.images.insert(
             format!("profileicon/{id}"),
-            Bitmap::from_png(bytes).unwrap(),
+            decode_bitmap(bytes).unwrap(),
         );
     }
 
     pub(super) fn profile_icon(&self, ui: &mut Ui, id: i64, size: i32) {
+        if id <= 0 {
+            return;
+        }
         let key = format!("profileicon/{id}");
         if let Some(image) = self.images.get(&key) {
             ui.image(image).size(size, size);
         } else {
             self.enqueue(ui, ("profileicon", id, key, None));
+            let t = ui.theme();
+            ui.row().w(size).h(size).rounded(9).bg(t.muted).items_center().children(|ui| {
+                ui.spacer();
+                ui.icon(I::Users).size(20).text_color(t.muted_foreground);
+                ui.spacer();
+            });
         }
     }
 
@@ -266,27 +319,22 @@ impl IconStore {
                                 .ok()?
                                 .resolve(portrait_version.as_deref(), || latest(http))
                         };
-                        let pinned = portrait_version.as_ref().filter(|_| kind == "champion");
-                        let image = if kind == "profileicon" {
-                            client.as_ref().and_then(|http| {
-                                let v = resolve(http)?;
-                                let url = format!("https://ddragon.leagueoflegends.com/cdn/{v}/img/profileicon/{id}.png");
-                                let bytes = http.get(url).send().ok()?.error_for_status().ok()?.bytes().ok()?;
-                                Bitmap::from_png(&bytes).ok()
+                        let image = if matches!(kind, "profileicon" | "champion") {
+                            avatar(&avatar_path(&dir, kind, id), kind, id, || {
+                                if kind == "champion" {
+                                    portrait_version.clone()
+                                } else {
+                                    resolve(client.as_ref()?)
+                                }
+                            }, |link| {
+                                active.upgrade()?;
+                                Some(client.as_ref()?.get(link).send().ok()?.error_for_status().ok()?.bytes().ok()?.to_vec())
                             })
                         } else {
                             dir.icon(kind, id).and_then(|path| {
-                                let path = if pinned.is_some() {
-                                    dir.0.join("portrait").join(format!("{id}.png"))
-                                } else {
-                                    path
-                                };
                                 cached(&path, || {
                                     let client = client.as_ref()?;
-                                    let link = if let Some(v) = pinned {
-                                        url("champion", id, "")?
-                                            .replace("/latest/", &format!("/{v}/"))
-                                    } else if let Some(link) = remote {
+                                    let link = if let Some(link) = remote {
                                         link
                                     } else {
                                         let v = if matches!(kind, "item" | "spell") {
@@ -471,6 +519,50 @@ fn urls_and_cache() {
         0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5,
         1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
+    #[cfg(target_os = "macos")]
+    {
+        let webp = [82, 73, 70, 70, 28, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 16, 0, 0, 0, 47, 0, 0, 0, 0, 7, 80, 192, 232, 127, 255, 3, 17, 209, 255, 0];
+        assert_eq!(decode_bitmap(&webp).unwrap().size(), (1, 1));
+    }
+    assert_eq!(decode_bitmap(&png).unwrap().size(), (1, 1));
+    let path136 = avatar_path(&dir, "champion", 136);
+    let mut links = Vec::new();
+    avatar(&path136, "champion", 136, || Some("16.24".into()), |link| {
+        links.push(link);
+        (links.len() == 2).then(|| png.clone())
+    }).unwrap();
+    assert_eq!(links, [
+        format!("{CD}/v1/champion-icons/136.png").replace("/latest/", "/16.24/"),
+        format!("{CD}/v1/champion-icons/136.png"),
+    ]);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        // 1x1 grayscale JPEG
+        let jpeg = vec![
+            255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219,
+            0, 67, 0, 8, 6, 6, 7, 6, 5, 8, 7, 7, 7, 9, 9, 8, 10, 12, 20, 13, 12, 11,
+            11, 12, 25, 18, 19, 15, 20, 29, 26, 31, 30, 29, 26, 28, 28, 32, 36, 46, 39, 32, 34, 44,
+            35, 28, 28, 40, 55, 41, 44, 48, 49, 52, 52, 52, 31, 39, 57, 61, 56, 50, 60, 46, 51, 52,
+            50, 255, 192, 0, 11, 8, 0, 1, 0, 1, 1, 1, 17, 0, 255, 196, 0, 20, 0, 1, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 196, 0, 20, 16, 1, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 0,
+            63, 0, 63, 255, 217,
+        ];
+        assert_eq!(decode_bitmap(&jpeg).unwrap().size(), (1, 1));
+        let profile = avatar_path(&dir, "profileicon", 29);
+        assert_eq!(profile, dir.0.join("profileicon/29.img"));
+        links.clear();
+        avatar(&profile, "profileicon", 29, || Some("16.24.1".into()), |link| {
+            links.push(link);
+            Some(if links.len() == 1 { b"invalid".to_vec() } else { jpeg.clone() })
+        }).unwrap();
+        assert_eq!(links, [
+            "https://ddragon.leagueoflegends.com/cdn/16.24.1/img/profileicon/29.png".to_string(),
+            format!("{CD}/v1/profile-icons/29.jpg"),
+        ]);
+        assert_eq!(fs::read(&profile).unwrap(), jpeg);
+        assert_eq!(cached(&profile, || panic!()).unwrap().size(), (1, 1));
+    }
     let portrait = dir.0.join("portrait/1.png");
     assert!(cached(&portrait, || Some(png.clone())).is_some());
     let icon = hud_pixels(cached(&portrait, || panic!()).unwrap()).unwrap();
@@ -491,6 +583,8 @@ fn urls_and_cache() {
     struct Preview(IconStore);
     impl cpui::App for Preview {
         fn ui(&mut self, ui: &mut Ui) {
+            self.0.profile_icon(ui, 0, 30);
+            self.0.profile_icon(ui, -1, 30);
             for id in [1, 2] {
                 self.0.draft_portrait(ui, id, "测试", 30);
             }
@@ -1062,7 +1156,8 @@ impl IconStore {
             .bg(t.muted)
             .children(|ui| {
                 ui.spacer();
-                ui.text(name.chars().next().unwrap_or('·').to_string())
+                ui.text(name.trim().chars().next().unwrap_or('·').to_string())
+                    .text_size((size * 3 / 5).clamp(10, 14) as f32)
                     .font_bold()
                     .text_color(t.accent);
                 ui.spacer();
@@ -1085,7 +1180,7 @@ impl HudCache {
             self.ready.insert(key, icon);
             self.failed_until.remove(&key);
         } else {
-            self.failed_until.insert(key, Instant::now() + Duration::from_secs(8));
+            self.failed_until.insert(key, Instant::now() + ICON_RETRY);
         }
     }
 }
@@ -1112,6 +1207,7 @@ impl HudIconProvider {
         let Some(root) = dirs::cache_dir() else {
             return provider;
         };
+        let pinned = portrait_version(&dict.patch_version);
         let patch = dict
             .patch_version
             .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
@@ -1128,7 +1224,6 @@ impl HudIconProvider {
                 let kind = match kind {
                     "item" => "item",
                     "augment" => "augment",
-                    "champion" => "champion",
                     _ => return None,
                 };
                 (!path.is_empty()).then(|| ((kind, a.id), format!("{CD}/{path}")))
@@ -1142,7 +1237,11 @@ impl HudIconProvider {
         std::thread::spawn(move || {
             for key in rx {
                 let Some(cache) = local.upgrade() else { break };
-                let Some(path) = dir.icon(key.0, key.1) else {
+                let path = if key.0 == "champion" {
+                    avatar_path(&dir, key.0, key.1)
+                } else if let Some(path) = dir.icon(key.0, key.1) {
+                    path
+                } else {
                     cache.lock().unwrap().finish(key, None);
                     continue;
                 };
@@ -1160,30 +1259,28 @@ impl HudIconProvider {
                 if cache.strong_count() == 0 {
                     break;
                 }
-                let image = cached(&path, || {
-                    if client.is_none() {
-                        client = network.as_ref()?.client(Duration::from_secs(8)).ok();
-                    }
-                    let http = client.as_ref()?;
-                    let link = links.get(&key).cloned().or_else(|| {
-                        let v = if key.0 == "item" {
-                            version.resolve(None, || latest(http))?
-                        } else {
-                            String::new()
-                        };
-                        url(key.0, key.1, &v)
-                    })?;
-                    Some(
-                        http.get(link)
-                            .send()
-                            .ok()?
-                            .error_for_status()
-                            .ok()?
-                            .bytes()
-                            .ok()?
-                            .to_vec(),
-                    )
-                })
+                if client.is_none() {
+                    client = network.as_ref().and_then(|n| n.client(Duration::from_secs(8)).ok());
+                }
+                let get = |link| {
+                    Some(client.as_ref()?.get(link).send().ok()?.error_for_status().ok()?.bytes().ok()?.to_vec())
+                };
+                let image = if key.0 == "champion" {
+                    avatar(&path, key.0, key.1, || pinned.clone(), get)
+                } else {
+                    cached(&path, || {
+                        let http = client.as_ref()?;
+                        let link = links.get(&key).cloned().or_else(|| {
+                            let v = if key.0 == "item" {
+                                version.resolve(None, || latest(http))?
+                            } else {
+                                String::new()
+                            };
+                            url(key.0, key.1, &v)
+                        })?;
+                        get(link)
+                    })
+                }
                 .and_then(hud_pixels);
                 if let Some(cache) = cache.upgrade() {
                     cache.lock().unwrap().finish(key, image);

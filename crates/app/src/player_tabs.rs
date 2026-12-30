@@ -412,23 +412,22 @@ impl Dashboard {
             self.navigate_back();
             return;
         }
+        let compact = ui.available_width() < 700.;
         let mut switch = None;
         let mut close = None;
-        let mut add = false;
-        let inline = ui.available_width() >= 800.;
-        let mut note = String::new();
         ui.row().w_fill().gap(6).items_center().children(|ui| {
-            ui.scroll().both_axes().w_fill().h(42).children(|ui| {
+            ui.scroll().both_axes().w_fill().h(32).children(|ui| {
                 ui.row().gap(5).items_center().children(|ui| {
                     for n in 0..=self.players.parked.len() {
                         let active = n == self.players.active;
-                        let (i, id, q, dirty) =
+                        let (i, id, q, dirty, chosen) =
                             if active {
                                 (
                                     Some(self.index),
                                     self.selected.as_ref(),
                                     &self.queries[1],
                                     self.players.dirty,
+                                    self.players.lookup.chosen.as_ref(),
                                 )
                             } else {
                                 let v =
@@ -440,6 +439,7 @@ impl Dashboard {
                                     v.player.as_ref(),
                                     &v.query,
                                     v.dirty,
+                                    v.lookup.chosen.as_ref(),
                                 )
                             };
                         let waiting = if active {
@@ -460,6 +460,10 @@ impl Dashboard {
                                     ),
                                 ))
                             })
+                            .or_else(|| chosen.map(|hit| (
+                                hit.label.clone(),
+                                format!("{} · {}", hit.label, crate::region_label(&hit.region)),
+                            )))
                             .unwrap_or_else(|| {
                                 (
                                     if waiting {
@@ -487,10 +491,10 @@ impl Dashboard {
                             .bg(if active { t.accent.alpha(0.18) } else { t.muted })
                             .border(1, if active { t.accent } else { t.border })
                             .children(|ui| {
-                                if ui.button(label).ghost().tooltip(tip).clicked() {
+                                if ui.button(label).small().ghost().tooltip(tip).clicked() {
                                     switch = Some(n);
                                 }
-                                if !dirty && ui.button("×").ghost().w(26).tooltip("关闭页签").clicked() {
+                                if !dirty && ui.button("×").small().ghost().w(24).tooltip("关闭页签").clicked() {
                                     close = Some(n);
                                 }
                             });
@@ -506,25 +510,40 @@ impl Dashboard {
                     self.inspect(i,self.account.clone());
                     self.players.home.detail=false;
                 }
-            if inline && (self.queries[1].is_empty()
-                || self.selected.is_some() && self.players.lookup.history.is_none()) {
-                note = self.older_button(ui);
+            self.lookup_controls(ui);
+            if self.queries[1].is_empty()
+                || self.selected.is_some() && self.players.lookup.history.is_none() {
+                let note = self.older_button(ui);
+                if !note.is_empty() {
+                    ui.text(&note).w(if compact { 76 } else { 158 }).truncate().tooltip(&note).muted().text_size(12);
+                }
             }
             if !self.search_tab() {
-                add = ui.button("搜索玩家").small().clicked();
+                self.search_button(ui);
             }
         });
-        if !note.is_empty() {
-            ui.text(note).muted().text_size(12);
-        }
-        if add {
-            self.open_search_tab()
-        } else if let Some(n) = switch.filter(|n| *n != self.players.active) {
+        if let Some(n) = switch.filter(|n| *n != self.players.active) {
             self.players.nav.trail.clear();
             self.park();
             self.activate(n)
         } else if let Some(n) = close {
             self.close_player_tab(n);
+        }
+    }
+
+    pub(super) fn search_button(&mut self, ui: &mut Ui) {
+        let mut theme = ui.theme();
+        theme.radius = 15.;
+        let clicked = ui.with_theme(theme, |ui| {
+            ui.button("搜索玩家").icon(I::Search).small().clicked()
+        });
+        if clicked {
+            if self.page != 2 {
+                let previous = self.page;
+                self.page = 2;
+                self.on_page_change(previous);
+            }
+            self.open_search_tab();
         }
     }
 
@@ -588,8 +607,14 @@ impl Dashboard {
             }
         }
     }
+    #[cfg(test)]
     pub(super) fn review(&mut self, ui: &mut Ui) {
         if self.page == 5 { self.full_review(ui); return; }
+        ui.row().w_fill().h(44).items_center().children(|ui| self.history_title(ui));
+        self.history_content(ui);
+    }
+
+    pub(super) fn history_title(&mut self, ui: &mut Ui) {
         if let Some((region, owner, _)) = self.players.reviews.get_mut().scope.clone()
             && (owner != self.account || self.review_region().as_deref() != Some(&platform_code(&region)))
         {
@@ -607,14 +632,11 @@ impl Dashboard {
         while self.players.nav.trail.last() == Some(&Destination::Player(self.players.nav.current)) {
             self.players.nav.trail.pop();
         }
-        let tab = self.players.nav.current;
         self.strip(ui);
-        if self.page != 2 || self.players.nav.current != tab {
-            // The outgoing strip may have a different height and widget path.
-            // Restore scroll only after the destination strip has been laid out.
-            ui.request_repaint();
-            return;
-        }
+    }
+
+    pub(super) fn history_content(&mut self, ui: &mut Ui) {
+        let tab = self.players.nav.current;
         ui.key(("player-history", tab), |ui| self.player_content(ui));
     }
 
@@ -623,14 +645,6 @@ impl Dashboard {
             self.lookup_bar(ui);
         }
         if self.lookup_body(ui) { self.timeline.take(); return; }
-        if ui.available_width() < 800. {
-            ui.column().w_fill().children(|ui| {
-                let note = self.older_button(ui);
-                if !note.is_empty() {
-                    ui.text(note).muted().text_size(12);
-                }
-            });
-        }
         if self.waiting_for_self() {
             self.timeline.take();
             ui.heading("本人暂无战绩");
@@ -838,7 +852,7 @@ fn player_paging_clicks() -> Result<()> {
     view.0.players.pages.scope = view.0.page_scope();
     view.0.players.pages.simulated = true;
     draw!();
-    click!("加载更早战绩");
+    click!("加载更早");
     let batch = |records, next_offset| {
         Ok(Batch {
             details: Default::default(),
@@ -853,7 +867,7 @@ fn player_paging_clicks() -> Result<()> {
     view.0.complete_batch(serial, batch(local, 20));
     assert!(view.0.players.pages.note.is_empty());
     draw!();
-    click!("加载更早战绩");
+    click!("加载更早");
     let next = view.0.players.pages.pending.as_ref().unwrap().serial;
     view.0.complete_batch(serial, Err(PageError::Repeated));
     assert!(view.0.players.pages.pending.is_some());
@@ -896,7 +910,7 @@ fn player_paging_clicks() -> Result<()> {
     );
     assert!(view.0.players.pages.note.contains("已到末页"));
     draw!();
-    click!("加载更早战绩");
+    click!("加载更早");
     assert!(view.0.players.pages.pending.is_none());
     view.0.index = 46;
     view.0.park();
@@ -1334,7 +1348,7 @@ fn close_last_history_tab() -> Result<()> {
                 .iter()
                 .filter(|(_, n)| n.label().or(n.value()) == Some($label))
                 .filter_map(|(_, n)| n.bounds())
-                .filter(|r| r.y0 >= 36.)
+                .filter(|r| $label != "×" || r.x1 < 1040.)
                 .nth($index)
                 .expect($label);
             ctx.input.pointer = Some((((r.x0 + r.x1) / 2.) as f32, ((r.y0 + r.y1) / 2.) as f32));
@@ -1380,8 +1394,8 @@ fn close_last_history_tab() -> Result<()> {
     assert!(app.selected.is_none() && app.players.blank);
     app.players.lookup.name = "玩家1".into();
     click!("搜索", 0);
-    assert_eq!(app.players.lookup.rows.len(), 1);
-    let hit = format!("1   玩家1#101  ·  {}  ·  本地", crate::region_label("HN1"));
+    assert_eq!(app.players.lookup.rows.len(), 2);
+    let hit = format!("2   玩家1#101  ·  {}  ·  本地", crate::region_label("HN1"));
     click!(hit.as_str(), 0);
     assert_eq!(app.selected.as_deref(), Some("player-1"));
     click!("玩家0#101", 0);

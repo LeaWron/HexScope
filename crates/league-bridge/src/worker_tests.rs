@@ -63,7 +63,7 @@ pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
     if path == REGION && !post && port != 0 && port == KIWI_PORT.load(Ordering::Acquire) {
         return format!("http://127.0.0.1:{port}{path}");
     }
-    if path.starts_with("/lol-champ-select/v1/session/bench/swap/") || path == SPELLS || path.starts_with("/lol-match-history/") {
+    if path == "/entitlements/v1/token" || path.starts_with("/lol-champ-select/v1/session/bench/swap/") || path == SPELLS || path.starts_with("/lol-match-history/") {
         return format!("http://127.0.0.1:{port}{path}");
     }
     let bound = PORT.get().expect("unbound test request");

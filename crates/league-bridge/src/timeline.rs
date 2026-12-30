@@ -18,7 +18,8 @@ pub enum TimelineError {
 use TimelineError::*;
 #[derive(Default)]
 pub(super) struct Gate {
-    grants: std::collections::HashSet<(i64, String)>,
+    grants: std::collections::HashSet<(String, i64, String)>,
+    searches: std::collections::HashMap<(String, i64, String), (std::sync::Weak<()>, Instant)>,
     busy: bool,
     last: Option<Instant>,
     blocked: bool,
@@ -26,15 +27,28 @@ pub(super) struct Gate {
 impl Gate {
     pub(super) fn reset(&mut self, disconnected: bool) {
         self.grants.clear();
+        self.searches.clear();
         if disconnected {
             self.blocked = false;
         }
+    }
+    pub(super) fn grant_search(&mut self, game: &MatchRecord, id: &str, lease: &Arc<()>, attempt: Instant) {
+        self.searches.retain(|_, (lease, _)| lease.strong_count() > 0);
+        self.searches.insert((core_model::canonical_platform_key(&game.platform_id), game.game_id, id.into()),
+            (Arc::downgrade(lease), attempt));
+    }
+    fn searched(&self, key: &(String, i64, String), st: &history::State) -> bool {
+        self.searches.get(key).is_some_and(|(lease, attempt)| {
+            lease.upgrade().is_some() && !st.expired.contains(&key.2)
+                && !st.privacy.revoked_since(&key.2, *attempt)
+                && st.privacy.manual_access(&key.2).is_ok()
+        })
     }
     pub(super) fn grant(&mut self, m: &MatchRecord, player: &str, raw: &[u8]) {
         if let Ok(root) = serde_json::from_slice::<Value>(raw)
             && validate(&root, &m.platform_id, m.game_id).is_ok()
         {
-            self.grants.insert((m.game_id, player.into()));
+            self.grants.insert((core_model::canonical_platform_key(&m.platform_id), m.game_id, player.into()));
         }
     }
 }
@@ -54,6 +68,7 @@ struct Ticket {
     generation: u64,
     connection: u64,
     owner: String,
+    session_region: String,
     region: String,
     player: String,
     id: i64,
@@ -64,12 +79,13 @@ impl Ticket {
     fn check(&self, st: &history::State) -> Out<()> {
         if self.cancelled.load(Ordering::Acquire)
             || !self.active.load(Ordering::Acquire)
+            || self.connection != st.connection
             || self.generation != st.generation
             || now() >= self.expires.load(Ordering::Acquire)
             || !st
                 .owner
                 .as_ref()
-                .is_some_and(|(o, r)| o == &self.owner && core_model::same_platform(r, &self.region))
+                .is_some_and(|(o, r)| o == &self.owner && core_model::same_platform(r, &self.session_region))
         {
             return Err(Unavailable);
         }
@@ -77,8 +93,9 @@ impl Ticket {
             || st.denied.contains(&self.player)
             || st.denied.contains(&self.owner)
             || (self.player != self.owner
+                && !st.timeline.searched(&(core_model::canonical_platform_key(&self.region), self.id, self.player.clone()), st)
                 && !st.scope.as_ref().is_some_and(|(o, r, _, ids)| {
-                    o == &self.owner && core_model::same_platform(r, &self.region) && ids.contains(&self.player)
+                    o == &self.owner && core_model::same_platform(r, &self.session_region) && ids.contains(&self.player)
                 }))
         {
             return Err(Forbidden);
@@ -148,10 +165,12 @@ impl BridgeWorker {
         let active = self.control.try_lock().map_err(|_| Busy)?.active.clone();
         let mut st = self.state.try_lock().map_err(|_| Busy)?;
         let (owner, region) = st.owner.as_ref().ok_or(Unavailable)?;
-        if owner.is_empty() || owner != account || !core_model::same_platform(&region, &game.platform_id) {
+        if owner.is_empty() || owner != account || !player_search::reachable(region, &game.platform_id) {
             return Err(Forbidden);
         }
-        if sgp_base_url(region).is_none() {
+        let target = core_model::cn_region(&game.platform_id).unwrap_or_else(|| region.clone());
+        let key = |id: &str| (core_model::canonical_platform_key(&target), game.game_id, id.to_owned());
+        if sgp_base_url(&target).is_none() {
             return Err(Unavailable);
         }
         if game.game_id <= 0 || game.source != "sgp" {
@@ -166,7 +185,7 @@ impl BridgeWorker {
                 .find(|p| {
                     !p.is_empty()
                         && !st.denied.contains(*p)
-                        && st.timeline.grants.contains(&(game.game_id, p.to_string()))
+                        && (st.timeline.grants.contains(&key(p)) || st.timeline.searched(&key(p), &st))
                 })
                 .ok_or(Forbidden)?
         };
@@ -177,7 +196,8 @@ impl BridgeWorker {
             generation: st.generation,
             connection: st.connection,
             owner: owner.clone(),
-            region: region.clone(),
+            session_region: region.clone(),
+            region: target,
             player: player.into(),
             id: game.game_id,
             expires: AtomicI64::new(now() + 15000),
@@ -277,21 +297,18 @@ impl Request {
             db.load_valid_session_cache(now())
                 .map_err(|_| Unavailable)?
                 .filter(|s| {
-                    s.puuid == t.owner && core_model::same_platform(&s.platform_id, &t.region) && !s.sgp_token.is_empty()
+                    s.puuid == t.owner && core_model::same_platform(&s.platform_id, &t.session_region) && !s.sgp_token.is_empty()
                 })
                 .ok_or(Unavailable)
         };
         let s = session()?;
         t.expires.store(s.expires_at, Ordering::Release);
-        if t.manual
-            || !t
-                .state
-                .lock()
-                .unwrap()
-                .timeline
-                .grants
-                .contains(&(t.id, t.player.clone()))
-        {
+        let granted = {
+            let st = t.state.lock().unwrap();
+            let key = (core_model::canonical_platform_key(&t.region), t.id, t.player.clone());
+            st.timeline.grants.contains(&key) || st.timeline.searched(&key, &st)
+        };
+        if t.manual || !granted {
             if t.owner != t.player {
                 return Err(Forbidden);
             }
@@ -479,6 +496,7 @@ mod tests {
                 .unwrap();
             });
             let local = SgpClient {
+                lcu: None,
                 session: client.session.clone(),
                 http: Client::builder().no_proxy().build().unwrap(),
             };
@@ -507,6 +525,7 @@ mod tests {
         });
         req.run_with(&db, |client, _| {
             let local = SgpClient {
+                lcu: None,
                 session: client.session.clone(),
                 http: Client::builder().no_proxy().build().unwrap(),
             };
@@ -542,10 +561,30 @@ mod tests {
         }
     }
     #[test]
+    fn cn_target_uses_local_session_and_scoped_grant() {
+        let (db, w, rx, mut m) = setup();
+        m.platform_id = "GZ100".into();
+        m.participants[0].puuid = "other".into();
+        let lease = Arc::new(());
+        w.state.lock().unwrap().timeline.grant_search(&m, "other", &lease, Instant::now());
+        m.platform_id = "HN1".into();
+        assert!(matches!(w.match_timeline("me", &m), Err(Forbidden)));
+        m.platform_id = "GZ100".into();
+        let mut query = w.match_timeline("me", &m).unwrap();
+        take(&rx).run_with(&db, |client, url| {
+            assert_eq!(client.session.platform_id, "HN1");
+            assert!(url.ends_with("/GZ100_7/DETAILS"));
+            Ok((200, GOOD.replace("HN1","GZ100").into_bytes()))
+        });
+        assert!(query.poll().unwrap().is_ok());
+        drop(lease);
+        assert!(!query.valid());
+    }
+    #[test]
     fn scoped_and_cancelled() {
         let (db, w, rx, mut m) = setup();
         assert!(matches!(w.match_timeline("other", &m), Err(Forbidden)));
-        m.platform_id = "HN2".into();
+        m.platform_id = "KR".into();
         assert!(matches!(w.match_timeline("me", &m), Err(Forbidden)));
         m.platform_id = "HN1".into();
         drop(w.match_timeline("me", &m).unwrap());

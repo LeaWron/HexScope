@@ -129,16 +129,10 @@ fn label(s: &str) -> Option<&str> {
         "未授权",
         "未命名",
     ];
-    let invalid = |c: char| {
-        c.is_control()
-            || matches!(c, '#' | '*' | '?' | '？' | '•' | '＊'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
     if s.trim() != s
         || s.len() > 128
         || !s.chars().any(char::is_alphanumeric)
-        || s.chars().any(invalid)
+        || !super::profile_source::visible(s)
         || PLACEHOLDERS.contains(&base)
     {
         return None;
@@ -223,6 +217,7 @@ pub(super) fn identity(v: &Value, _active: bool) -> Option<(&str, Option<&str>)>
     }
     let mut name = None;
     let mut tag = None;
+    let modern = super::profile_source::current_riot_id(v);
     let mut empty_legacy_name = false;
     for (key, value) in v.as_object()? {
         let (n, t) = match key.as_str() {
@@ -230,6 +225,7 @@ pub(super) fn identity(v: &Value, _active: bool) -> Option<(&str, Option<&str>)>
                 let (n, t) = full_id(value.as_str()?)?;
                 (Some(n), Some(t))
             }
+            "displayName" if modern && (value.is_null() || value == "") => continue,
             "summonerName" if value.is_null() || value.as_str() == Some("") => {
                 empty_legacy_name = true;
                 continue;
@@ -253,6 +249,9 @@ pub(super) fn identity(v: &Value, _active: bool) -> Option<(&str, Option<&str>)>
             }
             _ => continue,
         };
+        if modern && matches!(key.as_str(), "summonerName" | "displayName") {
+            continue;
+        }
         if let Some(n) = n
             && name.replace(n).is_some_and(|old| old != n)
         {
@@ -380,12 +379,16 @@ mod tests {
 
     #[test]
     fn legacy_name_does_not_relax_identity_checks() {
+        let mut renamed = frame();
+        renamed["allPlayers"][0]["summonerName"] = json!("其他名字");
+        renamed["allPlayers"][2]["displayName"] = json!("旧名");
+        assert_eq!(parse(&renamed, ME).unwrap().players.len(), 10);
         for path in ["/activePlayer", "/allPlayers/0"] {
             for (key, value) in [
                 ("isAnonymous", json!(true)),
                 ("summonerName", json!(false)),
                 ("summonerName", json!("匿名")),
-                ("summonerName", json!("其他名字")),
+                ("gameName", json!("其他名字")),
                 ("riotIdTagline", json!("冲突")),
             ] {
                 let mut v = frame();
@@ -498,7 +501,7 @@ mod tests {
             ("isBot", json!(true)),
             ("nameVisibilityType", json!("HIDDEN")),
             ("isPseudonym", json!(true)),
-            ("summonerName", json!("其他名字")),
+            ("riotIdGameName", json!("其他名字")),
             ("riotIdTagLine", json!("其他")),
             ("team", json!("NONE")),
             ("championName", Value::Null),

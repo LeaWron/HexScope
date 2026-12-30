@@ -698,6 +698,7 @@ impl Dashboard {
 
 #[derive(Default)]
 struct RemoteHistory {
+    saved_icon: Option<i64>,
     owner: (String, String),
     filters: HistoryFilters,
     filters_open: bool,
@@ -715,7 +716,17 @@ impl Dashboard {
         let width = ui.available_width();
         let wide = width >= 700.;
         if state.owner != owner {
+            let saved_icon = self.db.get_player(&profile_key(&h.region, &h.id)).ok().flatten()
+                .or_else(|| {
+                    if self.games.iter().any(|m| !core_model::same_platform(&m.platform_id, &h.region)
+                        && m.participants.iter().any(|p| p.puuid == h.id)) {
+                        return None;
+                    }
+                    self.db.get_player(&h.id).ok().flatten()
+                })
+                .map(|p| p.profile_icon_id).filter(|&id| id > 0);
             state = RemoteHistory {
+                saved_icon,
                 owner,
                 size: if wide { 20 } else { 5 },
                 ..Default::default()
@@ -822,9 +833,14 @@ impl Dashboard {
                 }
             });
         };
+        let icon = history_icon(&self.db, &h.region, &h.id, state.saved_icon,
+            header.as_ref().and_then(|r| r.icon), !self.games.iter().any(|m|
+                !core_model::same_platform(&m.platform_id, &h.region)
+                && m.participants.iter().any(|p| p.puuid == h.id)));
+        state.saved_icon = icon;
         let identity = |ui: &mut Ui| {
             ui.row().items_center().gap(8).children(|ui| {
-                if let Some(icon) = header.as_ref().and_then(|r| r.icon) {
+                if let Some(icon) = icon {
                     self.icons.profile_icon(ui, icon, 42);
                 }
                 ui.column().gap(2).children(|ui| {
@@ -840,7 +856,7 @@ impl Dashboard {
             });
         };
         if !wide {
-            if header.is_some() { identity(ui); }
+            if header.is_some() || icon.is_some() { identity(ui); }
             self.history_filter_controls(ui, &mut state.filters, &mut state.filters_open, &data, allowed);
             navigation(ui, &mut state, &mut offset);
         }

@@ -33,7 +33,7 @@ impl Updates {
             || self
                 .flow
                 .as_ref()
-                .is_some_and(|v| v["phase"] != "ChampSelect")
+                .is_some_and(|v| !v["phase"].is_null() && v["phase"] != "ChampSelect")
             || self.session.as_ref().is_some_and(Value::is_null)
         {
             self.binding = None;
@@ -52,7 +52,7 @@ impl Updates {
         if self.other
             || self.phase.as_ref().is_some_and(|p| p != "ChampSelect")
             || s.get("phase").is_some_and(|p| p != "ChampSelect")
-            || pick::number(&s["gameId"]) != Some(context.game)
+            || context.owner.is_empty()
             || !s["myTeam"]
                 .as_array()?
                 .iter()
@@ -61,10 +61,17 @@ impl Updates {
             return None;
         }
         let flow = self.flow.as_ref().unwrap_or(&context.flow);
-        let d = verified_draft(Some(flow.clone()), s, &context.owner, |path| {
+        let game = automation::game_id(s, flow)?.unwrap_or_default();
+        if game > 0 && context.game > 0 && game != context.game {
+            return None;
+        }
+        let mut d = verified_draft(Some(flow.clone()), s, &context.owner, |path| {
             context.extra.get(path).cloned()
         })?;
-        (d.game == context.game).then_some(d)
+        if d.game == 0 {
+            d.game = context.game;
+        }
+        Some(d)
     }
 }
 
@@ -109,7 +116,7 @@ impl Feed {
             && pending
                 .flow
                 .as_ref()
-                .is_none_or(|f| f["phase"] == "ChampSelect")
+                .is_none_or(|f| f["phase"].is_null() || f["phase"] == "ChampSelect")
         {
             pending.binding = Some((context, cb));
         }
@@ -332,6 +339,10 @@ fn newest_swap_is_bound_to_account_and_game() {
         [1, 2]
     );
     assert_eq!(updates.preview(&ctx).unwrap().team[1], (2, false));
+    updates.session.as_mut().unwrap()["gameId"] = json!(0);
+    assert_eq!(updates.preview(&ctx).unwrap().game, 91);
+    let zero = DraftContext { game: 0, flow: json!({"gameId":0,"queueId":2400}), ..ctx.clone() };
+    assert_eq!(updates.preview(&zero).unwrap().game, 0);
     updates.put(
         "/lol-gameflow/v1/session",
         json!({"gameId":92,"phase":"ChampSelect","queueId":2400}),
@@ -340,4 +351,40 @@ fn newest_swap_is_bound_to_account_and_game() {
     updates.put("/lol-gameflow/v1/session", ctx.flow.clone());
     updates.put("/lol-gameflow/v1/gameflow-phase", json!("InProgress"));
     assert!(updates.preview(&ctx).is_none());
+}
+
+#[test]
+fn pushed_hero_survives_late_http_bind() -> Result<()> {
+    use serde_json::json;
+    let feed = Feed {
+        socket: Default::default(),
+        pending: Default::default(),
+        reader: thread::spawn(|| {}),
+    };
+    let ctx = DraftContext {
+        owner: "me".into(),
+        game: 91,
+        flow: json!({"gameId":91,"queueId":2400}),
+        ..Default::default()
+    };
+    let session = |hero| json!({
+        "gameId":91,"localPlayerCellId":0,"allowSubsetChampionPicks":false,
+        "myTeam":[{"cellId":0,"puuid":"me","championId":hero}]
+    });
+    let old = verified_draft(Some(ctx.flow.clone()), &session(7), "me", |_| panic!()).unwrap();
+    let client = LcuClient::new(config("123", "mock", "HN1").unwrap())?;
+    let lane = direct::Lane::default();
+    let target = lane.clone();
+    let cb: DraftListener = Arc::new(move |value| {
+        target.lock().unwrap().bind(value.map(|d| (client.clone(), d.game, d.current)));
+    });
+    feed.bind(ctx.clone(), cb.clone(), old.clone());
+    let push = |hero| feed.pending.lock().unwrap().put("/lol-champ-select/v1/session", session(hero));
+    push(8);
+    let ticket = lane.lock().unwrap().queue_test_ticket();
+    feed.bind(ctx, cb, old);
+    assert!(ticket.upgrade().is_some());
+    push(9);
+    assert!(ticket.upgrade().is_none());
+    Ok(())
 }

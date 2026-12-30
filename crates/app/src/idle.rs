@@ -1,7 +1,7 @@
 use super::{Dashboard, I, Ui, skin};
 
 impl Dashboard {
-    pub(super) fn match_page(&mut self, ui: &mut Ui) -> bool {
+    pub(super) fn match_page(&mut self, ui: &mut Ui) {
         use league_bridge::MatchStage;
         let phase = self
             .worker
@@ -22,13 +22,8 @@ impl Dashboard {
                     },
                 );
             }
-            let mut enable = false;
-            ui.flow().w_fill().items_center().gap(14).children(|ui| {
-                ui.heading(if playing { "实时阵容" } else { "选人中" });
-                enable = self.match_history_switch(ui);
-            });
             self.live_view(ui);
-            return enable;
+            return;
         }
         let stage = if self.connected.is_none() {
             "客户端未连接"
@@ -46,6 +41,25 @@ impl Dashboard {
         self.idle_page(ui, stage)
     }
 
+    pub(super) fn match_title(&mut self, ui: &mut Ui) -> bool {
+        use league_bridge::MatchStage;
+        let phase = self.worker.as_ref().map(|w| w.match_stage()).unwrap_or_default();
+        let live = self.live.is_some() && phase != MatchStage::Ended;
+        ui.heading(if !live {
+            "对局"
+        } else if self.in_progress() || phase == MatchStage::Playing {
+            "实时阵容"
+        } else {
+            "选人中"
+        });
+        self.live_mode_tabs(ui);
+        let enable = self.match_history_switch(ui);
+        if live {
+            self.live_mode_label(ui);
+        }
+        enable
+    }
+
     fn match_history_switch(&mut self, ui: &mut Ui) -> bool {
         if !self.sidebar_verified || self.connected.is_none() {
             return false;
@@ -58,48 +72,37 @@ impl Dashboard {
         enable
     }
 
-    fn idle_page(&mut self, ui: &mut Ui, stage: &str) -> bool {
+    fn idle_page(&mut self, ui: &mut Ui, stage: &str) {
         if self.review_key.is_none() && self.recent.as_ref().is_some_and(|r| {
             self.sidebar_verified && r.owner == self.account && self.connected.as_ref()
                 .is_some_and(|c| core_model::same_platform(&c.region, &r.game.platform_id))
         }) {
-            let mut enable = false;
             ui.flow().w_fill().items_center().gap(10).children(|ui| {
                 ui.heading("对局已结束");
-                enable = self.match_history_switch(ui);
                 self.recent_controls(ui);
             });
             if self.page == 1 { self.recent_view(ui); }
-            return enable;
+            return;
         }
         let Some(i) = self.idle_record() else {
             self.review_key = None;
             return self.match_status(ui, stage);
         };
-        let mut enable = false;
         ui.flow().w_fill().items_center().gap(10).children(|ui| {
             ui.heading(stage);
-            enable = self.match_history_switch(ui);
             self.idle_controls(ui, i);
         });
         if self.page == 1 {
             self.versus(ui);
         }
-        enable
     }
-    fn match_status(&mut self, ui: &mut Ui, stage: &str) -> bool {
-        let mut enable = false;
+    fn match_status(&mut self, ui: &mut Ui, stage: &str) {
         let inset = ((ui.available_width() - 720.) / 2.).max(0.);
         ui.column().fill().px(inset).gap(16).children(|ui| {
             ui.spacer();
-            skin::section(ui, I::Users, stage, |ui| {
-                ui.row().w_fill().items_center().gap(12).children(|ui| {
-                    enable = self.match_history_switch(ui);
-                });
-            });
+            skin::section(ui, I::Users, stage, |_| {});
             ui.spacer();
         });
-        enable
     }
 }
 

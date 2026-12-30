@@ -14,6 +14,7 @@ fn now() -> i64 {
 }
 #[derive(Clone)]
 pub struct LcuConfig {
+    pub riot_client: Option<(u16, String)>,
     pub port: u16,
     pub password: String,
     pub platform_id: String,
@@ -21,6 +22,7 @@ pub struct LcuConfig {
 fn config(port: &str, password: &str, platform: &str) -> Option<LcuConfig> {
     let port = port.parse().ok()?;
     (port != 0 && !password.is_empty()).then(|| LcuConfig {
+        riot_client: None,
         port,
         password: password.into(),
         platform_id: platform.to_ascii_uppercase(),
@@ -39,29 +41,38 @@ fn extract_flag<'a>(
     match_prefix: impl Fn(&str) -> Option<usize>,
     valid_char: impl Fn(u8) -> bool,
 ) -> Option<&'a str> {
-    let bytes = args.as_bytes();
-    for (i, _) in args.char_indices() {
-        if i > 0 && !matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b'"') {
-            continue;
+    let mut rest = args.trim_start();
+    while !rest.is_empty() {
+        let mut quoted = false;
+        let end = rest.char_indices().find_map(|(i, c)| {
+            if c == '"' {
+                quoted = !quoted;
+            }
+            (!quoted && c.is_whitespace()).then_some(i)
+        }).unwrap_or(rest.len());
+        if quoted {
+            return None;
         }
-        let Some(prefix_len) = match_prefix(&args[i..]) else {
-            continue;
-        };
-        let mut start = i + prefix_len;
-        if bytes.get(start) == Some(&b'"') {
-            start += 1;
+        let unquote = |s: &'a str| s.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(s);
+        let arg = unquote(&rest[..end]);
+        if let Some(len) = match_prefix(arg) {
+            let value = unquote(&arg[len..]);
+            if !value.is_empty() && value.bytes().all(&valid_char) {
+                return Some(value);
+            }
         }
-        let mut end = start;
-        while end < bytes.len() && valid_char(bytes[end]) {
-            end += 1;
-        }
-        if end > start
-            && (end == bytes.len() || matches!(bytes[end], b' ' | b'\t' | b'\r' | b'\n' | b'"'))
-        {
-            return Some(&args[start..end]);
-        }
+        rest = rest[end..].trim_start();
     }
     None
+}
+
+#[test]
+fn quoted_client_flags() {
+    let args = r#""C:\My Games\League Client.exe" "--app-port=123" --remoting-auth-token="abc-123" "--riotclient-app-port=456""#;
+    assert_eq!(parse_client_args(args).unwrap().password, "abc-123");
+    for token in [r#""abc def""#, r#""abc"#, r#""abc"def"#] {
+        assert!(parse_client_args(&format!("--app-port=123 --remoting-auth-token={token}")).is_none());
+    }
 }
 
 fn match_rso_platform_prefix(s: &str) -> Option<usize> {
@@ -106,7 +117,16 @@ pub(crate) fn parse_client_args_with_pid(args: &str) -> Option<(Option<u32>, Lcu
         |b| b.is_ascii_digit(),
     )
     .and_then(|s| s.parse::<u32>().ok());
-    Some((pid, config(port, token, platform)?))
+    let mut cfg = config(port, token, platform)?;
+    let flag = |prefix: &str| {
+        extract_flag(args, |s| s.starts_with(prefix).then_some(prefix.len()),
+            |b| b.is_ascii_graphic() && b != b'"')
+    };
+    cfg.riot_client = flag("--riotclient-app-port=")
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .zip(flag("--riotclient-auth-token=").map(str::to_owned));
+    Some((pid, cfg))
 }
 
 pub fn parse_client_args(args: &str) -> Option<LcuConfig> {
@@ -396,6 +416,11 @@ impl LcuClient {
             .request("/lol-summoner/v1/current-summoner", false)?
             .json()?)
     }
+    pub(crate) fn entitlements_token(&self) -> Result<String> {
+        self.request("/entitlements/v1/token", false)?.json::<Value>()?["accessToken"]
+            .as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned)
+            .ok_or_else(|| "missing accessToken".into())
+    }
     pub fn league_session_token(&self) -> Result<String> {
         Ok(self
             .request("/lol-league-session/v1/league-session-token", false)?
@@ -532,7 +557,6 @@ fn parse_sgp_match(
             result.write_to(rows, uid);
         }
         let (name, tag) = if roster::name_visible(p)
-            && p["unnamed"] != true
             && roster::consistent_ids(p, p["puuid"].as_str().unwrap_or_default())
             && profile_source::local_region(p, platform_id)
         {
@@ -644,6 +668,7 @@ fn parse_sgp_match(
 #[cfg(test)]
 thread_local! {static SUMMARY_PORT: std::cell::Cell<u16> = const {std::cell::Cell::new(0)};}
 pub struct SgpClient {
+    lcu: Option<Arc<LcuClient>>,
     session: SessionCache,
     http: Client,
 }
@@ -671,7 +696,7 @@ impl SgpClient {
                 client
             }
         };
-        Ok(Self { session, http })
+        Ok(Self { session, http, lcu: None })
     }
     pub fn fetch_match_history(
         &self,
@@ -690,6 +715,65 @@ impl SgpClient {
     }
     fn fetch_tagged(&self, puuid: &str, start: usize, count: usize, queue: Option<i64>)
         -> Result<(Vec<Box<serde_json::value::RawValue>>, bool)> {
+        self.fetch_tagged_for(&self.session.platform_id, puuid, start, count, queue)
+    }
+
+    fn base(&self, platform: &str) -> Result<String> {
+        if now() >= self.session.expires_at || !player_search::reachable(&self.session.platform_id, platform) {
+            return Err("invalid session or platform".into());
+        }
+        #[cfg(not(test))]
+        return sgp_base_url(platform).ok_or_else(|| "unsupported platform".into());
+        #[cfg(test)]
+        {
+            let port = match SUMMARY_PORT.get() {
+                0 => self.lcu.as_ref().map_or(0, |c| c.c.port),
+                port => port,
+            };
+            if port == 0 { return Err("no loopback summary server".into()); }
+            Ok(format!("http://127.0.0.1:{port}"))
+        }
+    }
+
+    pub(crate) fn summoners_by_puuids(&self, target_platform: &str, puuids: &[String]) -> Result<Vec<Value>> {
+        let base = self.base(target_platform)?;
+        let region = core_model::cn_region(target_platform).ok_or("unsupported region")?;
+        let sub = region.trim_start_matches("TENCENT_");
+        let url = format!("{base}/summoner-ledge/v1/regions/{sub}/summoners/puuids");
+        Ok(self.http.post(url).bearer_auth(&self.session.sgp_token)
+            .json(puuids).send()?.error_for_status()?.json()?)
+    }
+
+    fn summary_request(&self, request: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response> {
+        let mut response = request.try_clone().ok_or("invalid summary request")?
+            .bearer_auth(&self.session.sgp_token).send()?;
+        if matches!(response.status().as_u16(), 401 | 403)
+            && let Some(lcu) = &self.lcu
+            && let Ok(token) = lcu.entitlements_token()
+        {
+            response = request.bearer_auth(token).send()?;
+        }
+        if response.status().as_u16() == 429 {
+            return Err(history::RetryAt(history::retry_at(&response)).into());
+        }
+        Ok(response)
+    }
+
+    fn game_summary(&self, platform: &str, game: i64) -> Result<Box<serde_json::value::RawValue>> {
+        let base = self.base(platform)?;
+        let region = core_model::cn_region(platform).ok_or("unsupported region")?;
+        let sub = region.trim_start_matches("TENCENT_");
+        let url = format!("{base}/match-history-query/v1/products/lol/{sub}_{game}/SUMMARY");
+        Ok(self.summary_request(self.http.get(url))?.error_for_status()?.json()?)
+    }
+
+    pub(crate) fn fetch_range_for(&self, target_platform: &str, puuid: &str, start: usize, count: usize)
+        -> Result<(Vec<Box<serde_json::value::RawValue>>, bool)> {
+        self.fetch_tagged_for(target_platform, puuid, start, count, None)
+    }
+
+    fn fetch_tagged_for(&self, platform: &str, puuid: &str, start: usize, count: usize, queue: Option<i64>)
+        -> Result<(Vec<Box<serde_json::value::RawValue>>, bool)> {
         diag::measure(DiagRequest::History, || {
             let s = &self.session;
             if now() >= s.expires_at
@@ -700,16 +784,7 @@ impl SgpClient {
             {
                 return Err("invalid session or puuid".into());
             }
-            #[cfg(not(test))]
-            let base = sgp_base_url(&s.platform_id).ok_or("unsupported platform")?;
-            #[cfg(test)]
-            let base = {
-                let port = SUMMARY_PORT.get();
-                if port == 0 {
-                    return Err("no loopback summary server".into());
-                }
-                format!("http://127.0.0.1:{port}")
-            };
+            let base = self.base(platform)?;
             #[derive(serde::Deserialize)]
             struct History {
                 #[serde(flatten)]
@@ -721,12 +796,7 @@ impl SgpClient {
             if let Some(id) = queue.filter(|q| *q > 0) {
                 request = request.query(&[("tag", format!("q_{id}"))]);
             }
-            let response = request
-                .bearer_auth(&s.sgp_token)
-                .send()?;
-            if response.status().as_u16() == 429 {
-                return Err(history::RetryAt(history::retry_at(&response)).into());
-            }
+            let response = self.summary_request(request)?;
             if response.status().as_u16() == 404 {
                 let status = response.error_for_status_ref().unwrap_err();
                 if response
@@ -1058,15 +1128,12 @@ fn verified_draft(
     let flow = cached.or_else(|| get("/lol-gameflow/v1/session"))?;
     let queue = automation::queue_id(s, &flow)?;
     diag::emit(DiagEvent::Queue(queue.into()));
-    if flow["phase"] != "ChampSelect"
+    if flow.get("phase").is_some_and(|p| !p.is_null() && p != "ChampSelect")
         || !core_model::is_hex_queue(queue.into())
-        || s["queue"]
-            .get("id")
-            .is_some_and(|v| !v.is_null() && pick::number(v) != Some(queue.into()))
     {
         return None;
     }
-    let game = automation::game_id(s, &flow)??;
+    let game = automation::game_id(s, &flow)?.unwrap_or_default();
     let inline = &s["inventoryDraft"]["subsetChampionIds"];
     let list = if s["allowSubsetChampionPicks"] == false || s["timer"]["phase"] == "FINALIZATION" {
         Value::Null
@@ -2216,6 +2283,10 @@ impl BridgeWorker {
                     // timeline or SUMMARY is waiting on the network.
                     let db = Storage::open(path);
                     let job = match work {
+                        older::Work::Session(tx) => {
+                            let _ = tx.send(db.ok().and_then(|db| db.load_valid_session_cache(now()).ok().flatten()));
+                            return;
+                        }
                         older::Work::Lookup(request) => {
                             request.run_with_storage(db);
                             return;
@@ -2782,7 +2853,6 @@ impl BridgeWorker {
                             draft_context.owner.clone_from(&id);
                         }
                         if let Some(d) = &data {
-                            direct.lock().unwrap().bind(Some((c.clone(), d.game, d.current)));
                             diag::emit(DiagEvent::Draft {
                                 team: d.team.len(),
                                 bench: d.bench.len(),
@@ -2790,7 +2860,7 @@ impl BridgeWorker {
                             });
                         }
                         if !retain {
-                            if let Some(feed) = &events && draft_context.game > 0
+                            if let Some(feed) = &events && !draft_context.owner.is_empty()
                                 && let Some(value) = data.as_ref()
                             {
                                 let (callbacks, current, token) = (draft.clone(), cb.clone(), active.clone());
@@ -2805,6 +2875,7 @@ impl BridgeWorker {
                                 }), value.clone());
                             } else {
                                 if let Some(feed) = &events { feed.clear(); }
+                                direct.lock().unwrap().bind(data.as_ref().map(|d| (c.clone(), d.game, d.current)));
                                 cb(data);
                             }
                         }
@@ -3090,7 +3161,7 @@ impl BridgeWorker {
                     Duration::from_millis(if online && cfg.grab && last == "ChampSelect" {
                         100
                     } else if online && last == "ChampSelect" {
-                        if draft_context.game > 0 && events.is_some() { 200 } else { 100 }
+                        if !draft_context.owner.is_empty() && events.is_some() { 200 } else { 100 }
                     } else if online && matches!(last.as_str(), "ReadyCheck" | "Matchmaking") {
                         200
                     } else if online {
@@ -3115,7 +3186,7 @@ impl BridgeWorker {
                         Ok((_, Command::RefreshLcu)) => {
                             if let Some(feed) = &events {
                                 let update = feed.take();
-                                if draft_context.game > 0 && update.preview(&draft_context).is_some() {
+                                if !draft_context.owner.is_empty() && update.preview(&draft_context).is_some() {
                                     // Keep the original automation deadline even under a burst.
                                     if std::time::Instant::now() < deadline { continue; }
                                 }
@@ -3203,6 +3274,7 @@ mod tests {
     fn phase_reset_preserves_manual_lease_and_rotates_profile_client() {
         let shared = history::Shared::default();
         let client = LcuClient::new(LcuConfig {
+            riot_client: None,
             platform_id: "HN1".into(),
             port: 4567,
             password: "fixture".into(),
@@ -3513,6 +3585,7 @@ fn public_name(p: &Value, current: bool) -> (&str, &str) {
     let legacy = riot_id_parts(field("summonerName"), "");
     let full = riot_id_parts(field("riotId"), "");
     if current {
+        let modern = !game.1.is_empty() || !riot.1.is_empty();
         let mut agreed = "";
         for tag in [
             line,
@@ -3523,8 +3596,8 @@ fn public_name(p: &Value, current: bool) -> (&str, &str) {
             riot_id_parts(field("gameName"), "").1,
             riot_id_parts(field("riotIdGameName"), "").1,
             full.1,
-            display.1,
-            legacy.1,
+            if modern { "" } else { display.1 },
+            if modern { "" } else { legacy.1 },
         ] {
             if !tag.is_empty() {
                 if !agreed.is_empty() && agreed != tag {
@@ -3538,7 +3611,7 @@ fn public_name(p: &Value, current: bool) -> (&str, &str) {
         && (!roster::name_visible(p)
             || [riot, game, full, legacy, display]
                 .iter()
-                .any(|(name, _)| !name.is_empty() && !roster::known_name(name)))
+                .any(|(name, _)| !name.is_empty() && !profile_source::visible(name)))
     {
         return ("", "");
     }
@@ -3808,4 +3881,38 @@ fn arena_placement_roundtrip() -> Result<()> {
             .any(|p| p.team_id == 4 && p.placement == Some(2))
     );
     Ok(())
+}
+
+#[test]
+fn draft_placeholder_ids_and_optional_phase() {
+    use serde_json::json;
+    for queue in [0, -1] {
+        let mut s = json!({"localPlayerCellId":0,"gameId":0,"queueId":-1,"queue":{"id":queue},
+            "myTeam":[{"cellId":0,"puuid":"own","championId":7}],"allowSubsetChampionPicks":false});
+        let flow = json!({"gameData":{"gameId":0,"queue":{"id":2400}}});
+        let check = |s: &Value, flow: Value| {
+            verified_draft(Some(flow), s, "own", |_| panic!()).map(|d| d.game)
+        };
+        assert_eq!(check(&s, flow.clone()), Some(0));
+        s.as_object_mut().unwrap().remove("gameId");
+        assert_eq!(check(&s, json!({"phase":null,"queueId":2400})), Some(0));
+        s["gameId"] = json!(91);
+        assert_eq!(check(&s, flow.clone()), Some(91));
+        assert_eq!(check(&s, json!({"gameData":{"gameId":92,"queueId":2400}})), None);
+        s["queue"]["id"] = json!(2401);
+        assert_eq!(check(&s, flow.clone()), None);
+        s["queue"]["id"] = json!(2400);
+        s["gameId"] = json!(true);
+        assert_eq!(check(&s, flow), None);
+    }
+}
+
+#[test]
+fn optional_riot_client_credentials() {
+    let base = "--app-port=123 --remoting-auth-token=local";
+    for extra in ["", "--riotclient-app-port=0 --riotclient-auth-token=rc", "--riotclient-app-port=23"] {
+        assert!(parse_client_args(&format!("{base} {extra}")).unwrap().riot_client.is_none());
+    }
+    let cfg = parse_client_args(&format!(r#"{base} "--riotclient-app-port=456" --riotclient-auth-token="rc=""#)).unwrap();
+    assert_eq!(cfg.riot_client, Some((456, "rc=".into())));
 }

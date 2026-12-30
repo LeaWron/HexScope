@@ -51,11 +51,11 @@ impl MatchTimeline {
         self.summary.is_some()
             && m.source == "sgp"
             && m.game_id > 0
-            && app.verified_player(m).is_some_and(|id| {
+            && app.timeline_account(m).is_some_and(|id| {
                 self.scope.as_ref().is_some_and(|s| s.viewer == id)
                     && m.participants
                         .iter()
-                        .any(|p| app.mine(m, p) && league_bridge::public_identity(id, &p.riot_name))
+                        .any(|p| p.puuid == id && core_model::same_platform(&p.platform_id, &m.platform_id) && league_bridge::public_identity(id, &p.riot_name))
             })
     }
     fn request(&mut self, app: &Dashboard, m: &MatchRecord, clicked: bool) {
@@ -69,7 +69,7 @@ impl MatchTimeline {
         }
         self.error = None;
         self.query = None;
-        if let (Some(w), Some(account)) = (&app.worker, app.verified_player(m)) {
+        if let (Some(w), Some(account)) = (&app.worker, app.timeline_account(m)) {
             let query = if app.automation.history {
                 w.match_timeline(account, m)
             } else {
@@ -176,7 +176,7 @@ impl MatchTimeline {
             #[cfg(test)]
             let available = available || self.synthetic_details.is_some();
             if available
-                && app.verified_player(m).is_some()
+                && app.timeline_account(m).is_some()
                 && self.error != Some(TimelineError::Forbidden)
                 && (app.automation.history || self.can_load_own(app, m))
                 && ui

@@ -146,6 +146,14 @@ impl Assist {
         self.balance = None;
     }
     fn advance(&mut self, game: Option<i64>, auto: bool) {
+        if self.game == Some(0) {
+            if game.is_some_and(|id| id > 0) {
+                self.game = game;
+            }
+            if self.dismissed == Some(0) {
+                self.dismissed = game;
+            }
+        }
         let changed = self.game != game;
         if changed {
             self.balance = None;
@@ -905,7 +913,7 @@ fn draft_attached_without_popup() -> crate::Result<()> {
     let cb = app.draft.feed.listener();
     cb(Some(Draft {
         side: None,
-        game: 7,
+        game: 0,
         current: 777,
         team: vec![(0, false), (777, true)],
         bench: vec![0, 777],
@@ -936,6 +944,30 @@ fn draft_attached_without_popup() -> crate::Result<()> {
     cb(None);
     assert!(app.draft.feed.read().is_none());
     Ok(())
+}
+
+#[test]
+fn draft_session_number() {
+    let mut a = Assist::default();
+    a.advance(Some(0), false);
+    a.visible = true;
+    a.folded = true;
+    a.comparison = true;
+    a.focus = Some(7);
+    a.advance(Some(12345), false);
+    assert!(a.visible && a.folded && a.comparison && a.focus == Some(7));
+    for next in [None, Some(12345)] {
+        let mut a = Assist::default();
+        a.advance(Some(0), true);
+        a.dismiss();
+        a.advance(next, true);
+        assert!(!a.visible);
+        assert_eq!(a.dismissed, next);
+        if next.is_none() {
+            a.advance(Some(0), true);
+            assert!(a.visible);
+        }
+    }
 }
 
 #[test]

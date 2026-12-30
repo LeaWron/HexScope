@@ -127,6 +127,7 @@ fn single_write_wakes_without_polling_and_retains_binding() -> Result<()> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let (commands, poll) = CommandSender::channel();
     let client = LcuClient::new(LcuConfig {
+        riot_client: None,
         port: listener.local_addr()?.port(),
         password: "synthetic".into(),
         platform_id: "HN1".into(),
@@ -182,6 +183,7 @@ fn stale_dispatch_never_reaches_the_socket() -> Result<()> {
     listener.set_nonblocking(true)?;
     let (commands, _) = CommandSender::channel();
     let client = LcuClient::new(LcuConfig {
+        riot_client: None,
         port: listener.local_addr()?.port(),
         password: "synthetic".into(),
         platform_id: "HN1".into(),
@@ -252,4 +254,14 @@ fn stale_dispatch_never_reaches_the_socket() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl Direct {
+    pub(super) fn queue_test_ticket(&mut self) -> std::sync::Weak<()> {
+        let ticket = Arc::new(());
+        let weak = Arc::downgrade(&ticket);
+        self.pending.push((DraftAction::Swap(22), ticket));
+        weak
+    }
 }

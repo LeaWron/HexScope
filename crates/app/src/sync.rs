@@ -277,6 +277,9 @@ impl Dashboard {
     #[cfg(any(windows, test))]
     pub(super) fn retry_draft_statistics(&mut self, game: i64, wake: cpui::Waker) {
         // A temporary feed revocation or a champion swap is still the same game.
+        if self.draft_sync_game == Some(0) && game > 0 {
+            self.draft_sync_game = Some(game);
+        }
         if (self.draft_sync_game == Some(game) && self.icons.sync.retry_after.is_some_and(|t| t > std::time::Instant::now()))
             || self.sync_rx.is_some()
             || !self.statistics_failed
@@ -1218,6 +1221,10 @@ fn draft_statistics_retry_after_cooldown() -> Result<()> {
     assert_eq!(app.draft_sync_game, None);
     app.network.saved = saved;
 
+    app.draft_sync_game = Some(0);
+    app.retry_draft_statistics(12345, wake.clone());
+    assert_eq!(app.draft_sync_game, Some(12345));
+    assert!(app.sync_rx.is_none());
     for game in [2, 2, 3, 4] {
         app.retry_draft_statistics(game, wake.clone());
         assert!(app.sync_rx.is_some());

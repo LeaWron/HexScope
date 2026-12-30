@@ -256,6 +256,9 @@ fn resolve_ux_configs(
                         .iter_mut()
                         .find(|(_, c)| c.port == cfg.port && c.password == cfg.password)
                     {
+                        if existing.1.riot_client.is_none() {
+                            existing.1.riot_client = cfg.riot_client;
+                        }
                         if existing.1.platform_id.is_empty() && !cfg.platform_id.is_empty() {
                             existing.1.platform_id = cfg.platform_id;
                         }
@@ -777,6 +780,7 @@ pub(super) fn candidates(dir: Option<&Path>, custom: Option<&Path>) -> (Vec<LcuC
                     .iter_mut()
                     .find(|f| f.port == c.port && f.password == c.password)
                 {
+                    file.riot_client = c.riot_client;
                     if !c.platform_id.is_empty() {
                         file.platform_id = c.platform_id;
                     }
@@ -853,6 +857,7 @@ pub(super) fn candidates(dir: Option<&Path>, custom: Option<&Path>) -> (Vec<LcuC
                     .iter_mut()
                     .find(|f| f.port == c.port && f.password == c.password)
                 {
+                    file.riot_client = c.riot_client;
                     file.platform_id = c.platform_id;
                 } else {
                     result.push(c)

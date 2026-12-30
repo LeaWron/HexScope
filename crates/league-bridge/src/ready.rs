@@ -93,12 +93,13 @@ pub(crate) fn queue_id(search: &Value, session: &Value) -> Option<u32> {
     let mut queue = None;
     for field in [
         &search["queueId"],
+        &search["queue"]["id"],
         &data["queue"]["id"],
         &data["queueId"],
         &session["queueId"],
         &session["queue"]["id"],
     ] {
-        if field.is_null() {
+        if field.is_null() || field.as_i64().is_some_and(|v| v <= 0) {
             continue;
         }
         let id = u32::try_from(pick::number(field)?).ok()?;

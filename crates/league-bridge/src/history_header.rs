@@ -11,12 +11,15 @@ pub struct HeaderRequest {
     id: String,
     job: Job<Header>,
     result: Option<Header>,
+    icon: mpsc::Receiver<i64>,
 }
 
 impl HeaderRequest {
     pub fn current(&mut self) -> Option<&Header> {
-        if let Some(Ok(header)) = self.job.poll() {
-            self.result = Some(header);
+        if let Some(result) = self.job.poll() {
+            self.result = result.ok();
+        } else if self.job.rx.is_some() && let Ok(icon) = self.icon.try_recv() {
+            self.result = Some(Header { icon: Some(icon), ..Default::default() });
         }
         let ctx = &self.job.session;
         if ctx.header_allowed(&self.id).is_err() {
@@ -41,20 +44,28 @@ impl Session {
         Ok(())
     }
 
-    fn header(&self, uid: &str) -> Outcome<HeaderRequest> {
+    fn header(&self, uid: &str, platform: &str) -> Outcome<HeaderRequest> {
         self.header_allowed(uid)?;
         let id = uid.to_owned();
+        let target = platform.to_owned();
+        let (tx, icon) = mpsc::channel();
         let job = self.clone().background(move |ctx| {
             ctx.header_allowed(&id)?;
             let me = ctx.me()?;
             ctx.header_allowed(&id)?;
-            let profile = if id == ctx.owner {
+            let remote = !same_platform(&target, &ctx.client.c.platform_id);
+            let profile = if !remote && id == ctx.owner {
                 me
             } else {
-                let row = ctx.read(&format!("/lol-summoner/v2/summoners/puuid/{id}"), None)?;
-                if !profile_source::local_region(&row, &ctx.client.c.platform_id)
+                let row = if remote {
+                    ctx.cached_sgp()?.summoners_by_puuids(&target, std::slice::from_ref(&id))
+                        .map_err(|_| Unavailable)?.into_iter().find(|r| r["puuid"] == id).ok_or(NotFound)?
+                } else {
+                    ctx.read(&format!("/lol-summoner/v2/summoners/puuid/{id}"), None)?
+                };
+                if !profile_source::local_region(&row, &target)
                     || !matches!(
-                        profile_source::disclosure(&row, &id),
+                        profile_source::header_disclosure(&row, &id),
                         Ok(())
                             | Err(profile_source::Error::Private
                                 | profile_source::Error::MissingPrivacy)
@@ -65,11 +76,17 @@ impl Session {
                 row
             };
             let mut header = Header {
-                icon: profile["profileIconId"].as_i64().filter(|&n| n >= 0),
+                icon: profile["profileIconId"].as_i64().filter(|&n| n > 0),
                 ..Default::default()
             };
             ctx.header_allowed(&id)?;
-            if !ctx.state.lock().unwrap().rank_denied.contains(&id) {
+            if !remote && !ctx.state.lock().unwrap().rank_denied.contains(&id) {
+                if let Some(icon) = header.icon && tx.send(icon).is_ok() {
+                    let wake = ctx.state.lock().unwrap().search.wake.clone();
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                }
                 match ctx.read(&format!("/lol-ranked/v1/ranked-stats/{id}"), None) {
                     Ok(rank)
                         if rank.get("puuid").is_none_or(|x| x == &id)
@@ -89,7 +106,6 @@ impl Session {
                     _ => {}
                 }
             }
-            ctx.verify_owner()?;
             ctx.header_allowed(&id)?;
             Ok(header)
         })?;
@@ -97,6 +113,7 @@ impl Session {
             id: uid.into(),
             job,
             result: None,
+            icon,
         })
     }
 }
@@ -109,7 +126,7 @@ impl History {
             {
                 return None;
             }
-            self.header = Some(self.job.session.header(&self.id).ok()?);
+            self.header = Some(self.job.session.header(&self.id, &self.player.platform).ok()?);
         }
         self.header.as_mut()?.current()
     }
@@ -124,7 +141,7 @@ impl BridgeWorker {
     ) -> Outcome<HeaderRequest> {
         let st = self.state.lock().unwrap();
         let client = st.privacy.current().ok_or(Stale)?.clone();
-        if !core_model::same_platform(&game.platform_id, &client.c.platform_id)
+        if !reachable(&client.c.platform_id, &game.platform_id)
             || game.game_id <= 0
             || !game
                 .participants
@@ -137,17 +154,17 @@ impl BridgeWorker {
         let ctx = Session {
             missing_lcu_route: Default::default(),
             cancelled: Default::default(),
-            queue: Default::default(),
+            queue: self.commands.pages.as_ref().map(Arc::downgrade).unwrap_or_default(),
             state: self.state.clone(),
             client,
             owner: account.into(),
             connection: st.connection,
             serial: st.search.serial,
             live: None,
-            transient: true,
+            transient: false,
             attempt: Instant::now(),
         };
         drop(st);
-        ctx.header(id)
+        ctx.header(id, &game.platform_id)
     }
 }

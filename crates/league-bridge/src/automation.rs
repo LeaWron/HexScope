@@ -911,6 +911,7 @@ fn resume_discards_previous_timers() {
 fn automation_pause_epoch() -> Result<()> {
     let (sender, rx) = CommandSender::channel();
     let client = LcuClient::new(LcuConfig {
+        riot_client: None,
         port: 0,
         password: String::new(),
         platform_id: String::new(),

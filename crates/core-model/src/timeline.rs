@@ -167,7 +167,11 @@ fn decode(g: &MatchRecord, raw: &str, summary: Option<&str>) -> Option<Timeline>
         return None;
     }
     let root = read(raw)?;
-    check(&root, g, true)?;
+    // LCU returns only frames. Its paired game detail supplies the match ID
+    // and participant mapping. SGP DETAILS must identify itself.
+    let lcu_frames = g.source == "lcu"
+        && root.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("frames"));
+    check(&root, g, !lcu_frames)?;
     let data = body(&root);
     let mut players = mapping(data)?;
     let mut known = std::collections::BTreeSet::new();
@@ -182,6 +186,11 @@ fn decode(g: &MatchRecord, raw: &str, summary: Option<&str>) -> Option<Timeline>
     }
     if let Some(s) = summary {
         let extra = read(s)?;
+        if lcu_frames && (!extra["participantIdentities"].is_array()
+            || !crate::same_platform(extra["platformId"].as_str()?, &g.platform_id))
+        {
+            return None;
+        }
         check(&extra, g, players.is_empty())?;
         let other = mapping(body(&extra))?;
         if !other.is_empty() && !matches(&other) {
@@ -362,6 +371,25 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn lcu_frames_require_matching_detail() {
+        let mut m = game();
+        let raw = r#"{"frames":[{"events":[]}]}"#;
+        let mut detail = json!({"gameId":42,"platformId":"TJ100",
+            "participantIdentities":[{"participantId":1,"player":{"puuid":"alice"}}]});
+        assert!(parse(&m, raw, Some(&detail.to_string())).is_none());
+        m.source = "lcu".into();
+        assert!(parse(&m, raw, None).is_none());
+        assert_eq!(parse(&m, raw, Some(&detail.to_string())).unwrap().player_id("alice"), Some(1));
+        for (key, bad) in [("gameId", json!(43)), ("platformId", json!("HN1")),
+            ("participantIdentities", json!([{"participantId":1,"player":{"puuid":"other"}}]))] {
+            let old = detail[key].take();
+            detail[key] = bad;
+            assert!(parse(&m, raw, Some(&detail.to_string())).is_none());
+            detail[key] = old;
+        }
+    }
+
     #[test]
     fn details() {
         let raw = json!({"metadata":{"match_id":"TJ100_42"},"json":{"gameId":42,"participants":[{"participantId":7,"puuid":"alice"}],"frames":[{"events":[

@@ -47,7 +47,7 @@ impl Dashboard {
         let previous = self.page;
         let mut group = None;
         let mut nav = t;
-        nav.row_height = 40.;
+        nav.row_height = 36.;
         nav.radius_sm = 8.;
         nav.muted = t
             .surface
@@ -70,10 +70,14 @@ impl Dashboard {
             .w(width)
             .h_fill()
             .px(10)
-            .py(12)
-            .gap(6)
-            .bg(t.surface)
+            .pb(12)
+            .gap(5)
+            .bg(if t.is_dark() { t.surface } else { t.background })
             .children(|ui| {
+                ui.row().w_fill().h(44).pl(8).gap(8).items_center().drag_window().children(|ui| {
+                    title_icon(ui);
+                    ui.text(local_profile::TITLE).font_bold().text_size(16);
+                });
                 for (id, icon, label) in [
                     (2, I::Archive, "战绩"),
                     (1, I::Users, "对局"),
@@ -84,14 +88,6 @@ impl Dashboard {
                     item(ui, &mut self.page, id, icon, label);
                 }
                 ui.spacer();
-                let shortcut = match self.automation.enabled() {
-                    _ if self.client.paused => "自动化已暂停".to_owned(),
-                    0 => "自动化".to_owned(),
-                    n => format!("自动化 {n} 项"),
-                };
-                ui.with_theme(nav, |ui| {
-                    ui.sidebar_item(&mut group, Some(0), shortcut).icon(I::Zap);
-                });
                 item(ui, &mut self.page, 4, I::Settings, "设置");
                 ui.separator();
                 let state = format!("● {}", self.client_hint().0);
@@ -117,9 +113,13 @@ impl Dashboard {
 
 #[test]
 fn shell_frames() -> Result<()> {
-    for (w, h, scale) in [(1080, 640, 1.), (1280, 720, 1.5), (1500, 920, 1.)] {
-        for dark in [false, true] {
+    for (w, h, scale) in [(920, 640, 1.), (1080, 640, 1.), (1280, 720, 1.5), (1500, 920, 1.)] {
+        for (dark, connected) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+            if connected {
+                app.sidebar_verified = true;
+                app.connected = Some(sidebar::Card::new(&app.db, "HN1".into(), "超长召唤师昵称测试一二三四五六七八九#12345".into(), "test"));
+            }
             app.mode = if dark {
                 Appearance::Dark
             } else {
@@ -133,7 +133,8 @@ fn shell_frames() -> Result<()> {
             for (page, title, label) in [
                 (2, "战绩", "暂无本地战绩"),
                 (4, "设置", "工具箱"),
-                (1, "对局", "客户端未连接"),
+                (1, "对局", if connected { "等待对局开始" } else { "客户端未连接" }),
+                (5, "复盘", "最近比赛"),
                 (3, "大法师计算器", "恢复表值"),
                 (0, "英雄数据", "英雄榜单"),
             ] {
@@ -169,9 +170,21 @@ fn shell_frames() -> Result<()> {
                         .map(|(_, n)| n)
                         .expect(name)
                 };
+                let close = tree.nodes.iter().filter(|(_, n)| n.label() == Some("×"))
+                    .filter_map(|(_, n)| n.bounds()).find(|r| r.y1 <= 44. && r.x0 > w as f64 - 45.)
+                    .expect("window close");
+                assert!(close.x1 <= w as f64, "{page} {close:?}");
+                let mut edge = 0.;
+                for symbol in ["—", "□", "×"] {
+                    let r = tree.nodes.iter().filter(|(_, n)| n.label() == Some(symbol))
+                        .filter_map(|(_, n)| n.bounds())
+                        .find(|r| r.y1 <= 44. && r.x0 > w as f64 - 140.).expect(symbol);
+                    assert!(r.x0 >= edge && r.x1 > r.x0 && r.x1 <= w as f64 && r.y0 >= 0. && r.y1 > r.y0, "{page} {symbol} {r:?}");
+                    edge = r.x1;
+                }
                 let first = node("战绩").bounds().unwrap();
                 let mut bottom = node("HexScope").bounds().unwrap().y1;
-                for name in ["战绩", "对局", "大法师计算器", "英雄数据", "设置"] {
+                for name in ["战绩", "对局", "复盘", "大法师计算器", "英雄数据", "设置"] {
                     let entry = node(name);
                     let r = entry.bounds().unwrap();
                     assert_eq!(entry.aria_current().is_some(), name == title, "{name}");
@@ -190,7 +203,8 @@ fn shell_frames() -> Result<()> {
                     r.x0 >= first.x1 && r.x1 <= w as f64 && r.y0 >= 0. && r.y1 <= h as f64,
                     "{label} {r:?}"
                 );
-                if page == 3 {
+                // The calculator table scrolls horizontally at minimum width.
+                if page == 3 && w >= 1080 {
                     assert!(node("+34").bounds().unwrap().x1 <= w as f64);
                 }
                 if let Some(dir) = std::env::var_os("SHELL_QA") {
@@ -219,11 +233,6 @@ fn sidebar_keyboard() -> Result<()> {
     let mut ctx = cpui::Context::new(palette(false));
     let mut buf = cpui::Offscreen::new(1080., 640., 1.25)?;
     ctx.frame(&mut buf, &mut app);
-    // The three window controls precede navigation in the tab order.
-    for _ in 0..3 {
-        ctx.input.keys.push(cpui::Key::Tab);
-        ctx.frame(&mut buf, &mut app);
-    }
     for (page, key) in [
         (2, cpui::Key::Enter),
         (1, cpui::Key::Space),
@@ -236,6 +245,39 @@ fn sidebar_keyboard() -> Result<()> {
         ctx.input.keys.push(key);
         ctx.frame(&mut buf, &mut app);
         assert_eq!(app.page, page);
+    }
+    Ok(())
+}
+
+#[test]
+fn titlebar_search_and_controls() -> Result<()> {
+    for width in [720., 1080., 1440.] {
+        let mut app = Dashboard::demo_fixture()?;
+        app.page = 1;
+        app.live = Some(app.games[0].clone());
+        app.sidebar_verified = true;
+        app.connected = Some(sidebar::Card::new(&app.db, "HN1".into(), "测试".into(), "test"));
+        let mut ctx = cpui::Context::new(palette(false));
+        let mut buf = cpui::Offscreen::new(width, 680., 1.)?;
+        for _ in 0..3 { ctx.frame(&mut buf, &mut app); }
+        let tree = ctx.accessibility();
+        let bounds = |label: &str| tree.nodes.iter().find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds()).expect(label);
+        let search = bounds("搜索玩家");
+        let close = bounds("×");
+        assert!(search.y1 <= 44. && search.x1 < close.x0 && close.x1 <= f64::from(width)
+            && close.x1 >= f64::from(width) - 10., "{width} {search:?} {close:?}");
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with("自动化"))));
+        ctx.input.pointer = Some((((search.x0 + search.x1) / 2.) as f32, 22.));
+        ctx.frame(&mut buf, &mut app);
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(&mut buf, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        for _ in 0..3 { ctx.frame(&mut buf, &mut app); }
+        assert_eq!(app.page, 2);
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.placeholder() == Some("玩家名字")));
     }
     Ok(())
 }
