@@ -3,7 +3,7 @@ use super::*;
 mod ready;
 use ready::Rule;
 pub(super) use ready::queue_id;
-#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AutomationConfig {
     pub ready: std::collections::BTreeMap<u32, Rule>,
@@ -23,6 +23,9 @@ pub struct AutomationConfig {
     pub spells: bool,
     pub spell_band: usize,
     pub spell_strategy: usize,
+    pub prefer_sgp: bool,
+    #[serde(skip)]
+    pub all_modes: bool,
     pub history: bool,
     pub hide_flash_tag: bool,
     #[serde(rename = "recent_count", alias = "count")]
@@ -36,6 +39,39 @@ pub struct AutomationConfig {
     pub size: usize,
     pub threshold: usize,
 }
+impl Default for AutomationConfig {
+    fn default() -> Self {
+        Self {
+            ready: Default::default(),
+            honor: Default::default(),
+            strategy: Default::default(),
+            auto_play_again: Default::default(),
+            again_delay: Default::default(),
+            search: Default::default(),
+            leader: Default::default(),
+            search_delay: Default::default(),
+            show_draft_side: Default::default(),
+            bench_quick_swap: Default::default(),
+            grab: Default::default(),
+            keep: Default::default(),
+            pool: Default::default(),
+            delay: Default::default(),
+            spells: Default::default(),
+            spell_band: Default::default(),
+            spell_strategy: Default::default(),
+            prefer_sgp: true,
+            all_modes: Default::default(),
+            history: Default::default(),
+            hide_flash_tag: Default::default(),
+            count: Default::default(),
+            archive: Default::default(),
+            borderless: Default::default(),
+            theme: Default::default(),
+            size: Default::default(),
+            threshold: 3,
+        }
+    }
+}
 impl AutomationConfig {
     pub fn load(db: &Storage) -> Result<Self> {
         Ok(match db.setting("automation")? {
@@ -43,7 +79,6 @@ impl AutomationConfig {
             None => Self {
                 size: 1,
                 count: older::RECENT_SIZE,
-                threshold: 2,
                 keep: true,
                 leader: true,
                 archive: true,
@@ -138,19 +173,18 @@ impl LcuClient {
         };
         diag::measure(kind, || Ok(self.request(path, false)?.json()?))
     }
-    fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
+    pub(super) fn write(&self, path: &str, method: reqwest::Method, body: Value) -> Result<()> {
         #[cfg(all(test, not(windows)))]
         let url = worker_tests::endpoint(self.c.port, false, path);
         #[cfg(not(all(test, not(windows))))]
         let url = format!("https://127.0.0.1:{}{path}", self.c.port);
         self.ensure_active()?;
-        self.http
+        let response = self.http
             .request(method, url)
             .basic_auth("riot", Some(&self.c.password))
             .json(&body)
-            .send()?
-            .error_for_status()?;
-        Ok(())
+            .send()?;
+        super::check_write(response)
     }
 }
 pub(super) trait Actions {
@@ -310,10 +344,7 @@ impl Actions for Guarded<'_> {
     fn accept_ready_check(&self) -> Result<()> {
         self.checked()?.accept_ready_check()
     }
-    fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()> {
-        if self.checked()?.current_summoner()?["puuid"] != me {
-            return Err("当前账号已变化".into());
-        }
+    fn swap_bench_champion(&self, id: i64, _me: &str) -> Result<()> {
         self.checked()?.swap_bench_champion(id)
     }
     fn manual_spells(&self, body: Value) -> Result<()> {
@@ -672,12 +703,8 @@ impl Flow {
                     if !self.verify_roster {
                         return Ok(first);
                     }
-                    let second = read()?;
-                    if Selection::from_session(&first) != Selection::from_session(&second) {
-                        return Err("选人阵容已变化".into());
-                    }
-                    self.verified_session = Some(second.clone());
-                    Ok(second)
+                    self.verified_session = Some(first.clone());
+                    Ok(first)
                 });
                 let session = checked.inspect_err(|_| {
                     self.pending = None;
@@ -785,9 +812,6 @@ impl Flow {
                     }
                     if time - self.pending.unwrap().1 >= cfg.delay as i64 {
                         self.pending = None;
-                        if !c.selection_unchanged(&session, true)? {
-                            return Ok(());
-                        }
                         c.swap_bench_champion(id, me)?;
                         self.draft_session = None;
                         self.grabbed = Some(id);
@@ -834,8 +858,7 @@ impl Flow {
                             self.patched = Some(key);
                             return Ok(());
                         }
-                        if c.read("/lol-summoner/v1/current-summoner")?["puuid"] != me
-                            || !c.selection_unchanged(&session, false)?
+                        if spells.is_some() && !c.selection_unchanged(&session, false)?
                         {
                             self.patched = Some(key);
                             return Ok(());
@@ -924,5 +947,26 @@ fn automation_pause_epoch() -> Result<()> {
     assert!(!resumed.paused());
     assert!(sender.pause_automation(true));
     assert!(resumed.paused());
+    Ok(())
+}
+
+#[test]
+fn source_and_party_migration() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let cfg = AutomationConfig::load(&db)?;
+    assert!(cfg.prefer_sgp && !cfg.all_modes);
+    assert_eq!(cfg.threshold,3);
+    db.save_setting("automation",r#"{"threshold":2}"#)?;
+    let mut cfg = AutomationConfig::load(&db)?;
+    assert!(cfg.prefer_sgp);
+    assert_eq!(cfg.threshold,3);
+    cfg.prefer_sgp=false;
+    for n in [2,5,10] {
+        cfg.threshold=n;
+        cfg.save(&db)?;
+        let saved=AutomationConfig::load(&db)?;
+        assert!(!saved.prefer_sgp);
+        assert_eq!(saved.threshold,n);
+    }
     Ok(())
 }

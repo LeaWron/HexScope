@@ -121,6 +121,7 @@ const DELETE: usize = 220;
 const BACK: usize = 221;
 #[derive(Default)]
 pub(super) struct Session {
+    hud_thread: Option<std::thread::Thread>,
     shop_open: bool,
     shop_pending: bool,
     expanded: bool,
@@ -147,6 +148,20 @@ pub(super) struct Session {
     pub(super) live: Option<(Instant, Window, Vec<i64>)>,
 }
 impl Session {
+    pub(super) fn wake_hud(&self) {
+        if let Some(thread) = &self.hud_thread {
+            thread.unpark();
+        }
+    }
+    pub(super) fn observe_band(
+        &mut self,
+        shop: Option<bool>,
+        lines: Result<(Vec<OcrLine>, f32), String>,
+        exact: bool,
+    ) -> Result<(Vec<OcrLine>, f32, bool), String> {
+        self.observe_shop(shop);
+        lines.map(|(lines, scale)| (lines, scale, exact))
+    }
     pub(super) fn observe_shop(&mut self, open: Option<bool>) {
         let Some(open) = open else {
             self.shop_pending = false;
@@ -157,7 +172,16 @@ impl Session {
         } else if self.shop_pending {
             self.shop_pending = false;
             self.shop_open = open;
-            self.expanded = open;
+            if self.editor.is_none() {
+                self.expanded = open;
+                if open {
+                    Hud::unfold(Mode::Game);
+                    self.active_tab = HudTabKind::General;
+                    self.manual_tab = None;
+                    self.selected_tab = None;
+                }
+            }
+            self.wake_hud();
         } else {
             self.shop_pending = true
         }
@@ -203,6 +227,7 @@ impl Session {
         });
 
         self.normalize_tab();
+        self.wake_hud();
         if manual {
             self.pause()
         }
@@ -339,6 +364,11 @@ impl Session {
             && self.ids(*win) != ids
         {
             self.manual_tab = None;
+        }
+        if self.live.as_ref().map(|(_, w, ids)| (w, ids))
+            != next.as_ref().map(|(_, w, ids)| (w, ids))
+        {
+            self.wake_hud();
         }
         self.live = next;
     }
@@ -601,10 +631,8 @@ impl Session {
 }
 const HEARTBEAT_MS: u64 = 240;
 
-fn wait(work: &Work, start: Instant, ms: u64) {
-    while start.elapsed() < Duration::from_millis(ms) && work.valid() {
-        std::thread::sleep(Duration::from_millis(40))
-    }
+fn wait_for_hud(start: Instant) {
+    std::thread::park_timeout(Duration::from_millis(HEARTBEAT_MS).saturating_sub(start.elapsed()));
 }
 impl Work {
     pub(super) fn bars(&self, cards: &[Choice]) -> Vec<Hint> {
@@ -678,6 +706,10 @@ impl Work {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let context = NEXT.fetch_add(1, Ordering::Relaxed);
         let hud = Hud::default();
+        let listener = std::thread::current();
+        #[cfg(windows)]
+        hud.wake_on_event(listener.clone());
+        self.session.lock().unwrap().hud_thread = Some(listener);
         let mut poll = inventory::Poll::default();
         let screen = Screen::new();
         while self.valid() {
@@ -712,7 +744,7 @@ impl Work {
             } else {
                 hud.clear();
             }
-            wait(self, start, HEARTBEAT_MS)
+            wait_for_hud(start)
         }
         hud.clear();
         let mut s = self.session.lock().unwrap();
@@ -839,10 +871,10 @@ impl Work {
             active_tab: s.active_tab,
             show_archmage_tab: p.mage.is_some(),
             search,
-            status_pill: if !ids.is_empty() {
-                Some(("选卡中".into(), 2))
-            } else if s.shop_open {
+            status_pill: if s.shop_open {
                 Some(("商店已开".into(), 1))
+            } else if !ids.is_empty() {
+                Some(("选卡中".into(), 2))
             } else {
                 p.mage.map(|_| ("大法师生效".into(), 3))
             },
@@ -1392,6 +1424,7 @@ impl Change {
 }
 impl Session {
     pub(super) fn close(&mut self) {
+        self.wake_hud();
         self.mark = None;
         self.recall = None;
         self.transition(None);
@@ -1417,6 +1450,11 @@ impl Session {
             self.recall = None;
         }
         if self.window != window {
+            if self.shop_open {
+                self.expanded = false;
+                self.shop_open = false;
+            }
+            self.wake_hud();
             self.shop_pending = false;
             self.editor = None;
             self.mark = None;
@@ -1969,6 +2007,65 @@ mod tests {
         }
     }
     #[test]
+    fn shop_survives_empty_and_failed_card_reads() {
+        let mut s = Session::default();
+        for open in [true, false] {
+            let empty = s.observe_band(Some(open), Ok((vec![], 1.)), false).unwrap();
+            assert!(empty.0.is_empty());
+            assert!(s.observe_band(Some(open), Err("未读齐卡名".into()), false).is_err());
+            assert_eq!(s.shop_open, open);
+            assert_eq!(s.expanded, open);
+        }
+    }
+    #[test]
+    fn shop_edges_respect_manual_changes_and_reset_on_refocus() {
+        let mut s = Session::default();
+        s.transition(Some(WIN));
+        let edge = |s: &mut Session, open| {
+            s.observe_shop(Some(open));
+            s.observe_shop(Some(open));
+        };
+        for tab in [HudTabKind::Synergy, HudTabKind::Archmage] {
+            s.active_tab = tab;
+            if !Hud::folded(Mode::Game) {
+                Hud::toggle_fold(Mode::Game);
+            }
+            edge(&mut s, true);
+            assert!(s.expanded && !Hud::folded(Mode::Game));
+            assert_eq!(s.active_tab, HudTabKind::General);
+            s.active_tab = HudTabKind::Synergy;
+            s.expanded = false;
+            edge(&mut s, true);
+            assert!(!s.expanded);
+            assert_eq!(s.active_tab, HudTabKind::Synergy);
+            s.expanded = true;
+            edge(&mut s, false);
+            assert!(!s.expanded && !s.shop_open);
+        }
+        edge(&mut s, true);
+        s.transition(None);
+        assert!(!s.shop_open && !s.expanded);
+        s.transition(Some(WIN));
+        edge(&mut s, true);
+        assert!(s.shop_open && s.expanded);
+    }
+    #[test]
+    fn shop_edge_wakes_hud() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(std::thread::current()).unwrap();
+            wait_for_hud(Instant::now());
+            Instant::now()
+        });
+        let mut s = Session { hud_thread: Some(rx.recv().unwrap()), ..Default::default() };
+        s.observe_shop(Some(true));
+        let start = Instant::now();
+        s.observe_shop(Some(true));
+        let elapsed = worker.join().unwrap().duration_since(start);
+        println!("HUD wake {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(30));
+    }
+    #[test]
     fn invalid_capture_breaks_shop_streak() {
         let mut s = Session::default();
         for observation in [Some(true), None, Some(true)] {
@@ -2028,7 +2125,8 @@ mod tests {
             .insert((1047, 3031), (65., 1000, false));
         drop(s);
         let view = work.frame(WIN, 1).game_hud.unwrap();
-        assert!(!view.expanded);
+        // Closing while editing preserves the user's previous expansion.
+        assert!(view.expanded);
         assert_eq!(view.held.len(), 5);
         assert_eq!(view.active_tab, HudTabKind::Synergy);
         assert_eq!(view.synergy_count, 2);
@@ -2523,7 +2621,7 @@ mod tests {
                         height: 0.03,
                     })
                     .collect();
-                Ok((lines, scale))
+                Ok((lines, scale, false))
             },
             |out, bars| {
                 out.push(bars.map(|b| b.iter().map(|h| h.x).collect::<Vec<_>>()));
@@ -2536,8 +2634,9 @@ mod tests {
         );
         assert_eq!(
             shown.iter().map(Option::is_some).collect::<Vec<_>>(),
-            [false, true, false, true, false, false, false, true, false]
+            [false, true, false, true, true, false, false, true, false]
         );
+        assert_eq!(shown[4], shown[3]); // First malformed row keeps the last bars.
         for (i, scale) in [(1, 1.), (3, wide), (7, wide)] {
             let bars = shown[i].as_ref().unwrap();
             assert_eq!(bars.len(), 4);
@@ -2586,6 +2685,7 @@ mod tests {
                                         })
                                         .collect(),
                                     1.,
+                                    false,
                                 ))
                             },
                             |out, bars| {

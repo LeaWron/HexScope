@@ -482,7 +482,7 @@ impl Dashboard {
             hero_detail: false,
             band: 0,
             rarity: 0,
-            min: cfg.threshold.clamp(2, 5),
+            min: cfg.threshold.clamp(2, 10),
             archive_groups: Default::default(),
             cross: vec![],
         };
@@ -616,6 +616,7 @@ fn metric(ui: &mut Ui, label: &str, value: impl std::fmt::Display) {
 }
 impl Dashboard {
     fn revoke_live(&mut self) {
+        self.live_details.take();
         self.recent = None;
         self.joint = Default::default();
         self.review_key = None;

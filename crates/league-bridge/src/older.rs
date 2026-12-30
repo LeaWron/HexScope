@@ -198,6 +198,15 @@ impl BridgeWorker {
     ) -> Result<Option<(MatchRecord, u64)>> {
         let mut state = self.state.lock().unwrap();
         let enabled = next.history;
+        if next.all_modes != before.all_modes || next.prefer_sgp != before.prefer_sgp {
+            state.change_mode(next.all_modes, next.prefer_sgp);
+            if let Some((_,cfg,_)) = &mut state.pipeline {
+                *cfg = next.clone();
+                if let Some(tx) = state.profile_tx.upgrade() {
+                    let _ = tx.send((state.generation, Command::ProfileReady));
+                }
+            }
+        }
         self.commands.send(Command::Configure(next))
             .map_err(|_| "设置已保存，自动化服务已停止，请重启应用")?;
         if !before.history && enabled {
@@ -1542,4 +1551,55 @@ fn summary_keeps_only_requested_result() {
     assert_eq!(m.winning_team_id, 0);
     assert_eq!(results.len(), 1);
     assert_eq!(results["p"][core_model::MATCH_RESULT], 3.);
+}
+
+// Only seat identity and team survive from a third party's summary.
+pub(super) fn live_evidence(record: &MatchRecord, raw: &[u8], state: &history::State) -> Option<MatchRecord> {
+    let (_, live, _) = state.roster_view.as_ref()?;
+    if !history::matches_queue(state.live_queue(), record.queue_id) {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(raw).ok()?;
+    let info = data.get("json").or_else(|| data.get("info")).unwrap_or(&data);
+    let mut sample = MatchRecord {
+        platform_id: record.platform_id.clone(), game_id: record.game_id,
+        game_creation: record.game_creation, queue_id: record.queue_id, ..Default::default()
+    };
+    for p in info["participants"].as_array()? {
+        let Some(uid) = p["puuid"].as_str() else { continue };
+        if !live.participants.iter().any(|r| r.puuid == uid)
+            || state.denied.contains(uid) || state.privacy.identity_stopped(uid)
+            || !roster::ordinary_id(uid) || !roster::consistent_ids(p, uid)
+            || !profile_source::local_region(p, &live.platform_id) || !player_search::disclosed(p)
+        { continue; }
+        let Some(team_id) = pick::team_key(p).filter(|v| *v > 0) else { continue };
+        sample.participants.push(ParticipantRecord {
+            puuid: uid.into(), team_id, game_id: record.game_id, ..Default::default()
+        });
+    }
+    (sample.participants.len() >= 2).then_some(sample)
+}
+
+#[test]
+fn third_player_proves_both_teams_and_mode_change_revokes_page() {
+    let mut state = history::State::default();
+    let mut live = MatchRecord { game_id:99,platform_id:"HN1".into(),..Default::default() };
+    for uid in ["a","b","c","d"] {
+        live.participants.push(ParticipantRecord{puuid:uid.into(),..Default::default()});
+    }
+    state.publish_roster(&live,vec![]);
+    let raw=br#"{"gameId":17,"participants":[{"puuid":"a","teamId":100},{"puuid":"b","teamId":100},{"puuid":"c","teamId":200},{"puuid":"d","teamId":200},{"puuid":"other","teamId":200}]}"#;
+    let record=checked_rows("HN1","c",raw,true).unwrap();
+    live.queue_id = 2400;
+    state.publish_roster(&live, vec![]);
+    assert_eq!(record.queue_id, 0);
+    assert!(live_evidence(&record,raw,&state).is_none());
+    state.change_mode(true, true);
+    let sample=live_evidence(&record,raw,&state).unwrap();
+    assert_eq!(sample.participants.iter().map(|p| (p.puuid.as_str(),p.team_id)).collect::<Vec<_>>(),[("a",100),("b",100),("c",200),("d",200)]);
+    Arc::make_mut(&mut state.evidence).push(("c".into(),sample));
+    state.fetches.entry(("c".into(),None)).or_default().start();
+    let prior=state.generation;
+    state.change_mode(false, true);
+    assert!(state.generation!=prior && state.fetches.is_empty() && state.evidence.is_empty() && state.roster_view.is_some());
 }

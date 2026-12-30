@@ -369,7 +369,7 @@ fn queued_actions_follow_observed_context() -> Result<()> {
     let initial = ctx.observe(true, "me", "HN1", select, &flow);
     tx.published.store(initial, Ordering::Release);
     for _ in 0..3 {
-        tx.send(Command::Swap(2)).unwrap();
+        tx.tx.send((tx.published.load(Ordering::Acquire), Command::Swap(2))).unwrap();
     }
     let take = |epoch| {
         let (stamp, cmd) = rx.try_recv().unwrap();
@@ -392,7 +392,7 @@ fn queued_actions_follow_observed_context() -> Result<()> {
     ] {
         let stamp = ctx.observe(true, "me", "HN1", select, &flow);
         tx.published.store(stamp, Ordering::Release);
-        tx.send(Command::Swap(2)).unwrap();
+        tx.tx.send((tx.published.load(Ordering::Acquire), Command::Swap(2))).unwrap();
         ctx.observe(online, id, r, p, &flow);
         assert!(take(ctx.observe(true, "me", "HN1", select, &flow)).is_none());
     }
@@ -674,7 +674,7 @@ fn switch_round_trip_and_disabled_actions() -> Result<()> {
 }
 
 #[test]
-fn automatic_swap_requires_enabled_on_both_reads() -> Result<()> {
+fn automatic_swap_uses_current_observation() -> Result<()> {
     let db = Storage::open(":memory:")?;
     let cfg = AutomationConfig {
         grab: true,
@@ -714,7 +714,7 @@ fn automatic_swap_requires_enabled_on_both_reads() -> Result<()> {
                     assert_eq!(flow.draft_session.as_ref(), Some(&c.session));
                 }
             }
-            let expected = if second == Some(true) { vec![target] } else { vec![] };
+            let expected = if first == Some(true) { vec![target] } else { vec![] };
             assert_eq!(*c.swaps.borrow(), expected, "{phase} {first:?} {second:?}");
         }
     }
@@ -722,7 +722,7 @@ fn automatic_swap_requires_enabled_on_both_reads() -> Result<()> {
 }
 
 #[test]
-fn second_read_timeout_blocks_writes_and_retains_selection() -> Result<()> {
+fn session_timeout_blocks_writes_and_retains_selection() -> Result<()> {
     let db = Storage::open(":memory:")?;
     let session = json!({"localPlayerCellId":1,"myTeam":[{"cellId":1,"puuid":"me","championId":7}],
         "benchEnabled":true,"benchChampions":[{"championId":2}]});
@@ -755,7 +755,6 @@ fn second_read_timeout_blocks_writes_and_retains_selection() -> Result<()> {
     let old = flow.selection.clone();
     let mut misses = 0;
     for n in 1..=4 {
-        c.first_session.replace(Some(session.clone()));
         c.timeout = n <= 3;
         c.session["myTeam"][0]["puuid"] = json!("other");
         assert!(

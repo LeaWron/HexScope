@@ -120,8 +120,10 @@ mod backend {
                 );
                 check!(api, DisableTelemetryEvents(env.0));
                 let opt = make!(api, ReleaseSessionOptions, CreateSessionOptions());
-                check!(api, SetIntraOpNumThreads(opt.0, 1));
-                check!(api, SetInterOpNumThreads(opt.0, 1));
+                let threads = std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(4) as i32;
+                check!(api, SetIntraOpNumThreads(opt.0, threads));
                 let session = make!(
                     api,
                     ReleaseSession,

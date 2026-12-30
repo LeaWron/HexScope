@@ -940,6 +940,7 @@ pub(super) fn start(state: &history::Shared) {
                             st.profile_pending = true;
                             drop(st);
                             let _ = tx.send((generation, Command::ProfileReady));
+                            notify_live(&state);
                         } else if !public {
                             drop(st);
                             notify_live(&state);
@@ -1264,7 +1265,7 @@ mod tests {
                 assert!(
                     String::from_utf8_lossy(&buf[..n]).contains(&format!("/player/{id}/SUMMARY"))
                 );
-                let body=json!({"games":[{"gameId":55,"participants":[{"puuid":id,"riotIdGameName":"Synthetic","kills":7,"deaths":2,"assists":11,"win":true}]}]}).to_string();
+                let body=json!({"games":[{"gameId":55,"queueId":2400,"participants":[{"puuid":id,"riotIdGameName":"Synthetic","kills":7,"deaths":2,"assists":11,"win":true}]}]}).to_string();
                 write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

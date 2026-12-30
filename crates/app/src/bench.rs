@@ -21,9 +21,10 @@ impl Dashboard {
         &mut self,
         ui: &mut Ui,
         width: i32,
-        current: Option<i64>,
-        bench: &[i64],
+        draft: &league_bridge::Draft,
     ) {
+        let current = (draft.current > 0).then_some(draft.current);
+        let bench = draft.bench.as_slice();
         let mut ids = bench.to_vec();
         ids.extend(current);
         ids.retain(|i| *i > 0);
@@ -186,10 +187,10 @@ impl Dashboard {
                                     && bench.contains(&id)
                                     && current != Some(id)
                                     && self.bench.contains(&id)
-                                    && let Some(w) = &self.worker
+                                    && self.worker.is_some()
                                     && ui.button("换入游戏").clicked()
                                 {
-                                    let _ = w.commands.send(Command::Swap(id));
+                                    self.send_draft_action(draft, league_bridge::DraftAction::Swap(id));
                                 }
                                 if ui.button("套路").ghost().clicked() {
                                     requested_tip = Some(id);

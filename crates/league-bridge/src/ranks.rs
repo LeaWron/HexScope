@@ -189,15 +189,34 @@ impl Cache {
         Some(uid)
     }
 }
-// Mainland platforms use the same regional SGP host for league and history APIs.
+// League endpoints use the platform host. SUMMARY uses a regional cluster.
+fn league_host(platform: &str) -> Option<String> {
+    let code = platform.trim().to_ascii_uppercase();
+    let shard = match riot_code(&code) {
+        "NA1" => "na", "BR1" => "br", "LA1" => "lan", "LA2" => "las",
+        "OC1" => "oce", "EUW1" => "euw", "TR1" => "tr", "JP1" => "jp",
+        "PBE1" => "pbe",
+        "KR" | "RU" | "PH2" | "SG2" | "TH2" | "TW2" | "VN2" => &code,
+        _ => return sgp_base_url(platform),
+    };
+    Some(format!("https://{}-red.lol.sgp.pvp.net",shard.to_ascii_lowercase()))
+}
+
+#[test]
+fn rank_uses_platform_route() {
+    assert_eq!(league_host("HN1"),sgp_base_url("HN1"));
+    assert_eq!(league_host("NA1").as_deref(),Some("https://na-red.lol.sgp.pvp.net"));
+    assert_eq!(league_host("TW2").as_deref(),Some("https://tw2-red.lol.sgp.pvp.net"));
+    assert_eq!(league_host("unknown"),None);
+}
 fn regional_rank(s: &SessionCache, uid: &str) -> Result<Value> {
     if s.expires_at <= now() || s.sgp_token.is_empty()
-        || player_search::cn_region(&s.platform_id).is_none() || !roster::ordinary_id(uid)
+        || !roster::ordinary_id(uid)
     { return Err("段位会话不可用".into()); }
-    let host = sgp_base_url(&s.platform_id).ok_or("未知区服")?;
+    let host = league_host(&s.platform_id).ok_or("未知区服")?;
     let client = SgpClient::new(s.clone())?;
     let v: Value = client.http.get(format!("{host}/leagues-ledge/v2/rankedStats/puuid/{uid}"))
-        .bearer_auth(&s.sgp_token).send()?.error_for_status()?.json()?;
+        .timeout(Duration::from_secs(3)).bearer_auth(&s.sgp_token).send()?.error_for_status()?.json()?;
     if !profile_source::local_region(&v, &s.platform_id) { return Err("段位区服不匹配".into()); }
     Ok(v)
 }
@@ -240,6 +259,7 @@ impl Loader {
             else {
                 return;
             };
+            let prefer = guard.prefer_sgp;
             let connection = guard.connection;
             let owner = guard.owner.clone();
             let own = owner.as_ref().is_some_and(|(id, _)| id == &uid);
@@ -283,23 +303,25 @@ impl Loader {
                     if !current(&state.lock().unwrap()) {
                         return;
                     }
-                    let mut fallback = false;
-                    let (mut result, mut denied) = fetch(&uid, |path| {
-                        let row = session.read(path).inspect_err(|e| {
-                            fallback = e.downcast_ref::<reqwest::Error>().is_some_and(|e|
-                                e.is_timeout() || e.is_decode() || e.status()
-                                    .is_some_and(|s| s.as_u16() == 404 || s.is_server_error()));
-                        })?;
-                        if !profile_source::local_region(&row, &session.c.platform_id) {
-                            return Err("段位区服不匹配".into());
-                        }
-                        Ok(row)
+                    let (result, denied) = fetch(&uid, |path| {
+                        let local = || -> Result<Value> {
+                            if !current(&state.lock().unwrap()) { return Err("对局已变化".into()); }
+                            let row = session.read(path)?;
+                            if !profile_source::local_region(&row, &session.c.platform_id) {
+                                return Err("段位区服不匹配".into());
+                            }
+                            if prefer || parse(&row) != SoloRank::Unknown { Ok(row) }
+                            else { Err("缺少段位".into()) }
+                        };
+                        let Some(s) = regional.as_ref().filter(|s| s.expires_at > now()
+                            && !s.sgp_token.is_empty() && sgp_base_url(&s.platform_id).is_some()) else { return local() };
+                        routes::first(prefer, || {
+                            if !current(&state.lock().unwrap()) { return Err("对局已变化".into()); }
+                            let row = regional_rank(s, &uid)?;
+                            if prefer && parse(&row) == SoloRank::Unknown { return Err("缺少段位".into()); }
+                            Ok(row)
+                        }, local)
                     });
-                    if (fallback || result == SoloRank::Unknown) && !denied
-                        && let Some(s) = regional && current(&state.lock().unwrap())
-                    {
-                        (result, denied) = fetch(&uid, |_| regional_rank(&s, &uid));
-                    }
                     let mut guard = state.lock().unwrap();
                     if !current(&guard) {
                         return;

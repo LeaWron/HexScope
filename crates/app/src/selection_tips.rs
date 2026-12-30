@@ -286,7 +286,9 @@ fn selection_sheet_clicks() -> Result<()> {
                 let bench = self.0.bench.clone();
                 let current = Some(1);
                 let width = ui.available_width() as i32 - 20;
-                self.0.draft_comparison(ui, width, current, &bench);
+                self.0.draft_comparison(ui, width, &league_bridge::Draft {
+                    game: 1, current: 1, bench: bench.clone(), side: None, team: vec![], cards: vec![],
+                });
                 self.0.draft_tips(ui, current, &bench);
             }
         }

@@ -119,7 +119,7 @@ impl Target {
             Err(FAIL.into())
         }
     }
-    fn read(self, screen: &mut Screen) -> R<(Vec<OcrLine>, bool)> {
+    fn read(self, screen: &mut Screen) -> R<(R<Vec<OcrLine>>, bool)> {
         let [x, y, w, h] = crop(self.w, self.h).ok_or("游戏窗口尺寸不支持")?;
         let top = super::shop_top(self.h);
         let mut pixels = self.region([0, top, self.w, y + h - top])?;
@@ -132,8 +132,12 @@ impl Target {
             pixels.copy_within(start..start + row, i * row);
         }
         pixels.truncate(row * h as usize);
-        let mut lines = screen.pipe.read(w as _, h as _, &pixels)?;
+        let result = screen.pipe.read(w as _, h as _, &pixels);
         self.uncovered()?;
+        let mut lines = match result {
+            Ok(lines) => lines,
+            Err(error) => return Ok((Err(error), shop)),
+        };
         screen.face.update(w as usize, h as usize, &pixels, &lines);
         for l in &mut lines {
             l.x = (x as f32 + l.x * w as f32) / self.w as f32;
@@ -141,7 +145,7 @@ impl Target {
             l.width *= w as f32 / self.w as f32;
             l.height *= h as f32 / self.h as f32;
         }
-        Ok((lines, shop))
+        Ok((Ok(lines), shop))
     }
 }
 
@@ -445,7 +449,7 @@ impl Screen {
             self.clear();
             return Err("识别结果已过期".into());
         }
-        let result = (|| {
+        let result: R<R<Vec<OcrLine>>> = (|| {
             let _dpi = Dpi::enter()?;
             let t = foreground().ok_or(LOST)?;
             if self
@@ -474,19 +478,20 @@ impl Screen {
         if result.is_err() {
             self.clear()
         }
-        result
+        result?
+    }
+    pub fn exact_trio(&self) -> bool {
+        self.pipe.reader.exact_trio()
     }
     /// Full-client fractions and the horizontal matching scale from the same
     /// physical client. Pass the scale unchanged to both matcher and tracker.
     pub fn capture_band(&mut self) -> R<(Vec<OcrLine>, f32)> {
         let lines = self.capture()?;
-        let shop = self.shop.take();
         if self.pipe.reader.missed_titles || (lines.is_empty() && self.face.retained) {
             return Err("未读齐卡名".into());
         }
         let (t, _) = self.target.ok_or(LOST)?;
         let scale = horizontal_scale(t.w, t.h).ok_or(FAIL)?;
-        self.shop = shop;
         Ok((lines, scale))
     }
     pub fn present(&mut self, hints: &[Hint]) -> R<()> {

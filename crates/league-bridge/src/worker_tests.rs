@@ -63,6 +63,9 @@ pub(super) fn endpoint(port: u16, post: bool, path: &str) -> String {
     if path == REGION && !post && port != 0 && port == KIWI_PORT.load(Ordering::Acquire) {
         return format!("http://127.0.0.1:{port}{path}");
     }
+    if path.starts_with("/lol-champ-select/v1/session/bench/swap/") || path == SPELLS || path.starts_with("/lol-match-history/") {
+        return format!("http://127.0.0.1:{port}{path}");
+    }
     let bound = PORT.get().expect("unbound test request");
     assert_eq!(port, bound);
     assert!(matches!(
@@ -750,7 +753,7 @@ fn slow_session_loopback() -> Result<()> {
 }
 
 #[test]
-fn selection_reread_timeout_keeps_roster_and_bench() -> Result<()> {
+fn selection_timeout_keeps_roster_and_bench() -> Result<()> {
     kiwi_polls(false, true)
 }
 
@@ -896,7 +899,7 @@ fn kiwi_polls(slow: bool, verify: bool) -> Result<()> {
                 ("POST",ACCEPT)=>{assert_eq!(index,1);posts+=1;Value::Null},
                 ("GET",SELECT) if index == 3 && !slow && !verify => { status="503 Service Unavailable"; Value::Null },
                 ("GET",FLOW) if index == 3 && slow => { status="503 Service Unavailable"; Value::Null },
-                ("GET",SELECT) if verify && index == 3 && selections == 1 => {
+                ("GET",SELECT) if verify && index == 3 && selections == 0 => {
                     selections += 1;
                     status = "408 Request Timeout";
                     Value::Null
@@ -949,7 +952,7 @@ fn kiwi_polls(slow: bool, verify: bool) -> Result<()> {
                 assert!(worker.state.lock().unwrap().roster_view.is_some());
             }
             if index == 3 {
-                assert_eq!(selections, 2);
+                assert_eq!(selections, 1);
                 assert!(!events.iter().any(|e| matches!(e, BridgeEvent::Live(_) | BridgeEvent::Bench(_))));
                 assert!(worker.state.lock().unwrap().roster_view.is_some());
                 assert!(drafts.try_iter().next().is_none());

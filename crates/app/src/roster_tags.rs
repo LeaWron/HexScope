@@ -1,30 +1,37 @@
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 #[derive(Default)]
-struct RosterTags<'a> {
-    encounters: Map<String, Vec<RosterEncounter<'a>>>,
+struct RosterTags {
+    encounters: Map<String, Vec<RosterEncounter>>,
     together: Map<(String, String), usize>,
     party: Map<String, usize>,
     names: Map<String, String>,
     met: Map<String, &'static str>,
 }
 
-struct RosterEncounter<'a> {
+struct RosterEncounter {
     game_id: i64,
     game_creation: i64,
     result: core_model::ParticipantResult,
-    me: &'a P,
-    other: &'a P,
+    me: P,
+    other: P,
 }
 
-impl<'a> RosterTags<'a> {
-    fn collect(
+impl RosterTags {
+    fn collect<'a>(
         current: &MatchRecord,
         account: &str,
         games: impl IntoIterator<Item = &'a MatchRecord>,
         threshold: usize,
         live: bool,
         result: impl Fn(&P) -> core_model::ParticipantResult,
+    ) -> Self {
+        Self::build(current, account, games, threshold, live, true, result)
+    }
+
+    fn build<'a>(
+        current: &MatchRecord, account: &str, games: impl IntoIterator<Item = &'a MatchRecord>,
+        threshold: usize, live: bool, infer: bool, result: impl Fn(&P) -> core_model::ParticipantResult,
     ) -> Self {
         let mut out = Self::default();
         let mut roster = current.clone();
@@ -97,14 +104,16 @@ impl<'a> RosterTags<'a> {
                 if team_id <= 0 {
                     continue;
                 }
-                sample.participants.push(P {
-                    puuid: id.into(),
-                    team_id,
-                    ..Default::default()
-                });
-                for (&peer, &side) in &players {
-                    if peer > id && side == team_id {
-                        *out.together.entry((id.into(), peer.into())).or_default() += 1;
+                if infer {
+                    sample.participants.push(P {
+                        puuid: id.into(),
+                        team_id,
+                        ..Default::default()
+                    });
+                    for (&peer, &side) in &players {
+                        if peer > id && side == team_id {
+                            *out.together.entry((id.into(), peer.into())).or_default() += 1;
+                        }
                     }
                 }
                 if id != account
@@ -118,12 +127,12 @@ impl<'a> RosterTags<'a> {
                             game_id,
                             game_creation: time,
                             result: result(rows[&(game_id, account)]),
-                            me: rows[&(game_id, account)],
-                            other: rows[&(game_id, id)],
+                            me: rows[&(game_id, account)].clone(),
+                            other: rows[&(game_id, id)].clone(),
                         });
                 }
             }
-            graph.add(&sample);
+            if infer { graph.add(&sample); }
         }
         for (id, games) in &mut out.encounters {
             games.sort_by_key(|e| std::cmp::Reverse((e.game_creation, e.game_id)));
@@ -141,10 +150,32 @@ impl<'a> RosterTags<'a> {
             };
             out.met.insert(id.clone(), text);
         }
-        graph.infer(&mut roster, threshold);
-        out.party = roster_groups(current, &roster);
+        if infer {
+            graph.infer(&mut roster, threshold);
+            out.party = roster_groups(current, &roster);
+        }
         out
     }
+    fn apply_live_party<'a>(&mut self, current: &MatchRecord, evidence: impl Iterator<Item=&'a MatchRecord>, threshold: usize) {
+        let tags = Self::collect(current, "", evidence, threshold, true, |_| core_model::ParticipantResult::Unknown);
+        self.party = tags.party;
+        self.together = tags.together;
+    }
+
+    fn live_relation(&self, player: &str, other: &str, ally: usize, vs: usize) -> Option<String> {
+        let party = self.party.get(player).is_some_and(|group| self.party.get(other) == Some(group));
+        let mut text = match (ally, vs) {
+            (0, 0) => return party.then(|| "可能开黑".into()),
+            (0, _) => format!("对手 {vs}"),
+            (_, 0) => format!("同队 {ally}"),
+            _ => format!("同队 {ally} / 对手 {vs}"),
+        };
+        if party {
+            text.push_str(" 可能开黑");
+        }
+        Some(text)
+    }
+
     fn encounter_tip(&self, app: &Dashboard, id: &str, stats: &Records<'_>) -> TagTip {
         let games = &self.encounters[id];
         let date = |time| {
@@ -193,8 +224,8 @@ impl<'a> RosterTags<'a> {
                     "敌"
                 }
                 .into(),
-                player(e.me),
-                player(e.other),
+                player(&e.me),
+                player(&e.other),
             ]);
         }
         TagTip::Table(summary, rows)
@@ -537,6 +568,48 @@ mod roster_tests {
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn archived_encounters_do_not_imply_live_party() {
+        let ids = &[("a",100),("b",100)];
+        let current = fixture(20, ids);
+        let games: Vec<_> = (1..=3).map(|i| fixture(i,ids)).collect();
+        let mut tags = RosterTags::collect(&current,"a",&games,3,true,|_|core_model::ParticipantResult::Unknown);
+        tags.apply_live_party(&current, std::iter::empty(), 3);
+        assert!(tags.party.is_empty());
+        assert_eq!(tags.live_relation("a","b",3,0).as_deref(), Some("同队 3"));
+    }
+
+    #[test]
+    fn third_party_evidence_reaches_detail_without_local_encounters() {
+        let ids = &[("a",100),("b",100),("c",200)];
+        let current = fixture(20, ids);
+        let games: Vec<_> = (1..=3).map(|i| fixture(i,ids)).collect();
+        let mut tags = RosterTags::default();
+        tags.apply_live_party(&current, games.iter(), 3);
+        assert_eq!(tags.party["a"], tags.party["b"]);
+        assert_eq!(tags.live_relation("a","b",0,0).as_deref(), Some("可能开黑"));
+        assert_eq!(tags.live_relation("a","c",0,0), None);
+    }
+
+    #[test]
+    fn live_party_uses_only_live_samples_and_keeps_both_sides() {
+        let ids = &[("a",100),("b",100),("c",200),("d",200)];
+        let current = fixture(20, ids);
+        let games: Vec<_> = (1..=5).map(|i| fixture(i,ids)).collect();
+        let mut tags = RosterTags::collect(&current,"a",&games,3,true,|_|core_model::ParticipantResult::Unknown);
+        for (n, threshold, expected) in [(0,3,0),(2,3,0),(2,2,4),(3,3,4),(4,5,0),(5,5,4)] {
+            tags.apply_live_party(&current,games.iter().take(n),threshold);
+            assert_eq!(tags.party.len(), expected);
+            assert!(tags.met.contains_key("b"));
+            if expected > 0 {
+                assert_eq!(tags.party["a"],tags.party["b"]);
+                assert_eq!(tags.party["c"],tags.party["d"]);
+                assert_ne!(tags.party["a"],tags.party["c"]);
+                assert_eq!(tags.together[&("a".into(),"b".into())],n);
+            }
         }
     }
 

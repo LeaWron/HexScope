@@ -12,11 +12,11 @@ struct LiveGame<'a> {
     game: &'a MatchRecord,
     temporary: Option<&'a Details>,
 }
-fn merged_games<'a>(
+fn merged_indices<'a>(
     live: &MatchRecord,
     saved: &'a [MatchRecord],
     snapshot: &'a league_bridge::LiveSnapshot,
-) -> Vec<LiveGame<'a>> {
+) -> Vec<usize> {
     let mut seen = std::collections::HashSet::new();
     let mut members = std::collections::HashSet::new();
     let mut games: Vec<_> = saved
@@ -29,7 +29,7 @@ fn merged_games<'a>(
             game: &g.0,
             temporary: Some(&g.1),
         }))
-        .filter(|row| {
+        .enumerate().filter(|(_,row)| {
             let g = row.game;
             core_model::same_platform(&g.platform_id, &live.platform_id)
                 && !g.platform_id.eq_ignore_ascii_case("DEMO")
@@ -47,8 +47,36 @@ fn merged_games<'a>(
                 }
         })
         .collect();
-    games.sort_by_key(|r| std::cmp::Reverse((r.game.game_creation, r.game.game_id)));
-    games
+    games.sort_by_key(|(_,r)| std::cmp::Reverse((r.game.game_creation, r.game.game_id)));
+    games.into_iter().map(|(index,_)| index).collect()
+}
+fn indexed_games<'a>(indices: &[usize], saved: &'a [MatchRecord], snapshot: &'a league_bridge::LiveSnapshot) -> Vec<LiveGame<'a>> {
+    indices.iter().map(|&index| {
+        if let Some(game) = saved.get(index) {
+            LiveGame { game, temporary: None }
+        } else {
+            let row = &snapshot.games[index - saved.len()];
+            LiveGame { game: &row.0, temporary: Some(&row.1) }
+        }
+    }).collect()
+}
+
+#[cfg(test)]
+fn merged_games<'a>(live: &MatchRecord, saved: &'a [MatchRecord], snapshot: &'a league_bridge::LiveSnapshot) -> Vec<LiveGame<'a>> {
+    indexed_games(&merged_indices(live,saved,snapshot),saved,snapshot)
+}
+
+struct Pool {
+    live: MatchRecord,
+    owner: String,
+    saved: usize,
+    threshold: usize,
+    all_modes: bool,
+    count: usize,
+    games: std::sync::Weak<Vec<std::sync::Arc<(MatchRecord,Details)>>>,
+    evidence: std::sync::Weak<Vec<(String,MatchRecord)>>,
+    indices: Vec<usize>,
+    labels: std::cell::RefCell<Option<RosterTags>>,
 }
 fn history_stats(
     hist: &[(LiveGame<'_>, &P)],
@@ -238,6 +266,7 @@ impl Dashboard {
         snapshot: &league_bridge::LiveSnapshot,
         archive: &Records<'_>,
         games: &[LiveGame<'_>],
+        labels: &RosterTags,
         jump: &mut Option<(usize, String)>,
         public_player: &mut Option<P>,
     ) {
@@ -426,26 +455,13 @@ impl Dashboard {
                         }
                     }
                 }
-                if ally + vs > 0 {
+                if let Some(relation) = labels.live_relation(&p.puuid, &other.puuid, ally, vs) {
                     if !heading {
                         ui.text("近期相遇").font_bold();
                         heading = true;
                     }
                     ui.row().items_center().gap(8).children(|ui| {
                         badges.draw(ui, other);
-                        let relation = format!(
-                            "{} {}",
-                            match (ally, vs) {
-                                (0, _) => format!("对手 {vs}"),
-                                (_, 0) => format!("同队 {ally}"),
-                                _ => format!("同队 {ally} / 对手 {vs}"),
-                            },
-                            if ally >= self.min && p.team_id > 0 && other.team_id == p.team_id {
-                                "可能开黑"
-                            } else {
-                                ""
-                            }
-                        );
                         ui.text(&relation).w(182).font_semibold();
                         let label = format!("与 {}", name(other));
                         let (_, person) = ui.row().children_with_response(|ui| {
@@ -997,12 +1013,17 @@ impl Dashboard {
                 }
                 let mut status = vec![match_mode(&live)];
                 if self.automation.history {
-                    status.push(format!("同区近 {} 场 · 所有模式", self.automation.count));
+                    status.push(format!("同区近 {} 场", self.automation.count));
                 } else {
                     status.push("战绩自动加载已关".into());
                 }
                 ui.row().items_center().gap(10).children(|ui| {
                     ui.text(status.join("    /    ")).muted();
+                    if self.automation.history {
+                        let mut mode = usize::from(self.automation.all_modes);
+                        ui.tabs(&mut mode, &[(0,"当前模式"),(1,"全部模式")]);
+                        self.automation.all_modes = mode == 1;
+                    }
                     if let Some(worker) = &self.worker {
                         let retry = seats
                             .iter()
@@ -1024,19 +1045,62 @@ impl Dashboard {
                         }
                     }
                 });
-                let games = if self.automation.history && !self.account.is_empty() {
-                    merged_games(&live, &self.games, snapshot)
-                } else {
-                    Vec::new()
-                };
+                let enabled = self.automation.history && !self.account.is_empty();
+                let games_version = std::sync::Arc::downgrade(&snapshot.games);
+                let evidence_version = std::sync::Arc::downgrade(&snapshot.evidence);
+                let old = self.live_details.borrow().pool.clone();
+                let cached = old.filter(|p| p.live == live && p.owner == self.account
+                    && p.all_modes == self.automation.all_modes && p.threshold == self.min && p.count == self.automation.count
+                    && p.saved == self.games.len() && p.games.ptr_eq(&games_version)
+                    && p.evidence.ptr_eq(&evidence_version));
+                let refresh = cached.is_none();
+                let pool = cached.unwrap_or_else(|| {
+                    let pool = std::rc::Rc::new(Pool {
+                        live: live.clone(), owner: self.account.clone(), threshold: self.min, all_modes: self.automation.all_modes,
+                        count: self.automation.count, saved: self.games.len(), games: games_version,
+                        evidence: evidence_version, labels: Default::default(),
+                        indices: if enabled { merged_indices(&live,&self.games,snapshot) } else { vec![] },
+                    });
+                    self.live_details.borrow_mut().pool = Some(pool.clone());
+                    pool
+                });
+                let all_games = indexed_games(&pool.indices,&self.games,snapshot);
+                let games: Vec<_> = all_games.iter().copied().filter(|r| {
+                    pool.all_modes || live.queue_id <= 0 || r.game.queue_id == live.queue_id
+                }).collect();
                 let records = if self.details.borrow().is_some() {
                     Self::records(&self.db, &self.games, &self.details)
                 } else {
-                    self.prepare_roster(&live, &games);
+                    if refresh { self.prepare_roster(&live, &all_games); }
                     Records::new(std::cell::Ref::map(self.live_details.borrow(), |c| {
                         &c.summary
                     }))
                 };
+                let mut stored = pool.labels.borrow_mut();
+                let labels = stored.get_or_insert_with(|| {
+                    let temporary: std::collections::HashMap<_, _> = all_games.iter()
+                        .filter_map(|row| row.temporary.map(|data| (row.game, data)))
+                        .flat_map(|(game, data)| game.participants.iter().filter(|p| p.puuid == self.account)
+                            .map(move |p| (std::ptr::from_ref(p), data)))
+                        .collect();
+                    let mut labels = RosterTags::build(
+                        &live,
+                        &self.account,
+                        all_games.iter().map(|r| r.game),
+                        self.min,
+                        true, false,
+                        |p| {
+                            temporary.get(&std::ptr::from_ref(p)).map_or_else(
+                                || records.result_of(p),
+                                |data| core_model::participant_result(p, Some(data)),
+                            )
+                        },
+                    );
+                    labels.apply_live_party(&live, snapshot.evidence.iter()
+                        .filter(|(_,g)| enabled && (pool.all_modes || live.queue_id <= 0 || g.queue_id == live.queue_id))
+                        .map(|(_,g)| g), self.min);
+                    labels
+                });
                 if let Some((account, platform, id, who)) = &self.live_focus {
                     if account == &self.account
                         && core_model::same_platform(&platform, &live.platform_id)
@@ -1062,6 +1126,7 @@ impl Dashboard {
                             snapshot,
                             &records,
                             &games,
+                            labels,
                             &mut jump,
                             &mut public_player,
                         );
@@ -1073,24 +1138,6 @@ impl Dashboard {
                     self.live_focus = None;
                 }
                 let badges = self.privacy_badges(&live, BadgeView::Live);
-                let temporary: std::collections::HashMap<_, _> = games.iter()
-                    .filter_map(|row| row.temporary.map(|data| (row.game, data)))
-                    .flat_map(|(game, data)| game.participants.iter().filter(|p| p.puuid == self.account)
-                        .map(move |p| (std::ptr::from_ref(p), data)))
-                    .collect();
-                let mut labels = RosterTags::collect(
-                    &live,
-                    &self.account,
-                    games.iter().map(|r| r.game),
-                    self.min,
-                    true,
-                    |p| {
-                        temporary.get(&std::ptr::from_ref(p)).map_or_else(
-                            || records.result_of(p),
-                            |data| core_model::participant_result(p, Some(data)),
-                        )
-                    },
-                );
                 for (index, p) in live.participants.iter().enumerate() {
                     if labels.party.contains_key(&p.puuid) {
                         labels.names.insert(p.puuid.clone(), self.seat_label(&live, p, seats.get(index), snapshot));
@@ -1912,7 +1959,7 @@ mod live_tests {
                     for p in &self.1.participants[..2] {
                         ui.card().w(398).p(12).gap(6).children(|ui| {
                             self.0.live_card(
-                                ui, &self.1, &badges, None, 420, p, &snapshot, &records, &games,
+                                ui, &self.1, &badges, None, 420, p, &snapshot, &records, &games, &RosterTags::default(),
                                 &mut None, &mut None,
                             );
                         });
@@ -2051,7 +2098,8 @@ mod live_tests {
         click!("返回");
         assert_eq!(app.page, 1);
         let detail = click!("2胜 0负");
-        for token in ["2 连胜", "可能开黑", "复盘 #11"] {
+        assert!(!detail.contains("可能开黑"), "{detail}");
+        for token in ["2 连胜", "同队 2", "复盘 #11"] {
             assert!(detail.contains(token), "{detail}");
         }
         assert!(click!("预览").contains("返回阵容"));
@@ -2108,6 +2156,7 @@ mod live_tests {
 // Keep a partial roster summary separate from the full archive used by review.
 #[derive(Default)]
 pub(super) struct LiveDetails {
+    pool: Option<std::rc::Rc<Pool>>,
     platform: String,
     ids: Vec<i64>,
     summary: Details,

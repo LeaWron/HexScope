@@ -69,6 +69,9 @@ mod unavailable {
         pub fn capture(&mut self) -> Result<Vec<OcrLine>, String> {
             Err(ERROR.into())
         }
+        pub fn exact_trio(&self) -> bool {
+            false
+        }
         pub fn shop_open(&self) -> Option<bool> {
             None
         }

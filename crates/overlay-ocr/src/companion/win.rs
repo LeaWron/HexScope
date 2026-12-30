@@ -24,6 +24,8 @@ unsafe extern "system" {
 }
 #[derive(Default)]
 struct Mail {
+    listener: Option<thread::Thread>,
+    message_thread: u32,
     draft_window: isize,
     size: Option<(i32, i32)>,
     latest: Option<(Instant, Arc<Frame>)>,
@@ -54,6 +56,9 @@ impl Default for Worker {
     }
 }
 impl Worker {
+    pub fn wake_on_event(&self, thread: thread::Thread) {
+        self.mail.lock().unwrap().listener = Some(thread);
+    }
     pub fn set_draft_window(&self, hwnd: isize) {
         self.mail.lock().unwrap().draft_window = hwnd;
     }
@@ -93,6 +98,10 @@ impl Worker {
         m.docked = false;
         m.size = size;
         m.latest = f.map(|a| (Instant::now(), Arc::new(a)));
+        if m.listener.is_some() && m.message_thread != 0 {
+            // A posted message wakes MsgWaitForMultipleObjectsEx for a new game frame.
+            unsafe { PostThreadMessageW(m.message_thread, WM_NULL, 0, 0) };
+        }
     }
     pub fn poll(&self) -> Option<Event> {
         let m = self.mail.lock().unwrap();
@@ -592,6 +601,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
             return;
         }
         PeekMessageW(&mut zeroed(), null_mut(), 0, 0, PM_NOREMOVE);
+        mail.lock().unwrap().message_thread = GetCurrentThreadId();
         let mut game: Option<game::Game> = None;
         let mut ws: Vec<Window> = vec![];
         let mut prev: Option<(Target, Plan)> = None;
@@ -659,6 +669,13 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                 chord = Chord::default();
                 continue;
             };
+            let send = |event| {
+                if tx.send((epoch, event)).is_ok()
+                    && let Some(listener) = &mail.lock().unwrap().listener
+                {
+                    listener.unpark();
+                }
+            };
             let shortcut = |t: Target, folded: bool, chord: &mut Chord, idle: bool| {
                 let keys = if Hud::shortcuts()
                     && f.context != 0
@@ -674,7 +691,7 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                         Hud::toggle_hidden(f.mode)
                     } else if !Hud::hidden(f.mode) {
                         Hud::toggle_fold(f.mode);
-                        let _ = tx.send((epoch, Event::Collapsed(!folded)));
+                        send(Event::Collapsed(!folded));
                     }
                 }
             };
@@ -830,9 +847,6 @@ fn run(mail: Arc<Mutex<Mail>>, tx: mpsc::Sender<(u64, Event)>) {
                 }
                 let Some(view) = f.game_hud.as_ref() else {
                     return game.as_ref().filter(|g| g.dragging()).map(|_| ());
-                };
-                let send = |event| {
-                    let _ = tx.send((epoch, event));
                 };
                 if let Some(g) = &game {
                     for (context, event) in g.drain() {

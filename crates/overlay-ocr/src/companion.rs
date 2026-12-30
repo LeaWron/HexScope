@@ -293,6 +293,13 @@ impl Hud {
     pub fn toggle_hidden(mode: Mode) {
         HIDDEN[mode as usize].fetch_add(1, Ordering::AcqRel);
     }
+    pub fn unfold(mode: Mode) {
+        FOLD[mode as usize].store(false, Ordering::Relaxed);
+    }
+    #[cfg(windows)]
+    pub fn wake_on_event(&self, thread: std::thread::Thread) {
+        self.inner.wake_on_event(thread);
+    }
     pub fn toggle_fold(mode: Mode) {
         FOLD[mode as usize].fetch_xor(true, Ordering::Relaxed);
     }

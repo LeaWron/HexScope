@@ -4,7 +4,7 @@ use std::cell::Cell;
 pub const WHITE: u32 = 0xf3f7ff;
 const MUTED: u32 = 0xb2c5dd;
 const BLUE: u32 = 0x79ccff;
-const GREEN: u32 = 0x5ce3ad;
+pub(super) const GREEN: u32 = 0x5ce3ad;
 const PURPLE: u32 = 0xd07dff;
 const GOLD: u32 = 0xf0b956;
 const CARD: u32 = 0x192940;
@@ -30,6 +30,7 @@ pub enum Paint {
     Text(String, i32, u32, bool),
     Icon(IconPixels, i32),
     Check,
+    ShopDot,
 }
 pub struct Node {
     pub r: Rect,
@@ -153,6 +154,9 @@ impl Scene {
                     _ => PURPLE,
                 },
             )
+        } else if v.shop_open {
+            right -= 16;
+            self.push(rect(right, 13, 10, 10), Paint::ShopDot);
         }
         self.label(rect(54, 0, right - 58, 36), &v.hero_name, 16, WHITE, false);
         if !fold {
@@ -1060,6 +1064,20 @@ mod tests {
             })
             .collect();
         assert_eq!(lines, subtitle);
+    }
+    #[test]
+    fn long_names_keep_shop_indicator_before_round() {
+        for name in ["暗裔剑魔", "灰烬驱魔人"] {
+            let mut scene = Scene::default();
+            scene.header(&GameHudView {
+                hero_name: name.into(),
+                shop_open: true,
+                status_pill: Some(("商店已开".into(), 1)),
+                ..Default::default()
+            }, false, false);
+            let dot = scene.nodes.iter().find(|n| matches!(n.paint, Paint::ShopDot)).unwrap().r;
+            assert!(dot.x >= 54 + 16 * name.chars().count() as i32 && dot.x + dot.w < ROUND.x);
+        }
     }
     #[test]
     fn slots_tabs_and_title() {

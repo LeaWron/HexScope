@@ -380,13 +380,16 @@ impl LcuClient {
         let url = format!("https://127.0.0.1:{}{path}", self.c.port);
         #[cfg(all(test, not(windows)))]
         let url = worker_tests::endpoint(self.c.port, post, path);
-        Ok((if post {
+        let request = (if post {
             self.http.post(url)
         } else {
             self.http.get(url)
         })
-        .basic_auth("riot", Some(&self.c.password))
-        .send()?)
+        .basic_auth("riot", Some(&self.c.password));
+        let request = if path.starts_with("/lol-ranked/") {
+            request.timeout(Duration::from_secs(4))
+        } else { request };
+        Ok(request.send()?)
     }
     pub fn current_summoner(&self) -> Result<Value> {
         Ok(self
@@ -683,6 +686,10 @@ impl SgpClient {
         start: usize,
         count: usize,
     ) -> Result<(Vec<Box<serde_json::value::RawValue>>, bool)> {
+        self.fetch_tagged(puuid, start, count, None)
+    }
+    fn fetch_tagged(&self, puuid: &str, start: usize, count: usize, queue: Option<i64>)
+        -> Result<(Vec<Box<serde_json::value::RawValue>>, bool)> {
         diag::measure(DiagRequest::History, || {
             let s = &self.session;
             if now() >= s.expires_at
@@ -710,10 +717,11 @@ impl SgpClient {
                 games: Vec<Box<serde_json::value::RawValue>>,
             }
             let url = format!("{base}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY");
-            let response = self
-                .http
-                .get(url)
-                .query(&older::params(start, count))
+            let mut request = self.http.get(url).query(&older::params(start, count));
+            if let Some(id) = queue.filter(|q| *q > 0) {
+                request = request.query(&[("tag", format!("q_{id}"))]);
+            }
+            let response = request
                 .bearer_auth(&s.sgp_token)
                 .send()?;
             if response.status().as_u16() == 429 {
@@ -743,6 +751,9 @@ mod display_mode;
 pub use combat::{CombatGap, LiveCombat};
 mod game_names;
 mod game_roster;
+mod routes;
+mod direct;
+use direct::check_write;
 mod history;
 pub mod inventory;
 pub mod older;
@@ -766,6 +777,7 @@ pub struct LiveSnapshot {
     /// Same order as MatchRecord.participants. Returned only for the current frame.
     pub seats: Vec<LiveSeat>,
     pub solo_ranks: std::collections::HashMap<String, SoloRank>,
+    pub evidence: Arc<Vec<(String, MatchRecord)>>,
     pub games: std::sync::Arc<Vec<std::sync::Arc<(MatchRecord, Details)>>>,
     pub locked: bool,
     pub disabled: bool,
@@ -863,6 +875,28 @@ fn lobby_roster(v: &Value, me: &Value, region: &str) -> Option<MatchRecord> {
     Some(live)
 }
 
+fn dispatch_live(ranks: &mut ranks::Loader, jobs: &mpsc::SyncSender<older::Work>,
+    shared: &history::Shared, cfg: &AutomationConfig, active: &Arc<std::sync::atomic::AtomicBool>,
+    c: &LcuClient, s: &SessionCache, live: &MatchRecord, generation: u64, connection: u64) {
+    if live.source != "lobby" {
+        ranks.tick(c, s, shared, generation, live);
+    }
+    for job in live_jobs(shared, cfg, s, live, active, generation, connection) {
+        if live.source == "lobby" && job.player == s.puuid {
+            continue;
+        }
+        let uid = (job.player.clone(), job.lease);
+        let mut state = shared.lock().unwrap();
+        if state.generation != generation || state.cooling_down() {
+            continue;
+        }
+        let fetch = state.fetches.entry(uid).or_default();
+        if fetch.due(now()) && jobs.try_send(older::Work::Auto(job)).is_ok() {
+            fetch.start();
+        }
+    }
+}
+
 fn live_jobs(
     shared: &history::Shared,
     cfg: &AutomationConfig,
@@ -873,14 +907,12 @@ fn live_jobs(
     connection: u64,
 ) -> Vec<history::Job> {
     if !cfg.history
-        || session.expires_at <= now()
-        || session.sgp_token.trim().is_empty()
         || !active.load(Ordering::Acquire)
     {
         return Vec::new();
     }
     let st = shared.lock().unwrap();
-    if st.history_paused
+    if ((session.expires_at <= now() || session.sgp_token.trim().is_empty()) && st.privacy.current().is_none()) || st.history_paused
         || st.cooling_down()
         || st.generation != generation
         || st.connection != connection
@@ -920,7 +952,7 @@ fn live_jobs(
                 count: cfg.count.clamp(1, older::RECENT_SIZE),
                 connection,
                 live: Some(generation),
-                persist: cfg.archive && own,
+                persist: cfg.archive && own && (cfg.all_modes || live.queue_id <= 0) && cfg.prefer_sgp && !session.sgp_token.is_empty(),
             })
         })
         .collect()
@@ -940,6 +972,7 @@ pub enum Command {
     Replay(replay::Request, mpsc::Sender<replay::State>),
     Configure(AutomationConfig),
     ResumeAutomation(u64),
+    #[cfg(test)]
     Swap(i64),
     #[doc(hidden)]
     ProfileReady,
@@ -1096,6 +1129,7 @@ fn verified_draft(
 
 #[derive(Clone)]
 pub struct CommandSender {
+    direct: direct::Lane,
     display: display_mode::Switch,
     pause_epoch: Arc<AtomicU64>,
     draft: DraftFeed,
@@ -1133,6 +1167,7 @@ impl CommandSender {
         (
             Self {
                 tx: Arc::new(tx),
+                direct: Default::default(),
                 pages: None,
                 draft: Default::default(),
                 bench_at: Default::default(),
@@ -1148,6 +1183,10 @@ impl CommandSender {
         )
     }
     pub fn send(&self, cmd: Command) -> std::result::Result<(), mpsc::SendError<Command>> {
+        if matches!(cmd, Command::DraftAction(..)) {
+            self.send_direct(cmd, || {});
+            return Ok(());
+        }
         if let Command::Configure(c) = &cmd {
             self.display.enable(c.borderless);
         }
@@ -1462,6 +1501,7 @@ fn live_tick(
         if !state.scope.as_ref().is_some_and(|(owner, platform, g, _)| {
             owner == id && core_model::same_platform(&platform, &region) && *g == live.game_id
         }) || state.privacy.history_enabled != history_enabled
+            || state.roster_view.as_ref().is_some_and(|(_,old,_)| old.queue_id != live.queue_id)
             || (live.game_id <= 0 && state.privacy.raw_slots != slots)
             || (state.scope.as_ref().is_some_and(|v| v.3.contains(id))
                 && !slots.iter().any(|(_, uid, _)| uid == id))
@@ -2077,6 +2117,7 @@ impl BridgeWorker {
             combat: game_roster::combat_snapshot(&state),
             game_players: game_roster::snapshot(&state),
             seats,
+            evidence: state.evidence.clone(),
             games: state.games.clone(),
             solo_ranks: self.commands.ranks.lock().unwrap().snapshot(&state, m),
             locked: state.locked,
@@ -2147,6 +2188,7 @@ impl BridgeWorker {
         let db = Storage::open(&path)?;
         let mut cfg = AutomationConfig::load(&db)?;
         let (mut commands, rx) = CommandSender::channel();
+        let direct = commands.direct.clone();
         let published = commands.published.clone();
         let pause_epoch = commands.pause_epoch.clone();
         let video = commands.display.clone();
@@ -2156,6 +2198,7 @@ impl BridgeWorker {
         let (tx, events) = mpsc::channel();
         let (jobs, queue) = mpsc::sync_channel::<older::Work>(32);
         let state = history::Shared::default();
+        state.lock().unwrap().prefer_sgp = cfg.prefer_sgp;
         state.lock().unwrap().recent = Some(older::Recent::new(&path));
         let cache = state.clone();
         let updates = tx.clone();
@@ -2223,7 +2266,35 @@ impl BridgeWorker {
             }
         });
         commands.pages = Some(Arc::new(jobs.clone()));
-        state.lock().unwrap().profile_tx = Arc::downgrade(&commands.tx);
+        let (profile_tx, profiles) = mpsc::channel();
+        let profile_tx = Arc::new(profile_tx);
+        state.lock().unwrap().profile_tx = Arc::downgrade(&profile_tx);
+        {
+            let state = state.clone();
+            let updates = tx.clone();
+            let picks = commands.picks.clone();
+            let jobs = jobs.clone();
+            let mut ranks = ranks::Loader::new(commands.ranks.clone());
+            thread::spawn(move || {
+                while let Ok((generation, _)) = profiles.recv() {
+                    let mut st = state.lock().unwrap();
+                    if generation != st.generation || st.history_paused { continue; }
+                    st.profile_pending = false;
+                    let Some((s, cfg, active)) = st.pipeline.clone() else { continue };
+                    let Some(c) = st.privacy.current().cloned() else { continue };
+                    let Some((_,mut live,_)) = st.roster_view.clone() else { continue };
+                    if !active.load(Ordering::Acquire) { continue; }
+                    let connection = st.connection;
+                    let changed = privacy::publish_names(&mut st, &s, &mut live, &picks);
+                    if let Some(frame) = changed {
+                        let _ = updates.send((active.clone(), BridgeEvent::Live((live.clone(),frame))));
+                    }
+                    drop(st);
+                    if changed.is_some() { notify_live(&state); }
+                    dispatch_live(&mut ranks, &jobs, &state, &cfg, &active, &c, &s, &live, generation, connection);
+                }
+            });
+        }
         privacy::start(&state);
         let shared = state.clone();
         let event_tx = Arc::downgrade(&commands.tx);
@@ -2237,6 +2308,7 @@ impl BridgeWorker {
             if let Some(d) = &driver {
                 d.install(&cfg);
             }
+            let profile_sender = profile_tx;
             let mut flow = automation::Flow::default();
             let mut client: Option<LcuClient> = None;
             let mut launch_platform = String::new();
@@ -2362,6 +2434,7 @@ impl BridgeWorker {
                     was_ready && ready.is_none() && !stale,
                 );
                 if stale {
+                    direct.lock().unwrap().bind(None);
                     // Keep the read-only projection. No actions or pending writes
                     // are allowed through an unverified poll.
                     swap = None;
@@ -2412,36 +2485,6 @@ impl BridgeWorker {
                     }
                 }
                 let mut next = vec![];
-                let mut live_request = None;
-                let mut dispatch = |c: &LcuClient,
-                                    s: &SessionCache,
-                                    live: &MatchRecord,
-                                    generation,
-                                    connection,
-                                    sync: &mut i64| {
-                    if live.source != "lobby" {
-                        ranks.tick(c, s, &shared, generation, live);
-                    }
-                    for job in live_jobs(&shared, &cfg, s, live, &active, generation, connection) {
-                        if live.source == "lobby" && job.player == s.puuid {
-                            continue;
-                        }
-                        // This live request also covers the periodic owner archive page.
-                        let archives_page = job.persist && job.count >= 20 && job.player == s.puuid;
-                        let uid = (job.player.clone(), job.lease);
-                        let mut state = shared.lock().unwrap();
-                        if state.generation != generation || state.cooling_down() {
-                            continue;
-                        }
-                        let fetch = state.fetches.entry(uid).or_default();
-                        if fetch.due(now()) && jobs.try_send(older::Work::Auto(job)).is_ok() {
-                            fetch.start();
-                            if archives_page {
-                                *sync = now() + 60000;
-                            }
-                        }
-                    }
-                };
                 if ready.is_none() {
                     events = None;
                 }
@@ -2458,6 +2501,9 @@ impl BridgeWorker {
                 in_progress.store(playing, Ordering::Release);
                 if !playing {
                     picks.lock().unwrap().take();
+                }
+                if !matches!(&ready, Some((_, phase, _)) if phase == "ChampSelect") {
+                    direct.lock().unwrap().bind(None);
                 }
                 if let Some((connected, phase, me)) = ready {
                     if phase == "InProgress" && last != phase {
@@ -2509,6 +2555,7 @@ impl BridgeWorker {
                     c.c.platform_id = region.clone();
                     diag::emit(DiagEvent::Phase(MatchStage::from_phase(&phase)));
                     if changed || !core_model::same_platform(&platform, &region) || !was_ready {
+                        direct.lock().unwrap().bind(None);
                         if let Some(feed) = &events { feed.clear(); }
                         picks.lock().unwrap().take();
                         if !changed && !core_model::same_platform(&platform, &region) {
@@ -2563,8 +2610,7 @@ impl BridgeWorker {
                     }
 
                     let select = phase == "ChampSelect";
-                    // Show the initial roster before token refresh, the second roster
-                    // check and automation. Only authenticated reads reach Flow.
+                    // Reuse the initial preview for roster loading and automation.
                     flow.initial_draft = None;
                     if select && flow.selection.is_none() && let Some(cb) = &listener {
                         let first = c.read("/lol-champ-select/v1/session");
@@ -2582,6 +2628,7 @@ impl BridgeWorker {
                             && active.load(Ordering::Acquire)
                             && draft.lock().unwrap().as_ref().is_some_and(|v| Arc::ptr_eq(v, cb))
                         {
+                            direct.lock().unwrap().bind(Some((c.clone(), preview.game, preview.current)));
                             cb(Some(preview));
                         }
                         flow.initial_draft = Some(first);
@@ -2632,7 +2679,7 @@ impl BridgeWorker {
                     flow.lobby = None;
                     flow.draft_flow = None;
                     flow.draft_read_failed = false;
-                    flow.watch_draft = listener.is_some() || cfg.borderless;
+                    flow.watch_draft = listener.is_some() || cfg.borderless || cfg.bench_quick_swap;
                     flow.draft_session = None;
                     let previous_selection = flow.selection.clone();
                     let actions = automation::Guarded(c, &pause_epoch, resumed);
@@ -2654,6 +2701,13 @@ impl BridgeWorker {
                         &mut next,
                         &mut acted,
                     );
+                    if select && !flow.draft_read_failed && (listener.is_none() || flow.draft_session.is_none()) {
+                        direct.lock().unwrap().bind(flow.draft_session.as_ref().and_then(|s| {
+                            let player = s["myTeam"].as_array()?.iter().find(|p| p["cellId"] == s["localPlayerCellId"])?;
+                            Some((c.clone(), flow.selection.as_ref()?.game_id().unwrap_or_default(),
+                                pick::number(&player["championId"])?))
+                        }));
+                    }
                     const READY_ERROR: &str = "确认请求失败，请在客户端手动确认";
                     if result.is_err() && !actions.paused() {
                         let reason = if matches!(phase.as_str(), "ReadyCheck" | "Matchmaking") {
@@ -2728,6 +2782,7 @@ impl BridgeWorker {
                             draft_context.owner.clone_from(&id);
                         }
                         if let Some(d) = &data {
+                            direct.lock().unwrap().bind(Some((c.clone(), d.game, d.current)));
                             diag::emit(DiagEvent::Draft {
                                 team: d.team.len(),
                                 bench: d.bench.len(),
@@ -2739,10 +2794,14 @@ impl BridgeWorker {
                                 && let Some(value) = data.as_ref()
                             {
                                 let (callbacks, current, token) = (draft.clone(), cb.clone(), active.clone());
+                                let (lane, client) = (direct.clone(), c.clone());
                                 feed.bind(draft_context.clone(), Arc::new(move |value| {
                                     if token.load(Ordering::Acquire)
                                         && callbacks.lock().unwrap().as_ref().is_some_and(|cb| Arc::ptr_eq(cb, &current))
-                                    { current(value); }
+                                    {
+                                        lane.lock().unwrap().bind(value.as_ref().map(|d| (client.clone(), d.game, d.current)));
+                                        current(value);
+                                    }
                                 }), value.clone());
                             } else {
                                 if let Some(feed) = &events { feed.clear(); }
@@ -2783,8 +2842,7 @@ impl BridgeWorker {
                         privacy.sustain(&live, denied, false);
                         let (generation, connection) = (st.generation, st.connection);
                         drop(st);
-                        dispatch(c, &s, &live, generation, connection, &mut sync);
-                        live_request = Some((s, generation, connection, live));
+                        dispatch_live(&mut ranks, &jobs, &shared, &cfg, &active, c, &s, &live, generation, connection);
                     }
                     if select
                         && previous_selection.is_some()
@@ -2803,6 +2861,12 @@ impl BridgeWorker {
                         prefetched.unwrap_or_else(|| c.read(path))
                             .inspect_err(|e| temporary = temporary_read(e.as_ref())).ok()
                     });
+                    if select && let Some(selection) = game.as_mut()
+                        && automation::queue_id(selection, &Value::Null).is_none()
+                        && let Some(queue) = automation::queue_id(&Value::Null, &draft_context.flow)
+                    {
+                        selection["queueId"] = queue.into();
+                    }
                     let mut pick_at = poll_at;
                     let mut me = me;
                     if phase == "InProgress" && game.is_some() && poll_at.elapsed() >= SLOW_POLL {
@@ -2875,7 +2939,7 @@ impl BridgeWorker {
                         }) && let Some(game) = game.as_ref()
                             && active.load(Ordering::Acquire)
                         {
-                            let (live, generation, connection, frame, reset) = live_tick(
+                            let (live, generation, _connection, frame, reset) = live_tick(
                                 &shared,
                                 c,
                                 &s,
@@ -2897,11 +2961,16 @@ impl BridgeWorker {
                                     changed_connection: false,
                                 });
                             }
-                            if cfg.history {
-                                dispatch(c, &s, &live, generation, connection, &mut sync);
-                                live_request = Some((s, generation, connection, live.clone()));
+                            {
+                                let mut st = shared.lock().unwrap();
+                                if st.generation == generation && st.roster_view.as_ref().is_some_and(|v| v.0 == frame) {
+                                    st.pipeline = cfg.history.then(|| (s.clone(), cfg.clone(), active.clone()));
+                                    emit(BridgeEvent::Live((live.clone(), frame)));
+                                    if cfg.history {
+                                        let _ = profile_sender.send((generation, Command::ProfileReady));
+                                    }
+                                }
                             }
-                            emit(BridgeEvent::Live((live, frame)));
                             if notified_frame != Some(frame) {
                                 notified_frame = Some(frame);
                                 notify_live(&shared);
@@ -3053,36 +3122,6 @@ impl BridgeWorker {
                             }
                             break Err(mpsc::RecvTimeoutError::Timeout);
                         }
-                        Ok((generation, Command::ProfileReady)) => {
-                            let mut st = shared.lock().unwrap();
-                            if st.generation != generation {
-                                continue;
-                            }
-                            st.profile_pending = false;
-                            if let Some((s, g, connection, live)) = &mut live_request
-                                && *g == generation
-                                && *connection == st.connection
-                                && active.load(Ordering::Acquire)
-                                && let Some(c) = client.as_ref()
-                                && st
-                                    .privacy
-                                    .current()
-                                    .is_some_and(|bound| Arc::ptr_eq(&bound.active, &c.active))
-                            {
-                                let changed = if live.source == "lobby" {
-                                    None
-                                } else {
-                                    privacy::publish_names(&mut st, s, live, &picks)
-                                };
-                                drop(st);
-                                if let Some(frame) = changed {
-                                    emit(BridgeEvent::Live((live.clone(), frame)));
-                                    notified_frame = Some(frame);
-                                    notify_live(&shared);
-                                }
-                                dispatch(c, s, live, generation, *connection, &mut sync);
-                            }
-                        }
                         Err(mpsc::RecvTimeoutError::Timeout)
                             if !left.is_zero() && active.load(Ordering::Acquire) =>
                         {
@@ -3105,6 +3144,7 @@ impl BridgeWorker {
                             }
                         }
                         Some(Command::Configure(v)) => {
+                            shared.lock().unwrap().prefer_sgp = v.prefer_sgp;
                             if (cfg.history, cfg.archive) == (v.history, v.archive) {
                                 // Resizing the sample does not revoke the roster or the loaded rows.
                                 if v.history && v.count > cfg.count {
@@ -3135,16 +3175,6 @@ impl BridgeWorker {
                                 shared.lock().unwrap().enabling = false;
                             }
                             cfg = v;
-                        }
-                        Some(Command::DraftAction(game, hero, action, reply)) => {
-                            if flow.selection.is_some() {
-                                flow.request = Some((game, hero, action, reply));
-                            } else {
-                                let _ = reply.send(DraftResult::Stale);
-                            }
-                        }
-                        Some(Command::Swap(id)) if flow.selection.is_some() && !flow.blocked => {
-                            swap = Some(id)
                         }
                         _ => {}
                     },

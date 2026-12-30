@@ -34,6 +34,7 @@ impl ManualActions {
         if self.pending.iter().any(|(a, _)| *a == action) {
             return;
         }
+        self.pending.retain(|(a, _)| std::mem::discriminant(a) != std::mem::discriminant(&action));
         self.failure = None;
         let (tx, rx) = mpsc::channel();
         if send(league_bridge::Command::DraftAction(scope.0, scope.1, action, tx)) {
@@ -58,14 +59,22 @@ fn manual_clicks_retry_and_change_game() {
         state.submit(scope, action, |_| panic!("重复发送"));
     }
     assert_eq!(replies.len(), 3);
-    replies[0].send(DraftResult::Failed("拒绝换入".into())).unwrap();
+    replies[1].send(DraftResult::Failed("拒绝换入".into())).unwrap();
+    assert!(replies[0].send(DraftResult::Stale).is_err());
     state.poll(Some(scope));
     assert_eq!(state.failure.as_ref().unwrap().1, "拒绝换入");
     state.submit(scope, DraftAction::Swap(2), |_| false);
     assert_eq!(state.failure.as_ref().unwrap().1, "客户端连接已断开");
     state.poll(Some((2, 77)));
     assert!(state.pending.is_empty() && state.failure.is_none());
-    assert!(replies[1].send(DraftResult::Stale).is_err());
+    assert!(replies[2].send(DraftResult::Stale).is_err());
+    state.submit(scope, DraftAction::Swap(3), |cmd| {
+        let league_bridge::Command::DraftAction(1, 77, _, tx) = cmd else { panic!() };
+        tx.send(DraftResult::Stale).unwrap();
+        true
+    });
+    state.poll(Some(scope));
+    assert_eq!(state.failure.unwrap().1, "选人已变化，请重新选择");
 }
 #[cfg(windows)]
 use cpui::Window;
@@ -466,9 +475,13 @@ impl Dashboard {
         self.render_draft(ui, &cache.1, data.as_ref());
         self.draft.cache = Some(cache);
     }
-    fn send_draft_action(&self, draft: &Draft, action: league_bridge::DraftAction) {
+    pub(crate) fn send_draft_action(&self, draft: &Draft, action: league_bridge::DraftAction) {
         self.draft.manual.borrow_mut().submit((draft.game, draft.current), action, |cmd| {
-            self.worker.as_ref().is_some_and(|w| w.commands.send(cmd).is_ok())
+            self.worker.as_ref().is_some_and(|w| {
+                let feed = self.draft.feed.clone();
+                w.commands.send_direct(cmd, move || feed.notify());
+                true
+            })
         });
     }
 
@@ -632,12 +645,7 @@ impl Dashboard {
                 {
                     ui.scroll().fill().pr(10).gap(8).children(|ui| {
                         let width = ui.available_width() as i32;
-                        self.draft_comparison(
-                            ui,
-                            width,
-                            (d.current > 0).then_some(d.current),
-                            &d.bench,
-                        );
+                        self.draft_comparison(ui, width, d);
                     });
                     return;
                 }

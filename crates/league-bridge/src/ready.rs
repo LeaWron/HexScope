@@ -40,6 +40,8 @@ impl AutomationConfig {
     pub(super) fn decode(raw: &str) -> Result<Self> {
         let mut cfg: Self = serde_json::from_str(raw)?;
         let old: Value = serde_json::from_str(raw)?;
+        if old.get("prefer_sgp").is_none() && cfg.threshold <= 2 { cfg.threshold = 3; }
+        cfg.threshold = cfg.threshold.clamp(2, 10);
         // The old default and an explicit 20 had identical serialized values.
         if old.get("recent_count").is_none() && matches!(cfg.count, 0 | 20) {
             cfg.count = older::RECENT_SIZE;

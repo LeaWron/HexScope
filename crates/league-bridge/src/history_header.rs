@@ -135,7 +135,7 @@ impl BridgeWorker {
             return Err(Hidden);
         }
         let ctx = Session {
-            summary: Default::default(),
+            missing_lcu_route: Default::default(),
             cancelled: Default::default(),
             queue: Default::default(),
             state: self.state.clone(),

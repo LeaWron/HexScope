@@ -219,17 +219,17 @@ struct Reader {
 impl Reader {
     #[cfg(test)]
     fn read(&mut self, now: Duration, lines: Result<Vec<OcrLine>, String>) -> Option<&[Choice]> {
-        self.read_band(now, lines.map(|v| (v, 1.)))
+        self.read_band(now, lines.map(|v| (v, 1., false)))
     }
     fn read_band(
         &mut self,
         now: Duration,
-        lines: Result<(Vec<OcrLine>, f32), String>,
+        lines: Result<(Vec<OcrLine>, f32, bool), String>,
     ) -> Option<&[Choice]> {
         self.view.evidence = Default::default();
         self.view.last_ids.clear();
-        let (frame, scale) = match lines {
-            Ok((lines, scale)) => {
+        let (frame, scale, exact) = match lines {
+            Ok((lines, scale, exact)) => {
                 let result = self.matcher.classify(&lines, scale);
                 let unknown = matches!(result, Err(Rejection::UnknownTitle));
                 let cards = result.ok();
@@ -254,7 +254,14 @@ impl Reader {
                     self.view.last_issue = Some(issue);
                     issue
                 };
-                (cards, scale)
+                (cards, scale, exact)
+            }
+            Err(err) if err == "未读齐卡名" => {
+                self.view.status = "已定位选卡，未读齐卡名";
+                self.view.last_issue = Some(self.view.status);
+                let cards = self.tracker.miss(now)?;
+                self.view.last_ids = cards.iter().map(|c| c.id).collect();
+                return Some(cards);
             }
             Err(err) => {
                 self.tracker.reset();
@@ -264,7 +271,6 @@ impl Reader {
                     "客户区截图失败" => "截图失败，请移开遮挡或切换无边框",
                     "游戏画面不可用" => "截图失败，画面过暗，请切换无边框",
                     "游戏窗口尺寸不支持" => "截图失败，请调整游戏分辨率",
-                    "未读齐卡名" => "已定位选卡，未读齐卡名",
                     "缺少识别运行库，请手动修复安装" => {
                         "识别不可用，缺少运行库，请修复安装或手动补录"
                     }
@@ -287,8 +293,12 @@ impl Reader {
                 return None;
             }
         };
-        let cards = self.tracker.update_scaled(now, frame, scale)?;
+        let incomplete = frame.as_ref().is_none_or(|row| row.iter().any(|c| c.id == 0));
+        let cards = self.tracker.update_scaled(now, frame, scale, exact)?;
         self.view.last_ids = cards.iter().map(|c| c.id).collect();
+        if incomplete && !self.view.last_ids.contains(&0) {
+            return Some(cards);
+        }
         self.view.last_issue = None;
         self.view.status = if self.view.last_ids.contains(&0) {
             "部分识别"
@@ -428,6 +438,7 @@ impl Work {
                             return Err("未检测到前台游戏窗口".into());
                         }
 
+                        session.transition(win);
                         session.revision
                     };
                     let previous = sample.replace(win.map(|w| (Instant::now(), w, rev)));
@@ -445,8 +456,7 @@ impl Work {
                         session.observe_shop(None);
                         return Err("识别结果已过期".into());
                     }
-                    session.observe_shop(lines.as_ref().ok().and(screen.shop_open()));
-                    lines
+                    session.observe_band(screen.shop_open(), lines, screen.exact_trio())
                 },
                 |screen, bars| match bars {
                     Some(bars) => {
@@ -497,7 +507,14 @@ impl Work {
                                 ..Default::default()
                             };
                         }
-                        *job.view.lock().unwrap() = next;
+                        let mut view = job.view.lock().unwrap();
+                        if view.status != next.status
+                            || view.last_issue != next.last_issue
+                            || view.last_ids != next.last_ids
+                        {
+                            session.wake_hud();
+                        }
+                        *view = next;
                     }
                 },
             );
@@ -505,19 +522,15 @@ impl Work {
     }
 }
 
-fn poll_delay(status: &str, elapsed: Duration) -> Duration {
-    if status.starts_with("识别不可用") {
-        Duration::from_millis(1600)
-    } else {
-        Duration::from_millis(80).saturating_sub(elapsed)
-    }
+// Shop edges still need the normal capture cadence when the OCR engine fails.
+fn poll_delay(elapsed: Duration) -> Duration {
+    Duration::from_millis(80).saturating_sub(elapsed)
 }
 
 #[test]
 fn polling_includes_capture_time() {
-    assert_eq!(poll_delay("等待新画面", Duration::from_millis(30)).as_millis(), 50);
-    assert!(poll_delay("识别中", Duration::from_millis(90)).is_zero());
-    assert_eq!(poll_delay("识别不可用", Duration::ZERO).as_millis(), 1600);
+    assert_eq!(poll_delay(Duration::from_millis(30)).as_millis(), 50);
+    assert!(poll_delay(Duration::from_millis(90)).is_zero());
 }
 
 fn poll<S>(
@@ -525,7 +538,7 @@ fn poll<S>(
     mut reader: Reader,
     mut labels: impl FnMut(&[Choice]) -> Vec<Hint>,
     valid: impl Fn() -> bool,
-    mut capture: impl FnMut(&mut S) -> Result<(Vec<OcrLine>, f32), String>,
+    mut capture: impl FnMut(&mut S) -> Result<(Vec<OcrLine>, f32, bool), String>,
     mut render: impl FnMut(&mut S, Option<&[Hint]>) -> bool,
     mut publish: impl FnMut(&View),
 ) {
@@ -558,7 +571,7 @@ fn poll<S>(
             break;
         }
         publish(&reader.view);
-        let mut delay = poll_delay(reader.view.status, start.elapsed() - at);
+        let mut delay = poll_delay(start.elapsed() - at);
         while !delay.is_zero() {
             let slice = delay.min(Duration::from_millis(40));
             std::thread::sleep(slice);
@@ -1188,7 +1201,7 @@ mod tests {
         let mut frame = |lines: &[OcrLine], factor| {
             now += Duration::from_millis(300);
             let cards = reader
-                .read_band(now, Ok((lines.to_vec(), factor)))
+                .read_band(now, Ok((lines.to_vec(), factor, false)))
                 .map(|row| row.to_vec());
             (cards, reader.view.status, reader.view.last_issue)
         };
@@ -1326,7 +1339,7 @@ mod tests {
                                 },
                                 |cards| hints(&h, &d, cards),
                                 || alive.get(),
-                                |_| frames.next().unwrap().map(|v| (v, 1.)),
+                                |_| frames.next().unwrap().map(|v| (v, 1., false)),
                                 |out, bars| {
                                     out.push(bars.map(|b| {
                                         b.iter().map(|x| x.text.clone()).collect::<Vec<_>>()
@@ -1607,7 +1620,8 @@ fn shop_recording() {
         .chain((0..58).map(|n| {
             (format!("video5/frames/t_{:04}s.png", 10 * n), matches!(n, 17 | 24 | 25))
         }))
-        .chain([("hud_mock/shop_open.png".into(), true)]);
+        .chain([("hud_mock/shop_open.png".into(), true)])
+        .chain([80, 90, 95, 150].map(|n| (format!("video6/frames/t_{n:04}s.png"), true)));
     for (path, expected) in frames {
         let file = root.join(path);
         let b = cpui::Bitmap::from_png(&std::fs::read(&file).unwrap()).unwrap();
@@ -1622,8 +1636,8 @@ fn shop_recording() {
         hits += u32::from(open);
         assert_eq!(open, expected, "{}", file.display());
     }
-    assert_eq!(count, 208);
-    assert_eq!(hits, 7);
+    assert_eq!(count, 212);
+    assert_eq!(hits, 11);
     println!(
         "{count} frames, {hits} shops, mean {:?}, max {worst:?}",
         total / count

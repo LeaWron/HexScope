@@ -215,11 +215,15 @@ const TTL: Duration = overlay_ocr::CHOICE_TTL;
 pub(crate) struct Tracker {
     last: Option<(Duration, Vec<Choice>)>,
     confirmed: bool,
+    missed: bool,
     scale: f32,
 }
 impl Tracker {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+    pub(crate) fn miss(&mut self, now: Duration) -> Option<&[Choice]> {
+        self.update_scaled(now, None, self.scale, false)
     }
     /// Call on timer ticks too. None means clear immediately.
     pub(crate) fn visible(&mut self, now: Duration) -> Option<&[Choice]> {
@@ -242,14 +246,35 @@ impl Tracker {
         now: Duration,
         frame: Option<Vec<Choice>>,
     ) -> Option<&[Choice]> {
-        self.update_scaled(now, frame, 1.)
+        self.update_scaled(now, frame, 1., false)
     }
     pub(crate) fn update_scaled(
         &mut self,
         now: Duration,
         frame: Option<Vec<Choice>>,
         scale: f32,
+        exact_trio: bool,
     ) -> Option<&[Choice]> {
+        // A single obscured frame may retain the last complete row. Never
+        // promote it to a fresh observation or extend its timestamp.
+        let obscured = self.confirmed && !self.missed && self.scale == scale
+            && self.last.as_ref().is_some_and(|(at, old)| {
+                now.checked_sub(*at).is_some_and(|d| d < Duration::from_millis(240))
+                    && old.iter().all(|c| c.id > 0)
+                    && frame.as_ref().is_none_or(|row| {
+                        row.len() == old.len() && row.iter().any(|c| c.id == 0)
+                            && row.iter().zip(old).all(|(a, b)| {
+                                (a.id == 0 || a.id == b.id)
+                                    && (a.cx() - b.cx()).abs() <= 0.012 * scale
+                                    && (a.cy() - b.cy()).abs() <= 0.010
+                            })
+                    })
+            });
+        if obscured {
+            self.missed = true;
+            return self.visible(now);
+        }
+        self.missed = false;
         let Some(v) = frame else {
             self.reset();
             return None;
@@ -258,7 +283,11 @@ impl Tracker {
             self.reset();
             return None;
         }
-        self.confirmed = self.last.as_ref().is_some_and(|(at, prev)| {
+        let fast = exact_trio && self.last.is_none() && v.len() == 3
+            && v.iter().all(|c| c.id > 0)
+            && (v[1].cx() - (v[0].cx() + v[2].cx()) / 2.).abs() <= 0.012 * scale
+            && v.iter().all(|c| (c.cy() - v[0].cy()).abs() <= 0.010);
+        self.confirmed = fast || self.last.as_ref().is_some_and(|(at, prev)| {
             self.scale == scale
                 && now > *at
                 && now - *at < CONFIRM_GAP
@@ -335,7 +364,7 @@ mod tests {
                     c.x += shift;
                 }
                 assert_eq!(
-                    t.update_scaled(Duration::from_millis(i as u64 * 300), Some(frame), scale)
+                    t.update_scaled(Duration::from_millis(i as u64 * 300), Some(frame), scale, false)
                         .is_some(),
                     i == 2
                 );
@@ -469,6 +498,18 @@ mod tests {
         assert_eq!(tracker.update(ms(240), matcher.detect(&cards)).unwrap()[1].id, 1);
     }
     #[test]
+    fn exact_trio_and_transient_loss() {
+        let mut t = Tracker::default();
+        let m = Matcher::new(DATA);
+        let r = row(3, 0.2);
+        let ms = Duration::from_millis;
+        assert!(t.update_scaled(ms(0), m.detect(&r), 1., true).is_some());
+        assert!(t.miss(ms(80)).is_some());
+        assert!(t.update(ms(160), m.detect(&r)).is_some());
+        assert!(t.update(ms(240), None).is_some());
+        assert!(t.update(ms(320), None).is_none());
+    }
+    #[test]
     fn refresh() {
         let mut t = Tracker::default();
         let m = Matcher::new(DATA);
@@ -480,7 +521,8 @@ mod tests {
         r[1].text = "紫月".into();
         assert!(t.update(ms(200), m.detect(&r)).is_none());
         assert_eq!(t.update(ms(300), m.detect(&r)).unwrap()[1].id, 1);
-        assert!(t.update(ms(310), None).is_none());
+        assert!(t.update(ms(310), None).is_some());
+        assert!(t.update(ms(390), None).is_none());
         assert!(t.update(ms(400), m.detect(&r)).is_none());
         assert!(t.update(ms(500), m.detect(&r)).is_some());
         t.reset();

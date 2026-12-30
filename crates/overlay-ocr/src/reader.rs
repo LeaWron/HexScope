@@ -37,6 +37,7 @@ struct Hit {
     pixels: Vec<u8>,
     text: String,
     confirmed: bool,
+    exact: bool,
     pass: Pass,
 }
 #[derive(Default)]
@@ -283,13 +284,14 @@ fn tensor(data: &[u8], w: usize, h: usize, pass: Pass) -> Option<(Vec<f32>, usiz
 
 #[cfg(test)]
 fn decode(scores: &[f32], titles: &[String]) -> Result<Option<String>, String> {
-    decode_with_evidence(scores, titles, &mut None)
+    decode_with_evidence(scores, titles, &mut None, &mut false)
 }
 
 fn decode_with_evidence(
     scores: &[f32],
     titles: &[String],
     evidence: &mut Option<String>,
+    exact: &mut bool,
 ) -> Result<Option<String>, String> {
     if scores.is_empty() || scores.len() % N != 0 || scores.len() > N * 128 || KEYS.len() != N {
         return Err("invalid PP-OCRv5 output shape".into());
@@ -298,6 +300,7 @@ fn decode_with_evidence(
     let mut options = Vec::new();
     let mut ambiguous = 0;
     let mut strict = true;
+    let mut strong_glyphs = true;
     for row in scores.chunks_exact(N) {
         let (mut id, mut best, mut runner, mut second, mut third) = (0, 0., 0, 0., 0.);
         for (i, &v) in row.iter().enumerate() {
@@ -338,6 +341,7 @@ fn decode_with_evidence(
                     runner = 0;
                 }
             }
+            strong_glyphs &= best >= 0.80;
             strict &= best >= 0.55 && best - second >= 0.22;
             if !titles.is_empty() {
                 let alternate = if best >= 0.95 {
@@ -385,6 +389,7 @@ fn decode_with_evidence(
     let normalized = title_key(s);
     let s = normalized.as_str();
     if titles.iter().any(|t| t == s) {
+        *exact = strong_glyphs && sum >= 0.95 * count as f32;
         return Ok(Some(normalized));
     }
     // A trailing mark can be dropped or added by the model. Exact titles
@@ -424,6 +429,9 @@ fn decode_with_evidence(
 }
 
 impl Reader {
+    pub(crate) fn exact_trio(&self) -> bool {
+        self.hits.len() == 3 && self.hits.iter().all(|h| h.exact)
+    }
     pub(crate) fn set_titles(&mut self, titles: &[String]) {
         self.reset();
         self.titles = titles.iter().map(|s| title_key(s)).collect()
@@ -472,7 +480,9 @@ impl Reader {
                             && o.pass == pass
                             && o.pixels == pixels
                     });
+                    let mut exact = false;
                     let text = if let Some(o) = prior.filter(|o| o.confirmed) {
+                        exact = o.exact;
                         o.text.clone()
                     } else {
                         // Six-pixel strokes lose their antialiasing under gamma 3.
@@ -485,25 +495,27 @@ impl Reader {
                             return Err("unexpected PP-OCRv5 sequence length".into());
                         }
                         let mut evidence = None;
-                        let Some(s) = decode_with_evidence(&scores, &self.titles, &mut evidence)?
+                        let Some(s) = decode_with_evidence(&scores, &self.titles, &mut evidence, &mut exact)?
                         else {
                             *weak = evidence.map(|text| Hit {
                                 area: p,
                                 pixels,
                                 text,
                                 confirmed: false,
+                                exact: false,
                                 pass,
                             });
                             return Ok(None);
                         };
                         s
                     };
-                    let confirmed = prior.is_some_and(|o| o.text == text);
+                    let confirmed = exact || prior.is_some_and(|o| o.text == text);
                     Ok(Some(Hit {
                         area: p,
                         pixels,
                         text,
                         confirmed,
+                        exact,
                         pass,
                     }))
                 };
@@ -569,6 +581,7 @@ impl Reader {
                         text: String::new(),
                         pixels: Vec::new(),
                         confirmed: false,
+                        exact: false,
                         pass: Pass::Normal,
                     },
                 );
@@ -624,7 +637,7 @@ mod tests {
         let weak = |scores: &[f32], names: &[&str]| {
             let mut evidence = None;
             let titles = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-            decode_with_evidence(scores, &titles, &mut evidence).unwrap();
+            decode_with_evidence(scores, &titles, &mut evidence, &mut false).unwrap();
             evidence
         };
         let title = "春夏秋东";
@@ -638,6 +651,28 @@ mod tests {
         assert_eq!(weak(&scores, &[title]), None);
     }
 
+    #[test]
+    fn weak_glyph_requires_second_frame_even_with_high_mean() {
+        let title = "春夏秋冬天";
+        for (confidence, expected) in [(0.76, false), (0.80, true)] {
+            let mut scores = prediction(title);
+            scores[KEYS.iter().position(|k| *k == "春").unwrap()] = confidence;
+            let mut exact = false;
+            let decoded = decode_with_evidence(&scores, &[title.into()], &mut None, &mut exact).unwrap();
+            assert_eq!(decoded.as_deref(), Some(title));
+            assert_eq!(exact, expected);
+        }
+    }
+
+    #[test]
+    fn fast_path_requires_confident_exact_dictionary_text() {
+        for (text, expected) in [("珠光", true), ("珠光!", false), ("未知", false)] {
+            let mut exact = false;
+            decode_with_evidence(&prediction(text), &["珠光".into()], &mut None, &mut exact).unwrap();
+            assert_eq!(exact, expected);
+        }
+        assert!(!Reader::default().exact_trio());
+    }
     #[test]
     fn dictionary_and_ctc() {
         assert_eq!(KEYS.len(), N);
@@ -809,7 +844,8 @@ mod tests {
                         .all(|x| matches!(x.text.as_str(), "升级耀光" | "利刃华尔兹"))
                 );
             }
-            assert_eq!(calls, 2 * n);
+            assert_eq!(calls, n);
+            assert_eq!(reader.exact_trio(), n == 3);
             assert!(!reader.missed_titles);
             reader.reset();
             // One unreadable card, in any position, retries that slot only.
@@ -821,7 +857,7 @@ mod tests {
                         .read(&pixels, w as u32, h as u32, |_, width| {
                             let mut reply = if count == gap {
                                 vec![]
-                            } else if count == n || count == n + 1 + gap {
+                            } else if count == n {
                                 prediction("升级:耀光")
                             } else {
                                 prediction("利刃华尔兹")
@@ -835,7 +871,7 @@ mod tests {
                     assert_eq!(recovered[gap].text, "升级耀光");
                     assert_eq!(recovered.iter().filter(|x| x.text == "升级耀光").count(), 1);
                 }
-                assert_eq!(count, 2 * n + 1);
+                assert_eq!(count, n + 1);
             }
             reader.reset();
             // The first two names both need a different crop. Keep the
@@ -857,17 +893,17 @@ mod tests {
             assert_eq!(recovered.len(), n);
             assert_eq!(recovered[0].text, "升级耀光");
             assert_eq!(recovered[1].text, "利刃华尔兹");
-            // A difficult middle slot retries twice, then confirms using only
+            // A difficult middle slot retries twice, then caches only
             // the successful pass. Stable pixels require no more inference.
             reader.reset();
             let mut count = 0;
-            for expected in [n + 2, 2 * n + 2, 2 * n + 2] {
+            for expected in [n + 2; 3] {
                 let row = reader
                     .read(&pixels, w as u32, h as u32, |_, width| {
                         let mut reply = match count {
                             1 => vec![],
                             i if i == n => vec![],
-                            i if i == n + 1 || i == n + 3 => prediction("升级:耀光"),
+                            i if i == n + 1 => prediction("升级:耀光"),
                             _ => prediction("利刃华尔兹"),
                         };
                         count += 1;

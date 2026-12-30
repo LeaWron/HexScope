@@ -153,6 +153,10 @@ impl Canvas {
                     }
                 })
             }
+            Paint::ShopDot => {
+                let color = super::hud_layout::GREEN;
+                self.panel(r, color, color, r.w / 2, color, false);
+            }
             Paint::Check => {
                 let badge = self.pixels(rect(r.x + r.w - 10, r.y + r.h - 10, 12, 12));
                 self.each(badge, |_, p, x, y| {
@@ -183,6 +187,26 @@ impl Canvas {
         })
     }
 }
+#[test]
+fn shop_dot_is_painted_for_long_names() {
+    for name in ["暗裔剑魔", "灰烬驱魔人"] {
+        let view = GameHudView {
+            hero_name: name.into(),
+            shop_open: true,
+            status_pill: Some(("商店已开".into(), 1)),
+            ..Default::default()
+        };
+        let layout = Layout::new(&view, 1920, 1080, 96, false);
+        let mut canvas = Canvas::new(&layout, GameStyle::default());
+        let dot = layout.fixed.nodes.iter().find(|n| matches!(n.paint, Paint::ShopDot)).unwrap();
+        let d = canvas.pixels(dot.r);
+        let center = ((d.y + d.h / 2) * canvas.w + d.x + d.w / 2) as usize;
+        let before = canvas.data[center];
+        canvas.draw(dot.r, &dot.paint);
+        assert_ne!(canvas.data[center], before);
+    }
+}
+
 #[test]
 fn premultiplied_graphics() {
     let icon = IconPixels {
