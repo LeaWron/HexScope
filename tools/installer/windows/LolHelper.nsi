@@ -24,10 +24,11 @@ VIAddVersionKey "FileDescription" "${PRODUCT} 安装程序"
 VIAddVersionKey "FileVersion" "${APP_VERSION} (build ${BUILD_SEQ})"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 !insertmacro MUI_PAGE_WELCOME
-; Diagnostic builds only. Keep failure reporting a single instruction
-; because the uninstaller uses a relative jump across the error block.
+; Keep CI telemetry out of release installers and uninstallers.
 !ifdef CI_DIAGNOSTIC
 Var ciStep
+Var ciCheck
+Var ciFile
 !define FAILURE "$ciStep"
 !else
 !define FAILURE 1
@@ -35,6 +36,12 @@ Var ciStep
 !macro step code
 !ifdef CI_DIAGNOSTIC
   StrCpy $ciStep ${code}
+  StrCpy $ciCheck section
+!endif
+!macroend
+!macro check name
+!ifdef CI_DIAGNOSTIC
+  StrCpy $ciCheck "${name}"
 !endif
 !macroend
 Var targetHandle
@@ -110,6 +117,27 @@ Var recommended
 Var created
 
 
+!ifdef CI_DIAGNOSTIC
+!macro diagnostic prefix
+Function ${prefix}ReportFailure
+  ReadEnvStr $ciFile HEXSCOPE_PRECHECK_LOG
+  StrCmp $ciFile "" done
+  FileOpen $9 "$ciFile" w
+  IfErrors done
+  FileWriteUTF16LE $9 "step=$ciStep check=$ciCheck commit=$commitPath choice=[$choice] parent=[$parent]$\r$\n"
+  StrCmp $ciCheck section reasonOnly
+  StrCmp $ciCheck restore reasonOnly
+  FileWriteUTF16LE $9 "component=[$R1] leaf=[$leaf] r0=[$0] r1=[$1] r2=[$2] r3=[$3]$\r$\n"
+reasonOnly:
+  FileWriteUTF16LE $9 "reason=$reason$\r$\n"
+  FileClose $9
+done:
+FunctionEnd
+!macroend
+!insertmacro diagnostic ""
+!insertmacro diagnostic "un."
+!endif
+
 Function FinishShow
   System::Call 'user32::SetWindowLongW(p "$mui.FinishPage.Run", i -12, i 1203)'
 FunctionEnd
@@ -161,24 +189,33 @@ FunctionEnd
 
 !macro validateVolume path failure
   StrCpy $reason "请选择本地固定盘的绝对路径，长度不超过 210 个字符。"
+  !insertmacro check length
   StrLen $0 ${path}
   IntCmp $0 210 +1 +1 ${failure}
+  !insertmacro check absolute
   StrCpy $0 ${path} 2 1
   StrCmpS $0 ":\" 0 ${failure}
+  !insertmacro check drive-letter
   StrCpy $0 ${path} 1
   System::Call 'kernel32::FindStringOrdinal(i 0x400000,w "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",i -1,w r0,i 1,i 0) i.r1'
   StrCmp $1 -1 ${failure}
+  !insertmacro check drive-type
   StrCpy $0 ${path} 3
   System::Call 'kernel32::GetDriveTypeW(w r0) i.r1'
   StrCmp $1 3 0 ${failure}
+  !insertmacro check dos-device
   StrCpy $1 ${path} 2
   System::Call 'kernel32::QueryDosDeviceW(w r1, w .r2, i ${NSIS_MAX_STRLEN}) i.r3'
   StrCmp $3 0 ${failure}
+  !insertmacro check device-prefix
   StrCpy $2 $2 8
   StrCmp $2 "\Device\" 0 ${failure}
   StrCpy $reason "磁盘必须支持文件访问权限（如 NTFS）。"
+  !insertmacro check volume-info
   System::Call 'kernel32::GetVolumeInformationW(w r0,p 0,i 0,p 0,p 0,*i .r2,p 0,i 0) i.r1'
-  StrCmp $1 1 0 ${failure}
+  ; BOOL success is any nonzero value.
+  IntCmp $1 0 ${failure}
+  !insertmacro check persistent-acls
   IntOp $2 $2 & 8
   StrCmp $2 8 0 ${failure}
 !macroend
@@ -534,6 +571,7 @@ ok:
 FunctionEnd
 
 Function ${prefix}Validate
+  !insertmacro check registration
   StrCpy $migrate 0
   StrCpy $registrationOK 0
   Call ${prefix}Registration
@@ -547,6 +585,7 @@ Function ${prefix}Validate
   ${If} $previous != ""
   ${AndIf} $explicitPath == 1
     StrCpy $reason "升级参数 /D= 必须与原安装位置一致。"
+    !insertmacro check upgrade-path
     StrCmpS $choice $previous 0 invalid
   ${EndIf}
 !endif
@@ -560,6 +599,7 @@ Function ${prefix}Validate
 component:
   StrCpy $R1 ""
 character:
+  !insertmacro check character
   StrCpy $0 $R0 1
   StrCmp $0 "" endComponent
   StrCpy $R0 $R0 "" 1
@@ -567,36 +607,48 @@ character:
   StrCpy $2 '$\"<>:/|?*'
   System::Call 'kernel32::FindStringOrdinal(i 0x400000,w r2,i -1,w r0,i 1,i 0) i.r1'
   StrCmp $1 -1 0 invalid
-  System::Call 'kernel32::GetStringTypeW(i 1,w r0,i 1,*i .r1)'
+  !insertmacro check character-type
+  System::Call 'kernel32::GetStringTypeW(i 1,w r0,i 1,*i .r1) i.r3'
+  IntCmp $3 0 invalid
   IntOp $1 $1 & 32
   StrCmp $1 0 0 invalid
   StrCpy $R1 "$R1$0"
   Goto character
 separator:
+  !insertmacro check separator
   StrCmp $R0 "" invalid
 endComponent:
+  !insertmacro check component
   StrCmp $R1 "" invalid
   StrCpy $0 $R1 1 -1
   StrCmp $0 "." invalid
   StrCmp $0 " " invalid
-  System::Call 'ntdll::RtlIsDosDeviceName_U(w "$R1") i.r0'
+  !insertmacro check dos-name
+  System::Call 'ntdll::RtlIsDosDeviceName_U(w R1) i.r0'
   StrCmp $0 0 0 invalid
   StrCpy $leaf "HexScope"
   StrCpy $2 $R1 8
   System::Call 'kernel32::CompareStringOrdinal(w r2,i -1,w "HexScope",i -1,i 1) i.r3'
+  !insertmacro check hexscope-prefix
+  IntCmp $3 0 invalid
   StrCmp $3 2 reserved
   StrCpy $leaf "LolHelper"
   StrCpy $0 $leaf
   StrCpy $2 $R1 9
   System::Call 'kernel32::CompareStringOrdinal(w r2,i -1,w r0,i -1,i 1) i.r3'
+  !insertmacro check lolhelper-prefix
+  IntCmp $3 0 invalid
   StrCmp $3 2 0 ancestor
 reserved:
+  !insertmacro check nested-product
   StrCmp $R0 "" dedicated
   StrCpy $reason "请勿在 HexScope 或 LolHelper 专用路径下嵌套安装。"
   Goto invalid
 ancestor:
   StrCpy $parent "$parent\$R1"
+  !insertmacro check windows-directory
   StrCmp $parent $WINDIR notWritable
+  !insertmacro check parent-attributes
   System::Call 'kernel32::GetFileAttributesW(w "$parent") i.r0 ?e'
   Pop $1
   StrCmp $0 -1 missing
@@ -608,11 +660,13 @@ missing:
 newParent:
   StrCmp $commitPath 1 0 advance
   StrCmp $previous "" 0 unsafe
+  !insertmacro check parent-create
   StrCpy $R3 $parent
   Call ${prefix}CreatePrivate
   StrCmp $0 1 0 notWritable
 lockParent:
   StrCmp $commitPath 1 0 advance
+  !insertmacro check parent-pin
   StrCpy $R3 $parent
   Call ${prefix}Pin
   IfErrors unsafe
@@ -625,6 +679,7 @@ unsafe:
   StrCpy $reason "父目录不可访问、不是普通目录或包含重解析点。$\r$\n$parent"
   Goto invalid
 appendLeaf:
+  !insertmacro check append-leaf
   StrCpy $reason "升级或卸载必须指定原安装目录。"
 !if "${prefix}" == ""
   StrCmp $previous "" +2
@@ -640,8 +695,10 @@ appendLeaf:
   IntCmp $0 210 +1 +1 invalid
 dedicated:
   StrCpy $INSTDIR $choice
+  !insertmacro check normalized-path
   StrCmpS $INSTDIR $choice 0 invalid
   ${If} $previous != ""
+    !insertmacro check registered-location
     StrCpy $reason "不支持移到此目录。原安装位置：$\r$\n$previous"
     System::Call 'kernel32::CompareStringOrdinal(w "$previous",i -1,w "$INSTDIR",i -1,i 1) i.r3'
     StrCmp $3 2 inplace
@@ -661,6 +718,7 @@ inplace:
 checkLeaf:
 !endif
   StrCpy $reason "HexScope 或 LolHelper 后仅可加短横线和 1 至 63 个英文字母、数字、短横线或下划线。"
+  !insertmacro check leaf-prefix
   StrCpy $0 "$parent\$leaf"
   StrLen $1 $0
   StrCpy $2 $INSTDIR $1
@@ -668,8 +726,10 @@ checkLeaf:
   ; without taking a substring at the end of the input.
   System::Call 'kernel32::CompareStringOrdinal(w r2, i -1, w r0, i -1, i 1) i.r3'
   StrCmp $3 2 0 invalid
+  !insertmacro check leaf-length
   StrLen $3 $INSTDIR
   IntCmp $3 $1 pathOK invalid +1
+  !insertmacro check suffix
   StrCpy $2 $INSTDIR "" $1
   StrCpy $3 $2 1
   StrCmp $3 "-" 0 invalid
@@ -680,6 +740,7 @@ checkLen:
 pathOKLen:
   StrCpy $4 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 nextChar:
+  !insertmacro check suffix-character
   StrCpy $5 $2 1
   StrCmp $5 "" pathOK
   StrCpy $6 0
@@ -694,6 +755,7 @@ found:
   Goto nextChar
 pathOK:
   StrCpy $reason "所选目录需要管理员权限或无法写入，请改选其他目录。"
+  !insertmacro check target-attributes
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0 ?e'
   Pop $1
 !if "${prefix}" == ""
@@ -718,6 +780,7 @@ occupied:
   IntOp $0 $0 & 0x410
   IntCmp $0 16 +1 invalid invalid
   StrCmp $commitPath 1 0 valid
+  !insertmacro check target-pin
   StrCpy $R3 $previous
   Call ${prefix}Pin
   IfErrors invalid valid
@@ -1074,8 +1137,12 @@ Var restoreFailed
   StrCmp $9 1 +2
   StrCpy $restoreFailed 1
 !macroend
-!macro checkRestore
+!macro checkRestore prefix
   ${If} $restoreFailed == 1
+!ifdef CI_DIAGNOSTIC
+    StrCpy $ciCheck "restore"
+    Call ${prefix}ReportFailure
+!endif
     MessageBox MB_ICONSTOP "部分文件未能恢复。备份位置：$\r$\n$INSTDIR\.lh-stage" /SD IDOK
     SetErrorLevel 2
     Abort
@@ -1640,6 +1707,9 @@ Var oldIcon
 Var oldQuiet
 Section "Install"
   !insertmacro step 10
+!ifdef CI_DIAGNOSTIC
+  StrCpy $commitPath 0
+!endif
   Call Validate
   IfErrors pathError
   StrCpy $commitPath 1
@@ -1647,10 +1717,17 @@ Section "Install"
   Call Validate
   IfErrors 0 validated
 pathError:
+!ifdef CI_DIAGNOSTIC
+  Call ReportFailure
+!endif
   MessageBox MB_ICONSTOP "$reason$\r$\n所选位置：$choice" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
 validated:
+  !insertmacro check section
+!ifdef CI_DIAGNOSTIC
+  StrCpy $reason ""
+!endif
   StrCpy $restoreFailed 0
   StrCpy $created 0
   ${If} $migrate == 1
@@ -1665,6 +1742,10 @@ validated:
     Call CheckUpgrade
     IfErrors 0 accepted
 versionError:
+!ifdef CI_DIAGNOSTIC
+    StrCpy $ciStep 3
+    Call ReportFailure
+!endif
     MessageBox MB_ICONSTOP "无法核实已安装版本，或安装包的版本或构建序号过低。" /SD IDOK
     SetErrorLevel 3
     Abort
@@ -1890,7 +1971,7 @@ failed:
   Delete "$INSTDIR\.lh-stage\Update-${BUILD_SEQ}.exe"
   !insertmacro finishUpdates 1
   !insertmacro files rollback
-  !insertmacro checkRestore
+  !insertmacro checkRestore ""
   !insertmacro files clean
 emptyStage:
   RMDir "$INSTDIR\.lh-stage"
@@ -1901,10 +1982,16 @@ removeEmpty:
   ${EndIf}
   Goto stop
 createFailed:
+!ifdef CI_DIAGNOSTIC
+  Call ReportFailure
+!endif
   MessageBox MB_ICONSTOP "所选目录需要管理员权限或无法写入，请改选其他目录。$\r$\n$INSTDIR" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
 stop:
+!ifdef CI_DIAGNOSTIC
+  Call ReportFailure
+!endif
   StrCmp $registrationOK 1 +4
   MessageBox MB_ICONSTOP "$reason" /SD IDOK
   SetErrorLevel ${FAILURE}
@@ -2048,10 +2135,18 @@ Section "Uninstall"
   StrCpy $commitPath 1
   !insertmacro step 12
   Call un.Validate
-  IfErrors 0 +4
+  IfErrors 0 uninstallValidated
+!ifdef CI_DIAGNOSTIC
+  Call un.ReportFailure
+!endif
   MessageBox MB_ICONSTOP "$reason$\r$\n$choice" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort
+uninstallValidated:
+!ifdef CI_DIAGNOSTIC
+  StrCpy $ciCheck section
+  StrCpy $reason ""
+!endif
   StrCpy $R3 $INSTDIR
   StrCpy $securityKind 16
   StrCpy $securityMode 0
@@ -2121,6 +2216,9 @@ emptyRoot:
 cleanupError:
   MessageBox MB_ICONSTOP "无法清理安装目录，请关闭占用文件的程序后手动清理。$\r$\n$INSTDIR" /SD IDOK
 cleanupFailed:
+!ifdef CI_DIAGNOSTIC
+  Call un.ReportFailure
+!endif
   SetErrorLevel ${FAILURE}
   Abort
 removed:
@@ -2138,9 +2236,12 @@ removed:
 failed:
   !insertmacro finishUpdates 1
   !insertmacro files rollback
-  !insertmacro checkRestore
+  !insertmacro checkRestore "un."
   RMDir "$INSTDIR\.lh-stage"
 stop:
+!ifdef CI_DIAGNOSTIC
+  Call un.ReportFailure
+!endif
   MessageBox MB_ICONSTOP "卸载未完成，请退出 HexScope 并检查安装目录后重试。$\r$\n$INSTDIR" /SD IDOK
   SetErrorLevel ${FAILURE}
   Abort

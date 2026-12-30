@@ -99,7 +99,19 @@ exit 0
     return
 }
 $key = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LolHelper.Archive.x64'
-$root = Join-Path $env:TEMP ("LolHelper-CI-" + [guid]::NewGuid().ToString('N'))
+# Use the same spelling as Shell link targets when TEMP contains an 8.3 alias.
+$tempRoot = [IO.Path]::GetFullPath($env:TEMP)
+$root = Join-Path $tempRoot ("LolHelper-CI-" + [guid]::NewGuid().ToString('N'))
+if ($Precheck) {
+    # The target must be absent. Resolve its existing parent.
+    $directory = [IO.Directory]::GetParent($root)
+    $resolved = (Resolve-Path -LiteralPath $directory.FullName).ProviderPath
+    Write-Host "Precheck TEMP=[$env:TEMP] root=[$root] length=$($root.Length) Resolve-Path(parent)=[$resolved]"
+    while ($directory) {
+        Write-Host "Parent=[$($directory.FullName)] Attributes=$($directory.Attributes) mask=$([int]$directory.Attributes -band 0x410)"
+        $directory = $directory.Parent
+    }
+}
 $name = 'HexScope'
 $legacyName = '峡谷档案（LolHelper）'
 $legacyLinks = 'DesktopDirectory','Programs' | ForEach-Object {
@@ -122,14 +134,33 @@ function Invoke-Setup($Path, [string]$Arguments, [int]$ExpectedExit = 0, [string
     $context = "$Scenario line=$($MyInvocation.ScriptLineNumber) package=$(Split-Path $Path -Leaf) expected=$ExpectedExit"
     Write-Host "Setup $context"
     # NSIS consumes the entire unquoted tail after /D= or _?=, including spaces.
-    $proc = Start-Process -FilePath (Resolve-Path -LiteralPath $Path).Path -ArgumentList $Arguments -PassThru
+    $proc = $null
+    $diagnostic = $null
     try {
+        if ($Precheck) {
+            $diagnostic = [IO.Path]::GetTempFileName()
+            $env:HEXSCOPE_PRECHECK_LOG = $diagnostic
+        }
+        $proc = Start-Process -FilePath (Resolve-Path -LiteralPath $Path).Path -ArgumentList $Arguments -PassThru
         if (!$proc.WaitForExit(180000)) {
             $proc.Kill()
             throw "Timeout $context"
         }
+        if ($Precheck -and $proc.ExitCode) {
+            $detail = [IO.File]::ReadAllText($diagnostic,[Text.Encoding]::Unicode)
+            Write-Host "NSIS exit=$($proc.ExitCode) $detail"
+            if ($Scenario -eq 'nested-path' -and $proc.ExitCode -eq 10) {
+                Assert-Condition ($detail -match 'check=nested-product ') 'Unexpected validation branch for nested path'
+            }
+        }
         Assert-Condition ($proc.ExitCode -eq $ExpectedExit) "Unexpected exit $($proc.ExitCode) for $context"
-    } finally { $proc.Dispose() }
+    } finally {
+        if ($proc) { $proc.Dispose() }
+        if ($Precheck -and $diagnostic) {
+            Remove-Item Env:HEXSCOPE_PRECHECK_LOG
+            [IO.File]::Delete($diagnostic)
+        }
+    }
 }
 # Load only PE resources. Match actual RT_ICON bytes to the project ICO,
 # so a shell fallback icon or a group with dangling IDs cannot pass.
