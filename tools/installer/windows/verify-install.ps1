@@ -1696,29 +1696,47 @@ foreach ($mode in 'quiet','default','purge','linked') {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $confirmed = $false
             $rejected = $false
+            $warningDialog = [IntPtr]::Zero
             while (!$process.WaitForExit(100)) {
-                if ($timer.Elapsed.TotalSeconds -gt 180) { throw "Uninstall timeout $mode" }
+                if ($timer.Elapsed.TotalSeconds -gt 180) {
+                    $texts = foreach ($dialog in [InstallerUI]::Windows($process.Id,[IntPtr]::Zero)) {
+                        [InstallerUI]::Read($process.Id,$dialog)
+                        foreach ($control in [InstallerUI]::Windows($process.Id,$dialog)) {
+                            [InstallerUI]::Read($process.Id,$control)
+                        }
+                    }
+                    throw "Uninstall timeout $mode confirmed=$confirmed rejected=$rejected controls=$($texts -join ' | ')"
+                }
                 foreach ($dialog in [InstallerUI]::Windows($process.Id,[IntPtr]::Zero)) {
                     if (![InstallerUI]::IsWindowEnabled($dialog)) { continue }
                     $warning = $false
-                    $button = $check = [IntPtr]::Zero
+                    $button = $check = $okButton = $fallback = [IntPtr]::Zero
                     foreach ($control in [InstallerUI]::Windows($process.Id,$dialog)) {
                         if ([InstallerUI]::Class($control) -eq 'Static' -and [InstallerUI]::Read($process.Id,$control) -match '路径包含链接') {
                             $warning = $true
                         }
                         if ([InstallerUI]::Class($control) -ne 'Button') { continue }
-                        switch ([InstallerUI]::GetDlgCtrlID($control)) {
+                        $id = [InstallerUI]::GetDlgCtrlID($control)
+                        if ([InstallerUI]::IsWindowEnabled($control)) {
+                            if ([InstallerUI]::Read($process.Id,$control).Replace('&','') -match '^(OK|确定)$') { $okButton = $control }
+                            if ($id -in 1,2) { $fallback = $control }
+                        }
+                        switch ($id) {
                             1204 { $check = $control }
                             1 { $button = $control }
                         }
                     }
-                    if (!$button.ToInt64() -or ![InstallerUI]::IsWindowEnabled($button)) { continue }
                     if ($warning) {
                         Assert-Condition ($mode -eq 'linked' -and $confirmed) 'Unexpected cleanup error'
+                        if ($warningDialog -eq $dialog) { continue }
+                        if (!$okButton.ToInt64()) { $okButton = $fallback }
+                        if (!$okButton.ToInt64()) { continue }
+                        $warningDialog = $dialog
                         $rejected = $true
-                        [InstallerUI]::DismissError($process.Id,$dialog,$button)
+                        [InstallerUI]::DismissError($process.Id,$dialog,$okButton)
                         continue
                     }
+                    if (!$button.ToInt64() -or ![InstallerUI]::IsWindowEnabled($button)) { continue }
                     if (!$confirmed -and $check.ToInt64()) {
                         [InstallerUI]::Choose($process.Id,$check,1204,($mode -in 'purge','linked'),$false)
                         $confirmed = $true
