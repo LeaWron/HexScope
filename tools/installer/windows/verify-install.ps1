@@ -37,6 +37,10 @@ public static class StandardUser {
     [StructLayout(LayoutKind.Sequential)] struct Child { public IntPtr Process,Thread; public int Pid,Tid; }
     [DllImport("advapi32",SetLastError=true)] static extern bool CreateRestrictedToken(IntPtr token,uint flags,int count,ref Group disabled,int n,IntPtr priv,int m,IntPtr restrict,out IntPtr result);
     [DllImport("advapi32",SetLastError=true)] static extern bool SetTokenInformation(IntPtr token,int kind,ref Group value,int size);
+    [DllImport("advapi32",SetLastError=true)] static extern bool SetTokenInformation(IntPtr token,int kind,ref IntPtr value,int size);
+    [DllImport("advapi32",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl,uint revision,out IntPtr sd,IntPtr size);
+    [DllImport("advapi32",SetLastError=true)] static extern bool GetSecurityDescriptorDacl(IntPtr sd,out bool present,out IntPtr dacl,out bool defaulted);
+    [DllImport("kernel32")] static extern IntPtr LocalFree(IntPtr p);
     [DllImport("advapi32",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool CreateProcessAsUser(IntPtr token,string exe,StringBuilder args,IntPtr proc,IntPtr thread,bool inherit,int flags,IntPtr env,string cwd,ref Startup start,out Child child);
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr h,uint ms);
@@ -60,7 +64,14 @@ public static class StandardUser {
             if(!CreateRestrictedToken(source,1,1,ref admin,0,IntPtr.Zero,0,IntPtr.Zero,out token) ||
                !SetTokenInformation(token,4,ref owner,IntPtr.Size) ||
                !SetTokenInformation(token,25,ref medium,Marshal.SizeOf<Group>()+12) ||
-               !CreateProcessAsUser(token,exe,args,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,cwd,ref startup,out var child))
+               !ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;"+user+")",1,out var sd,IntPtr.Zero))
+                throw new Win32Exception();
+            try {
+                if(!GetSecurityDescriptorDacl(sd,out bool present,out var dacl,out _)) throw new Win32Exception();
+                if(!present || dacl==IntPtr.Zero) throw new InvalidOperationException("Missing standard user DACL");
+                if(!SetTokenInformation(token,6 /* TokenDefaultDacl */,ref dacl,IntPtr.Size)) throw new Win32Exception();
+            } finally { LocalFree(sd); }
+            if(!CreateProcessAsUser(token,exe,args,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,cwd,ref startup,out var child))
                 throw new Win32Exception();
             CloseHandle(child.Thread);
             try {
