@@ -304,14 +304,32 @@ function Invoke-InstalledOcr([string]$Stage, [string]$Case = 'installed_cpu') {
     [IO.File]::Copy($OcrHarness,$probeExe,$false)
     try {
         Assert-Digest $probeExe (Get-FileHash -LiteralPath $OcrHarness).Hash
-        Push-Location -LiteralPath $root
+        # The restricted pwsh process may have no console handles.
+        $start = [Diagnostics.ProcessStartInfo]::new($probeExe)
+        $start.WorkingDirectory = $root
+        $start.UseShellExecute = $false
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+        foreach ($arg in '--ignored','--exact',$filter,'--format','pretty') {
+            $start.ArgumentList.Add($arg)
+        }
+        $proc = [Diagnostics.Process]::Start($start)
         try {
-            $lines = & $probeExe --ignored --exact $filter --format pretty
-            if ($LASTEXITCODE -or $lines -cnotcontains "test $filter ... ok" -or
-                !($lines -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-                throw "OCR $Stage failed ($filter) $lines"
+            $proc.StandardInput.Close()
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $proc.WaitForExit()
+            $stdout = $outTask.GetAwaiter().GetResult()
+            $stderr = $errTask.GetAwaiter().GetResult()
+            $lines = $stdout -split '\r?\n'
+            if ($proc.ExitCode -ne 0 -or $lines -cnotcontains "test $filter ... ok" -or
+                !($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+                throw "OCR $Stage failed ($filter) exit=$($proc.ExitCode) stdout=$stdout stderr=$stderr"
             }
-        } finally { Pop-Location }
+        } finally { $proc.Dispose() }
     } finally { [IO.File]::Delete($probeExe) }
     Write-Output "PASS installed OCR $Stage $filter"
 }
