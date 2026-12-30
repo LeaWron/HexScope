@@ -807,7 +807,8 @@ impl SgpClient {
                 }
                 return Err(status.into());
             }
-            let history = response.error_for_status()?.json::<History>()?;
+            let history: History = history_json(response.error_for_status()?)?;
+            if history.games.len() > MAX_HISTORY_ROWS { return Err("战绩数量异常".into()); }
             let end = history.meta.ended(start, history.games.len());
             Ok((history.games, end))
         })
@@ -834,7 +835,7 @@ mod profile_source;
 mod ranks;
 pub use game_names::InGamePlayer;
 mod roster;
-pub use ranks::SoloRank;
+pub use ranks::{RankFields, SoloRank};
 pub use roster::{
     LiveSeat, SeatIdentity, SideCount, public_identity, roster_counts, roster_team_counts,
 };
@@ -900,6 +901,17 @@ fn scope(account: &str, m: &MatchRecord) -> (String, String, i64, Vec<String>) {
     ids.sort_unstable();
     (account.into(), m.platform_id.clone(), m.game_id, ids)
 }
+// Response budget is independent of the requested page size.
+const MAX_HISTORY_ROWS: usize = 4096;
+fn history_json<T: serde::de::DeserializeOwned>(response: reqwest::blocking::Response) -> Result<T> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    response.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES { return Err("战绩数据过大".into()); }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct PageMeta {
@@ -957,7 +969,7 @@ fn dispatch_live(ranks: &mut ranks::Loader, jobs: &mpsc::SyncSender<older::Work>
         }
         let uid = (job.player.clone(), job.lease);
         let mut state = shared.lock().unwrap();
-        if state.generation != generation || state.cooling_down() {
+        if state.generation != generation || state.live_cooling_down() {
             continue;
         }
         let fetch = state.fetches.entry(uid).or_default();
@@ -983,7 +995,7 @@ fn live_jobs(
     }
     let st = shared.lock().unwrap();
     if ((session.expires_at <= now() || session.sgp_token.trim().is_empty()) && st.privacy.current().is_none()) || st.history_paused
-        || st.cooling_down()
+        || st.live_cooling_down()
         || st.generation != generation
         || st.connection != connection
         || st.scope.as_ref() != Some(&scope(&session.puuid, live))
@@ -1090,17 +1102,15 @@ fn temporary_read(error: &(dyn std::error::Error + 'static)) -> bool {
     }) || error.downcast_ref::<std::io::Error>().is_some()
 }
 
-fn retain_draft(misses: &mut u8, read_failed: bool) -> bool {
-    *misses = if read_failed { misses.saturating_add(1) } else { 0 };
-    (1..3).contains(misses)
+fn retain_draft(read_failed: bool, same_scope: bool) -> bool {
+    read_failed && same_scope
 }
 
 #[test]
 fn draft_read_grace() {
-    let mut n = 0;
-    for (failed, retain) in [(true,true),(true,true),(false,false),(true,true),(true,true),(true,false),(true,false)] {
-        assert_eq!(retain_draft(&mut n, failed), retain);
-    }
+    for _ in 0..5 { assert!(retain_draft(true, true)); }
+    assert!(!retain_draft(false, true));
+    assert!(!retain_draft(true, false));
 }
 
 fn verified_draft(
@@ -1110,10 +1120,10 @@ fn verified_draft(
     mut get: impl FnMut(&str) -> Option<Value>,
 ) -> Option<Draft> {
     let team = s["myTeam"].as_array()?;
-    let cell = pick::number(&s["localPlayerCellId"]).filter(|v| *v >= 0)?;
+    let cell = pick::strict_number(&s["localPlayerCellId"]).filter(|v| *v >= 0)?;
     let mut players = team
         .iter()
-        .filter(|p| pick::number(&p["cellId"]) == Some(cell));
+        .filter(|p| pick::strict_number(&p["cellId"]) == Some(cell));
     let local = players.next()?;
     if me.is_empty()
         || players.next().is_some()
@@ -1146,13 +1156,13 @@ fn verified_draft(
         .as_array()
         .into_iter()
         .flatten()
-        .map(|id| pick::number(id).unwrap_or_default())
+        .map(|id| pick::strict_number(id).unwrap_or_default())
         .collect();
     // The independent current-champion resource is display-only. Never
     // infer a swap target or spell write from a partial team snapshot.
-    let current = pick::number(&local["championId"])
+    let current = pick::strict_number(&local["championId"])
         .filter(|id| *id > 0)
-        .or_else(|| pick::number(&get("/lol-champ-select/v1/current-champion")?))
+        .or_else(|| pick::strict_number(&get("/lol-champ-select/v1/current-champion")?))
         .unwrap_or_default();
     let team = team
         .iter()
@@ -1160,7 +1170,7 @@ fn verified_draft(
             if std::ptr::eq(row, local) {
                 (current, true)
             } else {
-                (pick::number(&row["championId"]).unwrap_or_default(), false)
+                (pick::strict_number(&row["championId"]).unwrap_or_default(), false)
             }
         })
         .collect();
@@ -1168,7 +1178,7 @@ fn verified_draft(
         s["benchEnabled"].as_bool(),
         flow["map"]["gameMode"].as_str(),
     ) {
-        (Some(true), Some("KIWI" | "ARAM")) => match pick::number(&local["team"]) {
+        (Some(true), Some("KIWI" | "ARAM")) => match pick::strict_number(&local["team"]) {
             Some(1) => Some(DraftSide::Blue),
             Some(2) => Some(DraftSide::Red),
             _ => None,
@@ -1187,7 +1197,7 @@ fn verified_draft(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|p| pick::number(&p["championId"]).unwrap_or_default())
+                .map(|p| pick::strict_number(&p["championId"]).unwrap_or_default())
                 .collect()
         },
         cards,
@@ -1310,7 +1320,7 @@ fn current_command(stamp: u64, epoch: u64, cmd: Command) -> Option<Command> {
 mod worker_tests;
 const BENCH_TTL: Duration = Duration::from_secs(20);
 
-// None also records that the UI has cleared the last published bench.
+// An expired lease disables actions independently of the last displayed bench.
 fn renew_bench(at: &mut Option<std::time::Instant>, read: std::time::Instant, ids: &[i64]) -> bool {
     let resend = at.is_none() && !ids.is_empty();
     *at = (!ids.is_empty()).then_some(read);
@@ -2048,7 +2058,7 @@ impl BridgeWorker {
                 if owner != account
                     || record != m
                     || f.frame != frame
-                    || (m.queue_id != 0 && !core_model::is_hex_queue(m.queue_id))
+                    || (m.queue_id != 0 && !pick::hex_display(m.queue_id))
                     || (m.game_id != 0 && m.game_id != f.key.2)
                 {
                     return None;
@@ -2074,7 +2084,7 @@ impl BridgeWorker {
         if (state.connection, state.generation) != (f.key.0, f.key.1)
             || f.frame != frame
             || f.roster_ids != (m.game_id, m.queue_id)
-            || (m.queue_id != 0 && !core_model::is_hex_queue(m.queue_id))
+            || (m.queue_id != 0 && !pick::hex_display(m.queue_id))
             || (m.game_id != 0 && m.game_id != f.key.2)
             || !matches_pick_frame(&state, frame)
             || state
@@ -2119,15 +2129,9 @@ impl BridgeWorker {
                 (matches!(event, BridgeEvent::Archived(_)) || active.load(Ordering::Acquire))
                     .then_some(event)
             })
-            .chain(std::iter::from_fn(|| {
-                // Check after draining, including frames where the worker is stalled.
-                let mut at = self.commands.bench_at.lock().unwrap();
-                if at.is_some_and(|t| t.elapsed() >= BENCH_TTL) {
-                    *at = None;
-                    return Some(BridgeEvent::Bench(vec![]));
-                }
-                None
-            }))
+    }
+    pub fn bench_fresh(&self) -> bool {
+        self.commands.bench_at.lock().unwrap().is_some_and(|t| t.elapsed() < BENCH_TTL)
     }
     pub fn match_state(&self) -> (MatchStage, Option<i64>, bool) {
         let c = self.control.lock().unwrap();
@@ -2284,7 +2288,9 @@ impl BridgeWorker {
                     let db = Storage::open(path);
                     let job = match work {
                         older::Work::Session(tx) => {
-                            let _ = tx.send(db.ok().and_then(|db| db.load_valid_session_cache(now()).ok().flatten()));
+                            let result = db.map_err(|_| ReadSource::SessionOpen)
+                                .and_then(|db| db.load_valid_session_cache(now()).map_err(|_| ReadSource::SessionRead));
+                            let _ = tx.send(result);
                             return;
                         }
                         older::Work::Lookup(request) => {
@@ -2397,8 +2403,6 @@ impl BridgeWorker {
             let mut replay_job = None;
             let mut events: Option<events::Feed> = None;
             let mut misses = 0;
-            let mut draft_misses = 0;
-            let mut live_misses = 0;
             let mut reconnect = Reconnect::default();
             loop {
                 let emit_for = |token: &Arc<std::sync::atomic::AtomicBool>, event| {
@@ -2655,7 +2659,7 @@ impl BridgeWorker {
                     };
                     emit(BridgeEvent::Connected(region.clone(), display));
                     if phase != last {
-                        live_misses = 0;
+                        *bench_at.lock().unwrap() = None;
                         picks.lock().unwrap().take();
                         if !bench.is_empty() {
                             bench.clear();
@@ -2699,7 +2703,7 @@ impl BridgeWorker {
                             && active.load(Ordering::Acquire)
                             && draft.lock().unwrap().as_ref().is_some_and(|v| Arc::ptr_eq(v, cb))
                         {
-                            direct.lock().unwrap().bind(Some((c.clone(), preview.game, preview.current)));
+                            direct.lock().unwrap().bind(Some(direct::from_draft(c, &preview)));
                             cb(Some(preview));
                         }
                         flow.initial_draft = Some(first);
@@ -2732,6 +2736,7 @@ impl BridgeWorker {
                     };
                     let cached_session = || {
                         db.load_valid_session_cache(now())
+                            .inspect_err(|_| diag::report(ReadSource::SessionRead, ReadFailure::Storage))
                             .ok()
                             .flatten()
                             .filter(|s| s.puuid == id && core_model::same_platform(&s.platform_id, &region))
@@ -2775,8 +2780,13 @@ impl BridgeWorker {
                     if select && !flow.draft_read_failed && (listener.is_none() || flow.draft_session.is_none()) {
                         direct.lock().unwrap().bind(flow.draft_session.as_ref().and_then(|s| {
                             let player = s["myTeam"].as_array()?.iter().find(|p| p["cellId"] == s["localPlayerCellId"])?;
+                            let mut targets = automation::bench_slots(s);
+                            if s["allowSubsetChampionPicks"] != false && s["timer"]["phase"] != "FINALIZATION" {
+                                targets.extend(s["inventoryDraft"]["subsetChampionIds"].as_array()
+                                    .into_iter().flatten().filter_map(pick::strict_number));
+                            }
                             Some((c.clone(), flow.selection.as_ref()?.game_id().unwrap_or_default(),
-                                pick::number(&player["championId"])?))
+                                pick::strict_number(&player["championId"])?, targets))
                         }));
                     }
                     const READY_ERROR: &str = "确认请求失败，请在客户端手动确认";
@@ -2799,11 +2809,6 @@ impl BridgeWorker {
                         if active.load(Ordering::Acquire) {
                             control.match_stage = MatchStage::Accepted;
                         }
-                    }
-                    if !select || listener.is_none() || changed || !was_ready
-                        || (previous_selection.is_none() && flow.selection.is_some())
-                    {
-                        draft_misses = 0;
                     }
                     if select && effective.borderless && !actions.paused() {
                         video.schedule(
@@ -2847,7 +2852,7 @@ impl BridgeWorker {
                             })
                         });
                         let data = data.filter(|_| valid());
-                        let retain = retain_draft(&mut draft_misses, failed && valid());
+                        let retain = retain_draft(failed, valid() && !changed && was_ready && previous_selection == flow.selection);
                         if let Some(d) = &data && !region.is_empty() && region != "TENCENT" {
                             draft_context.game = d.game;
                             draft_context.owner.clone_from(&id);
@@ -2859,7 +2864,10 @@ impl BridgeWorker {
                                 cards: d.cards.len(),
                             });
                         }
-                        if !retain {
+                        if retain {
+                            direct.lock().unwrap().bind(None);
+                            if let Some(feed) = &events { feed.clear(); }
+                        } else {
                             if let Some(feed) = &events && !draft_context.owner.is_empty()
                                 && let Some(value) = data.as_ref()
                             {
@@ -2869,13 +2877,13 @@ impl BridgeWorker {
                                     if token.load(Ordering::Acquire)
                                         && callbacks.lock().unwrap().as_ref().is_some_and(|cb| Arc::ptr_eq(cb, &current))
                                     {
-                                        lane.lock().unwrap().bind(value.as_ref().map(|d| (client.clone(), d.game, d.current)));
+                                        lane.lock().unwrap().bind(value.as_ref().map(|d| direct::from_draft(&client, d)));
                                         current(value);
                                     }
                                 }), value.clone());
                             } else {
                                 if let Some(feed) = &events { feed.clear(); }
-                                direct.lock().unwrap().bind(data.as_ref().map(|d| (c.clone(), d.game, d.current)));
+                                direct.lock().unwrap().bind(data.as_ref().map(|d| direct::from_draft(c, d)));
                                 cb(data);
                             }
                         }
@@ -2976,16 +2984,12 @@ impl BridgeWorker {
                             current.match_game = Some(game_id);
                         }
                     }
-                    if retain_draft(&mut live_misses, temporary) {
+                    if retain_draft(temporary, !changed && was_ready && (!select || previous_selection == flow.selection)) {
                         // Do not publish a replacement frame or renew the pick proof.
                         // Flow blocked writes before returning the failed selection.
                         next.clone_from(&bench);
-                        if select && !bench.is_empty() {
-                            let mut at = bench_at.lock().unwrap();
-                            if renew_bench(&mut at, std::time::Instant::now(), &bench) {
-                                emit(BridgeEvent::Bench(bench.clone()));
-                            }
-                        }
+                        *bench_at.lock().unwrap() = None;
+                        direct.lock().unwrap().bind(None);
                     } else {
                         if let Some(q) = game
                             .as_ref()
@@ -3024,7 +3028,7 @@ impl BridgeWorker {
                                 binding,
                             );
                             if select && game["benchEnabled"] == false {
-                                next.clear();
+                                next.clone_from(&bench);
                             }
                             if reset {
                                 diag::emit(DiagEvent::Reset {
@@ -3064,7 +3068,8 @@ impl BridgeWorker {
                         if select {
                             let mut at = bench_at.lock().unwrap();
                             if bench_read.elapsed() >= BENCH_TTL {
-                                next.clear();
+                                direct.lock().unwrap().bind(None);
+                                next.clone_from(&bench);
                             }
                             // A stalled worker may have lost its lease even if IDs are unchanged.
                             if renew_bench(&mut at, bench_read, &next) || bench != next {
@@ -3114,7 +3119,8 @@ impl BridgeWorker {
                     bench = next;
                     emit(BridgeEvent::Bench(bench.clone()));
                 }
-                let cached = db.load_valid_session_cache(now()).ok().flatten();
+                let cached = db.load_valid_session_cache(now())
+                    .inspect_err(|_| diag::report(ReadSource::SessionRead, ReadFailure::Storage)).ok().flatten();
                 shared.lock().unwrap().sgp_until = cached
                     .as_ref()
                     .filter(|s| {
@@ -3444,11 +3450,12 @@ fn queued_events_follow_detection_generation_even_when_ready() {
     }
     *worker.commands.bench_at.lock().unwrap() = Some(std::time::Instant::now() - BENCH_TTL);
     assert!(
-        matches!(worker.pending_events().next(), Some(BridgeEvent::Bench(ids)) if ids.is_empty())
+        !worker.bench_fresh()
     );
     assert!(worker.pending_events().next().is_none());
     {
         let mut at = worker.commands.bench_at.lock().unwrap();
+        *at = None;
         assert!(renew_bench(&mut at, std::time::Instant::now(), &[7]));
         assert!(!renew_bench(&mut at, std::time::Instant::now(), &[7]));
     }

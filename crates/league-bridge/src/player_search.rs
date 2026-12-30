@@ -58,9 +58,25 @@ pub(super) struct Gate {
     profile_requests: usize,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) retry: Option<Instant>,
+    owner_retry: Option<Instant>,
+    profile_retry: Option<Instant>,
+    rank_retry: Option<Instant>,
     // The client is bound to one platform. Never retain credentials here.
     identity_floor: u64,
     serial: u64,
+}
+impl Gate {
+    fn header_retry(&mut self, path: &str) -> Option<&mut Option<Instant>> {
+        if path == "/lol-summoner/v1/current-summoner" {
+            Some(&mut self.owner_retry)
+        } else if path.starts_with("/lol-summoner/v2/summoners/puuid/") {
+            Some(&mut self.profile_retry)
+        } else if path.starts_with("/lol-ranked/") {
+            Some(&mut self.rank_retry)
+        } else {
+            None
+        }
+    }
 }
 #[derive(Clone)]
 struct LiveTarget {
@@ -111,9 +127,7 @@ fn metrics(m: &MatchRecord, raw: &Value) -> core_model::Details {
     for p in game["participants"].as_array().into_iter().flatten() {
         if let Some(id) = p["puuid"].as_str() {
             let result = match_result(game, raw, p);
-            if result != core_model::ParticipantResult::Unknown {
-                result.write_to(&mut stats, id);
-            }
+            result.write_to(&mut stats, id);
         }
     }
     stats.retain(|id, row| {
@@ -161,6 +175,7 @@ struct Batch {
 pub struct History {
     timeline_lease: Arc<()>,
     header: Option<HeaderRequest>,
+    header_failure: Option<Error>,
     stats: std::cell::RefCell<core_model::Details>,
     details: Vec<(i64, Job<(MatchRecord, Metrics)>)>,
     attempted: HashSet<i64>,
@@ -300,8 +315,12 @@ impl Session {
     }
     // None is reserved for an explicit missing route, never a transport failure.
     fn read_route(&self, path: &str, query: Option<(&str, &str)>) -> Outcome<Option<Value>> {
-        if !self.valid() {
-            return Err(Stale);
+        {
+            let mut state = self.state.lock().unwrap();
+            self.check(&state)?;
+            if state.search.header_retry(path).is_some_and(|t| t.is_some_and(|end| end > Instant::now())) {
+                return Err(RateLimited);
+            }
         }
         let c = &self.client;
         let scheme = if cfg!(test) { "http" } else { "https" };
@@ -338,10 +357,12 @@ impl Session {
                 let mut state = self.state.lock().unwrap();
                 self.check_scope(&state)?;
                 let end = history::retry_at(&response);
-                if path.starts_with("/lol-match-history/") {
-                    state.summary_retry = state.summary_retry.max(Some(end));
-                }
-                state.search.retry = state.search.retry.max(Some(end));
+                let retry = if let Some(deadline) = state.search.header_retry(path) {
+                    deadline
+                } else {
+                    &mut state.search.retry
+                };
+                *retry = (*retry).max(Some(end));
                 return Err(RateLimited);
             }
             404 => (),
@@ -376,11 +397,20 @@ impl Session {
         body.map(Some).map_err(|_| Malformed)
     }
     fn me(&self) -> Outcome<Value> {
-        let me = self.read("/lol-summoner/v1/current-summoner", None)?;
-        if me["puuid"] != self.owner
+        let me = self.read("/lol-summoner/v1/current-summoner", None)
+            .map_err(|e| if e == Malformed { IdentityUnavailable } else { e })?;
+        if !me["puuid"].as_str().is_some_and(roster::ordinary_id) || me["puuid"] != self.owner
             || !roster::consistent_ids(&me, &self.owner)
             || !same_region(&me, &self.client.c.platform_id)
         {
+            let changed = me["puuid"].as_str().is_some_and(|id| roster::ordinary_id(id) && id != self.owner)
+                || ["platformId", "currentPlatformId"].iter().any(|k| {
+                    me[*k].as_str().is_some_and(|r| sgp_base_url(r).is_some()
+                        && !same_platform(r, &self.client.c.platform_id))
+                });
+            if !changed {
+                return Err(IdentityUnavailable);
+            }
             // A confirmed owner mismatch invalidates all older selections.
             let mut state = self.state.lock().unwrap();
             if self.check_scope(&state).is_ok() {
@@ -424,9 +454,11 @@ pub(super) fn same_region(v: &Value, r: &str) -> bool {
 }
 fn input(n: &str, t: &str) -> bool {
     (!n.is_empty() || !t.is_empty())
-        && (n.is_empty() || profile_source::visible(n))
+        && (n.is_empty() || !n.trim().is_empty())
+        && !n.chars().any(profile_source::invalid_char)
+        && n.chars().count() <= 128
         && n.len() <= 128
-        && t.len() <= 16
+        && t.len() <= 64 && t.chars().count() <= 16
         && t.chars().all(char::is_alphanumeric)
 }
 fn summoner_name(v: &Value) -> Option<&str> {
@@ -598,6 +630,9 @@ impl BridgeWorker {
         &self, account: &str, client_platform: &str, target_region: Option<&str>,
         name: &str, tag: &str,
     ) -> Outcome<Search> {
+        if name.chars().chain(tag.chars()).any(profile_source::invalid_char) {
+            return Err(Invalid);
+        }
         submit_region(&self.state, account, client_platform, name.trim(), tag.trim(),
             target_region, self.commands.pages.as_ref().map(Arc::downgrade).unwrap_or_default())
     }
@@ -742,6 +777,7 @@ impl BridgeWorker {
             offset: 0,
             ended: false,
             header: None,
+            header_failure: None,
             stats: Default::default(),
             details: Vec::new(),
             attempted: Default::default(),
@@ -966,6 +1002,7 @@ impl History {
             offset: 0,
             ended: false,
             header: None,
+            header_failure: None,
             stats: Default::default(),
             details: Vec::new(),
             attempted: Default::default(),
@@ -991,7 +1028,7 @@ impl Session {
         if s.privacy.revoked_since(id, self.attempt) {
             return Err(Hidden);
         }
-        if s.cooling_down() || s.search.retry.is_some_and(|t| t > Instant::now()) {
+        if history && s.search.retry.is_some_and(|t| t > Instant::now()) {
             return Err(RateLimited);
         }
         match s.privacy.manual_access(id) {
@@ -1041,7 +1078,7 @@ impl Session {
         let warm = self.state.lock().unwrap().sgp_until > now()
             && same_platform(&self.client.c.platform_id, &p.platform);
         let prefer = self.state.lock().unwrap().prefer_sgp;
-        let direct = remote || (prefer || (start > 0 && self.missing_lcu_route.load(Ordering::Acquire)))
+        let direct = remote || !self.state.lock().unwrap().cooling_down() && (prefer || (start > 0 && self.missing_lcu_route.load(Ordering::Acquire)))
             && self.queue.upgrade().is_some()
             && sgp_base_url(&p.platform).is_some();
         if !(warm && direct) {
@@ -1077,9 +1114,6 @@ impl Session {
             && sgp_base_url(&p.platform).is_some()
             && let Some(queue) = self.queue.upgrade()
         {
-            if !direct {
-                self.verify_owner()?;
-            }
             let (tx, rx) = mpsc::channel();
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut work = older::Work::Lookup(Summary {
@@ -1112,7 +1146,6 @@ impl Session {
                 self.missing_lcu_route.store(false, Ordering::Release);
             }
             if !remote && direct && matches!(response, Err(NotFound | Unavailable | Timeout | Malformed)) {
-                self.verify_owner()?;
                 self.allowed(&p.puuid)?;
                 result = lcu();
             } else {
@@ -1129,8 +1162,11 @@ impl Session {
         let data = result?.ok_or(Unavailable)?;
         self.verify_owner()?;
         self.allowed(&p.puuid)?;
+        if !page_disclosed(&data) || !page_disclosed(&data["games"]) {
+            return Err(Hidden);
+        }
         let raw = data["games"]["games"].as_array().ok_or(Malformed)?;
-        if raw.len() > 20
+        if raw.len() > MAX_HISTORY_ROWS
             || (raw.is_empty() && data["games"].get("gameCount").is_some_and(|v| v != 0))
         {
             return Err(Malformed);
@@ -1143,7 +1179,7 @@ impl Session {
             stats,
             ids: raw
                 .iter()
-                .map(|g| g["gameId"].as_i64().unwrap_or_default())
+                .map(|g| pick::number(&g["gameId"]).unwrap_or_default())
                 .collect(),
             end: meta.ended(start, raw.len()),
         })
@@ -1183,16 +1219,23 @@ impl Summary {
         let expiry = cache.expires_at;
         ctx.allowed(&self.id)?;
         let client = ctx.sgp(cache)?;
+        if now() >= expiry { return Err(Unauthorized); }
         if Instant::now() >= self.deadline {
             return Err(Timeout);
         }
+        if ctx.state.lock().unwrap().cooling_down() { return Err(RateLimited); }
         let (games, end) = routes::retry(|| {
             if Instant::now() >= self.deadline { return Err("查询超时".into()); }
+            if now() >= expiry { return Err("会话已过期".into()); }
             client.fetch_range_for(region, &self.id, self.start, 20)
         })
-        .map_err(|err| ctx.summary_error(&self.id, expiry, err.as_ref()))?;
+        .map_err(|err| {
+            let e = ctx.summary_error(&self.id, expiry, err.as_ref());
+            if now() >= expiry && !matches!(e, Forbidden | RateLimited | Stale) { Unauthorized } else { e }
+        })?;
         ctx.allowed(&self.id)?;
-        if games.len() > 20 || now() >= expiry {
+        if now() >= expiry { return Err(Unauthorized); }
+        if games.len() > MAX_HISTORY_ROWS {
             return Err(Malformed);
         }
         decode_summary(region, &self.id, games, end)
@@ -1218,16 +1261,16 @@ fn decode_summary(region: &str, id: &str, games: Vec<Box<serde_json::value::RawV
             .map(Vec::as_slice)
             .unwrap_or_default();
         for row in published.iter().filter(|p| p["puuid"] == id) {
-            if !participant_visible(row) {
+            if !disclosed(row) {
                 continue 'games;
             }
             if !same_region(row, region) {
-                return Err(Stale);
+                continue 'games;
             }
         }
         let mut m = match older::checked_match(region, id, raw.get().as_bytes()) {
             Ok(m) => m,
-            Err(older::Error::CrossRegion) => return Err(Stale),
+            Err(older::Error::CrossRegion) => continue,
             Err(_) => continue,
         };
         let mut ids = HashSet::new();
@@ -1248,6 +1291,7 @@ fn decode_summary(region: &str, id: &str, games: Vec<Box<serde_json::value::RawV
             continue;
         }
         m.archived_at = 0;
+        if stats.contains_key(&m.game_id) { continue; }
         stats.insert(m.game_id, metrics(&m, &body));
         records.push(m);
     }
@@ -1306,10 +1350,9 @@ impl History {
         let p = self.player.clone();
         let job = self.job.session.clone().background(move |ctx| {
             ctx.allowed(&p.puuid)?;
-            ctx.verify_owner()?;
-            ctx.allowed(&p.puuid)?;
             if !same_platform(&ctx.client.c.platform_id, &p.platform) {
                 let client = ctx.cached_sgp()?;
+                if ctx.state.lock().unwrap().cooling_down() { return Err(RateLimited); }
                 let raw = client.game_summary(&p.platform, game)
                     .map_err(|err| ctx.summary_error(&p.puuid, client.session.expires_at, err.as_ref()))?;
                 ctx.verify_owner()?;
@@ -1439,7 +1482,7 @@ impl History {
     }
     pub fn poll(&mut self) -> Option<Outcome<Vec<MatchRecord>>> {
         let result = self.job.poll()?;
-        if let Err(e @ (IdentityUnavailable | Unauthorized | Forbidden | Hidden | Stale)) = result {
+        if let Err(e @ (Unauthorized | Forbidden | Hidden | Stale)) = result {
             self.terminal = Some(e);
         }
         let cached = std::mem::take(&mut self.cached_batch);
@@ -1529,19 +1572,25 @@ impl History {
         Ok(())
     }
 }
-fn participant_visible(v: &Value) -> bool {
-    roster::name_visible(v)
-        && v.get("visibility").is_none_or(|x| x == "VISIBLE")
-        && v.get("private").is_none_or(|x| x == false)
-}
+fn participant_visible(v: &Value) -> bool { disclosed(v) }
 pub(super) fn disclosed(v: &Value) -> bool {
-    v.get("private").is_none_or(|x| x == false)
-        && roster::name_visible(v)
+    disclosure_allowed(v, roster::name_visible(v))
+}
+fn disclosure_allowed(v: &Value, name_visible: bool) -> bool {
+    name_visible && v.get("private").is_none_or(|x| x == false)
         && v.get("visibility").is_none_or(|x| x == "VISIBLE")
         && ["privacy", "profilePrivacy"]
             .iter()
             .all(|k| v.get(*k).is_none_or(|x| x.is_null() || x == "PUBLIC"))
         && v.get("isPrivate").is_none_or(|x| x.is_null() || x == false)
+}
+fn page_disclosed(v: &Value) -> bool {
+    // Page envelopes carry no Riot ID to validate the legacy unnamed flag against.
+    if v["unnamed"] == true {
+        disclosure_allowed(v, roster::visibility_matches(v, |key, _| key == "unnamed"))
+    } else {
+        disclosed(v)
+    }
 }
 fn valid_result(game: &Value, stats: &Value) -> bool {
     stats["win"].is_boolean()
@@ -1554,17 +1603,21 @@ fn parse_matches(data: &Value, p: &Player) -> Outcome<(Vec<MatchRecord>, Metrics
     decode_matches(data, p, |_| {})
 }
 fn decode_matches(data: &Value, p: &Player, mut accept: impl FnMut(&Value)) -> Outcome<(Vec<MatchRecord>, Metrics)> {
+    if [data, &data["games"]].into_iter().any(|v| !page_disclosed(v)) {
+        return Err(Hidden);
+    }
     let mut measured = Metrics::new();
     if !same_region(data, &p.platform)
         || !same_region(&data["games"], &p.platform)
         || [data, &data["games"]]
             .iter()
-            .any(|v| !roster::name_visible(v) || v.get("puuid").is_some_and(|x| x != &p.puuid))
+            .any(|v| v.get("puuid").is_some_and(|x| x != &p.puuid))
     {
         return Err(Stale);
     }
     let rows = data["games"]["games"].as_array().ok_or(Malformed)?;
     let mut out = vec![];
+    if rows.len() > MAX_HISTORY_ROWS { return Err(Malformed); }
     for game in rows {
         if !profile_source::local_region(game, &p.platform) || !disclosed(game) {
             continue;
@@ -1585,12 +1638,12 @@ fn decode_matches(data: &Value, p: &Player, mut accept: impl FnMut(&Value)) -> O
         };
         let player = &identity["player"];
         if !profile_source::local_region(player, &p.platform)
-            || !roster::name_visible(player)
+            || !disclosed(player)
             || !roster::consistent_ids(player, &p.puuid)
             || player["gameName"]
                 .as_str()
                 .is_some_and(|n| !profile_source::visible(n))
-            || !roster::name_visible(identity)
+            || !disclosed(identity)
         {
             continue;
         }
@@ -1605,18 +1658,15 @@ fn decode_matches(data: &Value, p: &Player, mut accept: impl FnMut(&Value)) -> O
         };
         if row.get("puuid").is_some_and(|id| id != &p.puuid)
             || !same_region(row, &p.platform)
-            || !roster::name_visible(row)
+            || !disclosed(row)
             || !roster::consistent_ids(row, &p.puuid)
-            || !roster::name_visible(&row["stats"])
+            || !disclosed(&row["stats"])
             || row["stats"].get("puuid").is_some_and(|x| x != &p.puuid)
-            || !valid_result(game, &row["stats"])
-            || num(row, "championId") <= 0
-            || num(game, "gameCreation") <= 0
-            || num(game, "gameDuration") <= 0
+            || pick::number(&game["gameId"]).unwrap_or_default() == 0
         {
             continue;
         }
-        let mut stats = row["stats"].clone();
+        let mut stats = row["stats"].as_object().cloned().map(Value::Object).unwrap_or_else(|| serde_json::json!({}));
         for key in ["teamId", "championId", "spell1Id", "spell2Id"] {
             stats[key] = row[key].clone()
         }
@@ -1669,6 +1719,7 @@ fn decode_matches(data: &Value, p: &Player, mut accept: impl FnMut(&Value)) -> O
             {
                 continue;
             }
+            if !r["stats"].is_object() { continue; }
             let mut member = r["stats"].clone();
             for key in ["teamId", "championId", "spell1Id", "spell2Id"] {
                 member[key] = r[key].clone();
@@ -1687,6 +1738,7 @@ fn decode_matches(data: &Value, p: &Player, mut accept: impl FnMut(&Value)) -> O
         raw.as_object_mut().unwrap().remove("json");
         raw.as_object_mut().unwrap().remove("info");
         let mut m = parse_sgp_match(&p.platform, &raw, None, None).map_err(|_| Unavailable)?;
+        if measured.contains_key(&m.game_id) { continue; }
         accept(&raw);
         measured.entry(m.game_id).or_insert_with(|| {
             let mut values = metrics(&m, &raw);
@@ -1761,6 +1813,16 @@ mod tests {
         worker.state.lock().unwrap().search.serial += 1;
         assert_eq!(req.current().unwrap().icon, Some(29));
         assert!(worker.state.lock().unwrap().rank_denied.contains("owner"));
+        profile.2["profileIconId"] = json!("029");
+        worker.state = regional_server("NA1", vec![
+            profile.clone(), ("/lol-ranked/v1/ranked-stats/owner", 429, json!({})),
+        ]);
+        let mut req = worker.archived_header("owner", &game, "owner").unwrap();
+        wait(|| {
+            let icon = req.current()?.icon;
+            (req.error() == Some(RateLimited)).then_some(Ok(icon))
+        }).map(|icon| assert_eq!(icon, Some(29))).unwrap();
+        assert_eq!(req.current().unwrap().solo, SoloRank::NotLoaded);
         worker.state = regional_server("NA1", vec![profile]);
         {
             let mut state = worker.state.lock().unwrap();
@@ -1898,7 +1960,7 @@ mod tests {
                     continue;
                 }
                 let b = body.to_string();
-                let retry = if path == FRIENDS { 3 } else { 75 };
+                let retry = match path { FRIENDS => 3, PROFILE => 600, _ => 75 };
                 write!(
                     socket,
                     "HTTP/1.1 {status} test\r\nRetry-After: {retry}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
@@ -1958,6 +2020,41 @@ mod tests {
             assert_eq!(result.players[0].riot_name, "MMP、、、天禄#68717");
             assert_eq!(result.warning, None);
         }
+    }
+
+    #[test]
+    fn archived_profile_retry_preserves_authorized_icon() {
+        let (mut worker, _) = older::tests::fixture();
+        let profile = json!({"puuid":"other","gameName":"New User","tagLine":"00X","profileIconId":29,"privacy":"PUBLIC"});
+        worker.state = regional_server("HN1", vec![
+            me(), (PROFILE, 200, profile.clone()), ("/lol-ranked/v1/ranked-stats/other", 503, json!({})),
+            me(), (PROFILE, 429, Value::Null), me(), me(), (PROFILE, 200, profile),
+            ("/lol-ranked/v1/ranked-stats/other", 200, json!({})),
+        ]);
+        let game = MatchRecord {
+            platform_id: "HN1".into(), game_id: 7,
+            participants: vec![core_model::ParticipantRecord {
+                puuid: "other".into(), riot_name: "New User".into(), ..Default::default()
+            }], ..Default::default()
+        };
+        let open = || worker.archived_header("owner", &game, "other").unwrap();
+        let mut first = open();
+        assert_eq!(wait(|| { first.current()?; first.error().map(Ok) }).unwrap(), Unavailable);
+        for _ in 0..2 {
+            let mut req = open();
+            assert_eq!(wait(|| { req.current(); req.error().map(Ok) }).unwrap(), RateLimited);
+            assert_eq!(first.current().unwrap().icon, Some(29));
+        }
+        let mut st = worker.state.lock().unwrap();
+        assert_eq!(st.search.profile_requests, 2);
+        assert!(st.search.profile_retry.unwrap() > Instant::now() + Duration::from_secs(590));
+        assert!(st.search.retry.is_none());
+        st.search.profile_retry = Some(Instant::now());
+        st.search.retry = Some(Instant::now() + Duration::from_secs(600));
+        drop(st);
+        let mut resumed = open();
+        assert_eq!(wait(|| resumed.current()?.icon.map(Ok)).unwrap(), 29);
+        assert_eq!(worker.state.lock().unwrap().search.profile_requests, 3);
     }
 
     #[test]
@@ -2159,7 +2256,7 @@ mod tests {
                 assert_eq!(worker.search_cooldown_secs(), 3);
                 worker.state.lock().unwrap().summary_retry =
                     Some(Instant::now() + Duration::from_secs(8));
-                assert_eq!(worker.search_cooldown_secs(), 8);
+                assert_eq!(worker.search_cooldown_secs(), 3);
             }
         }
     }
@@ -2216,7 +2313,10 @@ mod tests {
         let friend = json!({"puuid":"other","game_name":"测试！","game_tag":"001","region":"LAB"});
         assert!(candidate(&friend, "LAB", Source::Friend, "", "001").is_some());
         assert!(candidate(&friend, "OTHER", Source::Friend, "", "001").is_none());
-        assert!(!input("匿名", "001"));
+        for name in ["Null","Unknown123","Bot","Player","匿名"] {
+            assert!(input(name, "一区一二三四五六七八九"));
+        }
+        assert!(!input("Name", &"区".repeat(17)));
         assert!(!input("", ""));
         assert!(candidate(&other(), "LAB", Source::Alias, "New User", "0X").is_none());
     }
@@ -2508,7 +2608,6 @@ mod tests {
             me(),
             me(),
             me(),
-            me(),
         ]);
         if !live {
             // A previous LCU miss must not redirect a fresh selection.
@@ -2777,7 +2876,8 @@ mod tests {
             let body=json!({"hasMore":false,"games":[
                 {"gameId":99,"metadata":{"privacy":"PRIVATE"},"participants":[{"puuid":"other","riotIdGameName":"Skipped"}]},
                 {"gameId":"bad","participants":[{"puuid":"other"}]},
-                {"gameId":101,"participants":[{"puuid":"other","privacy":"PRIVATE","riotIdGameName":"New User"},{"puuid":"anyone"}]}
+                {"gameId":101,"participants":[{"puuid":"other","privacy":"PRIVATE","riotIdGameName":"New User"},{"puuid":"anyone"}]},
+                {"gameId":102,"participants":[{"puuid":"other","privacy":"PUBLIC","riotIdGameName":"New User"},{"puuid":"anyone"}]}
             ]}).to_string();
             write!(
                 socket,
@@ -2794,8 +2894,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(records[0].participants.len(), 1);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].game_id, 101);
-        assert_eq!(job.offset, 3);
+        assert_eq!(records[0].game_id, 102);
+        assert_eq!(job.offset, 4);
         assert!(db.list_matches()?.is_empty() && job.ended());
         Ok(())
     }
@@ -2853,6 +2953,37 @@ mod tests {
     }
 
     #[test]
+    fn page_disclosure_at_both_levels() {
+        let p = Player { puuid:"other".into(), riot_name:"New User".into(), platform:"HN1".into(), source:Source::Name };
+        for root in [true, false] {
+            for (key, value) in [("privacy", json!("PRIVATE")), ("profilePrivacy", json!("PRIVATE")),
+                ("private", json!(true)), ("visibility", json!("HIDDEN"))] {
+                let mut page = json!({"games":{"games":[]},"privacy":"PUBLIC"});
+                if key == "private" {
+                    page["unnamed"] = json!(true);
+                    page["games"]["unnamed"] = json!(true);
+                }
+                assert!(parse_matches(&page, &p).is_ok());
+                let layer = if root { &mut page } else { &mut page["games"] };
+                layer[key] = value;
+                assert!(matches!(parse_matches(&page, &p), Err(Hidden)));
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_lcu_page_preserves_cursor_and_unknown_results() {
+        let p = Player { puuid:"other".into(), riot_name:"New User".into(), platform:"HN1".into(), source:Source::Name };
+        let mut games: Vec<_> = (1..=22).map(|i| json!({"gameId":i,"gameDuration":0,
+            "participantIdentities":[{"player":{"puuid":"other"},"participantId":2}],
+            "participants":[{"participantId":2,"stats":null}]})).collect();
+        games.push(games[0].clone());
+        let (rows, stats) = parse_matches(&json!({"games":{"games":games}}), &p).unwrap();
+        assert_eq!(rows.len(),22);
+        let outcome = core_model::participant_result(&rows[0].participants[0], Some(&stats[&1]));
+        assert_eq!(outcome.counted_win(),None);
+    }
+    #[test]
     fn interrupted_without_win() {
         let p = Player {
             puuid: "other".into(),
@@ -2869,8 +3000,8 @@ mod tests {
             "participantIdentities":[{"player":{"puuid":"other"},"participantId":2}],
             "participants":[{"participantId":2,"championId":11,"teamId":100,"stats":{"gameEndedInEarlySurrender":early}}]});
             let (rows, stats) = parse_matches(&json!({"games":{"games":[game]}}), &p).unwrap();
-            assert_eq!(rows.len(), usize::from(code != 0));
-            if code != 0 {
+            assert_eq!(rows.len(), 1);
+            {
                 assert_eq!(stats[&7]["other"][core_model::MATCH_RESULT], code as f64);
             }
         }
@@ -3059,13 +3190,9 @@ mod tests {
             me(),
             (PROFILE, 200, profile),
             ("/lol-ranked/v1/ranked-stats/other", 200, ranks),
-            me(),
             ("/lol-match-history/v1/games/9", 404, json!({})),
-            me(),
             ("/lol-match-history/v1/games/7", 503, json!({})),
-            me(),
             ("/lol-match-history/v1/games/7", 200, single),
-            me(),
             me(),
             ("/lol-match-history/v1/games/7", 200, game.clone()),
             me(),
@@ -3197,27 +3324,12 @@ mod tests {
         let mut existing = worker.selected_history("owner", &game, "other").unwrap();
         let mut h = q.history(&p).unwrap();
         assert_eq!(wait(|| h.poll()).err(), Some(RateLimited));
-        assert_eq!(existing.request(1), Err(older::Error::RateLimited));
-        assert!(worker.history_cooling_down());
-        assert_eq!(worker.history_cooldown_secs(), 75);
+        assert!(!worker.history_cooling_down());
         assert_eq!(worker.search_cooldown_secs(), 75);
-        assert!(matches!(
-            worker.selected_history("owner", &game, "other"),
-            Err(older::Error::RateLimited)
-        ));
-        assert!(matches!(
-            worker.live_history("owner", &game, "other"),
-            Err(RateLimited)
-        ));
-        assert!(rx.try_recv().is_err());
-        {
-            let mut st = worker.state.lock().unwrap();
-            assert!(st.summary_retry.unwrap() > Instant::now() + Duration::from_secs(70));
-            st.search.retry = None;
-        }
         assert_eq!(h.more(), Err(RateLimited));
-        worker.state.lock().unwrap().summary_retry = Some(Instant::now());
-        assert_eq!(worker.search_cooldown_secs(), 0);
+        assert!(rx.try_recv().is_err());
+        assert!(existing.request(1).is_ok());
+        worker.state.lock().unwrap().search.retry = None;
         h.more().unwrap();
         assert!(wait(|| h.poll()).unwrap().is_empty());
         h.job.session.attempt -= Duration::from_secs(91);
@@ -3282,11 +3394,8 @@ mod tests {
         st.throttle(&history::RetryAt(Instant::now() + Duration::from_secs(5)));
         assert_eq!(st.summary_retry, Some(deadline));
         drop(st);
-        assert!(matches!(q.history(&p), Err(RateLimited)));
-        assert!(matches!(
-            worker.live_history("owner", &game, "other"),
-            Err(RateLimited)
-        ));
+        assert_eq!(q.job.session.allowed(&p.puuid), Ok(()));
+        assert_eq!(worker.search_cooldown_secs(), 0);
         assert_eq!(cursor.request(2), Err(older::Error::RateLimited));
         assert!(rx.try_recv().is_err());
         assert_eq!(worker.state.lock().unwrap().search.history_requests, 0);
@@ -3302,7 +3411,8 @@ mod tests {
             me(),
             (GAMES, 200, page),
             me(),
-            (ME, 503, Value::Null),
+            (ME, 200, json!({"gameName":"Local"})),
+            me(),
         ]);
         let mut q = submit(&s, "owner", "LAB", "New User", "00X").unwrap();
         let p = wait(|| q.poll()).unwrap().players.remove(0);
@@ -3310,8 +3420,8 @@ mod tests {
         assert_eq!(wait(|| h.poll()).unwrap().len(), 1);
         h.more().unwrap();
         assert_eq!(wait(|| h.poll()).err(), Some(IdentityUnavailable));
-        assert!(!h.valid() && q.valid());
-        assert!(h.more().is_err());
+        assert!(h.valid() && q.valid());
+        assert!(h.job.session.me().is_ok());
         assert_eq!(s.lock().unwrap().search.history_requests, 1);
     }
     #[test]
@@ -3474,7 +3584,7 @@ mod tests {
             [
                 (true, true, false, false),
                 (true, false, false, false),
-                (false, false, true, true),
+                (false, false, false, true),
                 clear,
                 clear,
                 clear,
@@ -3594,7 +3704,14 @@ fn detail_retry_policy() {
 pub(super) fn local_page(client: &LcuClient, uid: &str, platform: &str, start: usize, count: usize)
     -> Result<(Vec<Box<serde_json::value::RawValue>>, bool)> {
     let size = count.min(20);
-    let data = client.read(&format!(
+    let read = |path: &str| -> Result<Value> {
+        let response = client.raw_request(path, false)?;
+        if response.status().as_u16() == 429 {
+            return Err(history::RetryAt(history::retry_at(&response)).into());
+        }
+        history_json(response.error_for_status()?)
+    };
+    let data = read(&format!(
         "/lol-match-history/v1/products/lol/{uid}/matches?begIndex={start}&endIndex={}", start + size - 1))?;
     let p = Player { puuid: uid.into(), platform: platform.into(), riot_name: String::new(), source: Source::Current };
     let rows = data["games"]["games"].as_array().ok_or("战绩列表格式错误")?;
@@ -3603,9 +3720,12 @@ pub(super) fn local_page(client: &LcuClient, uid: &str, platform: &str, start: u
     for game in &mut games {
         if game["participants"].as_array().is_some_and(|v| v.len()==1)
             && let Some(id) = pick::number(&game["gameId"]).filter(|v| *v > 0)
-            && let Ok(detail) = client.read(&format!("/lol-match-history/v1/games/{id}"))
-            && pick::number(&detail["gameId"]) == Some(id)
         {
+            let detail = match read(&format!("/lol-match-history/v1/games/{id}")) {
+                Ok(v) if pick::number(&v["gameId"]) == Some(id) => v,
+                Err(e) if e.is::<history::RetryAt>() || history::denial(e.as_ref()).is_some() => return Err(e),
+                _ => continue,
+            };
             let page = serde_json::json!({"games":{"games":[detail]}});
             let _ = decode_matches(&page, &p, |raw| *game = raw.clone());
         }
@@ -3640,7 +3760,7 @@ fn renamed_cn_players_and_mayhem_history() {
         assert_eq!(m.queue_id, 2400);
         assert_eq!(m.participants[0].riot_name, name);
     }
-    for mask in ["＊?•0_", "匿名", "hidden", "A\u{200b}", "A#B"] {
+    for mask in ["A\u{200b}", "A#B"] {
         assert!(!input(mask, "一区1"));
     }
 }

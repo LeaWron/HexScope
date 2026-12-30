@@ -479,6 +479,7 @@ impl Dashboard {
             *applied = Some(f.clone());
         };
         refresh(&h.filters, &mut h.applied, &mut h.matching, &mut h.wins, &mut h.losses, &mut h.remakes);
+        let fields = h.header.as_mut().map(|req| req.ranks().clone()).unwrap_or_default();
         let header = h.header.as_mut().and_then(lookup::HeaderRequest::current);
         let icon = history_icon(&self.db, &g.platform_id, &p.puuid,
             self.profile.as_ref().map(|v| v.profile_icon_id), header.and_then(|r| r.icon),
@@ -538,9 +539,9 @@ impl Dashboard {
             }
             ui.spacer();
             Self::note_toggle(ui, &self.profile, self.players.dirty, &mut h.editing);
-            let solo = header.and_then(|r| rank_text(r.solo.clone()))
+            let solo = header.and_then(|r| rank_fields_text(fields[0].as_ref(), r.solo.clone()))
                 .or_else(|| self.history_rank(&g.platform_id, &p.puuid));
-            let flex = header.and_then(|r| rank_text(r.flex.clone()));
+            let flex = header.and_then(|r| rank_fields_text(fields[1].as_ref(), r.flex.clone()));
             for (label, rank) in [("单 / 双排", solo), ("灵活组排", flex)] {
                 let Some(rank) = rank else { continue };
                 ui.column()

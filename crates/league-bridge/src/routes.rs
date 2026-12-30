@@ -12,12 +12,8 @@ pub(super) fn retry<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
 
 fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
     e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-        !e.is_timeout()
-            && (e.is_connect()
-                || e.is_request()
-                || e.is_body()
-                || e.is_decode()
-                || e.status().is_some_and(|s| s.is_server_error()))
+        !e.is_decode() && (e.is_timeout() || e.is_connect() || e.is_body()
+            || e.status().is_some_and(|s| s.is_server_error()))
     })
 }
 
@@ -179,7 +175,7 @@ fn live_local_list_and_full_detail() -> Result<()> {
 }
 
 #[test]
-fn stalled_response_falls_back_after_one_timeout() -> Result<()> {
+fn stalled_response_falls_back_after_transient_retries() -> Result<()> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/", listener.local_addr()?);
     let http = Client::builder()
@@ -199,6 +195,30 @@ fn stalled_response_falls_back_after_one_timeout() -> Result<()> {
         },
         || Ok("lcu"),
     )?;
-    assert_eq!((value, attempts), ("lcu", 1));
+    assert_eq!((value, attempts), ("lcu", 3));
+    Ok(())
+}
+
+#[test]
+fn decode_falls_back_once_and_denials_never_fall_back() -> Result<()> {
+    use std::io::{Read, Write};
+    for status in [200,401,403,404,429] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let server = thread::spawn(move || {
+            let (mut socket,_) = listener.accept().unwrap();
+            let mut buf = [0;2048];
+            assert!(socket.read(&mut buf).unwrap() > 0);
+            write!(socket,"HTTP/1.1 {status} Test\r\nContent-Length: 1\r\nConnection: close\r\n\r\n!").unwrap();
+        });
+        let mut attempts = 0;
+        let result = first(true, || {
+            attempts += 1;
+            Ok(Client::builder().no_proxy().build()?.get(&url).send()?.error_for_status()?.json::<Value>()?)
+        }, || Ok(Value::Null));
+        server.join().unwrap();
+        assert_eq!(attempts,1);
+        assert_eq!(result.is_ok(),matches!(status,200 | 404));
+    }
     Ok(())
 }

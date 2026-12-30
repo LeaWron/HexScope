@@ -182,6 +182,28 @@ fn version_reprobes_after_failure() {
         Some("16.25.1")
     );
 }
+#[derive(Clone, Debug, PartialEq)]
+enum IconFailure {
+    Client(String),
+    Transport,
+    Http(u16),
+    Decode,
+    Source,
+}
+impl IconFailure {
+    fn retryable(&self) -> bool {
+        matches!(self, Self::Transport | Self::Source | Self::Http(408 | 425 | 429 | 500..=599))
+    }
+}
+
+#[test]
+fn icon_retry_policy() {
+    assert!(IconFailure::Http(503).retryable());
+    assert!(IconFailure::Http(429).retryable());
+    assert!(!IconFailure::Http(404).retryable());
+    assert!(!IconFailure::Decode.retryable());
+}
+
 type Job = (&'static str, i64, String, Option<String>);
 #[derive(Default)]
 pub(super) struct IconStore {
@@ -191,17 +213,26 @@ pub(super) struct IconStore {
     retry: RefCell<HashMap<String, std::time::Instant>>,
     pub(super) sync: super::sync::SyncState,
     tx: Option<mpsc::Sender<Job>>,
-    rx: Option<mpsc::Receiver<(String, Option<Bitmap>)>>,
+    failures: RefCell<HashMap<String, IconFailure>>,
+    by_source: Arc<Mutex<HashMap<String, IconFailure>>>,
+    rx: Option<mpsc::Receiver<(String, std::result::Result<Bitmap, IconFailure>)>>,
 }
 impl IconStore {
     fn failed(&self, key: String) {
+        self.record_failure(key, IconFailure::Transport);
+    }
+    fn record_failure(&self, key: String, cause: IconFailure) {
+        let retryable = cause.retryable();
+        self.failures.borrow_mut().insert(key.clone(), cause);
         self.in_flight.borrow_mut().remove(&key);
+        if !retryable { return; }
         self.retry
             .borrow_mut()
             .insert(key, std::time::Instant::now() + ICON_RETRY);
     }
     fn enqueue(&self, ui: &mut Ui, job: Job) {
         let Some(tx) = &self.tx else { return };
+        if self.failures.borrow().get(&job.2).is_some_and(|e| !e.retryable()) { return; }
         if let Some(until) = self.retry.borrow().get(&job.2)
             && let Some(delay) = until.checked_duration_since(std::time::Instant::now())
         {
@@ -266,11 +297,13 @@ impl IconStore {
                         break;
                     }
                 };
-                if let Some(b) = image {
-                    self.in_flight.get_mut().remove(&key);
-                    self.images.insert(key, b);
-                } else {
-                    self.failed(key);
+                match image {
+                    Ok(b) => {
+                        self.failures.get_mut().remove(&key);
+                        self.in_flight.get_mut().remove(&key);
+                        self.images.insert(key, b);
+                    }
+                    Err(reason) => self.record_failure(key, reason),
                 }
             }
         }
@@ -280,13 +313,18 @@ impl IconStore {
         self.rx = Some(rx);
         let active = Arc::downgrade(&self.lifetime);
         let wake = ui.waker();
+        let by_source = self.by_source.clone();
         let portrait_version = portrait_version(patch);
         let patch = patch.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         std::thread::spawn(move || {
             let Some(root) = dirs::cache_dir() else {
                 return;
             };
-            let client = network.and_then(|n| n.client(Duration::from_secs(8)).ok());
+            let client = network.ok_or_else(|| "未配置资料网络".to_owned())
+                .and_then(|n| n.client(Duration::from_secs(8)));
+            if let Err(reason) = &client {
+                by_source.lock().unwrap().insert("client".into(), IconFailure::Client(reason.clone()));
+            }
             let version = Arc::new(Mutex::new(DragonVersion::default()));
             let queue = Arc::new(Mutex::new(queue));
             for _ in 0..5 {
@@ -298,6 +336,7 @@ impl IconStore {
                     version.clone(),
                 );
                 let active = active.clone();
+                let by_source = by_source.clone();
                 let portrait_version = portrait_version.clone();
                 let dir = AssetCacheDir(
                     root.join(crate::local_profile::DIRECTORY)
@@ -319,6 +358,28 @@ impl IconStore {
                                 .ok()?
                                 .resolve(portrait_version.as_deref(), || latest(http))
                         };
+                        let mut failure = client.as_ref().err().cloned()
+                            .map(IconFailure::Client).unwrap_or(IconFailure::Source);
+                        let client = client.as_ref().ok();
+                        let mut attempted = Vec::new();
+                        let mut download = |link: String| {
+                            active.upgrade()?;
+                            let http = client?;
+                            let host = reqwest::Url::parse(&link).ok()?.host_str()?.to_owned();
+                            attempted.push((host, IconFailure::Transport));
+                            let reason = &mut attempted.last_mut()?.1;
+                            let response = http.get(link).send().ok()?;
+                            let status = response.status().as_u16();
+                            if status != 200 {
+                                *reason = IconFailure::Http(status);
+                                return None;
+                            }
+                            let bytes = response.bytes().ok()?;
+                            // The caller decodes immediately. A fallback or final miss
+                            // means these bytes failed the bounded decoder.
+                            *reason = IconFailure::Decode;
+                            Some(bytes.to_vec())
+                        };
                         let image = if matches!(kind, "profileicon" | "champion") {
                             avatar(&avatar_path(&dir, kind, id), kind, id, || {
                                 if kind == "champion" {
@@ -326,10 +387,7 @@ impl IconStore {
                                 } else {
                                     resolve(client.as_ref()?)
                                 }
-                            }, |link| {
-                                active.upgrade()?;
-                                Some(client.as_ref()?.get(link).send().ok()?.error_for_status().ok()?.bytes().ok()?.to_vec())
-                            })
+                            }, &mut download)
                         } else {
                             dir.icon(kind, id).and_then(|path| {
                                 cached(&path, || {
@@ -344,22 +402,23 @@ impl IconStore {
                                         };
                                         url(kind, id, &v)?
                                     };
-                                    active.upgrade()?;
-                                    Some(
-                                        client
-                                            .get(link)
-                                            .send()
-                                            .ok()?
-                                            .error_for_status()
-                                            .ok()?
-                                            .bytes()
-                                            .ok()?
-                                            .to_vec(),
-                                    )
+                                    download(link)
                                 })
                             })
                         };
-                        if done.send((key, image)).is_err() {
+                        if image.is_some() {
+                            attempted.pop();
+                        }
+                        if !attempted.is_empty() {
+                            let mut sources = by_source.lock().unwrap();
+                            for (host, reason) in attempted {
+                                if failure == IconFailure::Source || reason.retryable() {
+                                    failure = reason.clone();
+                                }
+                                sources.insert(host, reason);
+                            }
+                        }
+                        if done.send((key, image.ok_or(failure))).is_err() {
                             break;
                         }
                         wake.wake();

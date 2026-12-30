@@ -7,11 +7,12 @@ use std::collections::{HashMap, HashSet};
 pub(in super::super) struct Rates {
     owner: String,
     patch: String,
-    heroes: HashMap<i64, Arc<Mutex<Samples>>>,
+    heroes: HashMap<(i64, bool), Arc<Mutex<Samples>>>,
 }
 type Samples = HashMap<(i64, usize), (HashSet<i64>, i64)>;
 
 pub(in super::super) struct RateBook {
+    custom: bool,
     game: i64,
     samples: Arc<Mutex<Samples>>,
 }
@@ -29,12 +30,19 @@ impl Rates {
             self.owner = owner.to_owned();
             self.patch = patch.to_owned();
         }
-        if owner.is_empty() || patch.is_empty() || !core_model::is_hex_queue(queue) || hero <= 0 || game <= 0 {
+        if owner.is_empty()
+            || patch.is_empty()
+            || !core_model::is_hex_assist_queue(queue)
+            || hero <= 0
+            || game <= 0
+        {
             return None;
         }
+        let custom = core_model::is_hex_custom_queue(queue);
         Some(RateBook {
+            custom,
             game,
-            samples: self.heroes.entry(hero).or_default().clone(),
+            samples: self.heroes.entry((hero, custom)).or_default().clone(),
         })
     }
     pub(in super::super) fn clear(&mut self) {
@@ -46,7 +54,7 @@ impl Rates {
 }
 impl RateBook {
     pub(super) fn complete(&self, slot: usize, seen: HashSet<i64>, id: i64) {
-        if seen.len() >= 3 && seen.contains(&id) {
+        if id > 0 && !seen.contains(&0) && seen.len() >= 3 && seen.contains(&id) {
             self.samples
                 .lock()
                 .unwrap()
@@ -74,9 +82,26 @@ impl RateBook {
         }
         (count > 0).then(|| {
             format!(
-                "我选 {:.1}% ({chosen}/{count})",
+                "{}我选 {:.1}% ({chosen}/{count})",
+                if self.custom { "自定义 · " } else { "" },
                 chosen as f64 * 100. / count as f64
             )
         })
     }
+}
+
+#[test]
+fn queue_pools_and_unknown_slots() {
+    let mut rates = Rates::default();
+    let bind = |rates: &mut Rates, q| rates.bind("owner", "16.24", q, 1, 10).unwrap();
+    let regular = bind(&mut rates, 2410);
+    regular.complete(0, [0, 1, 2].into(), 1);
+    assert!(regular.label(1).is_none());
+    regular.complete(0, [1, 2, 3].into(), 1);
+    assert!(bind(&mut rates, 2450).label(1).is_some());
+    for q in [3240, 3270, 3280] {
+        assert!(bind(&mut rates, q).label(1).is_none());
+    }
+    bind(&mut rates, 3240).complete(0, [4, 5, 6].into(), 4);
+    assert!(regular.label(4).is_none());
 }

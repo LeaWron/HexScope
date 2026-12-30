@@ -25,18 +25,36 @@ impl Default for Options {
 }
 impl Options {
     pub(super) fn load(db: &crate::Storage) -> Self {
-        let mut value: Self = db
-            .setting(KEY)
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut value = Self::default();
+        let raw = match db.setting(KEY) {
+            Ok(None) => return value,
+            Ok(Some(raw)) => raw,
+            Err(e) => { eprintln!("装备页偏好读取失败 {e}"); return value; }
+        };
+        let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&raw) else {
+            eprintln!("装备页偏好格式错误");
+            return value;
+        };
+        if let Some(home) = fields.get("home") {
+            match serde_json::from_value(home.clone()) {
+                Ok(page) => value.home = page,
+                Err(_) => eprintln!("装备页首页设置无效"),
+            }
+        }
+        if let Some(visible) = fields.get("visible") {
+            if let Some(items) = visible.as_array() {
+                for (i, (slot, item)) in value.visible.iter_mut().zip(items).enumerate() {
+                    if let Some(on) = item.as_bool() { *slot = on; }
+                    else { eprintln!("装备页显示设置第 {} 项无效", i + 1); }
+                }
+            } else { eprintln!("装备页显示设置格式错误"); }
+        }
         value.validate();
         value
     }
     fn validate(&mut self) {
         if !self.visible.contains(&true) {
-            *self = Self::default();
+            self.visible = Self::default().visible;
         } else if !self.visible[self.home as usize] {
             self.home = self.pages().next().unwrap().0;
         }
@@ -68,7 +86,7 @@ impl Dashboard {
             return;
         };
         let stats = if self.live.as_ref().is_some_and(|m| {
-            core_model::is_hex_queue(m.queue_id)
+            core_model::is_hex_assist_queue(m.queue_id)
                 && (m.game_version.is_empty()
                     || crate::pairs::version(&m.game_version, &self.meta.patch_version))
                 && self.login.as_ref().is_some_and(|(region, owner)| {
@@ -79,7 +97,7 @@ impl Dashboard {
             && job.patch == self.dict.patch_version
             && self.sidebar_verified
         {
-            self.joint_stats(job.lease.hero())
+            self.joint_stats_for(job.lease.hero(), self.live.as_ref().is_some_and(|m| core_model::is_hex_custom_queue(m.queue_id)))
         } else {
             Default::default()
         };
@@ -130,6 +148,12 @@ mod tests {
         let db = crate::Storage::open(":memory:")?;
         let mut cfg = Options::load(&db);
         assert_eq!(cfg.tabs(cfg.home).len(), 4);
+        db.save_setting(KEY, r#"{"visible":[false,"bad",true,false],"home":"Boots"}"#)?;
+        let restored = Options::load(&db);
+        assert_eq!(restored.visible, [false,true,true,false]);
+        assert_eq!(restored.home, ShopPage::Boots);
+        db.save_setting(KEY, r#"{"visible":[false,true,false,true],"home":"FuturePage"}"#)?;
+        assert_eq!(Options::load(&db).visible, [false,true,false,true]);
         cfg.visible = [false, false, true, true];
         cfg.validate();
         assert_eq!(cfg.home, ShopPage::Boots);

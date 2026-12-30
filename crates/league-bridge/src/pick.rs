@@ -1,7 +1,7 @@
 use super::*;
 
 // Strict read-only live metadata. Do not coerce automation inputs.
-pub(super) fn number(v: &Value) -> Option<i64> {
+pub(super) fn strict_number(v: &Value) -> Option<i64> {
     let n = if let Some(s) = v.as_str() {
         if s.len() > 19
             || s.len() > 1 && s.starts_with('0')
@@ -15,6 +15,21 @@ pub(super) fn number(v: &Value) -> Option<i64> {
     };
     (n >= 0).then_some(n)
 }
+pub(super) fn number(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        return s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten();
+    }
+    if v.is_f64() {
+        let n = v.as_f64()?;
+        return (n.fract() == 0.0 && (0.0..9007199254740992.0).contains(&n)).then_some(n as i64);
+    }
+    v.as_i64().filter(|&n| n >= 0)
+}
+
+pub(super) fn hex_display(q: i64) -> bool {
+    core_model::is_hex_assist_queue(q)
+}
+
 pub(super) fn queue(d: &Value) -> Option<i64> {
     let mut q = None;
     for v in [d.get("queueId"), d["queue"].get("id")]
@@ -39,7 +54,7 @@ pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Optio
     let d = &game["gameData"];
     let gid = number(&d["gameId"])?;
     let queue_id = i64::from(automation::queue_id(&Value::Null, game)?);
-    if gid == 0 || !core_model::is_hex_queue(queue_id) || !roster::ordinary_id(id) {
+    if gid == 0 || !hex_display(queue_id) || !roster::ordinary_id(id) {
         return None;
     }
     for obj in [game, d] {
@@ -88,27 +103,7 @@ pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Optio
         let r = normalized.as_ref();
         let label = roster::checked_name(r, false);
         let exact = local.is_some() && label == local;
-        // A key can stand alone. Supplied Riot ID fields must agree with it.
-        if keyed && let Some((name, tag)) = local {
-            for key in ["tagLine", "riotIdTagLine", "riotIdTagline"] {
-                if let Some(value) = r.get(key).filter(|v| !v.is_null()) {
-                    let t = value.as_str()?.trim();
-                    if !t.is_empty() && t.strip_prefix('#').unwrap_or(t) != tag {
-                        return None;
-                    }
-                }
-            }
-            for key in ["riotId", "gameName", "riotIdGameName", "summonerName"] {
-                let raw = r[key].as_str().unwrap_or_default().trim();
-                if raw.contains('#') {
-                    if game_names::full_id(raw) != local {
-                        return None;
-                    }
-                } else if key != "summonerName" && !raw.is_empty() && raw != name {
-                    return None;
-                }
-            }
-        }
+        // A stable key survives renames. Alias-only matches still need full agreement.
         if exact
             && !keyed
             && (game_roster::restricted(r)
@@ -124,7 +119,7 @@ pub(super) fn resolve(game: &Value, me: &Value, id: &str, region: &str) -> Optio
             continue;
         }
         if seen[kind]
-            || (!direct(r) && !roster::profile_allowed(r))
+            || !player_search::disclosed(r) || game_roster::explicit_restriction(r)
             || !roster::consistent_ids(r, id)
             || !player_search::same_region(r, region)
             || !matches!(&r["puuid"], Value::Null) && r["puuid"] != "" && r["puuid"] != id
@@ -158,10 +153,10 @@ pub(super) fn status(phase: &str, game: Option<&Value>, bound: bool) -> &'static
     match (phase, game) {
         ("InProgress", None) => "对局读取失败，正在重试",
         ("InProgress", Some(g)) => match automation::queue_id(&Value::Null, g) {
-            Some(q) if core_model::is_hex_queue(q.into()) && !bound => {
+            Some(q) if hex_display(q.into()) && !bound => {
                 "已进入对局，等待确认本人英雄"
             }
-            Some(q) if core_model::is_hex_queue(q.into()) => "正在同步本局英雄",
+            Some(q) if hex_display(q.into()) => "正在同步本局英雄",
             Some(_) => "本局不是海克斯大乱斗",
             None => "正在同步本局模式",
         },
@@ -201,8 +196,7 @@ fn current_game_matrix() {
         ("playerPuuid", json!("other")),
         ("championId", json!("+7")),
         ("championId", json!("2147483648")),
-        ("championId", json!("07")),
-        ("championId", json!(7.0)),
+        ("championId", json!(7.1)),
     ] {
         let mut bad = g.clone();
         bad["gameData"]["playerChampionSelections"][0][key] = value;
@@ -342,9 +336,9 @@ fn conflicting_own_sources() {
     assert!(check(&g).is_none());
     g["gameData"]["playerChampionSelections"] = json!([]);
     g["gameData"]["teamTwo"][0] = json!({"summonerId":51,"riotId":"Other#TEST","championId":245});
-    assert!(check(&g).is_none());
+    assert_eq!(check(&g), Some((245, false)));
     g["gameData"]["teamTwo"][0] = json!({"puuid":"owner","riotId":"Local#TEST","gameName":"Other","tagLine":"TEST","championId":245});
-    assert!(check(&g).is_none());
+    assert_eq!(check(&g), Some((245, false)));
     g["gameData"]["teamTwo"][0] = json!({"puuid":"owner","tagLine":"TEST","championId":245});
     assert_eq!(check(&g), Some((245, false)));
     g["gameData"]["teamTwo"] = json!([]);
@@ -394,4 +388,22 @@ pub(super) fn consistent_team(row: &Value, team: i64) -> bool {
         }
     }
     true
+}
+
+#[test]
+fn display_only_variants_and_exact_numbers() {
+    use serde_json::json;
+    for queue in [2400,2401,2403,2405,2410,2450,3240,3270,3280,9999] {
+        let g = json!({"gameData":{"gameId":8,"queueId":queue,"teamOne":[{
+            "puuid":"mine","summonerName":"Former#ABC","championId":"007"}]}});
+        let me = json!({"puuid":"mine","gameName":"Now","tagLine":"001"});
+        assert_eq!(resolve(&g, &me, "mine", "NA1"), (queue != 9999).then_some(7));
+    }
+    for n in [json!(7.0),json!("007")] {
+        assert_eq!(number(&n), Some(7));
+        assert!(strict_number(&n).is_none());
+    }
+    for n in [json!(-1),json!("9223372036854775808"),json!(7.1)] {
+        assert!(number(&n).is_none());
+    }
 }

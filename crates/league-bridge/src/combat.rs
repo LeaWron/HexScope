@@ -46,8 +46,11 @@ fn hero(v: &Value) -> Option<i64> {
     hits.next().is_none().then_some(id)
 }
 fn stats(v: &Value) -> std::result::Result<LiveCombat, CombatGap> {
-    if game_roster::restricted(v) || v["isBot"] != false {
+    if game_roster::explicit_restriction(v) || !player_search::disclosed(v) {
         return Err(CombatGap::Restricted);
+    }
+    if v["isBot"] != false {
+        return Err(CombatGap::Unavailable);
     }
     let score = |k: &str| v["scores"][k].as_u64()?.try_into().ok();
     let data = LiveCombat {
@@ -59,10 +62,10 @@ fn stats(v: &Value) -> std::result::Result<LiveCombat, CombatGap> {
         deaths: score("deaths"),
         assists: score("assists"),
         items: v["items"].as_array().and_then(|items| {
-            items
-                .iter()
-                .map(|x| x["itemID"].as_i64().filter(|n| *n > 0))
-                .collect()
+            let known: Vec<_> = items.iter()
+                .filter_map(|x| pick::number(&x["itemID"]).filter(|&n| n > 0))
+                .collect();
+            (items.is_empty() || !known.is_empty()).then_some(known)
         }),
     };
     if data == LiveCombat::default() {
@@ -74,7 +77,7 @@ fn stats(v: &Value) -> std::result::Result<LiveCombat, CombatGap> {
 pub(super) fn parse(v: &Value, me: &str) -> Option<Vec<Row>> {
     if [v, &v["gameData"], &v["activePlayer"]]
         .into_iter()
-        .any(game_roster::restricted)
+        .any(|p| game_roster::explicit_restriction(p) || !player_search::disclosed(p))
     {
         return None;
     }
@@ -195,4 +198,17 @@ fn raw_alias_requires_unique_match() {
     assert_eq!(hero(&v), Some(1));
     v["championName"] = serde_json::json!("奥拉夫");
     assert_eq!(hero(&v), None);
+}
+
+#[test]
+fn missing_bot_flag_and_invalid_slots_are_local() {
+    use serde_json::json;
+    let mut v = json!({"activePlayer":{"riotId":"Null#1"},"allPlayers":[
+        {"team":"ORDER","riotId":"Null#1"},
+        {"team":"CHAOS","isBot":false,"riotId":"Bot#2","items":[null,{"itemID":0},{"itemID":42}]}]});
+    let rows = parse(&v,"Null#1").unwrap();
+    assert_eq!(rows[0].stats, Err(CombatGap::Unavailable));
+    assert_eq!(rows[1].stats.as_ref().unwrap().items, Some(vec![42]));
+    v["allPlayers"][0]["isMasked"] = json!(true);
+    assert!(parse(&v,"Null#1").is_none());
 }

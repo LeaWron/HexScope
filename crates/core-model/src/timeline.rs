@@ -45,10 +45,9 @@ impl Timeline {
             .find_map(|(&id, p)| (p == puuid).then_some(id))
     }
 }
-/// Missing frames or missing event arrays invalidate the timeline. Explicitly
-/// empty event arrays are valid. Events without a type or timestamp are skipped.
+/// At least one events array is required. Empty arrays are valid.
 pub fn parse(game: &MatchRecord, raw: &str, summary: Option<&str>) -> Option<Timeline> {
-    decode(game, raw, summary)
+    parse_with_coverage(game, raw, summary).map(|(timeline, _)| timeline)
 }
 /// Towers, inhibitors, dragons, barons, grubs and heralds. None means unknown.
 pub fn objectives(summary: &str, team_id: i64) -> [Option<i64>; 6] {
@@ -97,9 +96,9 @@ fn identity(p: &V) -> Option<&str> {
         ))
     .then_some(s)
 }
-fn check(v: &V, g: &MatchRecord, required: bool) -> Option<()> {
+fn check(v: &V, g: &MatchRecord) -> Option<bool> {
     let mut found = false;
-    for part in [v, body(v), &v["metadata"]] {
+    for part in [v, &v["json"], &v["info"], &v["metadata"]] {
         for key in ["platformId", "platform_id"] {
             if let Some(x) = part.get(key) {
                 if !crate::same_platform(x.as_str()?, &g.platform_id) {
@@ -129,115 +128,134 @@ fn check(v: &V, g: &MatchRecord, required: bool) -> Option<()> {
             }
         }
     }
-    (found || !required).then_some(())
+    Some(found)
 }
-fn mapping(v: &V) -> Option<BTreeMap<i64, String>> {
-    let mut map = BTreeMap::new();
-    let mut masked = std::collections::BTreeSet::new();
-    for key in ["participants", "participantIdentities"] {
-        let mut seen = BTreeMap::new();
-        for p in rows(&v[key]) {
-            let Some(id) = positive(&p["participantId"]) else {
-                continue;
-            };
-            if id > 128 || seen.insert(id, ()).is_some() {
-                return None;
-            }
-            if identity(p).is_none()
-                && (p.get("puuid").is_some() || p.pointer("/player/puuid").is_some())
-            {
-                masked.insert(id);
-            }
-            if let Some(s) = identity(p) {
-                if map.insert(id, s.to_owned()).is_some_and(|old| old != s) {
-                    return None;
+// An edge is unambiguous only if both endpoints have degree one.
+fn mapping(primary: &V, extra: Option<&V>) -> BTreeMap<i64, String> {
+    use std::collections::BTreeSet;
+    let mut seats = BTreeMap::<i64, BTreeSet<String>>::new();
+    let mut owners = BTreeMap::<String, BTreeSet<i64>>::new();
+    let mut blocked = BTreeSet::new();
+    for (index, source) in std::iter::once(primary).chain(extra).enumerate() {
+        for key in ["participants", "participantIdentities"] {
+            let mut seen = BTreeSet::new();
+            for p in rows(&source[key]) {
+                let Some(id) = positive(&p["participantId"]) else {
+                    continue;
+                };
+                let names = seats.entry(id).or_default();
+                if id > 128 || !seen.insert(id) {
+                    blocked.insert(id);
+                }
+                if let Some(name) = identity(p) {
+                    names.insert(name.into());
+                    owners.entry(name.into()).or_default().insert(id);
+                } else if p.get("puuid").is_some() || p.pointer("/player/puuid").is_some() {
+                    blocked.insert(id);
                 }
             }
         }
+        if index == 0 {
+            blocked.extend(
+                seats
+                    .iter()
+                    .filter(|(_, names)| names.is_empty())
+                    .map(|(&id, _)| id),
+            );
+        }
     }
-    let mut unique = std::collections::BTreeSet::new();
-    if !map.values().all(|p| unique.insert(p)) {
-        return None;
-    }
-    map.retain(|id, _| !masked.contains(id));
-    Some(map)
+    seats
+        .into_iter()
+        .filter_map(|(id, names)| {
+            if blocked.contains(&id) || names.len() != 1 {
+                return None;
+            }
+            let name = names.into_iter().next()?;
+            (owners[&name].len() == 1).then_some((id, name))
+        })
+        .collect()
 }
-fn decode(g: &MatchRecord, raw: &str, summary: Option<&str>) -> Option<Timeline> {
+/// Returns the timeline and number of unreadable frames.
+pub fn parse_with_coverage(
+    g: &MatchRecord,
+    raw: &str,
+    summary: Option<&str>,
+) -> Option<(Timeline, usize)> {
     if g.game_id <= 0 || g.platform_id.trim().is_empty() {
         return None;
     }
     let root = read(raw)?;
-    // LCU returns only frames. Its paired game detail supplies the match ID
-    // and participant mapping. SGP DETAILS must identify itself.
-    let lcu_frames = g.source == "lcu"
-        && root.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("frames"));
-    check(&root, g, !lcu_frames)?;
     let data = body(&root);
-    let mut players = mapping(data)?;
-    let mut known = std::collections::BTreeSet::new();
-    for p in &g.participants {
-        if !p.puuid.is_empty() && !known.insert(p.puuid.as_str()) {
-            return None;
-        }
-    }
-    let matches = |m: &BTreeMap<i64, String>| m.values().any(|s| known.contains(s.as_str()));
-    if !players.is_empty() && !matches(&players) {
+    let paired = !check(&root, g)?;
+    if paired && (g.source != "lcu" || !root["frames"].is_array()) {
         return None;
     }
-    if let Some(s) = summary {
-        let extra = read(s)?;
-        if lcu_frames && (!extra["participantIdentities"].is_array()
-            || !crate::same_platform(extra["platformId"].as_str()?, &g.platform_id))
-        {
-            return None;
+    let mut known = std::collections::BTreeSet::new();
+    let mut repeated = std::collections::BTreeSet::new();
+    for p in &g.participants {
+        if !p.puuid.is_empty() && !known.insert(p.puuid.as_str()) {
+            repeated.insert(p.puuid.as_str());
         }
-        check(&extra, g, players.is_empty())?;
-        let other = mapping(body(&extra))?;
-        if !other.is_empty() && !matches(&other) {
-            return None;
-        }
-        for (id, p) in other {
-            if players.get(&id).is_some_and(|old| old != &p)
-                || players.iter().any(|(i, x)| *i != id && x == &p)
+    }
+    let primary = mapping(data, None);
+    let matches = |m: &BTreeMap<i64, String>| m.values().any(|s| known.contains(s.as_str()));
+    if !primary.is_empty() && !matches(&primary) {
+        return None;
+    }
+    let extra = match summary {
+        Some(s) => {
+            let extra = read(s)?;
+            if paired
+                && (!extra["participantIdentities"].is_array()
+                    || !crate::same_platform(extra["platformId"].as_str()?, &g.platform_id))
             {
                 return None;
             }
-            // Never fill a masked identity in DETAILS.
-            if !["participants", "participantIdentities"]
-                .iter()
-                .any(|key| rows(&data[*key]).any(|row| positive(&row["participantId"]) == Some(id)))
-            {
-                players.insert(id, p);
+            if !check(&extra, g)? && (paired || primary.is_empty()) {
+                return None;
             }
+            let other = mapping(body(&extra), None);
+            if (paired || !other.is_empty()) && !matches(&other) {
+                return None;
+            }
+            Some(extra)
         }
-    }
-    if !matches(&players) {
+        None if paired => return None,
+        None => None,
+    };
+    let mut players = match extra.as_ref() {
+        Some(v) => mapping(data, Some(body(v))),
+        None => primary,
+    };
+    players.retain(|_, p| known.contains(p.as_str()) && !repeated.contains(p.as_str()));
+    if players.is_empty() {
         return None;
     }
-    players.retain(|_, p| known.contains(p.as_str()));
     let frames = data["frames"].as_array()?;
     if frames.is_empty() || frames.len() > 4096 {
         return None;
     }
     let mut events = vec![];
     let mut total = 0;
+    let mut skipped_frames = 0;
     for f in frames {
-        let list = f["events"].as_array()?;
+        let Some(list) = f["events"].as_array() else {
+            skipped_frames += 1;
+            continue;
+        };
         total += list.len();
         if total > 20000 {
             return None;
         }
         for e in list {
-            if e.get("gameId").is_some() {
-                check(e, g, true)?
-            }
+            check(e, g)?;
             if let Some(event) = event(e) {
                 events.push(event)
             }
         }
     }
     events.sort_by_key(|e| e.at_ms);
-    Some(Timeline { players, events })
+    (skipped_frames < frames.len()).then_some((Timeline { players, events }, skipped_frames))
 }
 fn string(v: &V) -> String {
     v.as_str()
@@ -329,14 +347,12 @@ fn objective_counts(v: &V, id: i64) -> [Option<i64>; 6] {
 fn runes(raw: &str, s: &str) -> Option<Vec<i64>> {
     let root = read(raw)?;
     let v = body(&root);
-    let ids = mapping(v)?;
+    let ids = mapping(v, None);
     let mut ps = rows(&v["participants"]).filter(|p| {
-        identity(p) == Some(s)
-            || (p.get("puuid").is_none()
-                && positive(&p["participantId"])
-                    .and_then(|id| ids.get(&id))
-                    .map(String::as_str)
-                    == Some(s))
+        match positive(&p["participantId"]) {
+            Some(id) => ids.get(&id).map(String::as_str) == Some(s),
+            None => identity(p) == Some(s),
+        }
     });
     let p = ps.next()?;
     if ps.next().is_some() {
@@ -390,6 +406,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partial_frames_and_conflicts() {
+        let mut m = game();
+        m.source = "lcu".into();
+        let detail = json!({"gameId":42,"platformId":"TJ100","participantIdentities":[
+            {"participantId":1,"puuid":"alice"},{"participantId":2,"puuid":"bob"},
+            {"participantId":2,"puuid":"carol"},{"participantId":3,"puuid":"carol"}]});
+        let mut raw = json!({"version":2,"metadata":{},"frames":[{},null,{"events":[
+            {"type":"ITEM_PURCHASED","timestamp":123,"participantId":1,"itemId":1001}]}]});
+        assert_eq!(mapping(&detail, None).len(), 1);
+        let run = |v: &V| parse_with_coverage(&m, &v.to_string(), Some(&detail.to_string()));
+        let (t, skipped) = run(&raw).unwrap();
+        assert_eq!(
+            (t.player_id("alice"), t.events.len(), skipped),
+            (Some(1), 1, 2)
+        );
+        raw["platformId"] = json!("HN1");
+        assert!(run(&raw).is_none());
+    }
     #[test]
     fn details() {
         let raw = json!({"metadata":{"match_id":"TJ100_42"},"json":{"gameId":42,"participants":[{"participantId":7,"puuid":"alice"}],"frames":[{"events":[

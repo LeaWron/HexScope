@@ -103,7 +103,7 @@ pub(super) fn current_riot_id(v: &Value) -> bool {
         && name.len() <= 128
         && name.chars().any(char::is_alphanumeric)
         && visible(tag)
-        && tag.len() <= 16
+        && tag.len() <= 64 && tag.chars().count() <= 16
         && tag.chars().all(char::is_alphanumeric)
         && ["gameName", "riotIdGameName", "game_name"]
             .iter()

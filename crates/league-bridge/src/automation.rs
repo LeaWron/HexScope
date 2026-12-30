@@ -194,8 +194,26 @@ pub(super) trait Actions {
     fn play_again(&self) -> Result<()>;
     fn accept_ready_check(&self) -> Result<()>;
     fn swap_bench_champion(&self, id: i64, me: &str) -> Result<()>;
-    fn selection_unchanged(&self, previous: &Value, swap: bool) -> Result<bool> {
+    fn selection_unchanged(&self, previous: &Value, target: Option<i64>) -> Result<bool> where Self: Sized {
         let current = self.read("/lol-champ-select/v1/session")?;
+        if let Some(id) = target {
+            let mine = |s: &Value| {
+                let seat = s["localPlayerCellId"].as_i64().filter(|n| *n >= 0)?;
+                let mut rows = s["myTeam"].as_array()?.iter().filter(|p| p["cellId"] == seat);
+                let row = rows.next()?;
+                if rows.next().is_some() { return None; }
+                Some((seat, row["puuid"].clone(), row["championId"].as_i64()?))
+            };
+            return Ok(current["isSpectating"] != true
+                && current["gameId"] == previous["gameId"]
+                && current["phase"] == previous["phase"]
+                && current["queueId"] == previous["queueId"]
+                && current["allowSubsetChampionPicks"] == previous["allowSubsetChampionPicks"]
+                && current["timer"]["phase"] == previous["timer"]["phase"]
+                && current["benchEnabled"] == previous["benchEnabled"] && current["benchEnabled"] != false
+                && mine(previous).is_some_and(|p| Some(p) == mine(&current))
+                && swappable(self, &current, &bench_slots(&current), Some(id), &[])?.contains(&id));
+        }
         let local = |session: &Value| {
             session["myTeam"]
                 .as_array()?
@@ -212,12 +230,7 @@ pub(super) trait Actions {
         Ok(current["isSpectating"] != true
             && Selection::from_session(&current) == Selection::from_session(previous)
             && local(&current) == local(previous)
-            && (!swap
-                || (current["timer"]["phase"] == previous["timer"]["phase"]
-                    && current["benchEnabled"] == previous["benchEnabled"]
-                    && current["benchChampions"] == previous["benchChampions"]
-                    && current["inventoryDraft"]["subsetChampionIds"]
-                        == previous["inventoryDraft"]["subsetChampionIds"])))
+        )
     }
     fn save_game_settings(&self) -> Result<()> {
         self.post("/lol-game-settings/v1/save")
@@ -236,10 +249,10 @@ pub(super) trait Actions {
     }
     fn vote_ally(&self, strategy: usize, party: &[String], me: &str) -> Result<bool> {
         let b = self.read("/lol-honor-v2/v1/ballot/")?;
-        if pick::number(&b["gameId"]).unwrap_or_default() == 0 {
+        if pick::strict_number(&b["gameId"]).unwrap_or_default() == 0 {
             return Err("点赞尚未开始".into());
         }
-        let votes = pick::number(&b["votePool"]["votes"]).or_else(|| pick::number(&b["numVotes"]));
+        let votes = pick::strict_number(&b["votePool"]["votes"]).or_else(|| pick::strict_number(&b["numVotes"]));
         if votes == Some(0) || b["honoredPlayers"].as_array().is_some_and(|p| !p.is_empty()) {
             return Ok(false);
         }
@@ -448,7 +461,7 @@ pub(super) fn game_id(s: &Value, flow: &Value) -> Option<Option<i64>> {
         if field.is_null() {
             continue;
         }
-        let id = pick::number(field)?;
+        let id = pick::strict_number(field)?;
         if id > 0 && game.replace(id).is_some_and(|old| old != id) {
             return None;
         }
@@ -461,7 +474,7 @@ pub(super) fn same_game(s: &Value, flow: &Value) -> bool {
 
 impl Selection {
     pub(super) fn game_id(&self) -> Option<i64> {
-        pick::number(&self.game).filter(|id| *id > 0)
+        pick::strict_number(&self.game).filter(|id| *id > 0)
     }
 
     fn from_session(s: &Value) -> Self {
@@ -793,7 +806,7 @@ impl Flow {
                         return Err("目标当前不可换入".into());
                     }
                     self.pending = None;
-                    if !c.selection_unchanged(&session, true)? {
+                    if !c.selection_unchanged(&session, Some(id))? {
                         return Ok(());
                     }
                     c.manual_swap(id, me)?;
@@ -812,6 +825,15 @@ impl Flow {
                     }
                     if time - self.pending.unwrap().1 >= cfg.delay as i64 {
                         self.pending = None;
+                        let flow = c.read("/lol-gameflow/v1/session")?;
+                        if !queue_id(&session, &flow).is_some_and(|q| q == 450 || core_model::is_hex_queue(q.into()))
+                            || flow.get("phase").is_some_and(|p| p != "ChampSelect")
+                            || !same_game(&session, &flow)
+                            || c.read("/lol-summoner/v1/current-summoner")?["puuid"] != me
+                            || !c.selection_unchanged(&session, Some(id))?
+                        {
+                            return Ok(());
+                        }
                         c.swap_bench_champion(id, me)?;
                         self.draft_session = None;
                         self.grabbed = Some(id);
@@ -858,7 +880,8 @@ impl Flow {
                             self.patched = Some(key);
                             return Ok(());
                         }
-                        if spells.is_some() && !c.selection_unchanged(&session, false)?
+                        if c.read("/lol-summoner/v1/current-summoner")?["puuid"] != me
+                            || !c.selection_unchanged(&session, None)?
                         {
                             self.patched = Some(key);
                             return Ok(());

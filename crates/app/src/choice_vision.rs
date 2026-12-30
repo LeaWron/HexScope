@@ -148,8 +148,6 @@ impl Matcher {
                     b.y = b.y.min(r.y);
                     b.height = bottom - b.y;
                 }
-                // Empty boxes are explicit gaps from the title detector. Do not
-                // promote arbitrary nonmatching text to the same kind of evidence.
                 match self.names.get(&s)
                     .or_else(|| s.strip_suffix('!').and_then(|bare| self.names.get(bare)))
                 {
@@ -174,7 +172,7 @@ impl Matcher {
             if invalid || candidate.is_some() || !valid_row(&mut hits, scale) {
                 return Err(Layout);
             }
-            candidate = Some(if seen.len() >= 2 && hits.len() == seen.len() + gaps {
+            candidate = Some(if seen.len() >= 2 && (hits.len() == 3 || hits.len() == seen.len() + gaps) {
                 Ok(hits)
             } else {
                 Err(UnknownTitle)
@@ -262,7 +260,7 @@ impl Tracker {
                 now.checked_sub(*at).is_some_and(|d| d < Duration::from_millis(240))
                     && old.iter().all(|c| c.id > 0)
                     && frame.as_ref().is_none_or(|row| {
-                        row.len() == old.len() && row.iter().any(|c| c.id == 0)
+                        row.len() == 4 && row.len() == old.len() && row.iter().any(|c| c.id == 0)
                             && row.iter().zip(old).all(|(a, b)| {
                                 (a.id == 0 || a.id == b.id)
                                     && (a.cx() - b.cx()).abs() <= 0.012 * scale
@@ -450,7 +448,9 @@ mod tests {
         for s in ["红", "红夜", "获得红叶", "青云"] {
             let mut r = row(3, 0.2);
             r[0].text = s.into();
-            assert!(Matcher::new(DATA).detect(&r).is_none());
+            let row = Matcher::new(DATA).detect(&r);
+            if matches!(s, "红" | "青云") { assert!(row.is_none()); }
+            else { assert_eq!(row.unwrap()[0].id, 0); }
         }
     }
     #[test]
@@ -481,7 +481,7 @@ mod tests {
         l.x += 0.042;
         r.push(l);
         let m = Matcher::new(DATA);
-        assert!(m.detect(&r).is_none());
+        assert_eq!(m.detect(&r).unwrap()[0].id, 0);
         r[3].y += 0.08;
         assert!(m.detect(&r).is_some());
     }

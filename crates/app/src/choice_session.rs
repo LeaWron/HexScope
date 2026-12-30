@@ -644,12 +644,13 @@ impl Work {
         let round = progress.round;
         let joint = s.joint.clone();
         let rates = ids
-            .iter()
+            .iter().filter(|&&id| id > 0)
             .map(|&id| s.book.as_ref().and_then(|book| book.label(id)))
             .collect::<Vec<_>>();
         drop(s);
         let mut bars = Self::format_bars(cards, result, &self.context, round);
-        for ((bar, rate), &id) in bars.iter_mut().zip(rates).zip(&ids) {
+        for (bar, rate) in bars.iter_mut().zip(rates) {
+            let id = bar.id;
             bar.selected = selected == Some(id);
             if let Some((_, line)) = self.context.pair_hint(&progress.held, id, &joint) {
                 bar.text.push('\n');
@@ -676,15 +677,14 @@ impl Work {
         cards
             .iter()
             .zip(result.picks)
+            .filter(|(c, _)| c.id > 0)
             .map(|(c, p)| Hint {
                 id: c.id,
                 selected: false,
                 x: c.x + c.width / 2.,
                 y: bottom,
                 preferred: p.rank == 1,
-                text: if c.id == 0 {
-                    "未识别".into()
-                } else {
+                text: {
                     let stats = ctx.card_stats.get(&c.id);
                     let mut text = p.ranked_caption(stats.is_none());
                     if let Some(n) = round
@@ -1086,7 +1086,6 @@ impl Work {
             for &i in &a.order {
                 let p = &a.picks[i];
                 if p.id == 0 {
-                    row(format!("{} 未识别", i + 1), Tone::Reference);
                     continue;
                 }
                 row(

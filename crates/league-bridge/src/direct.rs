@@ -1,9 +1,24 @@
 use super::*;
 
 pub(super) type Lane = Arc<std::sync::Mutex<Direct>>;
+pub(super) type Binding = (LcuClient, i64, i64, Vec<i64>);
+
+pub(super) fn from_draft(client: &LcuClient, draft: &Draft) -> Binding {
+    let targets = draft.bench.iter().chain(&draft.cards).copied().collect();
+    (client.clone(), draft.game, draft.current, targets)
+}
+
+fn eligible(action: DraftAction, targets: &[i64]) -> bool {
+    match action {
+        DraftAction::Swap(id) => id > 0 && targets.contains(&id),
+        DraftAction::Spells(_) => true,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Direct {
-    binding: Option<(LcuClient, i64, i64)>,
+    observed: Option<std::time::Instant>,
+    binding: Option<Binding>,
     pending: Vec<(DraftAction, Arc<()>)>,
 }
 
@@ -15,13 +30,16 @@ fn same_connection(a: &LcuClient, b: &LcuClient) -> bool {
 }
 
 impl Direct {
-    pub(super) fn bind(&mut self, next: Option<(LcuClient, i64, i64)>) {
+    pub(super) fn bind(&mut self, next: Option<Binding>) {
         // Invalidate even if a later observation restores the same game and hero.
-        if !matches!((&self.binding, &next), (Some((a,g,h)), Some((b,i,j)))
+        if !matches!((&self.binding, &next), (Some((a,g,h,_)), Some((b,i,j,_)))
             if (g,h) == (i,j) && same_connection(a,b))
         {
             self.pending.clear();
+        } else if let Some((_, _, _, targets)) = &next {
+            self.pending.retain(|(action, _)| eligible(*action, targets));
         }
+        self.observed = next.as_ref().map(|_| std::time::Instant::now());
         self.binding = next;
     }
 }
@@ -57,14 +75,16 @@ impl CommandSender {
         };
         let lane = self.direct.clone();
         let mut state = lane.lock().unwrap();
-        let Some((client, g, h)) = state.binding.clone() else {
+        let Some((client, g, h, targets)) = &state.binding else {
             drop(state);
             return finish(DraftResult::Stale);
         };
-        if (game, hero) != (g, h) || state.pending.iter().any(|(a, _)| *a == action) {
+        if (game, hero) != (*g, *h) || !eligible(action, targets)
+            || state.pending.iter().any(|(a, _)| *a == action) {
             drop(state);
             return finish(DraftResult::Stale);
         }
+        let client = client.clone();
         let ticket = Arc::new(());
         state
             .pending
@@ -78,8 +98,10 @@ impl CommandSender {
                 .pending
                 .iter()
                 .position(|(_, t)| Arc::ptr_eq(t, &ticket));
-            let current = state.binding.as_ref().is_some_and(|(bound, g, h)| {
-                (*g, *h) == (game, hero)
+            let current = state.binding.as_ref().is_some_and(|(bound, g, h, targets)| {
+                state.observed.is_some_and(|at| at.elapsed() < BENCH_TTL)
+                    && (*g, *h) == (game, hero)
+                    && eligible(action, targets)
                     && same_connection(&client, bound)
                     && client.active.load(Ordering::Acquire)
             });
@@ -132,7 +154,7 @@ fn single_write_wakes_without_polling_and_retains_binding() -> Result<()> {
         password: "synthetic".into(),
         platform_id: "HN1".into(),
     })?;
-    commands.direct.lock().unwrap().binding = Some((client, 91, 77));
+    commands.direct.lock().unwrap().bind(Some((client.clone(), 91, 77, vec![22, 33])));
     for status in [200, 400, 404, 500, 200] {
         let (tx, rx) = mpsc::channel();
         let (wake, notified) = mpsc::channel();
@@ -141,9 +163,11 @@ fn single_write_wakes_without_polling_and_retains_binding() -> Result<()> {
         } else {
             DraftAction::Swap(22)
         };
-        commands.send_direct(Command::DraftAction(91, 77, action, tx), move || {
+        let lane = commands.direct.clone();
+        let bound = client.clone();
+        commands.dispatch(Command::DraftAction(91, 77, action, tx), move || {
             wake.send(()).unwrap()
-        });
+        }, move || lane.lock().unwrap().bind(Some((bound, 91, 77, vec![22]))));
         let (mut socket, _) = listener.accept()?;
         let mut buf = [0; 4096];
         let n = socket.read(&mut buf)?;
@@ -188,12 +212,12 @@ fn stale_dispatch_never_reaches_the_socket() -> Result<()> {
         password: "synthetic".into(),
         platform_id: "HN1".into(),
     })?;
-    for change in 0..5 {
+    for change in 0..8 {
         commands
             .direct
             .lock()
             .unwrap()
-            .bind(Some((client.clone(), 91, 77)));
+            .bind(Some((client.clone(), 91, 77, vec![22, 33])));
         let barrier = Arc::new(Barrier::new(2));
         let gate = barrier.clone();
         let (tx, rx) = mpsc::channel();
@@ -209,21 +233,30 @@ fn stale_dispatch_never_reaches_the_socket() -> Result<()> {
                 .direct
                 .lock()
                 .unwrap()
-                .bind(Some((client.clone(), 92, 77))),
+                .bind(Some((client.clone(), 92, 77, vec![22, 33]))),
             1 => commands
                 .direct
                 .lock()
                 .unwrap()
-                .bind(Some((client.clone(), 91, 78))),
+                .bind(Some((client.clone(), 91, 78, vec![22, 33]))),
             2 => {
                 let mut state = commands.direct.lock().unwrap();
                 state.bind(None);
-                state.bind(Some((client.clone(), 91, 77)));
+                state.bind(Some((client.clone(), 91, 77, vec![22, 33])));
             }
+            6 | 7 => {
+                let mut state = commands.direct.lock().unwrap();
+                state.bind(Some((client.clone(), 91, 77, vec![33])));
+                if change == 7 {
+                    state.bind(Some((client.clone(), 91, 77, vec![22, 33])));
+                }
+            }
+            5 => commands.direct.lock().unwrap().observed = Some(std::time::Instant::now() - BENCH_TTL),
             3 => commands.direct.lock().unwrap().bind(Some((
                 LcuClient::new(client.c.clone())?,
                 91,
                 77,
+                vec![22],
             ))),
             _ => {
                 let (new_tx, new_rx) = mpsc::channel();

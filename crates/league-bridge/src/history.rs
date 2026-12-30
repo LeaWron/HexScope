@@ -29,7 +29,7 @@ fn retry_delay(value: Option<&str>) -> Duration {
     if std::time::Instant::now().checked_add(delay).is_none() {
         return Duration::from_secs(5);
     }
-    delay.min(Duration::from_secs(300))
+    delay
 }
 
 #[test]
@@ -37,8 +37,8 @@ fn retry_limits() {
     for (value, seconds) in [
         ("18446744073709551615", 5),
         ("18446744073709551616", 5),
-        ("999999", 300),
-        ("Fri, 31 Dec 9999 23:59:59 GMT", 300),
+        ("999999", 999999),
+        ("600", 600),
     ] {
         assert_eq!(retry_delay(Some(value)), Duration::from_secs(seconds));
     }
@@ -57,7 +57,7 @@ impl BridgeWorker {
     }
     pub fn search_cooldown_secs(&self) -> u64 {
         let st = self.state.lock().unwrap();
-        remaining(st.retry_deadline().max(st.search.retry))
+        remaining(st.search.retry)
     }
 }
 
@@ -278,6 +278,10 @@ impl State {
     }
     fn retry_deadline(&self) -> Option<std::time::Instant> {
         self.summary_retry
+    }
+    pub fn live_cooling_down(&self) -> bool {
+        self.cooling_down() && (self.privacy.current().is_none()
+            || self.search.retry.is_some_and(|t| t > std::time::Instant::now()))
     }
     pub fn cooling_down(&self) -> bool {
         self.retry_deadline()
@@ -582,7 +586,7 @@ impl Job {
                 if offset == 0 && st.roster_view.as_ref().is_none_or(|(_,m,_)| m.queue_id <= 0) && self.reuse_lobby(&mut st) {
                     return Ok(());
                 }
-                if st.cooling_down() {
+                if st.cooling_down() && (self.live.is_none() || st.live_cooling_down()) {
                     return Err("战绩查询限频，请稍后重试");
                 }
                 st.roster_view
@@ -607,7 +611,12 @@ impl Job {
                     from_local.set(true);
                     player_search::local_page(&c, &self.player, &self.session.platform_id, offset, count)
                 };
-                if self.session.sgp_token.is_empty() || sgp_base_url(&self.session.platform_id).is_none() {
+                let (sgp_wait, local_wait) = {
+                    let st = state.lock().unwrap();
+                    (st.cooling_down(), st.search.retry.is_some_and(|t| t > std::time::Instant::now()))
+                };
+                if local_wait { regional() }
+                else if sgp_wait || self.session.sgp_token.is_empty() || sgp_base_url(&self.session.platform_id).is_none() {
                     local()
                 } else { routes::first(cfg.prefer_sgp, regional, local) }
             } else { client.fetch_range(&self.player, offset, count) };
@@ -617,6 +626,10 @@ impl Job {
                     let mut st = state.lock().unwrap();
                     if !self.allowed(&st, &cfg) {
                         return Ok(());
+                    }
+                    if from_local.get() && let Some(RetryAt(t)) = e.downcast_ref::<RetryAt>() {
+                        st.search.retry = st.search.retry.max(Some(*t));
+                        return Err("战绩查询限频，请稍后重试");
                     }
                     if st.throttle(e.as_ref()) {
                         return Err("战绩查询限频，请稍后重试");
@@ -635,7 +648,7 @@ impl Job {
                 }
             };
             self.check_session(db)?;
-            if games.len() > count {
+            if games.len() > MAX_HISTORY_ROWS {
                 return Err("战绩数量异常");
             }
             offset += games.len();

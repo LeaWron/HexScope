@@ -58,7 +58,7 @@ impl Dashboard {
             .worker
             .as_ref()?
             .live_snapshot(&self.account, live, self.live_frame)?;
-        rank_text(snapshot.solo_rank(id))
+        rank_fields_text(self.worker.as_ref()?.live_rank_fields(live, id).as_ref(), snapshot.solo_rank(id))
     }
 
     fn history_portrait(&self, ui: &mut Ui, q: &P, size: i32) {
@@ -711,6 +711,7 @@ struct RemoteHistory {
 
 impl Dashboard {
     fn remote_history_panel(&mut self, ui: &mut Ui, h: &Hit, header: Option<lookup::Header>) {
+        let fields = self.players.lookup.history.as_mut().and_then(lookup::History::rank_fields).cloned().unwrap_or_default();
         let mut state = std::mem::take(&mut self.players.home.remote);
         let owner = (h.region.clone(), h.id.clone());
         let width = ui.available_width();
@@ -845,11 +846,11 @@ impl Dashboard {
                 }
                 ui.column().gap(2).children(|ui| {
                     if wide { ui.text(&h.label).font_bold(); }
-                    if let Some(rank) = header.as_ref().and_then(|r| rank_text(r.solo.clone()))
+                    if let Some(rank) = header.as_ref().and_then(|r| rank_fields_text(fields[0].as_ref(), r.solo.clone()))
                         .or_else(|| self.history_rank(&h.region, &h.id)) {
                         ui.text(format!("单 / 双排  {rank}")).text_size(12);
                     }
-                    if let Some(rank) = header.as_ref().and_then(|r| rank_text(r.flex.clone())) {
+                    if let Some(rank) = header.as_ref().and_then(|r| rank_fields_text(fields[1].as_ref(), r.flex.clone())) {
                         ui.text(format!("灵活组排  {rank}")).text_size(12);
                     }
                 });

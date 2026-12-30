@@ -369,6 +369,7 @@ fn pushed_hero_survives_late_http_bind() -> Result<()> {
     };
     let session = |hero| json!({
         "gameId":91,"localPlayerCellId":0,"allowSubsetChampionPicks":false,
+        "benchChampions":[{"championId":22}],
         "myTeam":[{"cellId":0,"puuid":"me","championId":hero}]
     });
     let old = verified_draft(Some(ctx.flow.clone()), &session(7), "me", |_| panic!()).unwrap();
@@ -376,7 +377,7 @@ fn pushed_hero_survives_late_http_bind() -> Result<()> {
     let lane = direct::Lane::default();
     let target = lane.clone();
     let cb: DraftListener = Arc::new(move |value| {
-        target.lock().unwrap().bind(value.map(|d| (client.clone(), d.game, d.current)));
+        target.lock().unwrap().bind(value.as_ref().map(|d| direct::from_draft(&client, d)));
     });
     feed.bind(ctx.clone(), cb.clone(), old.clone());
     let push = |hero| feed.pending.lock().unwrap().put("/lol-champ-select/v1/session", session(hero));

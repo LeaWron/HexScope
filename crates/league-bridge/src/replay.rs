@@ -41,16 +41,18 @@ struct BoundClient<'a>(&'a LcuClient, &'a str);
 impl Api for BoundClient<'_> {
     fn call(&self, path: &str, body: Option<Value>) -> std::result::Result<Value, State> {
         let post = body.is_some();
-        if post
-            && self
-                .0
-                .current_summoner()
-                .ok()
-                .and_then(|m| m["puuid"].as_str().map(str::to_owned))
-                .as_deref()
-                != Some(self.1)
-        {
-            return Err(State::Offline);
+        let source = if path.starts_with("/lol-replays/v1/metadata/") {
+            ReadSource::ReplayMetadata
+        } else { ReadSource::ReplayRoute };
+        if post {
+            let me = self.0.current_summoner().map_err(|e| {
+                diag::report(ReadSource::ReplayOwner, diag::classify(e.as_ref()));
+                State::Failed
+            })?;
+            if me["puuid"] != self.1 || !roster::consistent_ids(&me, self.1)
+                || !player_search::same_region(&me, &self.0.c.platform_id) {
+                return Err(State::Offline);
+            }
         }
         let client = self.0;
         client.ensure_active().map_err(|_| State::Offline)?;
@@ -62,7 +64,15 @@ impl Api for BoundClient<'_> {
         let response = builder
             .basic_auth("riot", Some(&client.c.password))
             .send()
-            .map_err(|_| State::Failed)?;
+            .map_err(|e| {
+                diag::report(source, diag::classify(&e));
+                State::Failed
+            })?;
+        if !response.status().is_success() {
+            diag::report(source, if source == ReadSource::ReplayMetadata && response.status().as_u16() == 404 {
+                ReadFailure::Missing
+            } else { ReadFailure::Http(response.status().as_u16()) });
+        }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(State::Unsupported);
         }
@@ -72,7 +82,7 @@ impl Api for BoundClient<'_> {
         if post {
             Ok(Value::Null)
         } else {
-            response.json().map_err(|_| State::Failed)
+            response.json().map_err(|e| { diag::report(source, diag::classify(&e)); State::Failed })
         }
     }
 }

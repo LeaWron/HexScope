@@ -65,6 +65,7 @@ pub(crate) fn public_row(app: &Dashboard, r: &Recommendation) -> bool {
 }
 #[derive(PartialEq)]
 struct Key {
+    custom: bool,
     owner: String,
     region: String,
     patch: String,
@@ -142,6 +143,9 @@ impl Dashboard {
         .then_some(region)
     }
     pub(crate) fn joint_stats(&self, hero: i64) -> Arc<Stats> {
+        self.joint_stats_for(hero, false)
+    }
+    pub(crate) fn joint_stats_for(&self, hero: i64, custom: bool) -> Arc<Stats> {
         let mut cache = self.joint.0.borrow_mut();
         if hero <= 0
             || !crate::metaui::has_augment_stats(&self.meta)
@@ -159,7 +163,8 @@ impl Dashboard {
         if !region.is_empty() {
             for m in &self.games {
                 if m.source != "sgp"
-                    || !core_model::is_hex_queue(m.queue_id)
+                    || !core_model::is_hex_display_queue(m.queue_id)
+                    || core_model::is_hex_custom_queue(m.queue_id) != custom
                     || m.game_id <= 0
                     || m.archived_at <= 0
                     || m.game_creation <= 0
@@ -192,6 +197,7 @@ impl Dashboard {
             }
         }
         let key = Key {
+            custom,
             owner: if region.is_empty() {
                 String::new()
             } else {
@@ -595,6 +601,7 @@ pub(crate) mod tests {
         let stats = app.joint_stats(1);
         let expected = Count { wins: 1, games: 2 };
         assert_eq!(stats.gear[&(11, 4646)], expected);
+        assert!(app.joint_stats_for(1, true).gear.is_empty());
         assert_eq!(stats.cards[&(11, 12)], expected);
         assert_eq!(stats.public[&(3081, 4646)], (52.35, 21657, false));
         assert_eq!(stats.gear[&(3081, 4646)], expected);

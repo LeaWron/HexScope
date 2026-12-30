@@ -79,7 +79,14 @@ impl Session {
                 mpsc::RecvTimeoutError::Timeout => Timeout,
                 mpsc::RecvTimeoutError::Disconnected => Unavailable,
             })?;
-        self.sgp(cache.ok_or(Unavailable)?)
+        let session = cache.map_err(|stage| {
+            diag::report(stage, ReadFailure::Storage);
+            Unavailable
+        })?.ok_or_else(|| {
+            diag::report(ReadSource::SessionRead, ReadFailure::Missing);
+            Unavailable
+        })?;
+        self.sgp(session)
     }
 
     pub(super) fn riot_players(
@@ -274,7 +281,7 @@ mod tests {
             for work in queue {
                 match work {
                     older::Work::Session(tx) => {
-                        let _ = tx.send(Some(cache.clone()));
+                        let _ = tx.send(Ok(Some(cache.clone())));
                     }
                     older::Work::Lookup(req) => req.run(&db),
                     _ => panic!(),

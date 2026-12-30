@@ -106,6 +106,15 @@ pub(super) fn combat_snapshot(
 }
 
 pub(super) fn restricted(p: &Value) -> bool {
+    explicit_restriction(p) || ["gameName","summonerName","riotIdGameName","displayName","riotId"]
+        .iter().any(|key| p[*key].as_str().is_some_and(|name| {
+            matches!(riot_id_parts(name, "").0.to_ascii_lowercase()
+                .trim_end_matches(|c: char| c.is_ascii_digit() || c == ' '),
+                "masked" | "alias" | "pseudonym" | "restricted" | "化名")
+        }))
+}
+
+pub(super) fn explicit_restriction(p: &Value) -> bool {
     !roster::profile_allowed(p)
         || [
             "isBot",
@@ -125,25 +134,6 @@ pub(super) fn restricted(p: &Value) -> bool {
         || ["alias", "pseudonym", "maskedName", "obfuscatedName"]
             .iter()
             .any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v != ""))
-        || [
-            "gameName",
-            "summonerName",
-            "riotIdGameName",
-            "displayName",
-            "riotId",
-        ]
-        .iter()
-        .any(|key| {
-            p[*key].as_str().is_some_and(|name| {
-                matches!(
-                    riot_id_parts(name, "")
-                        .0
-                        .to_ascii_lowercase()
-                        .trim_end_matches(|c: char| c.is_ascii_digit() || c == ' '),
-                    "masked" | "alias" | "pseudonym" | "restricted" | "化名"
-                )
-            })
-        })
         || ["status", "statusCode", "errorCode"].iter().any(|key| {
             p.get(*key).is_some_and(|x| {
                 matches!(x.as_i64(), Some(401 | 403))
@@ -174,8 +164,8 @@ pub(super) fn feed_key(
         || !current_game(game)
         || !core_model::same_platform(&s.platform_id, &m.platform_id)
         || me["puuid"] != s.puuid
-        || !public_identity(&s.puuid, name)
-        || !roster::known_name(tag)
+        || !roster::ordinary_id(&s.puuid)
+        || game_names::full_id(&riot_id(name, tag)).is_none()
         || name.contains('#')
         || !tag.chars().all(char::is_alphanumeric)
         || ["gameName", "riotIdGameName", "riotId"].iter().any(|k| {
@@ -196,7 +186,7 @@ pub(super) fn feed_key(
     {
         return None;
     }
-    if [me, game, data].into_iter().any(restricted) {
+    if [me, game, data].into_iter().any(explicit_restriction) {
         return None;
     }
     let blocked: Vec<_> = pick::sides(data)
@@ -793,25 +783,15 @@ mod tests {
             v["allPlayers"][7]["championName"] = json!("崔斯特");
             v["allPlayers"][5]["riotIdTagLine"] = Value::Null;
             let out = update(&mut st, &v);
-            assert_eq!(out[0].as_ref().unwrap().kills, Some(0));
+            assert_eq!(out[0], Err(CombatGap::Restricted));
             assert_eq!(out[1].as_ref().unwrap().kills, None);
             assert_eq!(out[1].as_ref().unwrap().level, None);
             assert_eq!(out[2], Err(CombatGap::MissingChampion));
             assert_eq!(out[3], Err(CombatGap::Ambiguous));
             assert!(out[4..].iter().all(|r| r.is_ok()));
             let names = snapshot(&st);
-            assert_eq!(
-                names.iter().any(|p| p.display_name.starts_with("青云0#")),
-                st.panel.view.as_ref().unwrap().key.names
-            );
-            assert_eq!(
-                names.len(),
-                if st.panel.view.as_ref().unwrap().key.names {
-                    9
-                } else {
-                    0
-                }
-            );
+            assert!(!names.iter().any(|p| p.display_name.starts_with("青云0#")));
+            assert_eq!(names.len(), if st.panel.view.as_ref().unwrap().key.names { 8 } else { 0 });
             st.panel.view.as_mut().unwrap().result.as_mut().unwrap().0 -= LEASE;
             assert!(combat_snapshot(&st).iter().all(|r| r.is_err()));
             v["gameData"]["gameTime"] = json!(1);

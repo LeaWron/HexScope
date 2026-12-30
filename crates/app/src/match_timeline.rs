@@ -6,14 +6,20 @@ struct TimelineScope {
     platform: String,
     game: i64,
     viewer: String,
-    roster: Vec<String>,
+    source: String,
+    roster: Vec<(String, String, String, i64, i64, i64, bool)>,
     account: String,
     region: Option<String>,
     verified: bool,
     history: bool,
 }
+enum CacheIssue { Database, Encoding }
+type PerksById = std::collections::HashMap<String, Vec<i64>>;
 #[derive(Default)]
 pub(super) struct MatchTimeline {
+    cache_issue: Option<CacheIssue>,
+    order: Vec<String>,
+    skipped_frames: Option<usize>,
     #[cfg(test)]
     synthetic_details: Option<String>,
     event_filter: EventFilter,
@@ -21,10 +27,10 @@ pub(super) struct MatchTimeline {
     visible: bool,
     focus: usize,
     summary: Option<std::sync::Arc<str>>,
-    perks: Vec<Vec<i64>>,
+    perks: PerksById,
     data: Option<Timeline>,
     query: Option<TimelineQuery>,
-    parsing: Option<std::sync::mpsc::Receiver<(Option<Timeline>, Vec<Vec<i64>>)>>,
+    parsing: Option<std::sync::mpsc::Receiver<(Option<(Timeline, usize)>, PerksById)>>,
     error: Option<TimelineError>,
 }
 impl MatchTimeline {
@@ -35,14 +41,14 @@ impl MatchTimeline {
         self.parsing = Some(rx);
         std::thread::spawn(move || {
             let raw = remote.as_deref().or(summary.as_deref()).unwrap_or_default();
-            let data = timeline::parse(&m, raw, remote.as_ref().and(summary.as_deref()));
+            let data = timeline::parse_with_coverage(&m, raw, remote.as_ref().and(summary.as_deref()));
             let perks = if remote.is_none() {
                 m.participants
                     .iter()
-                    .map(|p| timeline::perks(raw, &p.puuid))
+                    .map(|p| (p.puuid.clone(), timeline::perks(raw, &p.puuid)))
                     .collect()
             } else {
-                vec![]
+                PerksById::new()
             };
             let _ = tx.send((data, perks));
         });
@@ -82,11 +88,18 @@ impl MatchTimeline {
         }
     }
     fn update(&mut self, app: &Dashboard, m: &MatchRecord, p: &P) {
+        let order: Vec<_> = m.participants.iter().map(|q| q.puuid.clone()).collect();
+        let mut roster: Vec<_> = m.participants.iter().map(|q| (
+            q.puuid.clone(), q.platform_id.clone(), q.riot_name.clone(), q.game_id,
+            q.team_id, q.champion_id, q.excluded_from_analysis
+        )).collect();
+        roster.sort_unstable();
         let key = TimelineScope {
             platform: m.platform_id.clone(),
             game: m.game_id,
             viewer: p.puuid.clone(),
-            roster: m.participants.iter().map(|q| q.puuid.clone()).collect(),
+            source: m.source.clone(),
+            roster,
             account: app.account.clone(),
             region: app.connected.as_ref().map(|c| c.region.clone()),
             verified: app.sidebar_verified,
@@ -102,19 +115,34 @@ impl MatchTimeline {
                     .unwrap_or_default(),
                 ..Default::default()
             };
-            self.summary = app
-                .db
-                .raw(&m.platform_id, m.game_id)
-                .ok()
-                .flatten()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(Into::into);
+            self.summary = match app.db.raw(&m.platform_id, m.game_id) {
+                Ok(None) => None,
+                Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                    Ok(raw) => Some(raw.into()),
+                    Err(_) => {
+                        self.cache_issue = Some(CacheIssue::Encoding);
+                        eprintln!("时间线缓存 UTF-8 编码无效");
+                        None
+                    }
+                },
+                Err(e) => {
+                    self.cache_issue = Some(CacheIssue::Database);
+                    eprintln!("时间线缓存读取或解压失败 {e}");
+                    None
+                }
+            };
             if self.summary.is_some() {
                 self.parse(m, None)
             } else {
                 self.request(app, m, false)
             }
+        } else if self.order != order {
+            self.focus = self.order.get(self.focus)
+                .and_then(|id| order.iter().position(|v| v == id))
+                .or_else(|| order.iter().position(|v| v == &p.puuid))
+                .unwrap_or_default();
         }
+        self.order = order;
         self.visible = true;
         if self.query.as_ref().is_some_and(|q| !q.valid()) {
             self.query = None;
@@ -127,7 +155,7 @@ impl MatchTimeline {
             match rx.try_recv() {
                 Ok((data, perks)) => {
                     self.parsing = None;
-                    self.data = data;
+                    (self.data, self.skipped_frames) = data.unzip();
                     if self.query.is_none() {
                         self.perks = perks;
                         if self.data.is_none() {
@@ -155,6 +183,9 @@ impl MatchTimeline {
     }
     fn status(&mut self, ui: &mut Ui, app: &Dashboard, m: &MatchRecord) {
         if self.data.is_some() {
+            if let Some(n) = self.skipped_frames.filter(|&n| n > 0) {
+                ui.text(format!("时间线跳过 {n} 个损坏帧")).muted();
+            }
             return;
         }
         if self.parsing.is_some() || self.query.is_some() && self.error.is_none() {
@@ -168,7 +199,11 @@ impl MatchTimeline {
                     Some(TimelineError::Forbidden) => "当前账号无法查看时间线",
                     Some(TimelineError::Busy) => "查询繁忙",
                     Some(TimelineError::Failed) => "时间线加载失败",
-                    _ => "暂无时间线",
+                    _ => match self.cache_issue {
+                        Some(CacheIssue::Database) => "时间线缓存读取失败，请重新加载",
+                        Some(CacheIssue::Encoding) => "时间线缓存编码错误，请重新加载",
+                        None => "暂无时间线",
+                    },
                 })
                 .muted();
             }
@@ -194,6 +229,33 @@ impl MatchTimeline {
             }
         });
     }
+}
+
+#[test]
+fn timeline_reorder_and_corrupt_cache() -> Result<()> {
+    let mut app = Dashboard::demo_fixture()?;
+    let mut m = app.games[0].clone();
+    m.game_id = 88502;
+    m.participants.truncate(3);
+    for (i, p) in m.participants.iter_mut().enumerate() {
+        p.puuid = format!("fixture-{i}");
+        p.game_id = m.game_id;
+    }
+    app.db.upsert_match(&m, Some(&[0xff]))?;
+    let mut state = MatchTimeline::default();
+    state.update(&app, &m, &m.participants[0]);
+    assert!(matches!(state.cache_issue, Some(CacheIssue::Encoding)));
+    assert!(state.parsing.is_none() && state.summary.is_none());
+    state.focus = 1;
+    state.data = Some(Timeline::default());
+    m.participants.swap(1, 2);
+    state.update(&app, &m, &m.participants[0]);
+    assert_eq!(state.focus, 2);
+    assert!(state.data.is_some());
+    m.participants[2].team_id += 1;
+    state.update(&app, &m, &m.participants[0]);
+    assert!(state.data.is_none());
+    Ok(())
 }
 
 #[test]

@@ -38,37 +38,45 @@ fn fetch(uid: &str, read: impl FnOnce(&str) -> Result<Value>) -> (SoloRank, bool
 fn parse(v: &Value) -> SoloRank {
     queue_rank(v, "RANKED_SOLO_5x5")
 }
-pub(super) fn queue_rank(v: &Value, key: &str) -> SoloRank {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RankFields {
+    pub tier: String,
+    pub division: Option<String>,
+    pub lp: Option<u32>,
+}
+impl RankFields {
+    // The existing Ranked variant requires a measured LP value.
+    pub(super) fn legacy(&self) -> SoloRank {
+        if self.tier == "UNRANKED" { return SoloRank::Unranked; }
+        let Some(lp) = self.lp else { return SoloRank::Unknown; };
+        SoloRank::Ranked { tier: self.tier.clone(), division: self.division.clone(), lp }
+    }
+}
+pub(super) fn fields(v: &Value, key: &str) -> Option<RankFields> {
     v["queueMap"].get(key).into_iter()
         .chain(v["queues"].as_array().into_iter().flatten().filter(|q| q["queueType"] == key))
         .filter(|q| q.get("queueType").is_none_or(|t| t == key))
-        .map(parse_entry)
-        .find(|r| *r != SoloRank::Unknown)
-        .unwrap_or(SoloRank::Unknown)
+        .filter_map(parse_entry)
+        .reduce(|a,b| if a.lp.is_none() && a.tier == b.tier && b.lp.is_some() { b } else { a })
 }
-
-fn parse_entry(q: &Value) -> SoloRank {
+pub(super) fn queue_rank(v: &Value, key: &str) -> SoloRank {
+    fields(v, key).map_or(SoloRank::Unknown, |r| r.legacy())
+}
+fn parse_entry(q: &Value) -> Option<RankFields> {
     let tier = string(&q["tier"]).to_ascii_uppercase();
     let apex = match tier.as_str() {
-        "UNRANKED" => return SoloRank::Unranked,
+        "UNRANKED" => return Some(RankFields { tier, division: None, lp: None }),
         "MASTER" | "GRANDMASTER" | "CHALLENGER" => true,
         "IRON" | "BRONZE" | "SILVER" | "GOLD" | "PLATINUM" | "EMERALD" | "DIAMOND" => false,
-        _ => return SoloRank::Unknown,
+        _ => return None,
     };
-    let division = q["division"].as_str().filter(|s| !s.is_empty())
-        .or_else(|| q["rank"].as_str()).unwrap_or_default().to_ascii_uppercase();
-    if !apex && !matches!(division.as_str(), "I" | "II" | "III" | "IV") {
-        return SoloRank::Unknown;
-    }
-    let Some(lp) = pick::number(&q["leaguePoints"]).and_then(|n| n.try_into().ok()) else {
-        return SoloRank::Unknown;
-    };
-    SoloRank::Ranked {
-        tier,
-        division: (!apex).then_some(division),
-        lp,
-    }
+    let division = [q["division"].as_str(), q["rank"].as_str()].into_iter().flatten()
+        .map(str::to_ascii_uppercase)
+        .find(|s| !apex && matches!(s.as_str(), "I" | "II" | "III" | "IV"));
+    let lp = pick::number(&q["leaguePoints"]).and_then(|n| n.try_into().ok());
+    Some(RankFields { tier, division, lp })
 }
+
 pub(super) type Shared = Arc<Mutex<Cache>>;
 #[derive(Default)]
 pub(super) struct Cache {
@@ -77,6 +85,7 @@ pub(super) struct Cache {
     retry: HashMap<String, (u8, Instant)>,
     pending: HashMap<String, thread::JoinHandle<()>>,
     values: HashMap<String, SoloRank>,
+    fields: HashMap<String, RankFields>,
 }
 fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
     let Some((owner, region)) = &st.owner else {
@@ -89,14 +98,19 @@ fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
         || st.generation != g
         || !core_model::same_platform(&region, &m.platform_id)
         || owner.is_empty()
-        || frame != m
-        || seats.len() != m.participants.len()
+        || frame.game_id != m.game_id
+        || !core_model::same_platform(&frame.platform_id, &m.platform_id)
+        || m.participants.iter().filter(|p| p.puuid == id).count() != 1
+        || seats.len() != frame.participants.len()
         || st.rank_denied.contains(id)
-        || st.scope.as_ref() != Some(&scope(owner, m))
+        || !st.scope.as_ref().is_some_and(|(account, platform, game, ids)| {
+            account == owner && core_model::same_platform(platform, region)
+                && *game == frame.game_id && ids.iter().filter(|p| *p == id).count() == 1
+        })
     {
         return false;
     }
-    let mut rows = m
+    let mut rows = frame
         .participants
         .iter()
         .zip(seats)
@@ -110,6 +124,13 @@ fn allowed(st: &history::State, g: u64, m: &MatchRecord, id: &str) -> bool {
         && (p.platform_id.is_empty() || core_model::same_platform(&p.platform_id, &region))
         && st.privacy.live_current(region, id, &p.riot_name)
         && st.privacy.access(id).is_ok()
+}
+impl BridgeWorker {
+    pub fn live_rank_fields(&self, game: &MatchRecord, id: &str) -> Option<RankFields> {
+        let st = self.state.lock().unwrap();
+        let ranks = self.commands.ranks.lock().unwrap();
+        allowed(&st, ranks.generation, game, id).then(|| ranks.fields.get(id).cloned()).flatten()
+    }
 }
 impl Cache {
     #[cfg(all(test, not(windows)))]
@@ -161,10 +182,12 @@ impl Cache {
             self.generation = g;
             self.pending.clear();
             self.values.clear();
+            self.fields.clear();
             self.retry.clear();
         } else if self.frame != frame {
             self.frame = frame;
             self.values.retain(|id, _| allowed(st, g, m, id));
+            self.fields.retain(|id, _| self.values.contains_key(id));
             self.retry.retain(|id, _| self.values.contains_key(id));
         }
         self.pending.retain(|_, h| !h.is_finished());
@@ -295,7 +318,6 @@ impl Loader {
                             // not discard this player's in-flight rank.
                             && st.roster_view.as_ref().is_some_and(|(_, live, _)| {
                                 live.game_id == m.game_id
-                                    && live.queue_id == m.queue_id
                                     && core_model::same_platform(&live.platform_id, &m.platform_id)
                                     && allowed(st, g, live, &uid)
                             })
@@ -303,14 +325,15 @@ impl Loader {
                     if !current(&state.lock().unwrap()) {
                         return;
                     }
-                    let (result, denied) = fetch(&uid, |path| {
+                    let mut known = None;
+                    let read = |path: &str| {
                         let local = || -> Result<Value> {
                             if !current(&state.lock().unwrap()) { return Err("对局已变化".into()); }
                             let row = session.read(path)?;
                             if !profile_source::local_region(&row, &session.c.platform_id) {
                                 return Err("段位区服不匹配".into());
                             }
-                            if prefer || parse(&row) != SoloRank::Unknown { Ok(row) }
+                            if prefer || fields(&row, "RANKED_SOLO_5x5").is_some() { Ok(row) }
                             else { Err("缺少段位".into()) }
                         };
                         let Some(s) = regional.as_ref().filter(|s| s.expires_at > now()
@@ -318,9 +341,18 @@ impl Loader {
                         routes::first(prefer, || {
                             if !current(&state.lock().unwrap()) { return Err("对局已变化".into()); }
                             let row = regional_rank(s, &uid)?;
-                            if prefer && parse(&row) == SoloRank::Unknown { return Err("缺少段位".into()); }
+                            if prefer && fields(&row, "RANKED_SOLO_5x5").is_none() { return Err("缺少段位".into()); }
                             Ok(row)
                         }, local)
+                    };
+                    let (result, denied) = fetch(&uid, |path| {
+                        let row = read(path)?;
+                        if roster::consistent_ids(&row, &uid) && player_search::disclosed(&row)
+                            && row.get("puuid").is_none_or(|p| p.is_null() || p == "" || p == &uid)
+                        {
+                            known = fields(&row, "RANKED_SOLO_5x5");
+                        } else { return Err("段位身份不匹配".into()); }
+                        Ok(row)
                     });
                     let mut guard = state.lock().unwrap();
                     if !current(&guard) {
@@ -329,10 +361,10 @@ impl Loader {
                     if denied {
                         guard.rank_denied.insert(uid.clone());
                     } else {
-                        cache
-                            .lock()
-                            .unwrap()
-                            .record(uid, result, denied, Instant::now());
+                        let mut ranks = cache.lock().unwrap();
+                        if let Some(fields) = known { ranks.fields.insert(uid.clone(), fields); }
+                        ranks.record(uid, result, denied, Instant::now());
+                        drop(ranks);
                         drop(guard);
                         notify_live(&state);
                     }
@@ -431,6 +463,7 @@ mod tests {
         assert_eq!(cache.next(1, &m, now, &st).as_deref(), Some("p"));
         cache.record("p".into(), SoloRank::Unranked, false, now);
         st.roster_view.as_mut().unwrap().0 = 2;
+        st.roster_view.as_mut().unwrap().1.participants[0].champion_id = 99;
         let later = now + Duration::from_secs(2);
         assert!(cache.next(1, &m, later, &st).is_none());
         assert_eq!(cache.snapshot(&st, &m).len(), 1);
@@ -570,4 +603,12 @@ mod tests {
             SoloRank::Ranked { .. }
         ));
     }
+}
+
+#[test]
+fn incomplete_rank() {
+    use serde_json::json;
+    let partial = parse_entry(&json!({"tier":"GOLD"})).unwrap();
+    assert_eq!((partial.tier.as_str(),partial.division,partial.lp), ("GOLD",None,None));
+    assert_eq!(parse_entry(&json!({"tier":"DIAMOND","leaguePoints":"007"})).unwrap().lp, Some(7));
 }

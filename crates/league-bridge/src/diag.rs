@@ -124,3 +124,34 @@ fn hook_reports_only_typed_values_and_can_be_detached() {
     emit(expected);
     assert!(!rx.try_iter().any(|e| e == expected));
 }
+
+// A separate hook keeps existing exhaustive DiagEvent consumers compatible.
+// Never pass URLs, response bodies, credentials or raw errors to the listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadSource {
+    LiveFeed, ReplayOwner, ReplayMetadata, ReplayRoute,
+    SessionOpen, SessionRead, RemoteProfile, LocalProfile, Rank, HeaderStart,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailure {
+    Transport, Timeout, Http(u16), Decode, Missing, Budget, Storage, Unavailable,
+}
+pub type ReadHook = Arc<dyn Fn(ReadSource, ReadFailure) + Send + Sync>;
+static READ_HOOK: RwLock<Option<ReadHook>> = RwLock::new(None);
+pub fn set_read_hook(hook: Option<ReadHook>) {
+    *READ_HOOK.write().unwrap() = hook;
+}
+pub(super) fn report(source: ReadSource, failure: ReadFailure) {
+    let hook = READ_HOOK.read().unwrap().clone();
+    if let Some(f) = hook { f(source, failure); }
+}
+pub(super) fn classify(e: &(dyn std::error::Error + 'static)) -> ReadFailure {
+    if let Some(e) = e.downcast_ref::<reqwest::Error>() {
+        if e.is_timeout() { return ReadFailure::Timeout; }
+        if e.is_decode() { return ReadFailure::Decode; }
+        if let Some(status) = e.status() { return ReadFailure::Http(status.as_u16()); }
+    }
+    if e.is::<serde_json::Error>() { return ReadFailure::Decode; }
+    if e.is::<super::history::RetryAt>() { return ReadFailure::Http(429); }
+    ReadFailure::Transport
+}

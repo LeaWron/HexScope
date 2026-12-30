@@ -20,8 +20,8 @@ use TimelineError::*;
 pub(super) struct Gate {
     grants: std::collections::HashSet<(String, i64, String)>,
     searches: std::collections::HashMap<(String, i64, String), (std::sync::Weak<()>, Instant)>,
-    busy: bool,
-    last: Option<Instant>,
+    pending: std::sync::Weak<Handle>,
+    retry: Option<Instant>,
     blocked: bool,
 }
 impl Gate {
@@ -108,8 +108,9 @@ impl Ticket {
 }
 /// Clones share a single result. Dropping the last handle cancels delivery.
 #[derive(Clone)]
-pub struct TimelineQuery(Arc<Handle>);
+pub struct TimelineQuery(Arc<Handle>, bool);
 struct Handle {
+    result: std::sync::OnceLock<Out<String>>,
     ticket: Arc<Ticket>,
     rx: std::sync::Mutex<Option<mpsc::Receiver<Out<String>>>>,
 }
@@ -128,22 +129,28 @@ impl TimelineQuery {
         self.0.ticket.current().is_ok()
     }
     pub fn poll(&mut self) -> Option<Out<String>> {
+        if self.1 { return None; }
         let t = &self.0.ticket;
         let st = t.state.try_lock().ok()?;
         let mut rx = self.0.rx.try_lock().ok()?;
+        if let Some(result) = self.0.result.get() {
+            self.1 = true;
+            return Some(t.check(&st).and_then(|_| result.clone()));
+        }
         let result = match rx.as_ref()?.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) if t.check(&st).is_ok() => return None,
             _ => Err(Unavailable),
         };
         *rx = None;
+        self.1 = true;
+        let _ = self.0.result.set(result.clone());
         Some(t.check(&st).and(result))
     }
 }
 pub(super) struct Request {
     ticket: Arc<Ticket>,
     tx: mpsc::Sender<Out<String>>,
-    queued: Instant,
 }
 impl BridgeWorker {
     pub fn match_timeline(&self, account: &str, game: &MatchRecord) -> Out<TimelineQuery> {
@@ -204,14 +211,18 @@ impl BridgeWorker {
             cancelled: AtomicBool::new(false),
         });
         ticket.check(&st)?;
-        if st.cooling_down()
-            || st.timeline.busy
-            || st
-                .timeline
-                .last
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
-        {
+        if st.timeline.retry.is_some_and(|t| t > Instant::now()) {
             return Err(Busy);
+        }
+        let previous = st.timeline.pending.upgrade();
+        if let Some(h) = &previous {
+            let t = &h.ticket;
+            if t.check(&st).is_ok() && t.id == ticket.id && t.region == ticket.region
+                && t.player == ticket.player && t.manual == manual
+                && h.rx.lock().unwrap().is_some()
+            {
+                return Ok(TimelineQuery(h.clone(), false));
+            }
         }
         let (tx, rx) = mpsc::channel();
         self.commands
@@ -221,24 +232,23 @@ impl BridgeWorker {
             .try_send(older::Work::Timeline(Request {
                 ticket: ticket.clone(),
                 tx,
-                queued: Instant::now(),
             }))
             .map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => Busy,
                 _ => Unavailable,
             })?;
-        st.timeline.busy = true;
-        Ok(TimelineQuery(Arc::new(Handle {
-            ticket,
-            rx: std::sync::Mutex::new(Some(rx)),
-        })))
+        if let Some(old) = previous {
+            old.ticket.cancelled.store(true, Ordering::Release);
+        }
+        let handle = Arc::new(Handle { ticket, result: Default::default(), rx: std::sync::Mutex::new(Some(rx)) });
+        st.timeline.pending = Arc::downgrade(&handle);
+        Ok(TimelineQuery(handle, false))
     }
 }
 const LIMIT: u64 = 8 * 1024 * 1024;
 impl Request {
     fn run_with(self, db: &Storage, fetch: impl FnOnce(&SgpClient, &str) -> Out<(u16, Vec<u8>)>) {
         let result = self.execute(db, fetch);
-        self.ticket.state.lock().unwrap().timeline.busy = false;
         let _ = self.tx.send(result);
     }
     pub(super) fn run_with_storage(self, db: Result<Storage>) {
@@ -248,7 +258,6 @@ impl Request {
                 self.run_with(&db, |client, url| Self::get(client, url, &ticket))
             }
             Err(_) => {
-                self.ticket.state.lock().unwrap().timeline.busy = false;
                 let _ = self.tx.send(Err(Unavailable));
             }
         }
@@ -264,8 +273,8 @@ impl Request {
         let status = response.status().as_u16();
         if status == 429 {
             let mut state = ticket.state.lock().unwrap();
-            ticket.check(&state)?;
-            state.summary_retry = state.summary_retry.max(Some(history::retry_at(&response)));
+            if state.connection != ticket.connection { return Err(Unavailable); }
+            state.timeline.retry = state.timeline.retry.max(Some(history::retry_at(&response)));
         }
         let mut bytes = Vec::new();
         if status == 200 {
@@ -337,15 +346,11 @@ impl Request {
             t.id
         );
         {
-            let mut st = t.state.lock().unwrap();
+            let st = t.state.lock().unwrap();
             t.check(&st)?;
-            if self.queued.elapsed() > Duration::from_secs(5) {
-                return Err(Unavailable);
-            }
-            if st.cooling_down() {
+            if st.timeline.retry.is_some_and(|t| t > Instant::now()) {
                 return Err(Busy);
             }
-            st.timeline.last = Some(Instant::now());
         }
         let (status, bytes) = fetch(&client, &url)?;
         if matches!(status, 401 | 403) {
@@ -364,7 +369,7 @@ impl Request {
             return Err(Invalid);
         }
         let raw = String::from_utf8(bytes).map_err(|_| Invalid)?;
-        let root: Value = serde_json::from_str(&raw).map_err(|_| Invalid)?;
+        let mut root: Value = serde_json::from_str(&raw).map_err(|_| Invalid)?;
         if let Err(e) = validate(&root, &t.region, t.id) {
             if e == Forbidden {
                 self.block();
@@ -385,32 +390,48 @@ impl Request {
             self.block();
             return Err(Forbidden);
         }
-        if !data["frames"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_object))
+        let frames = data["frames"].as_array().ok_or(Invalid)?;
+        if frames.len() > 4096 || !frames.iter().any(|f| f["events"].is_array())
+            || frames.iter().filter_map(|f| f["events"].as_array()).map(Vec::len).sum::<usize>() > 20000
         {
             return Err(Invalid);
         }
+        let mut changed = false;
+        for key in ["metadata", "json", "info", ""] {
+            let part = if key.is_empty() { Some(&mut root) } else { root.get_mut(key) };
+            if let Some(obj) = part.and_then(Value::as_object_mut) {
+                for k in ALIASES {
+                    if obj.get(k).is_some_and(empty_alias) {
+                        obj.remove(k);
+                        changed = true;
+                    }
+                }
+            }
+        }
         t.current()?;
-        Ok(raw)
+        if changed { serde_json::to_string(&root).map_err(|_| Invalid) } else { Ok(raw) }
     }
+}
+const ALIASES: [&str; 8] = ["region", "platformId", "platformID", "platform_id", "gameId", "game_id", "match_id", "matchId"];
+fn empty_alias(v: &Value) -> bool {
+    v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
 }
 fn validate(root: &Value, region: &str, id: i64) -> Out<()> {
     let digits = id.to_string();
     let mut identified = false;
     for v in [root, &root["metadata"], &root["json"], &root["info"]] {
-        if v["private"] == true || !roster::name_visible(v) {
+        if !player_search::disclosed(v) {
             return Err(Forbidden);
         }
-        for k in ["platformId", "platformID", "platform_id"] {
-            if let Some(x) = v.get(k)
+        for k in ["region", "platformId", "platformID", "platform_id"] {
+            if let Some(x) = v.get(k).filter(|x| !empty_alias(x))
                 && !x.as_str().is_some_and(|p| core_model::same_platform(p, region))
             {
                 return Err(Invalid);
             }
         }
         for k in ["gameId", "game_id", "match_id", "matchId"] {
-            if let Some(x) = v.get(k) {
+            if let Some(x) = v.get(k).filter(|x| !empty_alias(x)) {
                 if x.as_i64() != Some(id)
                     && !x
                         .as_str()
@@ -471,7 +492,7 @@ mod tests {
         let (db, w, rx, m) = setup();
         let mut q = w.match_timeline("me", &m).unwrap();
         assert!(q.poll().is_none());
-        assert!(matches!(w.match_timeline("me", &m), Err(Busy)));
+        let mut shared = w.match_timeline("me", &m).unwrap();
         let req = take(&rx);
         let ticket = req.ticket.clone();
         req.run_with(&db, |client, url| {
@@ -505,8 +526,31 @@ mod tests {
             result
         });
         assert_eq!(q.poll(), Some(Ok(GOOD.into())));
+        assert_eq!(shared.poll(), Some(Ok(GOOD.into())));
         assert!(q.valid() && q.poll().is_none());
-        assert!(matches!(w.match_timeline("me", &m), Err(Busy)));
+        assert!(w.match_timeline("me", &m).is_ok());
+    }
+    #[test]
+    fn changing_games_cancels_previous_and_ignores_summary_cooldown() {
+        let (db,w,rx,mut m) = setup();
+        w.state.lock().unwrap().summary_retry = Some(Instant::now() + Duration::from_secs(10));
+        let old = w.match_timeline("me",&m).unwrap();
+        m.game_id = 8;
+        let next = w.match_timeline("me",&m).unwrap();
+        assert!(!old.valid() && next.valid());
+        take(&rx).run_with(&db, |_,_| panic!());
+        assert_eq!(take(&rx).ticket.id,8);
+    }
+    #[test]
+    fn empty_aliases_and_bad_frames() {
+        let (db,w,rx,m) = setup();
+        let mut q = w.match_timeline("me",&m).unwrap();
+        let raw = serde_json::json!({"gameId":7,"metadata":{"gameId":null,"region":""},
+            "frames":[null,{},{"events":[]}]});
+        take(&rx).run_with(&db, |_,_| Ok((200,raw.to_string().into_bytes())));
+        let body: Value = serde_json::from_str(&q.poll().unwrap().unwrap()).unwrap();
+        assert!(body["metadata"].get("gameId").is_none());
+        assert!(validate(&serde_json::json!({"gameId":7,"metadata":{"gameId":8}}),"HN1",7).is_err());
     }
     #[test]
     fn details_share_bounded_cooldown() {
@@ -533,8 +577,8 @@ mod tests {
         });
         server.join().unwrap();
         assert_eq!(query.poll(), Some(Err(Busy)));
-        assert!((299..=300).contains(&w.history_cooldown_secs()));
-        w.state.lock().unwrap().timeline.last = None;
+        assert!(!w.history_cooling_down());
+        assert!(w.state.lock().unwrap().timeline.retry.unwrap() > Instant::now() + Duration::from_secs(598));
         assert!(matches!(w.match_timeline("me", &m), Err(Busy)));
     }
     #[test]

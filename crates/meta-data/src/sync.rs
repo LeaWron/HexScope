@@ -39,7 +39,7 @@ pub(super) fn clean(s: &str) -> String {
 struct Version {
     version: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Strings {
     entries: std::collections::HashMap<String, String>,
 }
@@ -105,15 +105,84 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
             build = Ok(pinned);
         }
     }
-    let mut out = snapshot("cdragon", build?)?;
-    let strings: Strings = get(
-        &c,
-        &format!("{cd}/game/zh_cn/data/menu/en_us/lol.stringtable.json"),
-    )?;
-    let english: Strings = get(
-        &c,
-        &format!("{cd}/game/en_us/data/menu/en_us/lol.stringtable.json"),
-    )?;
+    download_dictionary(c, cd, build?, old)
+}
+
+fn download_dictionary(
+    c: Client,
+    cd: String,
+    build: String,
+    old: Option<&MetaSnapshot>,
+) -> Result<MetaSnapshot> {
+    let mut out = snapshot("cdragon", build)?;
+    let (strings, english, arena, items, categories, formulas) = std::thread::scope(|scope| {
+        let zh = scope
+            .spawn(|| fetch::<Strings>(&c, &cd, "game/zh_cn/data/menu/en_us/lol.stringtable.json"));
+        let en = scope.spawn(|| {
+            optional(fetch::<Strings>(
+                &c,
+                &cd,
+                "game/en_us/data/menu/en_us/lol.stringtable.json",
+            ))
+        });
+        let arena = scope.spawn(|| {
+            optional(fetch::<serde_json::Value>(
+                &c,
+                &cd,
+                "cdragon/arena/zh_cn.json",
+            ))
+        });
+        let items = scope.spawn(|| fetch::<serde_json::Value>(&c, &cd, "game/items.cdtb.bin.json"));
+        let categories = scope.spawn(|| {
+            parallel(
+                [
+                    ("champion", "champion-summary"),
+                    ("item", "items"),
+                    ("spell", "summoner-spells"),
+                    ("augment", "cherry-augments"),
+                ],
+                |(kind, file)| {
+                    let path = format!("plugins/rcp-be-lol-game-data/global/zh_cn/v1/{file}.json");
+                    (kind, optional(fetch::<Vec<Entry>>(&c, &cd, &path)))
+                },
+            )
+        });
+        let formulas = parallel(
+            [
+                "maps/modespecificdata/kiwi",
+                "maps/modespecificdata/kiwi_jade",
+                "maps/modespecificdata/cherry",
+                "data/maps/shipping/map30/map30",
+            ],
+            |file| formula_sources(&c, &cd, file),
+        );
+        (
+            zh.join().unwrap(),
+            en.join().unwrap(),
+            arena.join().unwrap(),
+            items.join().unwrap(),
+            categories.join().unwrap(),
+            formulas,
+        )
+    });
+    let strings = strings?;
+    let items = items?;
+    if english.entries.is_empty() {
+        eprintln!("CDragon 英文模板缺失");
+    }
+    let arena = arena["augments"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if arena.is_empty() {
+        eprintln!("CDragon 竞技场强化缺失");
+    }
+    let mut spells = BTreeMap::new();
+    for sources in formulas {
+        for (id, source) in sources {
+            spells.entry(id).or_insert(source);
+        }
+    }
     let tips = crate::item_text::Templates::new(&english.entries, &strings.entries);
     let mut names: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (k, v) in &strings.entries {
@@ -128,41 +197,6 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
     for list in names.values_mut() {
         list.sort();
         list.dedup();
-    }
-    let arena: serde_json::Value = get(&c, &format!("{cd}/cdragon/arena/zh_cn.json"))?;
-    let arena = arena["augments"]
-        .as_array()
-        .ok_or("CDragon arena/zh_cn.json 校验：缺少强化")?;
-    let items: serde_json::Value = get(&c, &format!("{cd}/game/items.cdtb.bin.json"))?;
-    let mut spells = BTreeMap::new();
-    for file in [
-        "maps/modespecificdata/kiwi",
-        "maps/modespecificdata/kiwi_jade",
-        "maps/modespecificdata/cherry",
-        "data/maps/shipping/map30/map30",
-    ] {
-        let data = match network::optional_formula(&c, &format!("{cd}/game/{file}.bin.json")) {
-            Ok(Some(data)) => data,
-            Ok(None) => {
-                eprintln!("CDragon {file}.bin.json 缺失或格式无效");
-                continue;
-            }
-            Err(error) => {
-                eprintln!("CDragon {file}.bin.json 加载失败：{error}");
-                continue;
-            }
-        };
-        let Some(entries) = data.as_object() else {
-            eprintln!("CDragon {file}.bin.json 格式无效");
-            continue;
-        };
-        for aug in entries.values() {
-            if let Some(id) = aug["AugmentPlatformId"].as_i64() {
-                spells
-                    .entry(id)
-                    .or_insert_with(|| augment::Source::new(&data, aug));
-            }
-        }
     }
     let (cached_augments, prices) = if let Some(old) = old {
         let mut cached_augments = Map::new();
@@ -197,19 +231,7 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
     } else {
         (Map::new(), Map::new())
     };
-    for (kind, file) in [
-        ("champion", "champion-summary"),
-        ("item", "items"),
-        ("spell", "summoner-spells"),
-        ("augment", "cherry-augments"),
-    ] {
-        let rows: Vec<Entry> = get(
-            &c,
-            &format!("{cd}/plugins/rcp-be-lol-game-data/global/zh_cn/v1/{file}.json"),
-        )?;
-        if rows.is_empty() {
-            return Err(format!("CDragon {file}.json 校验：数据为空").into());
-        }
+    for (kind, rows) in categories {
         for mut x in rows {
             if x.id <= 0 {
                 continue;
@@ -288,14 +310,8 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
                 prefix = crate::text::label(rarity.as_deref()).into();
                 if let Some(source) = source {
                     let values = &source.values;
-                    x.description = source
-                        .render(&english.entries, &strings.entries)
-                        .ok_or_else(|| {
-                            format!(
-                                "CDragon cherry-augments.json 校验：缺少同模式强化提示 {}",
-                                x.id
-                            )
-                        })?;
+                    x.description = source.render(&english.entries, &strings.entries)
+                        .unwrap_or_default();
                     if x.description.contains("在1秒后爆炸的轨迹")
                         && values["ExplosionDelayTime"].is_array()
                     {
@@ -428,34 +444,103 @@ fn dictionary_from(old: Option<&MetaSnapshot>, network: &DataNetwork) -> Result<
     if version(&c, &cd)? != out.patch_version {
         return Err("CDragon content-metadata.json 校验：同步期间版本变化".into());
     }
-    validate_formulas(&out)?;
+    isolate_categories(&mut out, old)?;
     Ok(out)
 }
 
-// Validate the merged dictionary independently of optional pack availability.
-fn validate_formulas(out: &MetaSnapshot) -> Result<()> {
-    for kind in ["item/", "augment/"] {
-        let mut total = 0;
-        let mut usable = 0;
-        for asset in out.assets.iter().filter(|a| a.icon.starts_with(kind)) {
-            total += 1;
-            let desc = asset.description.trim();
-            if asset.id > 0
-                && !asset.name.trim().is_empty()
-                && !desc.is_empty()
-                && !desc.contains("{{")
-                && !desc.contains("}}")
-                && !desc.contains('@')
-            {
-                usable += 1;
-            }
+fn parallel<T: Send, U: Send, const N: usize>(
+    input: [T; N],
+    run: impl Fn(T) -> U + Sync,
+) -> [U; N] {
+    std::thread::scope(|scope| {
+        let run = &run;
+        input
+            .map(|x| scope.spawn(move || run(x)))
+            .map(|job| job.join().unwrap())
+    })
+}
+
+fn fetch<T: DeserializeOwned>(c: &Client, cd: &str, path: &str) -> std::result::Result<T, String> {
+    get(c, &format!("{cd}/{path}")).map_err(|e| format!("{path}：{e}"))
+}
+
+fn optional<T: Default>(result: std::result::Result<T, String>) -> T {
+    result.unwrap_or_else(|e| {
+        eprintln!("CDragon 加载失败：{e}");
+        T::default()
+    })
+}
+
+fn formula_sources(c: &Client, cd: &str, file: &str) -> BTreeMap<i64, augment::Source> {
+    let mut sources = BTreeMap::new();
+    let data = match network::optional_formula(c, &format!("{cd}/game/{file}.bin.json")) {
+        Ok(Some(data)) if data.is_object() => data,
+        Ok(_) => {
+            eprintln!("CDragon {file}.bin.json 缺失或格式无效");
+            return sources;
         }
-        // A few incomplete rows are tolerable, but a majority must be usable.
-        if usable * 2 <= total {
-            return Err(format!("CDragon 字典校验：缺少有效条目 {kind}").into());
+        Err(error) => {
+            eprintln!("CDragon {file}.bin.json 加载失败：{error}");
+            return sources;
+        }
+    };
+    for aug in data.as_object().unwrap().values() {
+        if let Some(id) = aug["AugmentPlatformId"].as_i64() {
+            sources
+                .entry(id)
+                .or_insert_with(|| augment::Source::new(&data, aug));
         }
     }
+    sources
+}
+
+fn isolate_categories(out: &mut MetaSnapshot, old: Option<&MetaSnapshot>) -> Result<()> {
+    let mut usable = false;
+    for kind in ["champion/", "item/", "augment/", "spell/"] {
+        if !category_valid(out, kind) {
+            eprintln!("CDragon 字典校验：缺少有效条目 {kind}");
+            out.assets.retain(|a| !a.icon.starts_with(kind));
+            if let Some(previous) =
+                old.filter(|m| m.patch_version == out.patch_version && category_valid(m, kind))
+            {
+                out.assets.extend(
+                    previous
+                        .assets
+                        .iter()
+                        .filter(|a| a.icon.starts_with(kind))
+                        .cloned(),
+                );
+            }
+        }
+        usable |= kind != "spell/" && out.assets.iter().any(|a| a.icon.starts_with(kind));
+    }
+    if !usable {
+        return Err("CDragon 字典缺少可用类别".into());
+    }
     Ok(())
+}
+
+fn category_valid(out: &MetaSnapshot, kind: &str) -> bool {
+    if kind == "spell/" {
+        return out.assets.iter().any(|a| a.icon.starts_with(kind));
+    }
+    let mut total = 0;
+    let mut usable = 0;
+    for asset in out.assets.iter().filter(|a| a.icon.starts_with(kind)) {
+        total += 1;
+        let desc = asset.description.trim();
+        if asset.id > 0
+            && !asset.name.trim().is_empty()
+            && !desc.is_empty()
+            && !desc.contains("{{")
+            && !desc.contains("}}")
+            && !desc.contains('@')
+        {
+            usable += 1;
+        }
+    }
+    // A few incomplete rows are tolerable, but a majority must be usable.
+    usable * 2 > total
 }
 
 #[cfg(test)]
@@ -521,7 +606,7 @@ fn validate_examples(out: &MetaSnapshot) -> Result<()> {
 #[test]
 fn incomplete_dictionary() {
     let mut m = MetaSnapshot::default();
-    assert!(validate_formulas(&m).is_err());
+    assert!(!category_valid(&m,"augment/"));
     m.assets.push(Asset {
         id: 3048,
         name: "弹跳蜜蜂".into(),
@@ -536,11 +621,11 @@ fn incomplete_dictionary() {
     let mut item = valid.assets[0].clone();
     item.icon = "item/test".into();
     valid.assets.push(item);
-    validate_formulas(&valid).unwrap();
+    assert!(category_valid(&valid, "item/"));
     valid.assets[1].description = "  ".into();
-    assert!(validate_formulas(&valid).is_err());
+    assert!(!category_valid(&valid,"item/"));
     valid.assets[1].description = "Damage @Value@".into();
-    assert!(validate_formulas(&valid).is_err());
+    assert!(!category_valid(&valid,"item/"));
     assert_eq!(
         validate_examples(&m).unwrap_err().to_string(),
         "公式数据不完整 augment 3048"
@@ -599,6 +684,85 @@ fn formulas_live() -> Result<()> {
             1027 => assert!(d.contains("90~250") && d.contains("60% 法术强度 + 125%")),
             _ => unreachable!(),
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_categories() {
+    let zh = "中文".to_string();
+    let mut out = MetaSnapshot::default();
+    for kind in ["champion/", "item/", "augment/"] {
+        out.assets.push(Asset {
+            id: 1,
+            icon: kind.into(),
+            name: zh.clone(),
+            description: "旧".into(),
+            summary: String::new(),
+            price: None,
+            rarity: None,
+        });
+    }
+    let old = out.clone();
+    out.assets[0].description = "新".into();
+    out.assets[1].description = "@invalid@".into();
+    let mut cold = out.clone();
+    isolate_categories(&mut cold, None).unwrap();
+    assert_eq!(cold.assets.len(), 2);
+    isolate_categories(&mut out, Some(&old)).unwrap();
+    assert_eq!(out.assets.len(), 3);
+    assert_eq!(out.assets[0].description, "新");
+    assert_eq!(out.assets.last().unwrap().description, "旧");
+}
+
+#[test]
+fn parallel_dictionary_without_english_or_arena() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = std::thread::spawn(move || {
+        // Hold the first response until a second request is in flight.
+        let mut held = None;
+        for i in 0..13 {
+            let (mut socket, _) = listener.accept().unwrap();
+            if i == 0 {
+                held = Some(socket);
+                continue;
+            }
+            for mut stream in std::iter::once(&mut socket).chain(held.take().as_mut()) {
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                for line in reader.lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let (status, body) = if request.contains("/game/en_us/")
+                    || request.contains("/arena/")
+                {
+                    (404, "{}")
+                } else if request.contains("content-metadata") {
+                    (200, r#"{"version":"16.1"}"#)
+                } else if request.contains("stringtable") {
+                    (200, r#"{"entries":{"kiwi_test_tooltip":"强化说明"}}"#)
+                } else if request.contains("/plugins/") {
+                    (
+                        200,
+                        r#"[{"id":1,"name":"中文","description":"中文说明","iconPath":"a","augmentNameId":"test"}]"#,
+                    )
+                } else {
+                    (200, "{}")
+                };
+                write!(stream, "HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+    });
+    let client = DataNetwork::Direct.client(Duration::from_secs(5))?;
+    let out = download_dictionary(client, base, "16.1".into(), None)?;
+    server.join().unwrap();
+    for kind in ["champion/", "item/", "augment/"] {
+        assert!(category_valid(&out, kind), "{kind}");
     }
     Ok(())
 }

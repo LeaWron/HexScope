@@ -155,6 +155,7 @@ pub(super) fn checked_name(p: &Value, current: bool) -> Option<(&str, &str)> {
     if !name_visible(p) {
         return None;
     }
+    let paired = profile_source::modern_pair(p).is_some();
     for key in [
         "gameName",
         "riotIdGameName",
@@ -165,6 +166,14 @@ pub(super) fn checked_name(p: &Value, current: bool) -> Option<(&str, &str)> {
         let Some(v) = p.get(key).filter(|v| !v.is_null()) else {
             continue;
         };
+        if paired && matches!(key, "displayName" | "summonerName") {
+            if let Some(raw) = v.as_str().filter(|s| !s.trim().is_empty())
+                && placeholder(riot_id_parts(raw, "").0)
+            {
+                return None;
+            }
+            continue;
+        }
         let raw = v.as_str()?;
         if raw.trim().is_empty() {
             continue;
@@ -371,11 +380,16 @@ pub(super) fn parse_live(
     }
     let dual = rows.len() == 2
         && (matches!(live.queue_id, 400 | 420 | 430 | 440 | 450 | 490 | 700)
-            || core_model::is_hex_queue(live.queue_id));
+            || pick::hex_display(live.queue_id));
+    // A lone reversed label on a numeric-only seat cannot authorize reassignment.
+    let ambiguous_side = dual && !select && rows.iter().enumerate().any(|(i, side)| {
+        teams[1-i].is_none() && teams[i] == Some(if i == 0 { 200 } else { 100 })
+            && side.iter().any(|p| plain_number(p).is_some() && string(&p["puuid"]).is_empty())
+    });
     for (i, side) in rows.iter().enumerate() {
         let fallback = if relative {
             i as i64 + 1
-        } else if dual && select && teams[i].is_none() {
+        } else if dual && teams[i].is_none() {
             match teams[1 - i] {
                 Some(100) => 200,
                 Some(200) => 100,
@@ -386,16 +400,8 @@ pub(super) fn parse_live(
         };
         let mut parties = std::collections::BTreeMap::<(i64, i64), Vec<usize>>::new();
         for p in side {
-            let team = if dual
-                && !select
-                && teams[1 - i].is_none()
-                && teams[i] == Some(if i == 0 { 200 } else { 100 })
-            {
-                // A lone reversed side cannot reassign anonymous seats.
-                (i as i64 + 1) * 100
-            } else {
-                pick::team_key(p).or(teams[i]).unwrap_or(fallback)
-            };
+            let team = if ambiguous_side { (i as i64 + 1) * 100 }
+                else { pick::team_key(p).or(teams[i]).unwrap_or(fallback) };
             let normalized = normalized_labels(p);
             let p = normalized.as_ref();
             let by_number = own_number.is_some()
@@ -509,7 +515,7 @@ pub(super) fn parse_live(
                     // Keep explicit groups authoritative and separate from numeric IDs.
                     if seat.premade_group_id.is_none()
                         && let Some(group) =
-                            pick::number(&p["teamParticipantId"]).filter(|n| *n > 0)
+                            pick::strict_number(&p["teamParticipantId"]).filter(|n| *n > 0)
                     {
                         parties
                             .entry((team, group))
@@ -1008,8 +1014,8 @@ pub(super) fn sources(
 }
 
 pub(super) fn plain_number(p: &Value) -> Option<i64> {
-    let id = pick::number(&p["summonerId"]).filter(|n| *n > 0)?;
-    let clear = |v: &Value| v.is_null() || v == "" || pick::number(v) == Some(0);
+    let id = pick::strict_number(&p["summonerId"]).filter(|n| *n > 0)?;
+    let clear = |v: &Value| v.is_null() || v == "" || pick::strict_number(v) == Some(0);
     (clear(&p["obfuscatedSummonerId"]) && clear(&p["encryptedSummonerId"])).then_some(id)
 }
 
@@ -1071,7 +1077,7 @@ fn numeric_live_champions_and_reversed_sides() {
         .iter()
         .map(|p| (p.team_id, p.champion_id))
         .collect();
-    assert_eq!(rows, [(200, 6), (100, 1), (100, 0)]);
+    assert_eq!(rows, [(200, 6), (100, 1), (100, 1)]);
 }
 
 #[test]
@@ -1139,4 +1145,16 @@ fn eight_subteams() {
     let m = parse("KR", &game, false);
     assert!(m.participants.iter().map(|p| p.team_id).eq(1..=8));
     assert_eq!(roster_team_counts(&m).len(), 8);
+}
+
+#[test]
+fn named_variants_have_two_complementary_sides() {
+    use serde_json::json;
+    for q in [2410,2450,3240,3270,3280] {
+        let g = json!({"gameData":{"queueId":q,"teamOne":[{"teamId":200}],"teamTwo":[{}]}});
+        let m = parse("HN1",&g,false);
+        assert_eq!((m.participants[0].team_id,m.participants[1].team_id),(200,100));
+    }
+    let p = json!({"gameName":"Modern","tagLine":"ABC","summonerName":{},"displayName":false});
+    assert_eq!(checked_name(&p,false),Some(("Modern","ABC")));
 }

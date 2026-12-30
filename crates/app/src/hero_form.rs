@@ -4,7 +4,7 @@ use core_model::ParticipantRecord;
 type Game<'a> = (&'a MatchRecord, &'a ParticipantRecord);
 
 impl Dashboard {
-    fn form_games(&self, hero: i64) -> Vec<Game<'_>> {
+    fn form_games(&self, hero: i64, custom: bool) -> Vec<Game<'_>> {
         let Some(region) = self.owned_cache_region() else {
             return vec![];
         };
@@ -36,7 +36,8 @@ impl Dashboard {
             .games
             .iter()
             .filter_map(|m| {
-                if !core_model::queues::is_hex_queue(m.queue_id)
+                if !core_model::is_hex_display_queue(m.queue_id)
+                    || core_model::is_hex_custom_queue(m.queue_id) != custom
                     || m.source != "sgp"
                     || m.game_id <= 0
                     || m.game_creation <= 0
@@ -76,79 +77,85 @@ impl Dashboard {
         games
     }
     pub(super) fn hero_form(&self, ui: &mut Ui, hero: i64) {
-        let games = self.form_games(hero);
-        if games.is_empty() {
+        let regular = self.form_games(hero, false);
+        let custom = self.form_games(hero, true);
+        if regular.is_empty() && custom.is_empty() {
             ui.text("暂无该英雄的近期战绩").muted();
             return;
         }
         let mut open = ui.local("hero-form", || None::<(String, String, i64, i64)>);
         let t = ui.theme();
-        ui.card().w_fill().p(12).gap(8).children(|ui| {
-            ui.text("我的表现 · 海克斯大乱斗")
-                .text_size(16)
-                .font_semibold();
-            for (i, group) in games.chunks(10).enumerate() {
-                let (m, p) = group[0];
-                let wins = group.iter().filter(|(_, p)| p.win).count();
-                let title = if i == 0 { "最近" } else { "此前" };
-                let date = |g: &MatchRecord| {
-                    chrono::DateTime::from_timestamp_millis(g.game_creation)
-                        .map(|v| v.with_timezone(&chrono::Local).format("%m/%d").to_string())
-                        .unwrap_or_default()
-                };
-                let key = (self.account.clone(), m.platform_id.clone(), hero, m.game_id);
-                let active = open.as_ref() == Some(&key);
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.text(format!("{title} {} 局", group.len()))
-                        .font_semibold()
-                        .w(78);
-                    ui.text(format!("{}胜 {}负", wins, group.len() - wins))
-                        .text_color(t.accent);
-                    ui.spacer();
-                    ui.text(format!("{} – {}", date(group.last().unwrap().0), date(m)))
-                        .muted()
-                        .text_size(12);
-                });
-                let (kda, dpm) = metrics(group);
-                ui.row().w_fill().items_center().gap(12).children(|ui| {
-                    ui.text(format!("KDA  {kda:.2}")).w(94);
-                    ui.text(format!("每分伤害  {dpm:.0}"));
-                    ui.spacer();
-                    if ui
-                        .button(if active {
-                            "收起"
-                        } else if i == 0 {
-                            "回看最近一局"
-                        } else {
-                            "回看第 11 局"
-                        })
-                        .clicked()
-                    {
-                        open = (!active).then_some(key);
-                    }
-                });
-                if active {
-                    ui.text(format!(
-                        "{}  {}  {:02}:{:02}    {} / {} / {}    伤害 {}",
-                        date(m),
-                        if p.win { "胜" } else { "负" },
-                        m.game_duration / 60,
-                        m.game_duration % 60,
-                        p.kills,
-                        p.deaths,
-                        p.assists,
-                        p.total_damage_dealt_to_champions
-                    ))
+        for (label, games) in [("海克斯大乱斗", regular), ("自定义海克斯", custom)] {
+            if games.is_empty() {
+                continue;
+            }
+            ui.card().w_fill().p(12).gap(8).children(|ui| {
+                ui.text(format!("我的表现 · {label}"))
+                    .text_size(16)
                     .font_semibold();
-                    for (kind, ids) in [("item", &p.items), ("augment", &p.augments)] {
-                        let ids: Vec<_> = ids.iter().copied().filter(|id| *id > 0).collect();
-                        if !ids.is_empty() {
-                            metaui::name(ui, &self.names(kind, &ids));
+                for (i, group) in games.chunks(10).enumerate() {
+                    let (m, p) = group[0];
+                    let wins = group.iter().filter(|(_, p)| p.win).count();
+                    let title = if i == 0 { "最近" } else { "此前" };
+                    let date = |g: &MatchRecord| {
+                        chrono::DateTime::from_timestamp_millis(g.game_creation)
+                            .map(|v| v.with_timezone(&chrono::Local).format("%m/%d").to_string())
+                            .unwrap_or_default()
+                    };
+                    let key = (self.account.clone(), m.platform_id.clone(), hero, m.game_id);
+                    let active = open.as_ref() == Some(&key);
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text(format!("{title} {} 局", group.len()))
+                            .font_semibold()
+                            .w(78);
+                        ui.text(format!("{}胜 {}负", wins, group.len() - wins))
+                            .text_color(t.accent);
+                        ui.spacer();
+                        ui.text(format!("{} – {}", date(group.last().unwrap().0), date(m)))
+                            .muted()
+                            .text_size(12);
+                    });
+                    let (kda, dpm) = metrics(group);
+                    ui.row().w_fill().items_center().gap(12).children(|ui| {
+                        ui.text(format!("KDA  {kda:.2}")).w(94);
+                        ui.text(format!("每分伤害  {dpm:.0}"));
+                        ui.spacer();
+                        if ui
+                            .button(if active {
+                                "收起"
+                            } else if i == 0 {
+                                "回看最近一局"
+                            } else {
+                                "回看第 11 局"
+                            })
+                            .clicked()
+                        {
+                            open = (!active).then_some(key);
+                        }
+                    });
+                    if active {
+                        ui.text(format!(
+                            "{}  {}  {:02}:{:02}    {} / {} / {}    伤害 {}",
+                            date(m),
+                            if p.win { "胜" } else { "负" },
+                            m.game_duration / 60,
+                            m.game_duration % 60,
+                            p.kills,
+                            p.deaths,
+                            p.assists,
+                            p.total_damage_dealt_to_champions
+                        ))
+                        .font_semibold();
+                        for (kind, ids) in [("item", &p.items), ("augment", &p.augments)] {
+                            let ids: Vec<_> = ids.iter().copied().filter(|id| *id > 0).collect();
+                            if !ids.is_empty() {
+                                metaui::name(ui, &self.names(kind, &ids));
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
         ui.local_mut("hero-form", || None, |v| *v = open);
     }
 }
@@ -221,7 +228,7 @@ mod tests {
         let mut a = fixture()?;
         let id = a.band_rows()[1].id;
         a.games.push(a.games[20].clone());
-        let g = a.form_games(id);
+        let g = a.form_games(id, false);
         assert_eq!(
             (g.len(), g[0].0.game_id, g[10].0.game_id, g[19].0.game_id),
             (20, 21, 11, 2)
@@ -229,16 +236,20 @@ mod tests {
         assert_eq!(metrics(&g[..10]), (6.125, 825.));
         assert_eq!(metrics(&g[10..]), (3.625, 325.));
         a.games.truncate(8);
-        a.games[6].queue_id = 2401;
+        a.games[6].queue_id = 2410;
+        a.games[7].queue_id = 2450;
+        a.games[0].queue_id = 3240;
+        assert_eq!(a.form_games(id, true).len(), 1);
+        assert_eq!(a.form_games(id, false).len(), 7);
         a.games[0].queue_id = 450;
         a.games[1].participants[0].puuid = "other".into();
         a.games[2].winning_team_id = 0;
         a.games[3].source = "demo".into();
         a.games[4].participants[0].champion_id = 999;
         a.games[5].platform_id = "HN2".into();
-        assert_eq!(a.form_games(id).len(), 2);
+        assert_eq!(a.form_games(id, false).len(), 2);
         a.cache.as_mut().unwrap().0 = "HN3".into();
-        assert!(a.form_games(id).is_empty());
+        assert!(a.form_games(id, false).is_empty());
         a.cache.as_mut().unwrap().0 = "HN1".into();
         let mut session = core_model::SessionCache {
             puuid: "other-owner".into(),
@@ -247,12 +258,12 @@ mod tests {
             ..Default::default()
         };
         a.db.save_session_cache(&session)?;
-        assert!(a.form_games(id).is_empty());
+        assert!(a.form_games(id, false).is_empty());
         session.puuid = a.account.clone();
         a.db.save_session_cache(&session)?;
-        assert_eq!(a.form_games(id).len(), 2);
+        assert_eq!(a.form_games(id, false).len(), 2);
         a.account = "switched".into();
-        assert!(a.form_games(id).is_empty());
+        assert!(a.form_games(id, false).is_empty());
         Ok(())
     }
     #[test]
@@ -315,11 +326,12 @@ mod tests {
             for _ in 0..3 {
                 ctx.frame(&mut buf, &mut a);
             }
-            assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
-                n.label()
-                    .or(n.value())
-                    .is_some_and(|s| s == name)
-            }));
+            assert!(
+                ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| { n.label().or(n.value()).is_some_and(|s| s == name) })
+            );
         }
         Ok(())
     }

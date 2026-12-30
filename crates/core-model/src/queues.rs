@@ -30,6 +30,27 @@ pub fn hex_capability(id: i64) -> Option<HexCapability> {
 pub fn is_hex_queue(id: i64) -> bool {
     hex_capability(id) == Some(HexCapability::Automatic)
 }
+pub fn is_hex_custom_queue(id: i64) -> bool {
+    matches!(id, 3240 | 3270 | 3280)
+}
+pub fn is_hex_assist_queue(id: i64) -> bool {
+    is_hex_queue(id) || matches!(id, 2410 | 2450) || is_hex_custom_queue(id)
+}
+pub fn is_hex_display_queue(id: i64) -> bool {
+    is_hex_assist_queue(id)
+}
+#[test]
+fn hex_matrix() {
+    for id in [
+        2400, 2401, 2403, 2405, 2410, 2450, 3240, 3270, 3280, 450, 420, 9999,
+    ] {
+        let read = (2400..=3280).contains(&id);
+        assert_eq!(is_hex_assist_queue(id), read);
+        assert_eq!(is_hex_display_queue(id), read);
+        assert_eq!(is_hex_custom_queue(id), read && id >= 3240);
+        assert_eq!(is_hex_queue(id), read && id <= 2405);
+    }
+}
 pub fn is_arena_queue(id: i64) -> bool {
     matches!(id, 1700 | 1710 | 1750)
 }

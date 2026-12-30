@@ -70,7 +70,7 @@ pub struct Page {
     pub archived: bool,
 }
 pub(super) enum Work {
-    Session(mpsc::Sender<Option<SessionCache>>),
+    Session(mpsc::Sender<std::result::Result<Option<SessionCache>, ReadSource>>),
     Auto(history::Job),
     Lookup(player_search::Summary),
     Page(Request),
@@ -81,7 +81,6 @@ struct Target {
     started: std::time::Instant,
     selected: Arc<std::sync::atomic::AtomicBool>,
     manual: bool,
-    expires: Arc<std::sync::OnceLock<i64>>,
     visible: bool,
     client: Option<std::sync::Weak<LcuClient>>,
     owner: String,
@@ -155,9 +154,6 @@ impl Target {
         }
         if self.player != *owner || self.visible {
             if self.visible {
-                if self.expires.get().is_some_and(|t| *t <= now()) {
-                    return Err(Error::SessionMissing);
-                }
                 if state
                     .privacy
                     .current()
@@ -280,7 +276,6 @@ impl BridgeWorker {
         let state = self.state.lock().unwrap();
         let target = Target {
             manual: selected,
-            expires: Default::default(),
             started: std::time::Instant::now(),
             selected: Arc::new(true.into()),
             visible,
@@ -567,9 +562,6 @@ impl Flight {
             && Arc::ptr_eq(&a.active, &t.active)
             && a.same_client(st)
             && !st.privacy.revoked_since(&a.player, a.started)
-            && a.expires.get().is_some_and(|expiry| {
-                *expiry > now() && t.expires.get().is_none_or(|v| v == expiry)
-            })
     }
 }
 pub(super) struct Request {
@@ -595,10 +587,6 @@ impl Request {
         {
             return Err(Error::Stale);
         }
-        if self.target.visible && *self.target.expires.get_or_init(|| s.expires_at) != s.expires_at
-        {
-            return Err(Error::Stale);
-        }
         self.target.check(&state.lock().unwrap())?;
         Ok((s, cfg.archive && self.target.owner == self.target.player))
     }
@@ -613,7 +601,7 @@ impl Request {
         end: bool,
     ) -> Outcome<(Page, Vec<&'a Raw>)> {
         let mut accepted = Vec::new();
-        if games.len() > self.count {
+        if games.len() > MAX_HISTORY_ROWS {
             return Err(Error::Invalid);
         }
         let mut records = Vec::new();
@@ -629,7 +617,7 @@ impl Request {
                 Some(&mut results),
             ) {
                 Ok(m) => m,
-                Err(Error::Invalid) => continue,
+                Err(Error::Invalid | Error::CrossRegion) => continue,
                 Err(e) => return Err(e),
             };
             if self.target.visible {
@@ -645,6 +633,7 @@ impl Request {
                     continue;
                 }
             }
+            if details.contains_key(&m.game_id) { continue; }
             details.insert(m.game_id, results);
             records.push(m);
             accepted.push(game);
@@ -662,8 +651,8 @@ impl Request {
     }
     fn execute(&self, db: &mut Storage, state: &history::Shared) -> Outcome<Page> {
         let (s, archive) = self.session(db, state)?;
-        let expires = s.expires_at;
-        let client = SgpClient::new(s).map_err(|_| Error::Unavailable)?;
+        let mut expires = s.expires_at;
+        let mut client = SgpClient::new(s).map_err(|_| Error::Unavailable)?;
         {
             let mut st = state.lock().unwrap();
             self.target.check(&st)?;
@@ -683,8 +672,25 @@ impl Request {
             }
             self.target.dispatched.store(true, Ordering::Release);
         }
-        let response = client
-            .fetch_range(&self.target.player, self.offset, self.count)
+        let mut response = client.fetch_range(&self.target.player, self.offset, self.count);
+        if self.target.visible && response.is_ok()
+            && let Ok((fresh, _)) = self.session(db, state)
+            && fresh.sgp_token != client.session.sgp_token
+        {
+            expires = fresh.expires_at;
+            response = match SgpClient::new(fresh) {
+                Ok(renewed) => {
+                    client = renewed;
+                    if state.lock().unwrap().cooling_down() {
+                        Err(history::RetryAt(std::time::Instant::now()).into())
+                    } else {
+                        client.fetch_range(&self.target.player, self.offset, self.count)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
+        let response = response
             .map_err(|e| match history::denial(e.as_ref()) {
                 Some(status) => {
                     self.target.deny(state, status, expires);
@@ -709,13 +715,13 @@ impl Request {
                 for detail in flight.details {
                     let result = (|| {
                         let (current, archive) = detail.session(db, state)?;
-                        if current != client.session || archive {
+                        if current.sgp_token != client.session.sgp_token || now() >= expires || archive {
                             return Err(Error::Stale);
                         }
                         let (games, end) = response.as_ref().map_err(|e| *e)?;
                         let n = games.len().min(SIZE);
                         let page = detail.decode(&games[..n], false, *end && n == games.len())?;
-                        if detail.session(db, state)?.0 != client.session {
+                        if detail.session(db, state)?.0.sgp_token != client.session.sgp_token || now() >= expires {
                             return Err(Error::Stale);
                         }
                         Ok(page)
@@ -731,7 +737,8 @@ impl Request {
         let (games, end) = response?;
         let (page, accepted) = self.decode_with_raw(&games, archive, end)?;
         let (current, archive_now) = self.session(db, state)?;
-        if archive_now != archive || (self.target.visible && current != client.session) {
+        if now() >= expires { return Err(Error::LoginExpired); }
+        if archive_now != archive || current.sgp_token != client.session.sgp_token {
             return Err(Error::Stale);
         }
         if archive {
@@ -1305,6 +1312,13 @@ pub(crate) mod tests {
                 updated_at: now(),
             })?;
             assert_eq!(req.session(&db, &w.state).is_ok(), platform == "CN-HN1");
+            if platform == "CN-HN1" {
+                let (mut fresh, _) = req.session(&db, &w.state).unwrap();
+                fresh.expires_at += 60000;
+                fresh.sgp_token = "renewed".into();
+                db.save_session_cache(&fresh)?;
+                assert_eq!(req.session(&db, &w.state).unwrap().0.expires_at, fresh.expires_at);
+            }
         }
         w.state.lock().unwrap().owner = Some(("me".into(), "HN2".into()));
         assert!(!c.valid());
@@ -1527,19 +1541,16 @@ pub(crate) mod tests {
         assert_eq!(accepted[1].get(), raw[2].get());
         assert_eq!(page.records.len(), 2);
         assert_eq!(page.next_offset, req.offset + 3);
-        for (row, expected) in [
-            (
-                serde_json::json!({"platformId":"CN_HN2"}),
-                Error::CrossRegion,
-            ),
-            (serde_json::json!({"platformId":"HN2"}), Error::CrossRegion),
-        ] {
-            assert_eq!(
-                req.decode(&[serde_json::value::to_raw_value(&row)?], false, false)
-                    .err(),
-                Some(expected)
-            );
-        }
+        let mut mixed: Vec<Raw> = (0..24).map(|i| serde_json::value::to_raw_value(
+            &serde_json::json!({"gameId": i+1,"participants":[{"puuid":"p"}]})
+        )).collect::<serde_json::Result<_>>()?;
+        mixed.push(mixed[0].clone());
+        mixed.push(serde_json::value::to_raw_value(&serde_json::json!(
+            {"platformId":"CN_HN2","gameId":88,"participants":[{"puuid":"p"}]}
+        ))?);
+        let (page, accepted) = req.decode_with_raw(&mixed, false, false).unwrap();
+        assert_eq!((page.records.len(), accepted.len(), page.next_offset), (24,24,req.offset + 26));
+        assert!(page.records.iter().all(|m| m.game_id != 88));
         Ok(())
     }
 }

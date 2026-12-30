@@ -56,30 +56,63 @@ impl Drop for Dpi {
     }
 }
 fn foreground() -> Option<Target> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let mut failure = 0;
+    let target = query_foreground(&mut failure);
+    if STATE.swap(failure, Ordering::Relaxed) != failure {
+        eprintln!(
+            "前台窗口查询：{}",
+            [
+                "恢复正常",
+                "获取进程 ID 失败",
+                "打开进程失败",
+                "读取进程路径失败",
+                "读取客户区失败",
+                "转换屏幕坐标失败"
+            ][failure as usize]
+        );
+    }
+    target
+}
+fn query_foreground(failure: &mut u8) -> Option<Target> {
     unsafe {
         let win = crate::game_foreground() as HWND;
         if win.is_null() || IsWindowVisible(win) == 0 || IsIconic(win) != 0 {
             return None;
         }
         let mut pid = 0;
-        GetWindowThreadProcessId(win, &mut pid);
+        if GetWindowThreadProcessId(win, &mut pid) == 0 {
+            *failure = 1;
+            return None;
+        }
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if p.is_null() {
+            *failure = 2;
             return None;
         }
         let mut buf = [0; 1024];
         let mut n = 1024;
         let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut n);
         CloseHandle(p);
-        if ok == 0 || !game(&buf[..n as usize]) {
+        if ok == 0 {
+            *failure = 3;
+            return None;
+        }
+        if !game(&buf[..n as usize]) {
             return None;
         }
         let mut rect = zeroed();
         let mut pt = zeroed();
-        if GetClientRect(win, &mut rect) == 0
-            || ClientToScreen(win, &mut pt) == 0
-            || crate::game_foreground() as HWND != win
-        {
+        if GetClientRect(win, &mut rect) == 0 {
+            *failure = 4;
+            return None;
+        }
+        if ClientToScreen(win, &mut pt) == 0 {
+            *failure = 5;
+            return None;
+        }
+        if crate::game_foreground() as HWND != win {
             return None;
         }
         Some(Target {

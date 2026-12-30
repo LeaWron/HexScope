@@ -1,4 +1,5 @@
 //! Display-only snapshot from Riot's Live Client Data API. No LCU seat keys.
+use super::{diag, ReadFailure, ReadSource::LiveFeed};
 use reqwest::{Certificate, StatusCode, blocking::Client, redirect::Policy};
 use serde_json::Value;
 use std::{
@@ -41,8 +42,16 @@ fn client() -> Option<Client> {
 
 pub(crate) fn fetch(me: &str, include_names: bool) -> Option<GameNames> {
     full_id(me)?;
-    let response = client()?.get(URL).send().ok()?;
-    if response.status() != StatusCode::OK || response.content_length().is_some_and(|n| n > LIMIT) {
+    let response = client().or_else(|| {
+        diag::report(LiveFeed, ReadFailure::Unavailable);
+        None
+    })?.get(URL).send().inspect_err(|e| diag::report(LiveFeed, diag::classify(e))).ok()?;
+    if response.status() != StatusCode::OK {
+        diag::report(LiveFeed, ReadFailure::Http(response.status().as_u16()));
+        return None;
+    }
+    if response.content_length().is_some_and(|n| n > LIMIT) {
+        diag::report(LiveFeed, ReadFailure::Budget);
         return None;
     }
     decode_feed(response, me, include_names)
@@ -81,59 +90,17 @@ pub(super) fn decode_feed(input: impl Read, me: &str, include_names: bool) -> Op
 
 fn read_frame(input: impl Read) -> Option<Value> {
     let mut bytes = Vec::new();
-    input.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    input.take(LIMIT + 1).read_to_end(&mut bytes).inspect_err(|_| diag::report(LiveFeed, ReadFailure::Transport)).ok()?;
     if bytes.len() as u64 > LIMIT {
+        diag::report(LiveFeed, ReadFailure::Budget);
         return None;
     }
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&bytes).inspect_err(|_| diag::report(LiveFeed, ReadFailure::Decode)).ok()
 }
 
 fn label(s: &str) -> Option<&str> {
-    let lower = s.to_lowercase();
-    let base = lower.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | '_' | '-'));
-    const PLACEHOLDERS: &[&str] = &[
-        "anonymous",
-        "anon",
-        "anonymized",
-        "hidden",
-        "masked",
-        "obfuscated",
-        "redacted",
-        "private",
-        "restricted",
-        "unknown",
-        "unauthorized",
-        "forbidden",
-        "null",
-        "none",
-        "unnamed",
-        "player",
-        "summoner",
-        "bot",
-        "alias",
-        "pseudonym",
-        "匿名",
-        "匿名玩家",
-        "匿名召唤师",
-        "召唤师",
-        "玩家",
-        "未知",
-        "未知玩家",
-        "隐藏",
-        "已隐藏",
-        "化名",
-        "未公开",
-        "身份未公开",
-        "机器人",
-        "电脑",
-        "未授权",
-        "未命名",
-    ];
-    if s.trim() != s
-        || s.len() > 128
-        || !s.chars().any(char::is_alphanumeric)
-        || !super::profile_source::visible(s)
-        || PLACEHOLDERS.contains(&base)
+    if s.is_empty() || s.trim() != s || s.len() > 128
+        || s.chars().any(super::profile_source::invalid_char)
     {
         return None;
     }
@@ -171,6 +138,7 @@ pub(super) fn team_id<'a>(row: &'a Value, labels: &mut HashMap<&'a str, i32>) ->
         "ORDER" => Some(100),
         "CHAOS" => Some(200),
         other => {
+            if other.eq_ignore_ascii_case("none") || !super::profile_source::visible(other) { return None; }
             let next = -1 - i32::try_from(labels.len()).ok()?;
             Some(*labels.entry(label(other)?).or_insert(next))
         }
@@ -212,7 +180,7 @@ pub(super) fn claims_owner(row: &Value, me: &str, name_only: bool) -> bool {
 }
 
 pub(super) fn identity(v: &Value, _active: bool) -> Option<(&str, Option<&str>)> {
-    if super::game_roster::restricted(v) {
+    if super::game_roster::explicit_restriction(v) || !super::player_search::disclosed(v) {
         return None;
     }
     let mut name = None;
@@ -272,7 +240,7 @@ pub(super) fn identity(v: &Value, _active: bool) -> Option<(&str, Option<&str>)>
 
 fn parse(frame: &Value, me: &str) -> Option<GameNames> {
     let game = &frame["gameData"];
-    if super::game_roster::restricted(frame) || super::game_roster::restricted(game) {
+    if [frame,game].into_iter().any(|p| super::game_roster::explicit_restriction(p) || !super::player_search::disclosed(p)) {
         return None;
     }
     let game_time = game["gameTime"].as_f64()?;
@@ -303,7 +271,7 @@ fn parse(frame: &Value, me: &str) -> Option<GameNames> {
         };
         let Some(line) = line else { continue };
         let display_name = format!("{name}#{line}");
-        if row["isBot"] != false {
+        if row["isBot"] != false && !(display_name == me && row.get("isBot").is_none()) {
             continue;
         }
         let Some(team_id) = team_id(row, &mut labels) else {
@@ -511,7 +479,7 @@ mod tests {
             assert_eq!(parse(&v, ME).unwrap().players.len(), 9, "{key}");
         }
         for id in [
-            "匿名#123",
+            "Bot#123", "Player123#123", "None#123", "Null#123", "匿名#123",
             "Hidden 2#ABC",
             "召唤师1#123",
             "***#123",
@@ -526,7 +494,7 @@ mod tests {
             if id.starts_with("青云零") {
                 assert!(parse(&v, ME).is_none());
             } else {
-                assert_eq!(parse(&v, ME).unwrap().players.len(), 9);
+                assert_eq!(parse(&v, ME).unwrap().players.len(), 10);
             }
         }
     }
@@ -553,7 +521,7 @@ mod tests {
     fn invalid_envelopes() {
         let mut v = frame();
         v["activePlayer"]["privacy"] = json!("PRIVATE");
-        assert!(parse(&v, ME).is_some());
+        assert!(parse(&v, ME).is_none());
         let mut v = frame();
         v["allPlayers"].as_array_mut().unwrap().pop();
         assert_eq!(parse(&v, ME).unwrap().players.len(), 9);

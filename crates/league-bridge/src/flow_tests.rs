@@ -279,7 +279,7 @@ fn blocked_bench_rechecks_manual_and_auto() -> Result<()> {
     ] {
         for swap in [None, Some(2)] {
             let c = Mock {
-                session: json!({"benchEnabled":enabled,"timer":{"phase":phase},
+                session: json!({"queueId":2400,"benchEnabled":enabled,"timer":{"phase":phase},
                     "benchChampions":[{"championId":2}],"localPlayerCellId":0,
                     "myTeam":[{"cellId":0,"championId":1}]}),
                 ..Default::default()
@@ -322,7 +322,7 @@ fn delayed_swap_restarts_on_new_selection() -> Result<()> {
         (1000, 2, 200, 0),
         (1500, 2, 200, 1),
     ] {
-        c.session = json!({"benchEnabled":true,"gameId":game,"localPlayerCellId":0,"myTeam":[{"cellId":0,"team":team,"championId":1}],"benchChampions":[{"championId":2}]});
+        c.session = json!({"queueId":2400,"benchEnabled":true,"gameId":game,"localPlayerCellId":0,"myTeam":[{"cellId":0,"team":team,"championId":1}],"benchChampions":[{"championId":2}]});
         flow.tick(
             &c,
             t,
@@ -534,7 +534,7 @@ fn subset_then_final_bench() -> Result<()> {
     let db = Storage::open(":memory:")?;
     for (phase, expected) in [("BAN_PICK", 245), ("FINALIZATION", 67)] {
         let c = Mock {
-            session: json!({"benchEnabled":true,"timer":{"phase":phase},
+            session: json!({"queueId":2400,"benchEnabled":true,"timer":{"phase":phase},
                 "allowSubsetChampionPicks":true,"inventoryDraft":{"subsetChampionIds":[245]},
                 "benchChampions":[{"championId":99},{"championId":67}],
                 "localPlayerCellId":0,"myTeam":[{"cellId":0,"puuid":"me","championId":777}]}),
@@ -571,12 +571,12 @@ fn changed_local_selection_cancels_writes() -> Result<()> {
         session: before.clone(),
         ..Default::default()
     };
-    assert!(c.selection_unchanged(&before, true)?);
+    assert!(c.selection_unchanged(&before, Some(67))?);
     c.session["benchChampions"] = json!([]);
-    assert!(!c.selection_unchanged(&before, true)?);
-    assert!(c.selection_unchanged(&before, false)?);
+    assert!(!c.selection_unchanged(&before, Some(67))?);
+    assert!(c.selection_unchanged(&before, None)?);
     c.session["myTeam"][0]["spell2Id"] = json!(7);
-    assert!(!c.selection_unchanged(&before, false)?);
+    assert!(!c.selection_unchanged(&before, None)?);
     Ok(())
 }
 
@@ -683,7 +683,7 @@ fn automatic_swap_uses_current_observation() -> Result<()> {
     };
     for (phase, target) in [("BAN_PICK", 245), ("FINALIZATION", 67)] {
         let session = |flag: Option<bool>| {
-            let mut s = json!({"gameId":91,"timer":{"phase":phase},"localPlayerCellId":0,
+            let mut s = json!({"queueId":2400,"gameId":91,"timer":{"phase":phase},"localPlayerCellId":0,
                 "myTeam":[{"cellId":0,"puuid":"me","championId":777}],
                 "allowSubsetChampionPicks":true,"inventoryDraft":{"subsetChampionIds":[245]},
                 "benchChampions":[{"championId":67}]});
@@ -714,7 +714,7 @@ fn automatic_swap_uses_current_observation() -> Result<()> {
                     assert_eq!(flow.draft_session.as_ref(), Some(&c.session));
                 }
             }
-            let expected = if first == Some(true) { vec![target] } else { vec![] };
+            let expected = if first == Some(true) && second == Some(true) { vec![target] } else { vec![] };
             assert_eq!(*c.swaps.borrow(), expected, "{phase} {first:?} {second:?}");
         }
     }
@@ -753,7 +753,6 @@ fn session_timeout_blocks_writes_and_retains_selection() -> Result<()> {
     )?;
     assert_eq!(bench, [2]);
     let old = flow.selection.clone();
-    let mut misses = 0;
     for n in 1..=4 {
         c.timeout = n <= 3;
         c.session["myTeam"][0]["puuid"] = json!("other");
@@ -772,8 +771,35 @@ fn session_timeout_blocks_writes_and_retains_selection() -> Result<()> {
             .is_err()
         );
         assert!(flow.blocked && c.swaps.borrow().is_empty() && flow.selection == old);
-        assert_eq!(retain_draft(&mut misses, flow.draft_read_failed), n < 3);
+        assert_eq!(retain_draft(flow.draft_read_failed, true), n <= 3);
         assert_eq!(flow.draft_read_failed, n <= 3);
+    }
+    Ok(())
+}
+
+#[test]
+fn swap_rechecks_only_target_and_local_selection() -> Result<()> {
+    let prior = json!({"localPlayerCellId":0,"gameId":1,"myTeam":[{"cellId":0,"puuid":"me","championId":7,"spell1Id":1}],
+        "benchChampions":[{"championId":2},{"championId":3}],"benchEnabled":true,"timer":{"phase":"FINALIZATION"}});
+    let mut c = Mock { session: prior.clone(), ..Default::default() };
+    c.session["myTeam"][0]["spell1Id"] = json!(4);
+    c.session["benchChampions"][1]["championId"] = json!(67);
+    assert!(c.selection_unchanged(&prior, Some(2))?);
+    assert!(!c.selection_unchanged(&prior, Some(3))?);
+    assert!(!c.selection_unchanged(&prior, None)?);
+    Ok(())
+}
+
+#[test]
+fn unknown_or_display_only_queue_never_grabs() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    for q in [0,2410,2450,3240,3270,3280,9999] {
+        let cfg = AutomationConfig { grab:true, pool:vec![2], ..Default::default() };
+        let c = Mock { session:json!({"queueId":q,"benchEnabled":true,"localPlayerCellId":0,
+            "myTeam":[{"cellId":0,"puuid":"me","championId":7}],"benchChampions":[{"championId":2}]}),
+            ..Default::default() };
+        Flow::default().tick(&c,0,&cfg,"ChampSelect","me",&db,None,&mut vec![],&mut false)?;
+        assert!(c.swaps.borrow().is_empty());
     }
     Ok(())
 }

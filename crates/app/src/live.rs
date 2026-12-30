@@ -151,29 +151,43 @@ pub(super) fn my_player<'a>(live: &'a MatchRecord, id: &str) -> Option<&'a P> {
         .iter()
         .find(|p| p.puuid == id && disclosed(live, p))
 }
+fn rank_fields_text(fields: Option<&league_bridge::RankFields>, fallback: league_bridge::SoloRank) -> Option<String> {
+    let Some(fields) = fields else { return rank_text(fallback) };
+    if fields.tier == "UNRANKED" { return Some("未定级".into()); }
+    Some(rank_caption(&fields.tier, fields.division.as_deref(), fields.lp))
+}
+
+#[test]
+fn optional_rank_points() {
+    assert_eq!(rank_caption("GOLD", Some("II"), None), "荣耀黄金 II");
+    assert_eq!(rank_caption("GOLD", Some("II"), Some(53)), "荣耀黄金 II · 53 胜点");
+}
+
 fn rank_text(rank: league_bridge::SoloRank) -> Option<String> {
     use league_bridge::SoloRank::*;
     Some(match rank {
         NotLoaded | Unknown | Failed => return None,
         Unranked => "未定级".into(),
-        Ranked { tier, division, lp } => {
-            let tier = match tier.as_str() {
-                "IRON" => "坚韧黑铁",
-                "BRONZE" => "英勇黄铜",
-                "SILVER" => "不屈白银",
-                "GOLD" => "荣耀黄金",
-                "PLATINUM" => "华贵铂金",
-                "EMERALD" => "流光翡翠",
-                "DIAMOND" => "璀璨钻石",
-                "MASTER" => "超凡大师",
-                "GRANDMASTER" => "傲世宗师",
-                "CHALLENGER" => "最强王者",
-                _ => tier.as_str(),
-            };
-            let grade = division.map(|d| format!(" {d}")).unwrap_or_default();
-            format!("{tier}{grade} · {lp} 胜点")
-        }
+        Ranked { tier, division, lp } => rank_caption(&tier, division.as_deref(), Some(lp)),
     })
+}
+fn rank_caption(tier: &str, division: Option<&str>, lp: Option<u32>) -> String {
+    let tier = match tier {
+        "IRON" => "坚韧黑铁",
+        "BRONZE" => "英勇黄铜",
+        "SILVER" => "不屈白银",
+        "GOLD" => "荣耀黄金",
+        "PLATINUM" => "华贵铂金",
+        "EMERALD" => "流光翡翠",
+        "DIAMOND" => "璀璨钻石",
+        "MASTER" => "超凡大师",
+        "GRANDMASTER" => "傲世宗师",
+        "CHALLENGER" => "最强王者",
+        _ => tier,
+    };
+    let grade = division.map(|d| format!(" {d}")).unwrap_or_default();
+    let points = lp.map(|v| format!(" · {v} 胜点")).unwrap_or_default();
+    format!("{tier}{grade}{points}")
 }
 
 fn usable_name(p: &league_bridge::InGamePlayer) -> bool {
@@ -316,7 +330,7 @@ impl Dashboard {
                 });
             if public {
                 ui.column().w(154).min_h(42).gap(3).children(|ui| {
-                    if let Some(rank) = rank_text(snapshot.solo_rank(&p.puuid)) {
+                    if let Some(rank) = rank_fields_text(self.worker.as_ref().and_then(|w| w.live_rank_fields(&live, &p.puuid)).as_ref(), snapshot.solo_rank(&p.puuid)) {
                         let label = format!("单/双排 · {rank}");
                         if label.chars().count() > 12 {
                             ui.text("单/双排").muted();
@@ -1230,7 +1244,7 @@ impl Dashboard {
                                 tags.extend(flash_tag(!self.automation.hide_flash_tag, hist.iter().map(|(r, q)| (r.game, *q)), &stats));
                                 tags.extend(form_tags(self, hist.iter().map(|(r, q)| (r.game, *q)), &stats, &t));
                                 drop(stats);
-                                let rank = rank_text(snapshot.solo_rank(&p.puuid));
+                                let rank = rank_fields_text(self.worker.as_ref().and_then(|w| w.live_rank_fields(&live, &p.puuid)).as_ref(), snapshot.solo_rank(&p.puuid));
                                 CardForm {
                                     wins,
                                     losses,

@@ -113,7 +113,7 @@ pub(crate) fn rgba_len(w: i32, h: i32) -> Option<usize> {
         .checked_mul(4)
 }
 fn crop(w: i32, h: i32) -> Option<[i32; 4]> {
-    if w < 640 || h < 360 {
+    if w <= 0 || h <= 0 {
         return None;
     }
     // Center the four-card band even on ultrawide clients.
@@ -122,12 +122,16 @@ fn crop(w: i32, h: i32) -> Option<[i32; 4]> {
     let width = (w.checked_mul(88)? / 100)
         .max(cards)
         .min(h.checked_mul(16)? / 10);
-    Some([
-        (w - width) / 2,
-        h.checked_mul(29)? / 100,
-        width,
-        h.checked_mul(26)? / 100,
-    ])
+    let height = h.checked_mul(26)? / 100;
+    // Reader accepts glyphs up to a quarter-band high. Allow two glyph
+    // heights for a padded six-scanline title at each of three centres.
+    let pitch = h.checked_mul(368)? / 1080;
+    if height / 4 < 12 || pitch < 48 || width - 2 * pitch < 48 {
+        return None;
+    }
+    let y = h.checked_mul(29)? / 100;
+    u32::try_from(rgba_len(w, y + height - shop_top(h))?).ok()?;
+    Some([(w - width) / 2, y, width, height])
 }
 #[cfg(any(windows, test))]
 fn horizontal_scale(w: i32, h: i32) -> Option<f32> {
@@ -151,6 +155,20 @@ mod tests {
             (r"C:\XLeague of Legends.exe", false),
         ] {
             assert_eq!(game(&p.encode_utf16().collect::<Vec<_>>()), ok)
+        }
+    }
+    #[test]
+    fn small_titles() {
+        assert!(crop(512, 288).is_some());
+        for (w, h) in [
+            (0, 288),
+            (512, 0),
+            (512, 160),
+            (200, 288),
+            (i32::MAX, i32::MAX),
+            (100000, 100000),
+        ] {
+            assert!(crop(w, h).is_none());
         }
     }
     #[test]

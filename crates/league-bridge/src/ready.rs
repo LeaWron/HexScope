@@ -102,7 +102,7 @@ pub(crate) fn queue_id(search: &Value, session: &Value) -> Option<u32> {
         if field.is_null() || field.as_i64().is_some_and(|v| v <= 0) {
             continue;
         }
-        let id = u32::try_from(pick::number(field)?).ok()?;
+        let id = u32::try_from(pick::strict_number(field)?).ok()?;
         if id == 0 {
             continue;
         }
@@ -220,7 +220,7 @@ fn snapshot(
         region,
         account: me.to_owned(),
         lobby: string(&search["lobbyId"]),
-        game: pick::number(&data["gameId"]).unwrap_or_default(),
+        game: pick::strict_number(&data["gameId"]).unwrap_or_default(),
     }))
 }
 
@@ -235,7 +235,7 @@ impl Flow {
         acted: &mut bool,
         matching: bool,
     ) -> Result<()> {
-        // Taking the old timer first also invalidates it on every read error.
+        // Only a positive match ID can carry a timer across a failed observation.
         let old = self.ready.take();
         if *acted
             || !cfg
@@ -246,8 +246,15 @@ impl Flow {
             return Ok(());
         }
         let started = std::time::Instant::now();
-        let Some(mut current) = snapshot(c, cfg, me, time, matching)? else {
-            return Ok(());
+        let mut current = match snapshot(c, cfg, me, time, matching) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                if temporary_read(e.as_ref()) {
+                    self.ready = old.filter(|p| p.game > 0 && p.rule.accept && p.account == me);
+                }
+                return Err(e);
+            }
         };
         // The queue may have been open for minutes before a ready check.
         // Expire stale timers, not a newly verified prompt.
@@ -261,6 +268,7 @@ impl Flow {
             *acted = current.rule.decline;
             return Ok(());
         }
+        let rechecked = old.is_some() && current.game > 0 && current.rule.accept;
         if let Some(old) = old {
             current.since = old.since;
             if current != old || time < old.since {
@@ -273,7 +281,7 @@ impl Flow {
             return Ok(());
         }
         // A settings change can be committed while the worker is polling.
-        if snapshot(c, cfg, me, current.since, matching)?.as_ref() != Some(&current)
+        if (!rechecked && snapshot(c, cfg, me, current.since, matching)?.as_ref() != Some(&current))
             || AutomationConfig::load(db)?.active(mode(current.queue)) != Some(current.rule)
             || started.elapsed().as_millis() >= (WINDOW_MS - age) as u128
         {
@@ -381,6 +389,8 @@ mod tests {
                 "/lol-matchmaking/v1/search" if f == "unknown" => {
                     json!({"queueId":"24e2","searchState":"Found"})
                 }
+                "/lol-matchmaking/v1/search" if f == "temporary" =>
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
                 "/lol-matchmaking/v1/search" if f == "error" => return Err("mock".into()),
                 "/lol-matchmaking/v1/search" => {
                     json!({"queueId":q,"searchState":if f=="cancel"{"Canceled"}else{"Found"}})
@@ -445,6 +455,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transient_observation_keeps_verified_timer() -> Result<()> {
+        let db = Storage::open(":memory:")?;
+        let mut cfg = AutomationConfig::default();
+        let rule = cfg.ready.entry(2400).or_default();
+        rule.accept = true;
+        rule.delay = 2;
+        cfg.save(&db)?;
+        let c = Client::default();
+        c.queue.set(2400);
+        let mut flow = Flow::default();
+        let mut acted = false;
+        flow.enter("ReadyCheck", 0);
+        flow.check_ready(&c,0,&cfg,"x",&db,&mut acted,false)?;
+        c.fault.set("temporary");
+        assert!(flow.check_ready(&c,1000,&cfg,"x",&db,&mut acted,false).is_err());
+        c.fault.set("");
+        flow.check_ready(&c,2000,&cfg,"x",&db,&mut acted,false)?;
+        assert_eq!(c.posts.get(),1);
+        Ok(())
+    }
     #[test]
     fn pending_acceptance() -> Result<()> {
         let db = Storage::open(":memory:")?;

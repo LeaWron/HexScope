@@ -3,6 +3,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Storage(Connection);
+use std::sync::atomic::{AtomicUsize, Ordering};
+static BAD_ZSTD: AtomicUsize = AtomicUsize::new(0);
+static BAD_JSON: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide archive recovery failures (decompression, JSON).
+pub fn recovery_failures() -> (usize, usize) {
+    (BAD_ZSTD.load(Ordering::Relaxed), BAD_JSON.load(Ordering::Relaxed))
+}
 const RESULT_FIELDS: [&str; 3] = [
     MATCH_RESULT,
     "gameEndedInEarlySurrender",
@@ -404,6 +412,23 @@ impl Storage {
     }
 
     fn write_snapshot(&self, m: &MetaSnapshot) -> Result<()> {
+        // Cold sync has no previous dictionary. Preserve omitted categories
+        // from this exact build before replacing its database row.
+        let mut merged = std::borrow::Cow::Borrowed(m);
+        if m.source == "cdragon" {
+            let missing: Vec<_> = ["champion/", "item/", "augment/", "spell/"]
+                .into_iter()
+                .filter(|kind| !m.assets.iter().any(|a| a.icon.starts_with(kind)))
+                .collect();
+            if !missing.is_empty()
+                && let Some(old) = self.read_snapshot(&m.source, Some(&m.patch_version))?
+            {
+                merged.to_mut().assets.extend(old.assets.into_iter().filter(|a| {
+                    missing.iter().any(|kind| a.icon.starts_with(kind))
+                }));
+            }
+        }
+        let m = merged.as_ref();
         if m.source == "aramkit" && !kit_complete(m) {
             return Err("ARAMKit 统计不完整".into());
         }
@@ -710,10 +735,15 @@ impl Storage {
     }
 
     fn recover_results(c: &Connection, m: &MatchRecord, details: &mut Details) -> Result<()> {
-        if let Some(bytes) = Self::compressed_raw(c, &m.platform_id, m.game_id)?
-            .and_then(|v| zstd::decode_all(&v[..]).ok())
-            && let Ok(root) = serde_json::from_slice(&bytes)
-        {
+        if let Some(bytes) = Self::compressed_raw(c, &m.platform_id, m.game_id)? {
+            let Ok(bytes) = zstd::decode_all(&bytes[..]) else {
+                BAD_ZSTD.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            let Ok(root @ serde_json::Value::Object(_)) = serde_json::from_slice(&bytes) else {
+                BAD_JSON.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
             let raw = Self::raw_results(m, &root);
             for p in &m.participants {
                 let result = participant_result(p, Some(&raw));
@@ -1109,12 +1139,22 @@ fn stored_results_and_presence() -> Result<()> {
     assert!(db.get_match_detail("HN1", 7)?.unwrap().excluded_from_analysis());
     db.0.execute("UPDATE matches SET raw_zstd=NULL", [])?;
     assert_eq!(result(&db)?, ParticipantResult::Abort);
+    let before = recovery_failures();
+    let mut saved = Details::new();
+    ParticipantResult::Abort.write_to(&mut saved, "p");
+    let original = saved.clone();
     db.0.execute("UPDATE matches SET raw_zstd=x'01'", [])?;
     assert!(db.has_match("HN1_7")?);
     assert!(db.raw("HN1", 7).is_err());
+    Storage::recover_results(&db.0, &m, &mut saved)?;
+    assert_eq!(saved, original);
+    assert!(recovery_failures().0 > before.0);
     db.0.execute("UPDATE match_participants SET deep_json='{}'", [])?;
     assert!(db.get_match_detail("HN1", 7)?.is_some());
     db.0.execute("UPDATE matches SET raw_zstd=?", [zstd::encode_all(&b"invalid"[..], 1)?])?;
+    Storage::recover_results(&db.0, &m, &mut saved)?;
+    assert_eq!(saved, original);
+    assert!(recovery_failures().1 > before.1);
     assert!(db.get_match_detail("HN1", 7)?.is_some());
     Ok(())
 }
@@ -1167,5 +1207,43 @@ fn single_band_roundtrip() -> Result<()> {
         let saved = db.load_latest_meta_snapshot("aramkit")?.unwrap();
         assert_eq!(saved.kit.sync_date(), m.kit.date);
     }
+    Ok(())
+}
+
+#[test]
+fn partial_dictionary_preserves_same_build_only() -> Result<()> {
+    let db = Storage::open(":memory:")?;
+    let mut m = MetaSnapshot {
+        source: "cdragon".into(),
+        patch_version: "1".into(),
+        ..Default::default()
+    };
+    for kind in ["item/", "augment/"] {
+        m.assets.push(Asset {
+            id: 1,
+            icon: kind.into(),
+            name: "旧".into(),
+            description: "描述".into(),
+            price: None,
+            rarity: None,
+            summary: String::new(),
+        });
+    }
+    db.save_meta_snapshot(&m)?;
+    m.assets.pop();
+    m.assets[0].name = "新".into();
+    db.save_meta_snapshot(&m)?;
+    let saved = db.read_snapshot("cdragon", Some("1"))?.unwrap();
+    assert_eq!(saved.assets.len(), 2);
+    assert_eq!(saved.assets[0].name, "新");
+    m.patch_version = "2".into();
+    db.save_meta_snapshot(&m)?;
+    assert_eq!(
+        db.read_snapshot("cdragon", Some("2"))?
+            .unwrap()
+            .assets
+            .len(),
+        1
+    );
     Ok(())
 }

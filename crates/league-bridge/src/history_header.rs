@@ -1,5 +1,17 @@
 use super::*;
 
+fn report_read(source: ReadSource, error: Error) {
+    diag::report(source, match error {
+        Timeout => ReadFailure::Timeout,
+        Malformed => ReadFailure::Decode,
+        Unauthorized => ReadFailure::Http(401),
+        Forbidden => ReadFailure::Http(403),
+        RateLimited => ReadFailure::Http(429),
+        NotFound => ReadFailure::Missing,
+        _ => ReadFailure::Unavailable,
+    });
+}
+
 #[derive(Default, Clone)]
 pub struct Header {
     pub icon: Option<i64>,
@@ -9,24 +21,33 @@ pub struct Header {
 
 pub struct HeaderRequest {
     id: String,
-    job: Job<Header>,
+    job: Job<(Header, [Option<RankFields>; 2])>,
+    ranks: [Option<RankFields>; 2],
     result: Option<Header>,
     icon: mpsc::Receiver<i64>,
+    error: Option<Error>,
+    rank_error: mpsc::Receiver<Error>,
 }
 
 impl HeaderRequest {
+    /// Solo and flex fields, in that order. Missing LP is distinct from zero.
+    pub fn ranks(&mut self) -> &[Option<RankFields>; 2] { self.current(); &self.ranks }
+    pub fn error(&self) -> Option<Error> { self.error }
     pub fn current(&mut self) -> Option<&Header> {
         if let Some(result) = self.job.poll() {
-            self.result = result.ok();
+            self.error = result.as_ref().err().copied().or_else(|| self.rank_error.try_recv().ok());
+            self.result = result.ok().map(|(header, ranks)| { self.ranks = ranks; header });
         } else if self.job.rx.is_some() && let Ok(icon) = self.icon.try_recv() {
             self.result = Some(Header { icon: Some(icon), ..Default::default() });
         }
         let ctx = &self.job.session;
         if ctx.header_allowed(&self.id).is_err() {
+            self.ranks = Default::default();
             self.result = None;
         } else if let Some(header) = &mut self.result
             && ctx.state.lock().unwrap().rank_denied.contains(&self.id)
         {
+            self.ranks = Default::default();
             header.solo = SoloRank::NotLoaded;
             header.flex = SoloRank::NotLoaded;
         }
@@ -48,6 +69,7 @@ impl Session {
         self.header_allowed(uid)?;
         let id = uid.to_owned();
         let target = platform.to_owned();
+        let (errors, rank_error) = mpsc::channel();
         let (tx, icon) = mpsc::channel();
         let job = self.clone().background(move |ctx| {
             ctx.header_allowed(&id)?;
@@ -59,24 +81,37 @@ impl Session {
             } else {
                 let row = if remote {
                     ctx.cached_sgp()?.summoners_by_puuids(&target, std::slice::from_ref(&id))
-                        .map_err(|_| Unavailable)?.into_iter().find(|r| r["puuid"] == id).ok_or(NotFound)?
+                        .map_err(|e| {
+                            let failure = diag::classify(e.as_ref());
+                            diag::report(ReadSource::RemoteProfile, failure);
+                            match failure {
+                                ReadFailure::Timeout => Timeout,
+                                ReadFailure::Http(401) => Unauthorized,
+                                ReadFailure::Http(403) => Forbidden,
+                                ReadFailure::Http(404) => NotFound,
+                                ReadFailure::Http(429) => RateLimited,
+                                ReadFailure::Decode => Malformed,
+                                _ => Unavailable,
+                            }
+                        })?.into_iter().find(|r| r["puuid"] == id).ok_or(NotFound)?
                 } else {
-                    ctx.read(&format!("/lol-summoner/v2/summoners/puuid/{id}"), None)?
+                    ctx.read(&format!("/lol-summoner/v2/summoners/puuid/{id}"), None)
+                        .inspect_err(|e| report_read(ReadSource::LocalProfile, *e))?
                 };
                 if !profile_source::local_region(&row, &target)
                     || !matches!(
                         profile_source::header_disclosure(&row, &id),
-                        Ok(())
-                            | Err(profile_source::Error::Private
-                                | profile_source::Error::MissingPrivacy)
+                        Ok(()) | Err(profile_source::Error::MissingPrivacy)
                     )
                 {
                     return Err(Hidden);
                 }
                 row
             };
+            if !disclosed(&profile) { return Err(Hidden); }
+            let mut fields = [None,None];
             let mut header = Header {
-                icon: profile["profileIconId"].as_i64().filter(|&n| n > 0),
+                icon: pick::number(&profile["profileIconId"]).filter(|&n| n > 0),
                 ..Default::default()
             };
             ctx.header_allowed(&id)?;
@@ -87,38 +122,53 @@ impl Session {
                         wake();
                     }
                 }
-                match ctx.read(&format!("/lol-ranked/v1/ranked-stats/{id}"), None) {
+                let rank = ctx.read(&format!("/lol-ranked/v1/ranked-stats/{id}"), None);
+                if let Err(e) = rank { report_read(ReadSource::Rank, e); }
+                match rank {
                     Ok(rank)
                         if rank.get("puuid").is_none_or(|x| x == &id)
                             && roster::consistent_ids(&rank, &id)
-                            && roster::name_visible(&rank)
+                            && disclosed(&rank)
                             && profile_source::local_region(&rank, &ctx.client.c.platform_id) =>
                     {
-                        header.solo = ranks::queue_rank(&rank, "RANKED_SOLO_5x5");
-                        header.flex = ranks::queue_rank(&rank, "RANKED_FLEX_SR");
+                        fields = ["RANKED_SOLO_5x5", "RANKED_FLEX_SR"].map(|key| ranks::fields(&rank, key));
+                        header.solo = fields[0].as_ref().map_or(SoloRank::Unknown, RankFields::legacy);
+                        header.flex = fields[1].as_ref().map_or(SoloRank::Unknown, RankFields::legacy);
                     }
-                    Err(Unauthorized | Forbidden) => {
+                    Err(e @ (Unauthorized | Forbidden)) => {
+                        let _ = errors.send(e);
                         let mut st = ctx.state.lock().unwrap();
                         ctx.check_scope(&st)?;
                         st.rank_denied.insert(id.clone());
                     }
-                    Err(e @ (RateLimited | Stale)) => return Err(e),
-                    _ => {}
+                    Err(Stale) => return Err(Stale),
+                    Err(e) => { let _ = errors.send(e); }
+                    Ok(_) => { let _ = errors.send(Hidden); }
                 }
             }
             ctx.header_allowed(&id)?;
-            Ok(header)
+            Ok((header, fields))
         })?;
         Ok(HeaderRequest {
             id: uid.into(),
             job,
             result: None,
+            ranks: Default::default(),
             icon,
+            error: None,
+            rank_error,
         })
     }
 }
 
 impl History {
+    pub fn rank_fields(&mut self) -> Option<&[Option<RankFields>; 2]> {
+        self.header()?;
+        Some(self.header.as_mut()?.ranks())
+    }
+    pub fn header_error(&self) -> Option<Error> {
+        self.header.as_ref().and_then(HeaderRequest::error).or(self.header_failure)
+    }
     pub fn header(&mut self) -> Option<&Header> {
         if self.header.is_none() {
             if let Some(e) = self.terminal
@@ -126,7 +176,17 @@ impl History {
             {
                 return None;
             }
-            self.header = Some(self.job.session.header(&self.id, &self.player.platform).ok()?);
+            match self.job.session.header(&self.id, &self.player.platform) {
+                Ok(request) => {
+                    self.header_failure = None;
+                    self.header = Some(request);
+                }
+                Err(e) => {
+                    self.header_failure = Some(e);
+                    diag::report(ReadSource::HeaderStart, ReadFailure::Unavailable);
+                    return None;
+                }
+            }
         }
         self.header.as_mut()?.current()
     }

@@ -927,7 +927,6 @@ impl Dashboard {
                     let s = &scores.picks[n];
                     let id = s.id;
                     if id == 0 {
-                        ui.text(format!("{}  未识别", n + 1));
                         continue;
                     }
                     let label = s.caption();
@@ -1428,7 +1427,7 @@ mod tests {
             assert!(r.view.last_issue.is_none());
             for gap in 0..n {
                 let mut partial = lines().unwrap();
-                partial[n - 1 - gap].text.clear();
+                partial[n - 1 - gap].text = if n == 3 { "全新强化".into() } else { String::new() };
                 assert!(r.read(tick(), Ok(partial.clone())).is_none());
                 for _ in 0..2 {
                     let row = r.read(tick(), Ok(partial.clone())).unwrap();
@@ -1439,7 +1438,12 @@ mod tests {
                         assert!(hit(row, card.x + 0.02, card.y).is_none());
                     }
                     let bars = hints(&h, &d, row);
-                    assert_eq!(bars[gap].text, "未识别");
+                    assert_eq!(bars.len(), n - 1);
+                    assert!(bars.iter().all(|b| b.id > 0 && !b.text.is_empty()));
+                    if n == 3 {
+                        assert!(bars.iter().any(|b| b.text.contains("第1名")));
+                        assert!(bars.iter().any(|b| b.text.contains("第2名")));
+                    }
                     assert_eq!(bars.iter().filter(|b| b.preferred).count(), 1);
                     assert!(matches!(r.view.evidence, session::pick::Evidence::Invalid));
                 }

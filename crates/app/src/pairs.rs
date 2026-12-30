@@ -25,6 +25,11 @@ struct Scope {
 }
 #[derive(Default)]
 struct Pairs {
+    regular: PairCounts,
+    custom: PairCounts,
+}
+#[derive(Default)]
+struct PairCounts {
     total: usize,
     counts: HashMap<(i64, i64), usize>,
 }
@@ -65,11 +70,11 @@ impl Pairs {
             .into_iter()
             .filter(|m| {
                 m.source == "sgp"
-                    && core_model::is_hex_queue(m.queue_id)
+                    && core_model::is_hex_display_queue(m.queue_id)
                     && version(&m.game_version, &s.patch)
                     && concrete_platform(&m.platform_id).as_ref() == Some(&s.region)
             })
-            .map(|m| (crate::platform_code(&m.platform_id), m.game_id, m.archived_at))
+            .map(|m| (crate::platform_code(&m.platform_id), m.game_id, m.queue_id, m.archived_at))
             .collect();
         let mut out = Self::default();
         let mut seen = HashMap::new();
@@ -77,7 +82,7 @@ impl Pairs {
             if m.source != "sgp"
                 || m.game_id <= 0
                 || m.archived_at <= 0
-                || !archived.contains(&(crate::platform_code(&m.platform_id), m.game_id, m.archived_at))
+                || !archived.contains(&(crate::platform_code(&m.platform_id), m.game_id, m.queue_id, m.archived_at))
             {
                 continue;
             }
@@ -88,7 +93,7 @@ impl Pairs {
                     || p.game_id != m.game_id
                     || !core_model::same_platform(&p.platform_id, &m.platform_id)
                     || p.champion_id != s.hero
-                    || !core_model::is_hex_queue(m.queue_id)
+                    || !core_model::is_hex_display_queue(m.queue_id)
                     || m.game_duration <= 0
                     || m.game_creation <= 0
                     || m.winning_team_id <= 0 || !m.participants.iter().any(|q| q.team_id == m.winning_team_id)
@@ -107,7 +112,7 @@ impl Pairs {
                     .collect();
                 ids.sort_unstable();
                 ids.dedup();
-                Some(ids)
+                Some((core_model::is_hex_custom_queue(m.queue_id), ids))
             })();
             seen.entry(m.game_id)
                 .and_modify(|old| {
@@ -117,7 +122,8 @@ impl Pairs {
                 })
                 .or_insert(ids);
         }
-        for ids in seen.into_values().flatten() {
+        for (custom, ids) in seen.into_values().flatten() {
+            let out = if custom { &mut out.custom } else { &mut out.regular };
             out.total += 1;
             for (i, &a) in ids.iter().enumerate() {
                 for &b in &ids[..i] {
@@ -127,6 +133,8 @@ impl Pairs {
         }
         Some(out)
     }
+}
+impl PairCounts {
     fn together(&self, a: i64, b: i64) -> usize {
         self.counts.get(&pair(a, b)).copied().unwrap_or_default()
     }
@@ -255,10 +263,12 @@ impl History {
             }
         }
         let Some(data) = &p.result else { return };
-        if data.total == 0 {
+        if data.regular.total == 0 && data.custom.total == 0 {
             ui.text("暂无本英雄的有效结算").muted();
-        } else {
-            ui.text(format!("本人历史 · 该英雄 · 合格结算 {} 场", data.total))
+        }
+        for (label, data) in [("匹配", &data.regular), ("自定义", &data.custom)] {
+            if data.total == 0 { continue; }
+            ui.text(format!("本人历史 · {label} · 合格结算 {} 场", data.total))
                 .font_bold();
             for (i, &a) in ids.iter().enumerate() {
                 for (j, &b) in ids.iter().enumerate().skip(i + 1) {
@@ -306,7 +316,7 @@ mod tests {
             ids: vec![3, 1, 2],
         };
         let mut games = vec![];
-        for id in 1..=11 {
+        for id in 1..=14 {
             let region = if id == 4 { "HN2" } else { "HN1" };
             let raw = serde_json::json!({"gameId":id,"queueId":2400,"gameCreation":123,"gameDuration":900,"gameVersion":"16.24.3.4","participants":[{"teamId":100,"championId":9,"puuid":"own","riotIdGameName":"测试","playerAugment1":1,"playerAugment2":1,"playerAugment3":3},{"teamId":200,"win":true,"championId":9,"puuid":"other","riotIdGameName":"测试","playerAugment1":2,"playerAugment2":3}]});
             let mut m = league_bridge::parse_sgp_match_json(region, raw.to_string().as_bytes())?;
@@ -316,7 +326,11 @@ mod tests {
                 .find(|p| p.puuid == "own")
                 .unwrap();
             match id {
-                2 => p.augments = vec![2],
+                1 => m.queue_id = 2410,
+                2 => { m.queue_id = 2450; p.augments = vec![2]; }
+                12 => m.queue_id = 3240,
+                13 => m.queue_id = 3270,
+                14 => m.queue_id = 3280,
                 3 => p.puuid = "same-name".into(),
                 5 => m.game_version.clear(),
                 6 => m.game_version = "16.240".into(),
@@ -333,24 +347,25 @@ mod tests {
             db.upsert_match(&m, None)?;
             games.push(db.get_match_detail(region, id)?.unwrap());
         }
-        assert_eq!(Pairs::build(&scope, &games[7..8], &db).unwrap().total, 0);
+        assert_eq!(Pairs::build(&scope, &games[7..8], &db).unwrap().regular.total, 0);
         games.push(games[0].clone());
         assert_eq!(
             Pairs::build(&scope, &games, &Storage::open(":memory:")?)
                 .unwrap()
-                .total,
+                .regular.total,
             0
         );
         let data = Pairs::build(&scope, &games, &db).unwrap();
         assert_eq!(
-            (data.total, data.together(3, 1), data.together(2, 3)),
+            (data.regular.total, data.regular.together(3, 1), data.regular.together(2, 3)),
             (2, 1, 0)
         );
+        assert_eq!((data.custom.total, data.custom.together(3, 1)), (3, 3));
         scope.hero = 10;
-        assert_eq!(Pairs::build(&scope, &games, &db).unwrap().total, 0);
+        assert_eq!(Pairs::build(&scope, &games, &db).unwrap().regular.total, 0);
         scope.hero = 9;
         scope.patch = "16.25".into();
-        assert_eq!(Pairs::build(&scope, &games, &db).unwrap().total, 0);
+        assert_eq!(Pairs::build(&scope, &games, &db).unwrap().regular.total, 0);
         Ok(())
     }
 }
