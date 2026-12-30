@@ -1,3 +1,4 @@
+include!("search_history.rs");
 use league_bridge::player_search as lookup;
 
 type SavedHistories<T> = std::collections::HashMap<(String, String), T>;
@@ -15,11 +16,13 @@ impl PlayerTabs {
         self.previews = Default::default();
     }
 
-    pub(super) fn receive_previews(&mut self, events: impl Iterator<Item = league_bridge::SearchEvent>) {
+    pub(super) fn receive_previews(&mut self, db: &Storage, recent: &mut SearchHistory, events: impl Iterator<Item = league_bridge::SearchEvent>) {
         for league_bridge::SearchEvent::SearchPreview(mut card) in events {
             let key = (core_model::canonical_platform_key(&card.platform), card.puuid.clone());
             let cache = &mut self.previews;
             if let Some(old) = cache.cards.get(&key) {
+                card.profile_icon_id = card.profile_icon_id.or(old.profile_icon_id);
+                card.level = card.level.or(old.level);
                 card.private = old.private.max(card.private);
                 card.last_game_date = old.last_game_date.and_then(lookup::activity_millis)
                     .max(card.last_game_date.and_then(lookup::activity_millis));
@@ -32,6 +35,7 @@ impl PlayerTabs {
             } else if let Some(at) = card.retry_at.take() {
                 cache.defer(key.clone(), at);
             }
+            recent.update_preview(db, &card);
             cache.cards.insert(key, card);
         }
     }
@@ -417,6 +421,10 @@ impl Dashboard {
                 .clearable()
                 .w(110)
                 .response();
+            if (a.changed() || b.changed()) && l.name.is_empty() && l.tag.is_empty() {
+                self.queries[1].clear();
+                *l = Lookup { open: true, target: l.target, ..Default::default() };
+            }
             submit |= ui.button("搜索").clicked() || a.submitted() || b.submitted();
         });
         if submit {
@@ -477,6 +485,7 @@ impl Dashboard {
         self.queries[1] = query;
         let l = &mut self.players.lookup;
         *l = Lookup {
+            open: true,
             target,
             client_region: self.connected.as_ref().map(|c| c.region.clone()),
             name: n.into(),
@@ -487,6 +496,9 @@ impl Dashboard {
             l.note = "请检查名字或字母数字编号";
             return;
         }
+        self.search_history.record_query(&self.db, RecentQuery {
+            name: n.into(), tag: t.into(), target: target.into(),
+        });
         let region = self.connected.as_ref().map(|c| c.region.as_str());
         if let (Some(w), Some(r), true) = (&self.worker, region, self.sidebar_verified) {
             match w.search_players_in_region(&self.account, r, l.target_region(), n, t) {
@@ -600,8 +612,18 @@ impl Dashboard {
     fn open_hit(&mut self, h: Hit) {
         let Some(region) = concrete_platform(&h.region) else { return };
         if self.connected.as_ref().is_some_and(|c| !history_reachable(&c.region, &h.region))
-            || !self.begin_player(&h.region, &h.id)
         {
+            return;
+        }
+        let card = self.players.previews.card(&h);
+        self.search_history.record_player(&self.db, &h, &card);
+        let recent = h.source == RECENT_PLAYER;
+        let standalone = recent || h.online.is_none();
+        if recent {
+            self.remember_player();
+            self.park();
+        }
+        if !self.begin_player(&h.region, &h.id) {
             return;
         }
         let local = self.games.iter().position(|m| {
@@ -611,7 +633,7 @@ impl Dashboard {
         let direct = self.sidebar_verified && self.connected.is_some() && self.worker.is_some()
             && region != "DEMO";
         if let Some(i) = local
-            && (h.id == self.account && self.connected.as_ref().is_none_or(|c| core_model::same_platform(&c.region, &h.region)) || !direct && h.online.is_none())
+            && (h.id == self.account && self.connected.as_ref().is_none_or(|c| core_model::same_platform(&c.region, &h.region)) || !direct && standalone)
         {
             self.inspect(i, h.id.clone());
             if self.players.lookup.rows.iter().any(|row| row.id == h.id && core_model::same_platform(&row.region, &h.region)) {
@@ -623,8 +645,8 @@ impl Dashboard {
             self.players.home = HistoryHome::default();
             return;
         }
-        if h.online.is_none() && direct {
-            if let Some(game) = self.live.clone()
+        if standalone && direct {
+            if h.online.is_none() && let Some(game) = self.live.clone()
                 && concrete_platform(&game.platform_id).as_ref() == Some(&region)
                 && let Some(p) = game.participants.iter().find(|p| p.puuid == h.id && visible_identity(&game, p))
             {
@@ -657,7 +679,7 @@ impl Dashboard {
         l.retryable = false;
         l.recovering = false;
         l.reconnect = false;
-        l.message = if h.online.is_none() && local.is_none() {
+        l.message = if standalone && local.is_none() {
             "暂无本地战绩"
         } else {
             ""
@@ -843,7 +865,12 @@ impl Dashboard {
     }
 
     fn lookup_body(&mut self, ui: &mut Ui) -> bool {
-        if self.queries[1].is_empty() { return false; }
+        if self.queries[1].is_empty() {
+            let l = &self.players.lookup;
+            if !l.open || l.chosen.is_some() { return false; }
+            if l.name.is_empty() && l.tag.is_empty() { self.recent_searches(ui); }
+            return true;
+        }
         let secs = self.worker.as_ref().map_or(0, |w| w.search_cooldown_secs());
         let l = &mut self.players.lookup;
         if let Some(h) = l.chosen.clone() {
@@ -872,11 +899,30 @@ impl Dashboard {
         }
         if l.rows.is_empty() { return true; }
         ui.text(format!("搜索结果共 {} 个", l.rows.len())).muted().text_size(13);
+        ui.scroll().fill().gap(8).children(|ui| self.search_cards(ui, None));
+        true
+    }
+
+    fn search_cards(&mut self, ui: &mut Ui, recent_rows: Option<&[Hit]>) {
+        let recent = recent_rows.is_some();
+        let rows = recent_rows.unwrap_or(&self.players.lookup.rows);
         let previews = &mut self.players.previews;
         previews.begin(&self.queries[1]);
-        let cards: Vec<_> = l.rows.iter().map(|h| previews.card(h)).collect();
+        let cards: Vec<_> = rows.iter().map(|h| {
+            let mut card = previews.card(h);
+            if let Some(p) = self.search_history.players.iter().find(|p| p.matches(&h.region, &h.id)) {
+                card.profile_icon_id = card.profile_icon_id.or(p.profile_icon_id);
+                card.level = card.level.or(p.level);
+                if p.private == Some(true) {
+                    card.private = Some(true);
+                    card.last_game_date = None;
+                    card.top_champions.clear();
+                }
+            }
+            card
+        }).collect();
         if let Some(w) = &self.worker {
-            for (h, card) in l.rows.iter().zip(&cards) {
+            for (h, card) in rows.iter().zip(&cards) {
                 let key = (core_model::canonical_platform_key(&h.region), h.id.clone());
                 let private = card.private;
                 if let Some((platform, puuid)) = previews.request(h, private)
@@ -893,65 +939,67 @@ impl Dashboard {
                 }
             }
         }
-        let rows = &self.players.lookup.rows;
-        let client = &self.players.lookup.client_region;
+        let client = self.connected.as_ref().map(|c| &c.region);
+        let mut remove = None;
         let mut pick = None;
         let width = ui.available_width();
         let columns = search_columns(width);
         let size = ((width - 10. * (columns - 1) as f32) / columns as f32) as i32;
         let now = chrono::Local::now();
-        ui.scroll().fill().gap(8).children(|ui| {
-            for (row, cards) in rows.chunks(columns).zip(cards.chunks(columns)) {
-                ui.row().gap(10).children(|ui| {
-                    for (h, card) in row.iter().zip(cards) {
-                        let current = client.as_ref().map_or(h.source == "当前区服", |c| {
-                            core_model::same_platform(c, &h.region)
-                        });
-                        let t = ui.theme();
-                        let (_, response) = ui.row().w(size).h(58).p(8).gap(7).items_center()
-                            .rounded(8).border(1, t.border).bg(t.surface)
-                            .hover(|s| s.bg(t.muted).border(1, t.accent))
-                            .children_with_response(|ui| {
-                                if let Some(id) = card.profile_icon_id.filter(|&id| id > 0) {
-                                    self.icons.profile_icon(ui, id, 40);
-                                } else {
-                                    ui.row().w(40).h(40).rounded(8).bg(t.muted).children(|_| {});
-                                }
-                                ui.column().w_fill().gap(3).children(|ui| {
-                                    ui.row().w_fill().gap(4).items_center().children(|ui| {
-                                        let (name, tag) = h.label.split_at(h.label.find(['#','＃']).unwrap_or(h.label.len()));
-                                        ui.text(name).font_bold().text_size(14).w_fill().truncate();
-                                        if !tag.is_empty() { ui.text(tag).muted().text_size(12); }
-                                        ui.row().rounded(4).p(2).bg(if current { t.accent.alpha(0.16) } else { t.muted })
-                                            .children(|ui| { ui.text(crate::region_label(&h.region)).text_size(11); });
-                                    });
-                                    ui.row().gap(5).items_center().children(|ui| {
-                                        if card.private == Some(true) {
-                                            ui.row().rounded(4).p(2).bg(t.danger.alpha(0.12)).children(|ui| {
-                                                ui.text("生涯隐藏").text_color(t.danger).text_size(11);
-                                            });
-                                        }
-                                        if let Some(level) = card.level.filter(|&v| v > 0) {
-                                            ui.text(format!("Lv. {level}")).muted().text_size(12);
-                                        }
-                                        if let Some(time) = card.last_game_date.and_then(|v| last_active(v, now)) {
-                                            ui.text(time).muted().text_size(12);
-                                        }
-                                    });
+        for (row, cards) in rows.chunks(columns).zip(cards.chunks(columns)) {
+            ui.row().gap(10).children(|ui| {
+                for (h, card) in row.iter().zip(cards) {
+                    let current = client.map_or(h.source == "当前区服", |c| {
+                        core_model::same_platform(c, &h.region)
+                    });
+                    let t = ui.theme();
+                    let (_, response) = ui.row().w(size).h(58).p(8).gap(7).items_center()
+                        .rounded(8).border(1, t.border).bg(t.surface)
+                        .hover(|s| s.bg(t.muted).border(1, t.accent))
+                        .children_with_response(|ui| {
+                            if let Some(id) = card.profile_icon_id.filter(|&id| id > 0) {
+                                self.icons.profile_icon(ui, id, 40);
+                            } else {
+                                ui.row().w(40).h(40).rounded(8).bg(t.muted).children(|_| {});
+                            }
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                    let (name, tag) = h.label.split_at(h.label.find(['#','＃']).unwrap_or(h.label.len()));
+                                    ui.text(name).font_bold().text_size(14).w_fill().truncate();
+                                    if !tag.is_empty() { ui.text(tag).muted().text_size(12); }
+                                    ui.row().rounded(4).p(2).bg(if current { t.accent.alpha(0.16) } else { t.muted })
+                                        .children(|ui| { ui.text(crate::region_label(&h.region)).text_size(11); });
                                 });
-                                for &id in card.top_champions.iter().filter(|&&id| id > 0).take(3) {
-                                    self.icon(ui, "champion", id, 26);
-                                }
+                                ui.row().gap(5).items_center().children(|ui| {
+                                    if card.private == Some(true) {
+                                        ui.row().rounded(4).p(2).bg(t.danger.alpha(0.12)).children(|ui| {
+                                            ui.text("生涯隐藏").text_color(t.danger).text_size(11);
+                                        });
+                                    }
+                                    if let Some(level) = card.level.filter(|&v| v > 0) {
+                                        ui.text(format!("Lv. {level}")).muted().text_size(12);
+                                    }
+                                    if let Some(time) = card.last_game_date.and_then(|v| last_active(v, now)) {
+                                        ui.text(time).muted().text_size(12);
+                                    }
+                                });
                             });
-                        if response.clicked() { pick = Some(h.clone()); }
-                    }
-                });
-            }
-        });
-        if let Some(h) = pick {
+                            for &id in card.top_champions.iter().filter(|&&id| id > 0).take(3) {
+                                self.icon(ui, "champion", id, 26);
+                            }
+                            if recent && ui.button("×").small().ghost().w(24).clicked() {
+                                remove = Some(h);
+                            }
+                        });
+                    if response.clicked() { pick = Some(h.clone()); }
+                }
+            });
+        }
+        if let Some(h) = remove {
+            self.search_history.remove_player(&self.db, &h.region, &h.id);
+        } else if let Some(h) = pick {
             self.open_hit(h)
         }
-        true
     }
 }
 
@@ -1400,7 +1448,7 @@ fn search_grid_and_previews() -> Result<()> {
     assert!(cache.request(&h, None).is_some());
     cache.begin("昵称#123");
     assert!(cache.request(&h, None).is_some());
-    tabs.receive_previews(std::iter::once(league_bridge::SearchEvent::SearchPreview(
+    tabs.receive_previews(&app.db, &mut app.search_history, std::iter::once(league_bridge::SearchEvent::SearchPreview(
         league_bridge::SearchCardPreview {
             platform: "hn1".into(), puuid: "one".into(), level: Some(99),
             last_game_date: Some(1700000000), top_champions: vec![1,2,3], ..Default::default()
@@ -1419,7 +1467,7 @@ fn search_grid_and_previews() -> Result<()> {
         assert!(hidden.top_champions.is_empty());
     }
     tabs.previews.cards.clear();
-    tabs.receive_previews(std::iter::once(league_bridge::SearchEvent::SearchPreview(
+    tabs.receive_previews(&app.db, &mut app.search_history, std::iter::once(league_bridge::SearchEvent::SearchPreview(
         league_bridge::SearchCardPreview {
             platform: "HN1".into(), puuid: "one".into(), private: Some(true),
             last_game_date: Some(1700000000), top_champions: vec![7], ..Default::default()

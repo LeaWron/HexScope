@@ -554,7 +554,7 @@ impl Dashboard {
     }
 
     fn open_search_tab(&mut self) {
-        if self.search_tab() { return; }
+        if self.search_tab() { self.players.lookup.open = true; return; }
         self.remember_player();
         self.park();
         if let Some(n) = self.players.parked.iter().position(|v| {
@@ -564,6 +564,7 @@ impl Dashboard {
         }) {
             self.activate(n);
         }
+        self.players.lookup.open = true;
     }
 
     fn close_player_tab(&mut self, n: usize) {
@@ -642,6 +643,9 @@ impl Dashboard {
     }
 
     fn player_content(&mut self, ui: &mut Ui) {
+        if self.players.blank && self.search_tab() {
+            self.players.lookup.open = true;
+        }
         if self.search_visible() || self.players.lookup.open {
             self.lookup_bar(ui);
         }

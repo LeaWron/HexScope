@@ -305,6 +305,7 @@ struct Dashboard {
     mode: Appearance,
     db: Storage,
     players: matches::PlayerTabs,
+    search_history: matches::SearchHistory,
     previous_player: Option<(usize, String)>,
     filter: String,
     chart: Option<Comparison>,
@@ -454,6 +455,7 @@ impl Dashboard {
             visual_error: None,
             mode: MODES[cfg.theme.min(2)].0,
             assist: choice_assist::Assist::load(&db),
+            search_history: matches::SearchHistory::load(&db),
             db,
             players: Default::default(),
             previous_player: None,
@@ -917,7 +919,7 @@ impl App for Dashboard {
             self.poll_picker();
             if let Some(worker) = &self.worker {
                 worker.finish_privacy_frame(std::time::Instant::now());
-                self.players.receive_previews(worker.pending_search_events());
+                self.players.receive_previews(&self.db, &mut self.search_history, worker.pending_search_events());
                 let events = worker.pending_events().collect::<Vec<_>>();
                 self.apply_events(events);
             }
@@ -957,7 +959,7 @@ impl App for Dashboard {
         if let Some(w) = &self.worker {
             let wake = ui.waker();
             w.on_live_ready(move || wake.wake());
-            self.players.receive_previews(w.pending_search_events());
+            self.players.receive_previews(&self.db, &mut self.search_history, w.pending_search_events());
             let events = w.pending_events().collect::<Vec<_>>();
             self.apply_events(events);
             self.remember_live();
