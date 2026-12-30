@@ -50,7 +50,6 @@ public static class StandardUser {
         return new Group { Sid=p, Attributes=attributes };
     }
     public static int Run(IntPtr source,string user,string exe,string encoded,string cwd) {
-        const int CREATE_NO_WINDOW = 0x08000000;
         var admin=Sid("S-1-5-32-544",0);
         var medium=Sid("S-1-16-8192",32);
         var owner=Sid(user,0);
@@ -61,7 +60,7 @@ public static class StandardUser {
             if(!CreateRestrictedToken(source,1,1,ref admin,0,IntPtr.Zero,0,IntPtr.Zero,out token) ||
                !SetTokenInformation(token,4,ref owner,IntPtr.Size) ||
                !SetTokenInformation(token,25,ref medium,Marshal.SizeOf<Group>()+12) ||
-               !CreateProcessAsUser(token,exe,args,IntPtr.Zero,IntPtr.Zero,false,CREATE_NO_WINDOW,IntPtr.Zero,cwd,ref startup,out var child))
+               !CreateProcessAsUser(token,exe,args,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,cwd,ref startup,out var child))
                 throw new Win32Exception();
             CloseHandle(child.Thread);
             try {
@@ -91,14 +90,103 @@ exit 0
     try {
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
         $exit = [StandardUser]::Run($identity.Token,$identity.User.Value,"$PSHOME\pwsh.exe",$encoded,$PWD.Path)
-        Get-Content -LiteralPath $log
-        if ($exit) { throw "Standard user verification failed ($exit)" }
+        $hasLog = Test-Path -LiteralPath $log
+        if ($hasLog) { Get-Content -LiteralPath $log }
+        if (!$hasLog -or $exit -ne 0) { throw "StandardUser child exit=$exit (0x$($exit.ToString('X8'))) logExists=$hasLog" }
     } finally {
         Remove-Item Env:HEXSCOPE_RESTRICTED
         [IO.File]::Delete($log)
     }
     return
 }
+$windowsPowerShell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class DetachedProcess {
+    [StructLayout(LayoutKind.Sequential)] struct Security {
+        public int Size; public IntPtr Descriptor; public int Inherit;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Startup {
+        public int Size; public IntPtr Reserved, Desktop, Title;
+        public int X,Y,Width,Height,Columns,Rows,Fill,Flags;
+        public ushort Show,ReservedSize;
+        public IntPtr ReservedData,Input,Output,Error;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Child {
+        public IntPtr Process,Thread; public int Pid,Tid;
+    }
+    [DllImport("kernel32",SetLastError=true)] static extern bool CreatePipe(out SafeFileHandle read,out SafeFileHandle write,ref Security security,int size);
+    [DllImport("kernel32",SetLastError=true)] static extern bool SetHandleInformation(SafeFileHandle handle,int mask,int flags);
+    [DllImport("kernel32",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern bool CreateProcessW(string exe,StringBuilder args,IntPtr process,IntPtr thread,bool inherit,int flags,IntPtr env,string cwd,ref Startup startup,out Child child);
+    [DllImport("kernel32",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle,int ms);
+    [DllImport("kernel32",SetLastError=true)] static extern bool TerminateProcess(IntPtr process,int code);
+    [DllImport("kernel32",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out int code);
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
+
+    public int ExitCode;
+    public byte[] StdoutBytes, StderrBytes;
+    public string Stdout => Encoding.UTF8.GetString(StdoutBytes);
+    public string Stderr => Encoding.UTF8.GetString(StderrBytes);
+
+    static Win32Exception Error(string operation) {
+        int code=Marshal.GetLastWin32Error();
+        return new Win32Exception(code,$"{operation} NativeErrorCode={code}: {new Win32Exception(code).Message}");
+    }
+    static Task<byte[]> Drain(SafeFileHandle handle) => Task.Factory.StartNew(() => {
+        using var stream=new FileStream(handle,FileAccess.Read);
+        using var data=new MemoryStream();
+        stream.CopyTo(data);
+        return data.ToArray();
+    },TaskCreationOptions.LongRunning);
+
+    public static DetachedProcess Run(string exe,string arguments,string cwd,int timeout) {
+        const int DETACHED_PROCESS=8, STARTF_USESTDHANDLES=0x100;
+        var timer=Stopwatch.StartNew();
+        int Remaining() => (int)Math.Max(0L,timeout-timer.ElapsedMilliseconds);
+        var sa=new Security { Size=Marshal.SizeOf<Security>(), Inherit=1 };
+        SafeFileHandle input=null,eof=null,output=null,writer=null,error=null,errWriter=null;
+        try {
+            if (!CreatePipe(out input,out eof,ref sa,0) ||
+                !CreatePipe(out output,out writer,ref sa,0) ||
+                !CreatePipe(out error,out errWriter,ref sa,0)) throw Error("CreatePipe");
+            eof.Dispose();
+            if (!SetHandleInformation(output,1,0) || !SetHandleInformation(error,1,0))
+                throw Error("SetHandleInformation");
+            var start=new Startup { Size=Marshal.SizeOf<Startup>(), Flags=STARTF_USESTDHANDLES,
+                Input=input.DangerousGetHandle(), Output=writer.DangerousGetHandle(), Error=errWriter.DangerousGetHandle() };
+            var args=new StringBuilder("\""+exe+"\" "+arguments);
+            if (!CreateProcessW(exe,args,IntPtr.Zero,IntPtr.Zero,true,DETACHED_PROCESS,IntPtr.Zero,cwd,ref start,out var child))
+                throw Error("CreateProcessW "+exe);
+            try {
+                input.Dispose(); writer.Dispose(); errWriter.Dispose();
+                var stdout=Drain(output);
+                var stderr=Drain(error);
+                uint wait=WaitForSingleObject(child.Process,Remaining());
+                if (wait==258) {
+                    if (!TerminateProcess(child.Process,1)) throw Error("TerminateProcess");
+                    WaitForSingleObject(child.Process,-1);
+                } else if (wait!=0) throw Error("WaitForSingleObject");
+                if (!Task.WaitAll(new Task[]{stdout,stderr},Remaining()) || wait==258)
+                    throw new TimeoutException($"{exe} timeout after {timeout} ms stdout={(stdout.IsCompletedSuccessfully ? Encoding.UTF8.GetString(stdout.Result) : "<pending>")} stderr={(stderr.IsCompletedSuccessfully ? Encoding.UTF8.GetString(stderr.Result) : "<pending>")}");
+                if (!GetExitCodeProcess(child.Process,out int code)) throw Error("GetExitCodeProcess");
+                return new DetachedProcess { ExitCode=code, StdoutBytes=stdout.Result, StderrBytes=stderr.Result };
+            } finally { CloseHandle(child.Thread); CloseHandle(child.Process); }
+        } finally {
+            input?.Dispose(); eof?.Dispose(); writer?.Dispose(); errWriter?.Dispose();
+            output?.Dispose(); error?.Dispose();
+        }
+    }
+}
+'@
 $key = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LolHelper.Archive.x64'
 # Use the same spelling as Shell link targets when TEMP contains an 8.3 alias.
 $tempRoot = [IO.Path]::GetFullPath($env:TEMP)
@@ -312,21 +400,8 @@ function Invoke-InstalledOcr([string]$Stage, [string]$Case = 'installed_cpu') {
     [IO.File]::Copy($OcrHarness,$probeExe,$false)
     try {
         Assert-Digest $probeExe (Get-FileHash -LiteralPath $OcrHarness).Hash
-        # The restricted pwsh process may have no console handles.
-        $start = [Diagnostics.ProcessStartInfo]::new($probeExe)
-        $start.WorkingDirectory = $root
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $start.RedirectStandardInput = $true
-        $start.RedirectStandardOutput = $true
-        $start.RedirectStandardError = $true
-        $start.StandardOutputEncoding = [Text.Encoding]::UTF8
-        $start.StandardErrorEncoding = [Text.Encoding]::UTF8
-        foreach ($arg in '--ignored','--exact',$filter,'--format','pretty') {
-            $start.ArgumentList.Add($arg)
-        }
         try {
-            $proc = [Diagnostics.Process]::Start($start)
+            $proc = [DetachedProcess]::Run($probeExe,"--ignored --exact $filter --format pretty",$root,180000)
         } catch {
             $cause = $_.Exception.GetBaseException()
             $code = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode } else { 'N/A' }
@@ -336,19 +411,13 @@ function Invoke-InstalledOcr([string]$Stage, [string]$Case = 'installed_cpu') {
             }
             throw "OCR $Stage ($filter) start failed: $($cause.Message) NativeErrorCode=$code`n$($details -join [Environment]::NewLine)"
         }
-        try {
-            $proc.StandardInput.Close()
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            $errTask = $proc.StandardError.ReadToEndAsync()
-            $proc.WaitForExit()
-            $stdout = $outTask.GetAwaiter().GetResult()
-            $stderr = $errTask.GetAwaiter().GetResult()
-            $lines = $stdout -split '\r?\n'
-            if ($proc.ExitCode -ne 0 -or $lines -cnotcontains "test $filter ... ok" -or
-                !($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-                throw "OCR $Stage failed ($filter) exit=$($proc.ExitCode) stdout=$stdout stderr=$stderr"
-            }
-        } finally { $proc.Dispose() }
+        $stdout = $proc.Stdout
+        $stderr = $proc.Stderr
+        $lines = $stdout -split '\r?\n'
+        if ($proc.ExitCode -ne 0 -or $lines -cnotcontains "test $filter ... ok" -or
+            !($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw "OCR $Stage failed ($filter) exit=$($proc.ExitCode) stdout=$stdout stderr=$stderr"
+        }
     } finally { [IO.File]::Delete($probeExe) }
     Write-Output "PASS installed OCR $Stage $filter"
 }
@@ -474,6 +543,15 @@ Invoke-Setup $Setup $arguments 0 first-install
 [IO.File]::WriteAllText($sentinel,'keep')
 Test-Installation $InputDir $Version $Sequence
 Invoke-InstalledOcr first-install
+if ($Precheck) {
+    function Test-Detached($exe,$arguments,$expected) {
+        $result = [DetachedProcess]::Run($exe,$arguments,$root,30000)
+        Assert-Condition ($result.ExitCode -eq 0 -and $result.Stdout.Trim() -ceq $expected) "$exe exit=$($result.ExitCode) stdout=$($result.Stdout) stderr=$($result.Stderr)"
+        Write-Output "PASS $expected"
+    }
+    Test-Detached "$env:SystemRoot\System32\cmd.exe" '/c echo DETACHED_OK' DETACHED_OK
+    Test-Detached $windowsPowerShell '-NoProfile -NonInteractive -Command "Write-Output DETACHED_PS_OK"' DETACHED_PS_OK
+}
 $Sequence = (Get-ItemProperty $key).BuildSeq
 $fixed = "$root\Update-$Sequence"
 $refusal = if ($Precheck) { 39 } else { 1 }
@@ -1031,19 +1109,9 @@ function Test-ReleaseLayout {
         Assert-Condition ($UpgradeSequence -and $UpgradeSequence -ceq $env:LOLHELPER_GH_SEQUENCE) "Unexpected release sequence $UpgradeSequence"
         Test-Installation $UpgradeInputDir $UpgradeVersion $UpgradeSequence
         $seq = (Get-ItemProperty $key).BuildSeq
-        $start = [Diagnostics.ProcessStartInfo]::new("$root\Update-$seq\Update.exe",'--check-installation')
-        $start.WorkingDirectory = $root
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $start.RedirectStandardOutput = $true
-        $proc = [Diagnostics.Process]::Start($start)
-        try {
-            $bytes = [IO.MemoryStream]::new()
-            $read = $proc.StandardOutput.BaseStream.CopyToAsync($bytes)
-            Assert-Condition ($proc.WaitForExit(30000) -and $read.Wait(1000)) "Helper timeout pid=$($proc.Id)"
-            $hex = [BitConverter]::ToString($bytes.ToArray())
-            Assert-Condition ($proc.ExitCode -eq 0 -and $hex -cin '4F-4B-0A','4F-4B-0D-0A') "Helper exit=$($proc.ExitCode) stdoutHex=$hex"
-        } finally { $proc.Dispose() }
+        $proc = [DetachedProcess]::Run("$root\Update-$seq\Update.exe",'--check-installation',$root,30000)
+        $hex = [BitConverter]::ToString($proc.StdoutBytes)
+        Assert-Condition ($proc.ExitCode -eq 0 -and $hex -cin '4F-4B-0A','4F-4B-0D-0A') "Helper exit=$($proc.ExitCode) stdoutHex=$hex stderr=$($proc.Stderr)"
         Write-Output "PASS --check-installation OK release=$UpgradeVersion seq=$seq target=$root"
     } catch {
         Get-ItemProperty -LiteralPath $key -ErrorAction Continue |
@@ -1119,18 +1187,8 @@ function Invoke-ReleaseCloseDialog($proc, $hwnd, $timer) {
     }
     $command = "& {$driver} $($proc.Id) $($hwnd.ToInt64())"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    $info = [Diagnostics.ProcessStartInfo]::new("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe")
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.Arguments = "-NoProfile -NonInteractive -EncodedCommand $encoded"
-    $helper = [Diagnostics.Process]::Start($info)
-    try {
-        if (!$helper.WaitForExit([Math]::Max(0L,45000L-$timer.ElapsedMilliseconds))) {
-            $helper.Kill() # Only the UIA client, never the product.
-            throw 'Close dialog UIA timeout'
-        }
-        Assert-Condition ($helper.ExitCode -eq 0) "Close dialog UIA failed exit=$($helper.ExitCode)"
-    } finally { $helper.Dispose() }
+    $helper = [DetachedProcess]::Run($windowsPowerShell,"-NoProfile -NonInteractive -EncodedCommand $encoded",$env:TEMP,[Math]::Max(0L,45000L-$timer.ElapsedMilliseconds))
+    Assert-Condition ($helper.ExitCode -eq 0) "Close dialog UIA failed exit=$($helper.ExitCode) stdout=$($helper.Stdout) stderr=$($helper.Stderr)"
 }
 function Test-ReleaseWindow {
     # dirs uses Windows known folders even when the child overrides its environment.
@@ -1610,12 +1668,11 @@ foreach ($mode in 'quiet','default','purge','linked') {
             exit $proc.ExitCode
         }
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command.ToString()))
-        $start = [Diagnostics.ProcessStartInfo]::new("$PSHOME\pwsh.exe","-NoProfile -NonInteractive -EncodedCommand $encoded")
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $start.Environment['HEXSCOPE_UNINSTALLER'] = $entry.UninstallString.Trim('"')
-        $process = [Diagnostics.Process]::Start($start)
-        $process.WaitForExit()
+        $previous = $env:HEXSCOPE_UNINSTALLER
+        try {
+            $env:HEXSCOPE_UNINSTALLER = $entry.UninstallString.Trim('"')
+            $process = [DetachedProcess]::Run("$PSHOME\pwsh.exe","-NoProfile -NonInteractive -EncodedCommand $encoded",$env:TEMP,180000)
+        } finally { $env:HEXSCOPE_UNINSTALLER = $previous }
         Assert-Condition ($process.ExitCode -eq 0) 'Registered silent uninstall failed'
     } else {
         # Run the registered image from a copy to keep the UI process ID stable.
