@@ -227,20 +227,126 @@ fn missing_bot_flag_and_invalid_slots_are_local() {
     assert!(parse(&v,"Null#1").is_none());
 }
 
-pub(super) fn missing(m: &MatchRecord, rows: &[Row]) -> Vec<MissingLivePlayer> {
-    if !recovery::short(m) { return Vec::new(); }
-    rows.iter().filter_map(|r| {
-        let hero = r.hero?;
-        if r.owner || !matches!(r.team, 100 | 200)
-            || matches!(r.stats, Err(CombatGap::Restricted | CombatGap::Unavailable))
-            || m.participants.iter().filter(|p| p.team_id == r.team).count() >= 5
-            || m.participants.iter().any(|p| p.team_id == r.team && p.champion_id == hero)
-            || rows.iter().filter(|q| q.team == r.team && q.hero == Some(hero)).count() != 1 {
-            return None;
+pub(super) fn missing(m: &MatchRecord, rows: &[Row], cap: Option<usize>) -> Vec<MissingLivePlayer> {
+    let teams = roster_team_counts(m);
+    let mut slots = std::collections::HashMap::new();
+    let mut frequency = std::collections::HashMap::new();
+    for r in rows {
+        if let Some(hero) = r.hero {
+            *frequency.entry((r.team, hero)).or_insert(0usize) += 1;
         }
-        Some(MissingLivePlayer {
-            team_id: r.team, champion_id: hero, champion_name: r.champion_name.clone(),
-            display_name: r.display_name.clone(), combat: r.stats.clone().ok(),
+    }
+    let valid = |r: &Row| {
+        r.team > 0
+            && r.hero
+                .is_some_and(|h| h > 0 && frequency[&(r.team, h)] == 1)
+            && !matches!(r.stats, Err(CombatGap::Restricted | CombatGap::Unavailable))
+    };
+    for team in &teams {
+        let id = team.team_id;
+        // An unknown existing champion could be any unmatched public row.
+        if m.participants
+            .iter()
+            .any(|p| p.team_id == id && p.champion_id <= 0)
+        {
+            continue;
+        }
+        let limit = cap.unwrap_or_else(|| {
+            if teams.len() == 2
+                && recovery::dual(m.queue_id)
+                && let Some(other) = teams.iter().find(|t| t.seats > team.seats)
+            {
+                return other.seats;
+            }
+            rows.iter().filter(|r| r.team == id && valid(r)).count()
+        });
+        slots.insert(id, limit.saturating_sub(team.seats));
+    }
+    rows.iter()
+        .filter_map(|r| {
+            let hero = r.hero?;
+            if r.owner
+                || !valid(r)
+                || m.participants
+                    .iter()
+                    .any(|p| p.team_id == r.team && p.champion_id == hero)
+            {
+                return None;
+            }
+            let left = slots.get_mut(&r.team)?;
+            *left = left.checked_sub(1)?;
+            Some(MissingLivePlayer {
+                team_id: r.team,
+                champion_id: hero,
+                champion_name: r.champion_name.clone(),
+                display_name: r.display_name.clone(),
+                combat: r.stats.clone().ok(),
+            })
         })
-    }).collect()
+        .collect()
+}
+
+#[test]
+fn partial_feeds_fill_only_the_sixth_seat() {
+    let mut m = MatchRecord {
+        queue_id: 2400,
+        ..Default::default()
+    };
+    for (team_id, size) in [(100, 5), (200, 6)] {
+        for champion_id in 1..=size {
+            m.participants.push(core_model::ParticipantRecord {
+                team_id,
+                champion_id,
+                ..Default::default()
+            });
+        }
+    }
+    let row = |id| Row {
+        team: 100,
+        hero: Some(id),
+        owner: id == 1,
+        champion_name: String::new(),
+        display_name: format!("Player{id}"),
+        stats: Ok(LiveCombat::default()),
+    };
+    for known in [3, 4, 5] {
+        let mut rows: Vec<_> = (1..=known).map(row).collect();
+        rows.push(row(6));
+        for cap in [None, Some(6)] {
+            let gaps = missing(&m, &rows, cap);
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(gaps[0].champion_id, 6);
+        }
+        assert!(missing(&m, &rows, Some(5)).is_empty());
+        rows.push(row(7));
+        assert_eq!(missing(&m, &rows, None).len(), 1);
+        assert_eq!(missing(&m, &rows, Some(6)).len(), 1);
+        rows.push(row(6));
+        assert_eq!(missing(&m, &rows, Some(6))[0].champion_id, 7);
+    }
+}
+
+#[test]
+fn invalid_candidates_and_unknown_seats_are_team_local() {
+    use serde_json::json;
+    let feed = json!({"activePlayer":{"riotId":"Player1#ABC"},"allPlayers":[
+        {"team":"ORDER","riotId":"Player1#ABC","championName":"安妮","isBot":false},
+        {"team":"ORDER","championName":"奥拉夫","isBot":false},
+        {"team":"CHAOS","championName":"加里奥","isBot":true},
+        {"team":"CHAOS","championName":"崔斯特"},
+        {"team":"CHAOS","championName":"赵信","isMasked":true,"isBot":false},
+        {"team":"CHAOS","championName":"厄加特","isBot":false,"level":7}
+    ]});
+    let rows = parse(&feed, "Player1#ABC").unwrap();
+    let mut m = MatchRecord::default();
+    for (team_id, champion_id) in [(100, 1), (100, -1), (200, 2)] {
+        m.participants.push(core_model::ParticipantRecord {
+            team_id,
+            champion_id,
+            ..Default::default()
+        });
+    }
+    let gaps = missing(&m, &rows, Some(6));
+    assert_eq!(gaps.len(), 1);
+    assert_eq!((gaps[0].team_id, gaps[0].champion_id), (200, 6));
 }

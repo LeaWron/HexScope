@@ -327,9 +327,10 @@ impl Records<'_> {
 }
 
 // Two 12px text lines and a 2px gap. Snap each independent list to whole games.
-fn roster_history_height(ui: &Ui, chrome: i32, header: i32, count: usize) -> i32 {
-    let available = (ui.window_size().1 as i32 - chrome) / 2 - header;
-    (available / 26).max(2).min(count as i32) * 26
+fn roster_history_height(ui: &Ui, chrome: i32, header: i32, count: usize, visual_rows: usize) -> i32 {
+    let available = (ui.window_size().1 as i32 - chrome) / visual_rows.clamp(1, 3) as i32 - header;
+    let lines = if visual_rows > 2 { (available / 26).clamp(3, 6) } else { (available / 26).max(2) };
+    lines.min(count as i32) * 26
 }
 
 fn start_label(raw: i64, compact: bool) -> String {
@@ -1933,7 +1934,11 @@ impl Dashboard {
         let m = &self.games[self.index];
         let badges = labels(self, m);
         let load_recent = self.recent_owner(m).is_some();
-        let width = ((ui.available_width() as i32 - 40) / 5).clamp(166, 232);
+        let teams = self.team_order(m);
+        let largest = teams.iter()
+            .map(|id| m.participants.iter().filter(|p| p.team_id == *id).count())
+            .max().unwrap_or(1) as i32;
+        let width = ((ui.available_width() as i32 - 16 - (largest - 1) * 6) / largest).clamp(166, 232);
         ui.row().gap(8).children(|ui| {
             ui.text(match_identity(m)).muted().text_size(12);
             ui.text(match_time(&records, m)).muted().text_size(12);
@@ -1958,7 +1963,7 @@ impl Dashboard {
         );
         ui.scroll().both_axes().fill().children(|ui| {
             ui.column().gap(6).children(|ui| {
-                for team in self.team_order(m) {
+                for &team in &teams {
                     let side = team_color(&t, team);
                     let roster: Vec<_> = m
                         .participants
@@ -2045,7 +2050,7 @@ impl Dashboard {
                             .unwrap_or(0);
                         let header = 82 + lines as i32 * 16
                             + i32::from(show_rank) * 17 + i32::from(show_status) * 18;
-                        let height = roster_history_height(ui, 106, header, self.automation.count);
+                        let height = roster_history_height(ui, 106, header, self.automation.count, teams.len());
                         ui.row().items_stretch().gap(6).children(|ui| {
                             for (p, party, tags, recent, h, status, rank, summary) in cards {
                                 let (w, k) = summary;

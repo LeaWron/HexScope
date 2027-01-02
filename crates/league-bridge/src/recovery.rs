@@ -4,14 +4,90 @@ use roster::{ordinary_id, plain_number};
 use std::borrow::Cow;
 const SIDES: [&str; 2] = ["teamOne", "teamTwo"];
 
-pub(super) fn dual(queue: i64) -> bool {
-    matches!(queue, 400 | 420 | 430 | 440 | 450 | 490 | 700) || pick::hex_display(queue)
+const STANDARD_CAP: usize = 5;
+pub(super) fn standard_cap(queue: i64) -> Option<usize> {
+    matches!(queue, 400 | 420 | 430 | 440 | 450 | 490 | 700).then_some(STANDARD_CAP)
 }
-pub(super) fn short(m: &MatchRecord) -> bool {
-    dual(m.queue_id)
-        && [100, 200]
+pub(super) fn dual(queue: i64) -> bool {
+    standard_cap(queue).is_some() || pick::hex_display(queue)
+}
+fn per_team(v: &Value) -> Option<i64> {
+    pick::strict_number(&v["queue"]["numPlayersPerTeam"]).filter(|n| (1..=32).contains(n))
+}
+fn total_players(v: &Value) -> Option<i64> {
+    pick::strict_number(&v["maxNumPlayers"]).filter(|n| (1..=64).contains(n))
+}
+fn declared_cap(d: &Value, gsm: Option<&Value>, sides: usize) -> Option<usize> {
+    let docs = || gsm.into_iter().chain([d]);
+    if let Some(n) = docs().find_map(per_team) {
+        return Some(n as usize);
+    }
+    docs()
+        .filter_map(total_players)
+        .map(|n| n as usize)
+        .find(|n| sides > 0 && n % sides == 0 && n / sides <= 32)
+        .map(|n| n / sides)
+}
+pub(super) fn combat_cap(
+    st: &history::State,
+    s: &SessionCache,
+    m: &MatchRecord,
+    d: &Value,
+) -> Option<usize> {
+    let gsm = st
+        .gsm
+        .game
+        .as_ref()
+        .filter(|_| st.gsm.matches(st, &s.puuid, &s.platform_id, m.game_id));
+    let sides = roster_team_counts(m)
+        .len()
+        .max(if dual(m.queue_id) || count(d, 1) > 0 {
+            2
+        } else {
+            1
+        });
+    declared_cap(d, gsm, sides)
+}
+
+fn expected_side_cap(d: &Value, gsm: Option<&Value>, queue: i64, sides: usize) -> Option<usize> {
+    let docs = || gsm.into_iter().chain([d]);
+    if let Some(n) = declared_cap(d, gsm, sides) {
+        return Some(n);
+    }
+    if sides != 2 {
+        return None;
+    }
+    let largest = docs()
+        .flat_map(|v| [count(v, 0), count(v, 1)])
+        .max()
+        .unwrap_or(0);
+    for v in docs() {
+        let picks = v["playerChampionSelections"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let n = picks
             .iter()
-            .any(|&t| m.participants.iter().filter(|p| p.team_id == t).count() < 5)
+            .filter(|p| {
+                (ordinary_id(uid(p)) || plain_number(p).is_some())
+                    && !game_roster::restricted(p)
+                    && player_search::disclosed(p)
+                    && picks.iter().filter(|q| same(p, q)).count() == 1
+            })
+            .count();
+        if n >= 2 && n % 2 == 0 && n / 2 >= largest {
+            return Some(n / 2);
+        }
+    }
+    dual(queue).then_some(STANDARD_CAP.max(largest))
+}
+fn short(m: &MatchRecord, d: &Value) -> bool {
+    let teams = roster_team_counts(m);
+    let sides = teams.len().max(if dual(m.queue_id) { 2 } else { 1 });
+    let cap = expected_side_cap(d, None, m.queue_id, sides);
+    teams.len() < sides
+        || teams
+            .iter()
+            .any(|t| t.seats != teams[0].seats || cap.is_some_and(|n| t.seats < n))
 }
 fn uid(row: &Value) -> &str {
     row["puuid"].as_str().unwrap_or_default()
@@ -56,10 +132,19 @@ fn push(d: &mut Value, i: usize, row: Value) {
         v.push(row);
     }
 }
-fn selections(d: &mut Value, region: &str, teams: [i64; 2], fill: bool) {
+fn selections(d: &mut Value, region: &str, teams: [i64; 2], sides: usize, cap: Option<usize>) {
     let Some(picks) = d["playerChampionSelections"].as_array().cloned() else {
         return;
     };
+    let unique_gap = picks
+        .iter()
+        .filter(|p| {
+            valid_candidate(p, region)
+                && pick::team_key(p).is_none()
+                && !rows(d).any(|q| same(p, q))
+        })
+        .count()
+        == 1;
     for p in &picks {
         if !valid_candidate(p, region) || picks.iter().filter(|q| same(p, q)).count() != 1 {
             continue;
@@ -79,15 +164,41 @@ fn selections(d: &mut Value, region: &str, teams: [i64; 2], fill: bool) {
                     }
                 }
             }
-        } else if hits == 0 && fill {
+        } else if hits == 0 && sides == 0 {
+            // A subteam may share a gameflow array with several other teams.
+            let Some(id) = pick::team_key(p) else {
+                continue;
+            };
+            let members = rows(d).filter(|q| pick::team_key(q) == Some(id)).count();
+            if members == 0 || cap.is_some_and(|n| members >= n) || !pick::consistent_team(p, id) {
+                continue;
+            }
+            let keys: Vec<_> = pick::sides(d)
+                .into_iter()
+                .filter(|key| {
+                    d[*key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|q| pick::team_key(q) == Some(id))
+                })
+                .map(str::to_owned)
+                .collect();
+            if let [key] = keys.as_slice()
+                && let Some(team) = d[key].as_array_mut()
+            {
+                team.push(p.clone());
+            }
+        } else if hits == 0 {
             let side = match pick::team_key(p) {
                 Some(t) => teams.iter().position(|v| *v == t),
-                None if count(d, 0) == 5 => Some(1),
-                None if count(d, 1) == 5 => Some(0),
+                None if sides == 2 && unique_gap && Some(count(d, 0)) == cap => Some(1),
+                None if sides == 2 && unique_gap && Some(count(d, 1)) == cap => Some(0),
                 _ => None,
             };
             if let Some(i) = side
-                && count(d, i) < 5
+                && (sides == 2 || count(d, i) > 0)
+                && cap.is_none_or(|c| count(d, i) < c)
                 && pick::consistent_team(p, teams[i])
             {
                 push(d, i, p.clone());
@@ -95,12 +206,30 @@ fn selections(d: &mut Value, region: &str, teams: [i64; 2], fill: bool) {
         }
     }
 }
-fn merge_gsm(d: &mut Value, game: &Value, region: &str, teams: [i64; 2], privacy: &privacy::Cache) {
+fn merge_gsm(
+    d: &mut Value,
+    game: &Value,
+    region: &str,
+    teams: [i64; 2],
+    cap: Option<usize>,
+    sides: usize,
+    privacy: &privacy::Cache,
+) {
     let mut gsm = game.clone();
-    selections(&mut gsm, region, [100, 200], true);
+    selections(&mut gsm, region, [100, 200], sides, cap);
     // A complete, unambiguous server roster also corrects stale side assignments.
     // Never replace an anonymous or withheld client slot by elimination.
-    if (0..2).all(|i| count(&gsm, i) == 5)
+    let n = count(&gsm, 0);
+    if n > 0
+        && count(&gsm, 1) == n
+        && cap.map_or_else(|| rows(&gsm).count() >= rows(d).count(), |c| n == c)
+        && SIDES.iter().enumerate().all(|(i, k)| {
+            gsm[*k]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|p| pick::consistent_team(p, team(i)))
+        })
         && rows(&gsm).all(|p| {
             ordinary_id(uid(p))
                 && allowed(p, region)
@@ -167,7 +296,7 @@ fn merge_gsm(d: &mut Value, game: &Value, region: &str, teams: [i64; 2], privacy
                         q["tagLine"] = tag.into();
                     }
                 }
-            } else if count(d, dest) < 5 {
+            } else if cap.is_none_or(|c| count(d, dest) < c) {
                 push(d, dest, p.clone());
             }
         }
@@ -178,11 +307,13 @@ fn subteam(row: &Value) -> Option<i64> {
         .iter()
         .find_map(|k| pick::number(&row[*k]).filter(|n| *n > 0))
 }
-fn group_arena(data: &mut Value) {
+fn group_id(row: &Value) -> Option<i64> {
+    pick::strict_number(&row["teamParticipantId"]).filter(|n| *n > 0)
+}
+fn group_arena(data: &mut Value, cap: usize) {
     let mut groups = std::collections::HashMap::<i64, Vec<Option<i64>>>::new();
-    let group = |row: &Value| pick::strict_number(&row["teamParticipantId"]).filter(|n| *n > 0);
     for p in rows(data) {
-        if let Some(id) = group(p) {
+        if let Some(id) = group_id(p) {
             groups.entry(id).or_default().push(subteam(p));
         }
     }
@@ -193,11 +324,21 @@ fn group_arena(data: &mut Value) {
     {
         for row in data[&side].as_array_mut().into_iter().flatten() {
             if subteam(row).is_none()
-                && let Some(id) = group(row)
-                && let Some(pair) = groups.get(&id)
-                && pair.len() == 2
+                && let Some(id) = group_id(row)
+                && let Some(members) = groups.get(&id)
+                && members.len() == cap
+                && members
+                    .iter()
+                    .flatten()
+                    .all(|v| Some(v) == members.iter().flatten().next())
             {
-                row["playerSubteamId"] = pair.iter().flatten().next().copied().unwrap_or(id).into();
+                row["playerSubteamId"] = members
+                    .iter()
+                    .flatten()
+                    .next()
+                    .copied()
+                    .unwrap_or(id)
+                    .into();
             }
         }
     }
@@ -264,7 +405,7 @@ pub(super) fn prepare<'a>(
         return Cow::Borrowed(v);
     }
     let queue = pick::queue(d).unwrap_or_default();
-    let dual = dual(queue) && pick::sides(d).len() == 2 && !rows(d).any(|p| subteam(p).is_some());
+
     let arena = core_model::is_arena_queue(queue);
     if game <= 0 && !arena {
         return Cow::Borrowed(v);
@@ -277,29 +418,90 @@ pub(super) fn prepare<'a>(
             .filter(|_| st.gsm.matches(st, id, region, game))
             .map(|gsm| (gsm, &st.privacy))
     });
-    if !dual
-        || cached.is_some_and(|(gsm, _)| {
-            pick::sides(gsm).len() > 2 || rows(gsm).any(|p| subteam(p).is_some())
-        })
-    {
+    let gsm = cached.map(|(g, _)| g);
+    let docs = || gsm.into_iter().chain([d]);
+    let mut sides = if dual(queue) { 2 } else { 1 };
+    let mut multi = arena;
+    let per = docs().find_map(per_team);
+    let total = docs().find_map(total_players);
+    for v in docs() {
+        let explicit = rows(v)
+            .filter_map(subteam)
+            .collect::<std::collections::HashSet<_>>();
+        let arrays = pick::sides(v)
+            .into_iter()
+            .filter(|k| v[*k].as_array().is_some_and(|a| !a.is_empty()))
+            .count();
+        sides = sides.max(arrays).max(explicit.len());
+        multi |= explicit.len() > 2 || pick::sides(v).len() > 2;
+        let mut groups = std::collections::HashMap::new();
+        for id in rows(v).filter_map(group_id) {
+            *groups.entry(id).or_insert(0i64) += 1;
+        }
+        // Party IDs alone are ambiguous in a conventional two-side game.
+        let partition = groups.len() > 2
+            && !dual(queue)
+            && match per {
+                Some(size) => {
+                    total.unwrap_or(rows(v).count() as i64) > size.saturating_mul(2)
+                        && groups.values().all(|n| *n <= size)
+                }
+                None => total.is_some_and(|n| {
+                    let size = n / groups.len() as i64;
+                    // Without a declared team size, preserve ambiguous 3v3, 5v5 and 6v6 arrays.
+                    (arrays != 2 || !matches!(n, 6 | 10 | 12))
+                        && n % groups.len() as i64 == 0
+                        && groups.values().all(|&count| count <= size)
+                        && groups.values().any(|&count| count == size)
+                }),
+            };
+        if groups.len() > 2 && (multi || partition) {
+            sides = sides.max(groups.len());
+            multi = true;
+        }
+    }
+
+    let cap = if arena && sides <= 2 && per.is_none() {
+        Some(2)
+    } else {
+        expected_side_cap(d, gsm, queue, sides)
+    };
+    if multi {
         if let Some((gsm, privacy)) = cached {
             merge_multi(&mut doc.to_mut()["gameData"], gsm, region, privacy);
         }
-        if d["playerChampionSelections"].is_array() {
-            selections(&mut doc.to_mut()["gameData"], region, [100, 200], false);
+        let cap = cap.or(arena.then_some(2));
+        if let Some(size) = cap {
+            group_arena(&mut doc.to_mut()["gameData"], size);
         }
-        if arena {
-            group_arena(&mut doc.to_mut()["gameData"]);
+        if d["playerChampionSelections"].is_array() {
+            selections(&mut doc.to_mut()["gameData"], region, [100, 200], 0, cap);
         }
         return doc;
     }
+    // A stray subteam label would otherwise override the side in pick::team_key.
+    if rows(d).any(|p| subteam(p).is_some()) {
+        for key in SIDES {
+            for p in doc.to_mut()["gameData"][key]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(row) = p.as_object_mut() {
+                    for field in ["playerSubteamId", "subteamId", "subTeamId"] {
+                        row.remove(field);
+                    }
+                }
+            }
+        }
+    }
     let mut teams = [100, 200];
-    if d["teamOne"]
+    if doc["gameData"]["teamOne"]
         .as_array()
         .into_iter()
         .flatten()
         .any(|p| pick::team_key(p) == Some(200))
-        || d["teamTwo"]
+        || doc["gameData"]["teamTwo"]
             .as_array()
             .into_iter()
             .flatten()
@@ -309,9 +511,18 @@ pub(super) fn prepare<'a>(
     }
     if let Some((st, id)) = context {
         if let Some((gsm, privacy)) = cached {
-            merge_gsm(&mut doc.to_mut()["gameData"], gsm, region, teams, privacy);
+            merge_gsm(
+                &mut doc.to_mut()["gameData"],
+                gsm,
+                region,
+                teams,
+                cap,
+                sides,
+                privacy,
+            );
         }
         if let Some(allies) = st.privacy.allies(id, region, game)
+            && rows(&doc["gameData"]).filter(|r| claims(r, id)).count() == 1
             && let Some(i) = SIDES.iter().position(|k| {
                 doc["gameData"][*k]
                     .as_array()
@@ -319,10 +530,15 @@ pub(super) fn prepare<'a>(
                     .flatten()
                     .any(|r| uid(r) == id && allowed(r, region))
             })
+            && doc["gameData"][SIDES[i]]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|p| pick::consistent_team(p, teams[i]))
         {
             for a in allies {
                 let data = &doc["gameData"];
-                if count(data, i) >= 5 {
+                if cap.is_some_and(|c| count(data, i) >= c) {
                     break;
                 }
                 if st.privacy.identity_stopped(&a.puuid) || rows(data).any(|r| claims(r, &a.puuid))
@@ -355,7 +571,7 @@ pub(super) fn prepare<'a>(
         }
     }
     if d["playerChampionSelections"].is_array() {
-        selections(&mut doc.to_mut()["gameData"], region, teams, dual);
+        selections(&mut doc.to_mut()["gameData"], region, teams, sides, cap);
     }
     doc
 }
@@ -410,6 +626,7 @@ pub(super) fn request(
     shared: &history::Shared,
     s: &SessionCache,
     m: &MatchRecord,
+    data: &Value,
     wake: impl FnOnce() + Send + 'static,
 ) {
     if m.game_id <= 0
@@ -421,7 +638,7 @@ pub(super) fn request(
         return;
     }
     let mut st = shared.lock().unwrap();
-    if !(st.prefer_sgp || short(m))
+    if !(st.prefer_sgp || short(m, data))
         || !st.scope.as_ref().is_some_and(|(o, r, g, _)| {
             o == &s.puuid && core_model::same_platform(r, &s.platform_id) && *g == m.game_id
         })
@@ -515,6 +732,173 @@ mod tests {
         )
     }
     #[test]
+    fn invalid_capacity_falls_back() {
+        for n in [0, 33, i64::MAX] {
+            let d = json!({"queue":{"numPlayersPerTeam":n},"maxNumPlayers":12});
+            assert_eq!(expected_side_cap(&d, None, 9999, 2), Some(6));
+        }
+        for n in [0, 11, 66, i64::MAX - 1, i64::MAX] {
+            let gsm = json!({"maxNumPlayers":n});
+            assert_eq!(expected_side_cap(&json!({}), Some(&gsm), 9999, 2), None);
+            assert_eq!(
+                expected_side_cap(&json!({"maxNumPlayers":12}), Some(&gsm), 9999, 2),
+                Some(6)
+            );
+        }
+    }
+
+    #[test]
+    fn stray_subteam_preserves_six_per_side() {
+        for queue in [2400, 9999] {
+            let mut players = (0..12)
+                .map(|i| json!({"puuid":format!("user{i}"),"teamParticipantId":1+i/3}))
+                .collect::<Vec<_>>();
+            players[0]["subteamId"] = json!(7);
+            let v = json!({"gameData":{"gameId":42,"queueId":queue,"maxNumPlayers":12,"teamOne":players[..6],"teamTwo":players[6..]}});
+            let m = roster::parse_live("HN1", &v, false, None).0;
+            assert_eq!(m.participants.len(), 12);
+            for (i, p) in m.participants.iter().enumerate() {
+                assert_eq!(p.team_id, if i < 6 { 100 } else { 200 });
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_capacity_sources() {
+        let d = json!({"maxNumPlayers":18});
+        for (n, sides, expected) in [(12, 2, 6), (6, 2, 3), (4, 1, 4), (18, 6, 3), (16, 8, 2)] {
+            assert_eq!(
+                expected_side_cap(&json!({"maxNumPlayers":n}), None, 9999, sides),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            expected_side_cap(&d, Some(&json!({"queue":{"numPlayersPerTeam":4}})), 9999, 6),
+            Some(4)
+        );
+        assert_eq!(expected_side_cap(&d, None, 9999, 4), None);
+        assert_eq!(expected_side_cap(&json!({}), None, 9999, 2), None);
+        let picks = (0..6)
+            .map(|i| json!({"puuid":format!("user{i}")}))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            expected_side_cap(&json!({"playerChampionSelections":picks}), None, 9999, 2),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn dynamic_recovery_paths() {
+        for (size, sides) in [(6, 2), (3, 2), (4, 1)] {
+            let row = |i| json!({"puuid":format!("user{i}"),"championId":i,"gameName":format!("Player{i}"),"teamParticipantId":1+(i-1)/2});
+            let mut d = json!({"gameId":42,"queueId":9999,"maxNumPlayers":size*sides,
+                "teamOne":(1..=size).map(row).collect::<Vec<_>>()});
+            if sides == 2 {
+                d["teamTwo"] = json!(((size + 1)..=2 * size).map(row).collect::<Vec<_>>());
+            }
+            if size == 3 {
+                d["queue"]["numPlayersPerTeam"] = json!(size);
+            }
+            let full = d.clone();
+            let me = row(1);
+            let check = |doc: &Value| {
+                let m = roster::parse_prepared("HN1", doc, false, Some(&me)).0;
+                let teams = roster_team_counts(&m);
+                assert_eq!(teams.len(), sides as usize, "{doc}");
+                assert!(teams.iter().all(|t| t.seats == size as usize), "{doc}");
+                assert!(!short(&m, &doc["gameData"]));
+            };
+            d["teamOne"].as_array_mut().unwrap().pop();
+            let mut v = json!({"gameData":d});
+            assert!(short(&roster::parse_live("HN1", &v, false, None).0, &d));
+            let mut st = history::State::default();
+            st.gsm.key = Some((0, 0, "user1".into(), "HN1".into(), 42));
+            st.gsm.game = Some(full.clone());
+            check(&prepare(&v, "HN1", Some((&st, "user1"))));
+            st.gsm = Gsm::default();
+            let draft = json!({"gameId":42,"queueId":9999,"myTeam":full["teamOne"]});
+            let (m, seats) = roster::parse_live("HN1", &draft, true, Some(&me));
+            st.privacy.remember_allies(&m, &seats, "user1");
+            check(&prepare(&v, "HN1", Some((&st, "user1"))));
+            let mut missing = row(size);
+            if sides == 1 {
+                missing["teamId"] = json!(100);
+            }
+            v["gameData"]["playerChampionSelections"] = json!([missing]);
+            check(&prepare(&v, "HN1", None));
+            v["gameData"]["queue"]["numPlayersPerTeam"] = json!(size);
+            v["gameData"]["playerChampionSelections"] =
+                json!([{"puuid":"extra","teamId":100},{"puuid":"another","teamId":100}]);
+            check(&prepare(&v, "HN1", None));
+        }
+    }
+
+    #[test]
+    fn explicit_selections_respect_groups_and_unknown_capacity() {
+        let mut v = json!({"gameData":{"gameId":42,"queueId":9999,"teamOne":[{"puuid":"user1"}],"teamTwo":[{"puuid":"user2"}],
+            "playerChampionSelections":[{"puuid":"user3","teamId":200},{"puuid":"user4"},{"puuid":"user6"}]}});
+        let doc = prepare(&v, "HN1", None);
+        assert_eq!(count(&doc["gameData"], 1), 2);
+        assert_eq!(doc["gameData"]["teamTwo"][1]["puuid"], "user3");
+        let d = &mut v["gameData"];
+        d["teamOne"] =
+            json!([{"puuid":"user1","playerSubteamId":7},{"puuid":"user2","playerSubteamId":8}]);
+        d["teamTwo"] = json!([{"puuid":"user3","playerSubteamId":9}]);
+        d["queue"]["numPlayersPerTeam"] = json!(2);
+        d["playerChampionSelections"] =
+            json!([{"puuid":"user4","playerSubteamId":8},{"puuid":"user5","playerSubteamId":8}]);
+        let m = roster::parse_live("HN1", &v, false, None).0;
+        assert_eq!(
+            roster_team_counts(&m)
+                .iter()
+                .map(|t| t.seats)
+                .collect::<Vec<_>>(),
+            [1, 2, 1]
+        );
+    }
+
+    #[test]
+    fn dynamic_groups_and_combat() {
+        for key in ["playerSubteamId", "teamParticipantId"] {
+            let players = (0..18)
+                .map(|i| json!({"puuid":format!("user{i}"),"championId":1+i%3,(key):1+i/3}))
+                .collect::<Vec<_>>();
+            let v = json!({"gameData":{"gameId":42,"queueId":9999,"maxNumPlayers":18,"teamOne":players[..9],"teamTwo":players[9..]}});
+            let m = roster::parse_live("HN1", &v, false, None).0;
+            let t = roster_team_counts(&m);
+            assert_eq!(t.len(), 6);
+            assert!(
+                t.iter()
+                    .all(|s| s.seats == 3 && (1..=6).contains(&s.team_id))
+            );
+        }
+        for (sides, size) in [(2, 6), (6, 3), (1, 4), (2, 3)] {
+            let names = ["安妮", "奥拉夫", "加里奥", "崔斯特", "赵信", "厄加特"];
+            let players=(0..sides*size).map(|i|json!({"teamId":if sides==2{(1+i/size)*100}else{1+i/size},
+                "isBot":false,"riotId":format!("Player{i}#ABC"),"championName":names[i%size],"level":7})).collect::<Vec<_>>();
+            let feed = json!({"activePlayer":{"riotId":"Player0#ABC"},"allPlayers":players});
+            let data = combat::parse(&feed, "Player0#ABC").unwrap();
+            let mut m = MatchRecord::default();
+            for (i, p) in players.iter().enumerate() {
+                m.participants.push(core_model::ParticipantRecord {
+                    team_id: p["teamId"].as_i64().unwrap(),
+                    champion_id: (1 + i % size) as i64,
+                    ..Default::default()
+                });
+            }
+            assert!(combat::missing(&m, &data, None).is_empty());
+            let removed = m.participants.remove(size - 1);
+            assert!(short(&m, &json!({"maxNumPlayers":size*sides})));
+            let gaps = combat::missing(&m, &data, None);
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(
+                (gaps[0].team_id, gaps[0].champion_id),
+                (removed.team_id, removed.champion_id)
+            );
+        }
+    }
+
+    #[test]
     fn arena_and_multi_side_gsm() {
         for queue in [1700, 1710] {
             let players=(0..16).map(|i|json!({"puuid":format!("user{i}"),"teamId":if i<8{100}else{200},"teamParticipantId":(i/2)+1})).collect::<Vec<_>>();
@@ -594,13 +978,13 @@ mod tests {
 {"team":"ORDER","riotId":"Player5#ABC","championName":"赵信","level":7,"isBot":false}]});
         let data = combat::parse(&feed, "Player1#ABC").unwrap();
         let (m, _) = roster::parse_live("HN1", &v, false, Some(&me));
-        let gap = combat::missing(&m, &data);
+        let gap = combat::missing(&m, &data, None);
         assert_eq!(gap.len(), 1);
         assert_eq!(gap[0].display_name, "Player5#ABC");
         v["gameData"]["playerChampionSelections"] = json!([row]);
         let doc = prepare(&v, "HN1", None);
         let (m, seats) = roster::parse_live("HN1", &doc, false, Some(&me));
-        assert!(combat::missing(&m, &data).is_empty());
+        assert!(combat::missing(&m, &data, None).is_empty());
         st.publish_roster(&m, seats);
         let result = combat::join(&st, &data, std::time::Instant::now(), &[false; 10]).unwrap();
         assert_eq!(result[4].as_ref().unwrap().level, Some(7));
@@ -645,7 +1029,7 @@ mod tests {
                 }
             }
             if !prefer {
-                request(&shared, &s, &full, || panic!());
+                request(&shared, &s, &full, &v["gameData"], || panic!());
                 assert!(shared.lock().unwrap().gsm.key.is_none());
             }
             if let Some(k) = gap {
@@ -677,11 +1061,13 @@ mod tests {
                 }
             });
             let (tx, rx) = mpsc::channel();
-            request(&shared, &s, &m, move || tx.send(()).unwrap());
-            request(&shared, &s, &m, || panic!());
+            request(&shared, &s, &m, &v["gameData"], move || {
+                tx.send(()).unwrap()
+            });
+            request(&shared, &s, &m, &v["gameData"], || panic!());
             let result = rx.recv_timeout(Duration::from_secs(5));
             assert_eq!(result.is_ok(), status == 200);
-            request(&shared, &s, &m, || panic!());
+            request(&shared, &s, &m, &v["gameData"], || panic!());
             let st = shared.lock().unwrap();
             assert!(!st.gsm.busy);
             let doc = prepare(&v, "HN1", Some((&st, "user1")));
@@ -699,7 +1085,9 @@ mod tests {
                     ..s
                 };
                 let (tx, rx) = mpsc::channel();
-                request(&shared, &renewed, &m, move || tx.send(()).unwrap());
+                request(&shared, &renewed, &m, &v["gameData"], move || {
+                    tx.send(()).unwrap()
+                });
                 rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 let st = shared.lock().unwrap();
                 assert!(st.gsm.rejected.is_none());

@@ -655,19 +655,19 @@ pub fn roster_counts(m: &MatchRecord) -> [SideCount; 2] {
         visible: 0,
         missing: None,
     });
-    let mut standard = matches!(m.queue_id, 400 | 420 | 430 | 440 | 450 | 490 | 700);
+    let mut cap = recovery::standard_cap(m.queue_id);
     for p in &m.participants {
         if let Some(side) = sides.iter_mut().find(|s| s.team_id == p.team_id) {
             side.seats += 1;
             side.visible += usize::from(public_identity(&p.puuid, &p.riot_name));
-            standard &= side.seats <= 5;
+            cap = cap.filter(|&n| side.seats <= n);
         } else {
-            standard = false;
+            cap = None;
         }
     }
-    if standard {
+    if let Some(cap) = cap {
         for side in &mut sides {
-            side.missing = Some(5 - side.seats);
+            side.missing = Some(cap - side.seats);
         }
     }
     sides

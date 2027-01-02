@@ -235,36 +235,64 @@ impl Dashboard {
 }
 
 // Keep the game's display data entirely separate from client roster actions.
-fn game_names_panel(ui: &mut Ui, players: &[league_bridge::InGamePlayer], card_width: i32) {
+fn game_names_panel(ui: &mut Ui, players: &[league_bridge::InGamePlayer], width: i32) {
     ui.heading("游戏内公开名单");
-    let mut teams: Vec<_> = players.iter().filter(|p| usable_name(p)).map(|p| p.team_id).collect();
+    let mut teams: Vec<_> = players
+        .iter()
+        .filter(|p| usable_name(p))
+        .map(|p| p.team_id)
+        .collect();
     teams.sort_unstable();
     teams.dedup();
     teams.sort_by_key(|id| !players.iter().any(|p| p.is_self && p.team_id == *id));
+    let max = teams
+        .iter()
+        .map(|id| {
+            players
+                .iter()
+                .filter(|p| usable_name(p) && p.team_id == *id)
+                .count()
+        })
+        .max()
+        .unwrap_or(1);
+    let layout = live_layout(width, teams.len(), max);
+    let card_width = layout.card_width;
     for &team in &teams {
-        ui.heading(if players.iter().any(|p| p.is_self && p.team_id == team) { "我方".to_owned() } else if teams.len()==2 && players.iter().any(|p| p.is_self) { "对手".to_owned() } else { format!("队伍 {team}") });
-        ui.row().items_stretch().gap(8).children(|ui| {
-            for p in players.iter().filter(|p| usable_name(p) && p.team_id == team) {
-                ui.card().w(card_width).p(8).gap(4).children(|ui| {
-                    ui.text(&p.display_name)
-                        .font_bold()
-                        .w_fill()
-                        .truncate()
-                        .tooltip(&p.display_name);
-                    ui.row().items_center().gap(6).children(|ui| {
-                        if p.is_self {
-                            ui.text("本人").font_bold();
-                        }
-                        let title = Dashboard::localized_title(&p.champion_name);
-                        ui.text(title)
-                            .w(card_width - 64)
-                            .muted()
-                            .truncate()
-                            .tooltip(title);
-                    });
-                });
-            }
+        ui.heading(if players.iter().any(|p| p.is_self && p.team_id == team) {
+            "我方".to_owned()
+        } else if teams.len() == 2 && players.iter().any(|p| p.is_self) {
+            "对手".to_owned()
+        } else {
+            format!("队伍 {team}")
         });
+        let entries: Vec<_> = players
+            .iter()
+            .filter(|p| usable_name(p) && p.team_id == team)
+            .collect();
+        for chunk in entries.chunks(layout.cards_per_row) {
+            ui.row().items_stretch().gap(CARD_GAP).children(|ui| {
+                for p in chunk {
+                    ui.card().w(card_width).p(8).gap(4).children(|ui| {
+                        ui.text(&p.display_name)
+                            .font_bold()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(&p.display_name);
+                        ui.row().items_center().gap(6).children(|ui| {
+                            if p.is_self {
+                                ui.text("本人").font_bold();
+                            }
+                            let title = Dashboard::localized_title(&p.champion_name);
+                            ui.text(title)
+                                .w(card_width - 64)
+                                .muted()
+                                .truncate()
+                                .tooltip(title);
+                        });
+                    });
+                }
+            });
+        }
     }
 }
 
@@ -733,6 +761,7 @@ impl Dashboard {
         width: i32,
         snapshot: &league_bridge::LiveSnapshot,
         form: &CardForm<'_>,
+        visual_rows: usize,
         lines: usize,
         ranked: bool,
         target: &mut Option<P>,
@@ -874,7 +903,7 @@ impl Dashboard {
             ui.key(scope, |ui| {
                 // Reserve page chrome, team heading, player summary and actual tag rows.
                 let header = 122 + lines as i32 * 16 - if ranked { 0 } else { 17 };
-                let height = roster_history_height(ui, 88, header, hist.len());
+                let height = roster_history_height(ui, 88, header, hist.len(), visual_rows);
                 let result_key = |id| (
                     "roster_result", &self.account, &live.platform_id, live.game_id,
                     self.live_frame, &p.puuid, id,
@@ -978,7 +1007,6 @@ impl Dashboard {
                 .map(|(p, _)| p)
         };
         let width = (ui.available_width() as i32 - 20).max(1);
-        let card_width = ((width - 32) / 5).max(166);
         let show_names = self.automation.history
             && self.connected.is_some()
             && self.live_frame != 0
@@ -993,11 +1021,6 @@ impl Dashboard {
         let mut jump = None;
         let mut public_player = None;
         let scroll = ui.scroll().fill();
-        let scroll = if self.live_focus.is_some() {
-            scroll
-        } else {
-            scroll.both_axes()
-        };
         scroll.children(|ui| {
             ui.column().gap(5).children(|ui| {
                 let separate = show_names && snapshot.combat.iter().any(|c| c.is_ok());
@@ -1018,11 +1041,11 @@ impl Dashboard {
                 }
                 let show_names = show_names && !separate;
                 if separate && self.roster_names && self.live_focus.is_none() {
-                    game_names_panel(ui, &snapshot.game_players, card_width);
+                    game_names_panel(ui, &snapshot.game_players, width);
                     return;
                 }
                 if show_names && self.live_focus.is_none() {
-                    game_names_panel(ui, &snapshot.game_players, card_width);
+                    game_names_panel(ui, &snapshot.game_players, width);
                 }
                 if live.participants.is_empty() && snapshot.missing_players.is_empty() {
                     ui.text("暂无实时阵容");
@@ -1163,18 +1186,24 @@ impl Dashboard {
                 }
 
                 let mut selected = None;
-                let count = |team| (live.participants.iter().filter(|p| p.team_id == team).count()
-                    + missing.iter().filter(|p| p.team_id == team).count()) as i32;
-                let multi = teams.len() > 2;
+                let count = |team| live.participants.iter().filter(|p| p.team_id == team).count()
+                    + missing.iter().filter(|p| p.team_id == team).count();
                 let max = teams.iter().copied().map(count).max().unwrap_or(1);
-                let (columns, card_width) = if multi { squad_grid(width,max) } else { (1,card_width) };
-                for row in teams.chunks(columns) {
-                  ui.row().gap(8).items_stretch().children(|ui| {
+                let layout = live_layout(width, teams.len(), max);
+                let multi = layout.pod_chrome;
+                let card_width = layout.card_width;
+                for row in teams.chunks(layout.team_cols) {
+                  ui.row().gap(POD_GAP).items_stretch().children(|ui| {
                   for &team in row {
-                    let team_width = (card_width + 8) * if multi {max} else {count(team)} - 8;
+                    let team_width = (card_width + CARD_GAP) * layout.cards_per_row as i32 - CARD_GAP;
                     let t = ui.theme();
-                    let group = ui.column().w(team_width + if multi {12} else {0}).gap(3);
-                    let group = if multi { group.p(6).rounded(8).bg(if own == Some(team) {t.accent} else {t.muted}.alpha(0.09)) } else {group};
+                    let group = ui.column().w(team_width + if multi { POD_PAD } else { 0 }).gap(3);
+                    let group = if multi {
+                        let mine = own == Some(team);
+                        group.p(POD_PAD / 2).rounded(8)
+                            .border(1, if mine { t.accent } else { t.border })
+                            .bg(if mine { t.accent } else { t.muted }.alpha(0.09))
+                    } else { group };
                     group.children(|ui| {
                         let relative = !multi && live.source == "relative" && matches!(team, 1 | 2);
                         let ally = if relative {
@@ -1277,38 +1306,65 @@ impl Dashboard {
                             }
                             labels.header(self, &live, ui, &public);
                         });
-                        ui.row().items_stretch().gap(8).children(|ui| {
-                            for ((index, p), form) in roster.into_iter().zip(&forms) {
-                                if self.roster_card(
-                                    ui,
-                                    &live,
-                                    p,
-                                    seats.get(index),
-                                    index,
-                                    card_width,
-                                    snapshot,
-                                    form,
-                                    lines,
-                                    ranked,
-                                    &mut public_player,
-                                ) {
-                                    selected = Some((
-                                        self.account.clone(),
-                                        live.platform_id.clone(),
-                                        live.game_id,
-                                        p.puuid.clone(),
-                                    ));
+                        enum Entry<'a, 'b> {
+                            Seat((usize, &'a P), &'a CardForm<'b>),
+                            Gap(&'a league_bridge::MissingLivePlayer),
+                        }
+                        let entries: Vec<_> = roster
+                            .into_iter()
+                            .zip(&forms)
+                            .map(|(p, f)| Entry::Seat(p, f))
+                            .chain(
+                                missing
+                                    .iter()
+                                    .copied()
+                                    .filter(|p| p.team_id == team)
+                                    .map(Entry::Gap),
+                            )
+                            .collect();
+                        for chunk in entries.chunks(layout.cards_per_row) {
+                            ui.row().items_stretch().gap(CARD_GAP).children(|ui| {
+                                for entry in chunk {
+                                    match *entry {
+                                        Entry::Seat((index, p), form) => {
+                                            if self.roster_card(
+                                                ui,
+                                                &live,
+                                                p,
+                                                seats.get(index),
+                                                index,
+                                                card_width,
+                                                snapshot,
+                                                form,
+                                                layout.visual_rows,
+                                                lines,
+                                                ranked,
+                                                &mut public_player,
+                                            ) {
+                                                selected = Some((
+                                                    self.account.clone(),
+                                                    live.platform_id.clone(),
+                                                    live.game_id,
+                                                    p.puuid.clone(),
+                                                ));
+                                            }
+                                        }
+                                        Entry::Gap(p) => {
+                                            ui.card().w(card_width).p(8).gap(5).children(|ui| {
+                                                self.icon(ui, "champion", p.champion_id, 42);
+                                                if !p.display_name.is_empty() {
+                                                    ui.text(&p.display_name).font_bold().truncate();
+                                                }
+                                                ui.text(&p.champion_name).muted();
+                                                if let Some(c) = &p.combat {
+                                                    combat_summary(ui, c);
+                                                }
+                                            });
+                                        }
+                                    }
                                 }
-                            }
-                            for p in missing.iter().filter(|p| p.team_id == team) {
-                                ui.card().w(card_width).p(8).gap(5).children(|ui| {
-                                    self.icon(ui,"champion",p.champion_id,42);
-                                    if !p.display_name.is_empty() { ui.text(&p.display_name).font_bold().truncate(); }
-                                    ui.text(&p.champion_name).muted();
-                                    if let Some(c) = &p.combat { combat_summary(ui,c); }
-                                });
-                            }
-                        });
+                            });
+                        }
                     });
                   }
                   });
@@ -1465,6 +1521,115 @@ mod live_tests {
         Ok(())
     }
     #[test]
+    fn dynamic_layout_matrix() {
+        for (teams, members, width, cols, cards, rows) in [
+            (6, 3, 800, 1, 3, 6),
+            (6, 3, 1280, 2, 3, 3),
+            (6, 3, 1920, 3, 3, 2),
+            (6, 3, 2400, 3, 3, 2),
+            (8, 2, 1280, 2, 2, 4),
+            (8, 2, 1920, 4, 2, 2),
+            (4, 3, 1920, 2, 3, 2),
+            (1, 4, 1280, 1, 4, 1),
+            (2, 3, 1280, 1, 3, 2),
+            (2, 6, 1280, 1, 6, 2),
+            (2, 6, 960, 1, 3, 4),
+            (2, 5, 1280, 1, 5, 2),
+            (2, 5, 720, 1, 3, 4),
+        ] {
+            let l = live_layout(width, teams, members);
+            assert_eq!(
+                (l.team_cols, l.cards_per_row, l.visual_rows),
+                (cols, cards, rows),
+                "{l:?}"
+            );
+            assert_eq!(l.pod_chrome, teams > 2);
+            assert!((172..=300).contains(&l.card_width));
+            if teams == 1 {
+                assert_eq!(l.card_width, 300);
+            }
+        }
+        for width in 162..=2400 {
+            for (teams, members) in [(1, 4), (2, 6), (6, 3), (8, 2), (9, 7)] {
+                let l = live_layout(width, teams, members);
+                let pod = (l.card_width + CARD_GAP) * l.cards_per_row as i32 - CARD_GAP
+                    + if l.pod_chrome { POD_PAD } else { 0 };
+                assert!((pod + POD_GAP) * l.team_cols as i32 - POD_GAP <= width);
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_offscreen_positions() -> Result<()> {
+        struct Preview(Dashboard, MatchRecord);
+        impl App for Preview {
+            fn ui(&mut self, ui: &mut Ui) {
+                self.0.render_live(ui, self.1.clone(), &Default::default());
+            }
+        }
+        let app = Dashboard::load(Storage::open(":memory:")?, String::new())?;
+        let mut preview = Preview(
+            app,
+            MatchRecord {
+                platform_id: "TEST".into(),
+                ..Default::default()
+            },
+        );
+        for (teams, members, width) in [
+            (6, 3, 1280),
+            (1, 4, 1280),
+            (2, 6, 1280),
+            (2, 6, 960),
+            (2, 3, 1280),
+            (2, 5, 720),
+            (6, 3, 380),
+        ] {
+            let mine = (teams - 1) * members;
+            preview.0.account = format!("fixture-{mine}");
+            preview.1.participants = (0..teams * members)
+                .map(|i| P {
+                    team_id: 1 + i / members,
+                    champion_id: i + 1,
+                    puuid: format!("fixture-{i}"),
+                    riot_name: format!("Seat{i:02}"),
+                    ..Default::default()
+                })
+                .collect();
+            let mut ctx = cpui::Context::new(palette(false));
+            let mut buf = cpui::Offscreen::new(width as f32, 3200., 1.)?;
+            for _ in 0..4 {
+                ctx.frame(&mut buf, &mut preview);
+            }
+            let tree = ctx.accessibility();
+            let rects: Vec<_> = (0..teams * members)
+                .map(|i| {
+                    let name = format!("Seat{i:02}");
+                    tree.nodes
+                        .iter()
+                        .find(|(_, n)| n.label().or(n.value()) == Some(name.as_str()))
+                        .and_then(|(_, n)| n.bounds())
+                        .unwrap_or_else(|| panic!("{width} {name}"))
+                })
+                .collect();
+            let first = rects[mine as usize];
+            for (i, r) in rects.iter().enumerate() {
+                assert!(
+                    r.x1 > r.x0 && r.y1 > r.y0 && r.x0 >= 0. && r.x1 <= width as f64,
+                    "{width} {r:?}"
+                );
+                assert!(r.y0 >= first.y0 && r.x0 >= first.x0);
+                for q in &rects[..i] {
+                    assert!(r.x1 <= q.x0 || q.x1 <= r.x0 || r.y1 <= q.y0 || q.y1 <= r.y0);
+                }
+            }
+            if members == 6 {
+                assert_eq!(rects[0].y0 < rects[3].y0, width == 960);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn live_seats() -> Result<()> {
         use SeatIdentity::*;
         struct Preview(Dashboard, MatchRecord, league_bridge::LiveSnapshot);
@@ -1545,8 +1710,8 @@ mod live_tests {
             let mut preview=Preview(app,arena,snap);
             let text=frame(&mut preview,"arena",1280,false,1.)?;
             assert!(text.contains("补位英雄") && text.contains("7 / 2 / 9") && !text.contains("重复英雄"),"{text}");
-            assert_eq!(squad_grid(1200,members as i32).0,2);
-            assert_eq!(squad_grid(650,members as i32).0,1);
+            assert_eq!(live_layout(1200,teams as usize,members as usize).team_cols,2);
+            assert_eq!(live_layout(650,teams as usize,members as usize).team_cols,1);
             app=preview.0;
         }
         app.live = Some(game.clone());
@@ -2254,14 +2419,59 @@ impl Dashboard {
     }
 }
 
-fn squad_grid(width:i32, members:i32)->(usize,i32) {
-    match members {
-        1 if width>=376 => (2,((width-32)/2).clamp(172,340)),
-        2 if width>=736 => (2,((width-48)/4).clamp(172,270)),
-        3 if width>=1060 => (2,((width-64)/6).clamp(166,270)),
-        n => (1,((width-8*n-4)/n).clamp(180,340)),
+const CARD_MIN: i32 = 172;
+const CARD_MAX: i32 = 300;
+const CARD_GAP: i32 = 8;
+const POD_PAD: i32 = 12;
+const POD_GAP: i32 = 10;
+
+#[derive(Debug)]
+struct LiveLayout {
+    team_cols: usize,
+    cards_per_row: usize,
+    card_width: i32,
+    visual_rows: usize,
+    pod_chrome: bool,
+}
+
+fn live_layout(width: i32, team_count: usize, max_members: usize) -> LiveLayout {
+    let width = i64::from(width.max(0));
+    let teams = team_count.max(1);
+    let members = max_members.max(1);
+    let pod_chrome = teams > 2;
+    let pad = if pod_chrome { POD_PAD } else { 0 } as i64;
+    let gap = i64::from(CARD_GAP);
+    let between = i64::from(POD_GAP);
+    let step = i64::from(CARD_MIN) + gap;
+    let capacity = ((width - pad + gap) / step).max(1) as usize;
+    let inner_rows = members.div_ceil(capacity);
+    let cards_per_row = members.div_ceil(inner_rows);
+    let pod_min = cards_per_row as i64 * step - gap + pad;
+    let team_cols = if pod_chrome && inner_rows == 1 {
+        let fit = ((width + between) / (pod_min + between)).clamp(1, teams as i64) as usize;
+        let cols = teams.div_ceil(teams.div_ceil(fit));
+        // Prefer equal rows when one fewer column divides the field evenly.
+        if cols > 2 && teams % cols != 0 && teams % (cols - 1) == 0 {
+            cols - 1
+        } else {
+            cols
+        }
+    } else {
+        1
+    };
+    let cols = team_cols as i64;
+    let cards = cards_per_row as i64;
+    let overhead = (cols - 1) * between + cols * (pad + (cards - 1) * gap);
+    let card_width = ((width - overhead) / (cols * cards)).clamp(150, CARD_MAX.into()) as i32;
+    LiveLayout {
+        team_cols,
+        cards_per_row,
+        card_width,
+        visual_rows: teams.div_ceil(team_cols) * inner_rows,
+        pod_chrome,
     }
 }
+
 fn combat_summary(ui:&mut Ui,c:&league_bridge::LiveCombat) {
         let mut parts = Vec::new();
         if let Some(level) = c.level {

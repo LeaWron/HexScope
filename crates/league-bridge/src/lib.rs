@@ -3155,7 +3155,7 @@ impl BridgeWorker {
                             }
                             if phase == "InProgress" && current_game(game) {
                                 let sender = event_tx.clone();
-                                recovery::request(&shared, &s, &live, move || {
+                                recovery::request(&shared, &s, &live, &game["gameData"], move || {
                                     if let Some(tx) = sender.upgrade() {
                                         let _ = tx.send((generation, Command::GsmReady));
                                     }

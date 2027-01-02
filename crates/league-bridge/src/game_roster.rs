@@ -12,6 +12,7 @@ pub(super) struct Key {
     source_ids: Vec<(Option<String>, Option<i64>)>,
     names: bool,
     blocked: Vec<bool>,
+    cap: Option<usize>,
     frame: u64,
     connection: u64,
     generation: u64,
@@ -91,10 +92,10 @@ pub(super) fn missing(st: &history::State) -> Vec<MissingLivePlayer> {
     let Some(v) = st.panel.view.as_ref().filter(|v| current(st, v)
         && v.result.as_ref().is_some_and(|(t,_)| t.elapsed() < LEASE)) else { return Vec::new() };
     let Some((_,m,_)) = &st.roster_view else { return Vec::new() };
-    if !recovery::short(m) || combat::join(st, &v.combat, v.started, &v.key.blocked).is_none() {
+    if combat::join(st, &v.combat, v.started, &v.key.blocked).is_none() {
         return Vec::new();
     }
-    combat::missing(m, &v.combat)
+    combat::missing(m, &v.combat, v.key.cap)
 }
 
 pub(super) fn combat_snapshot(
@@ -246,6 +247,7 @@ pub(super) fn feed_key(
             })
             .collect(),
         blocked,
+        cap: recovery::combat_cap(st, s, m, data),
         names,
         frame,
         connection: st.connection,
@@ -531,6 +533,58 @@ mod tests {
         me["tagLine"] = Value::Null;
         assert!(feed_key(&st, f, true, "InProgress", &me, &s, &game).is_none());
     }
+    #[test]
+    fn unknown_existing_champion_blocks_public_reappearance() {
+        for state in ["hidden", "revoked", "public"] {
+            for champion in [0, 2] {
+                for reverse in [false, true] {
+                    let (mut st, me, s, mut game) = fixture();
+                    let d = &mut game["gameData"];
+                    d["queueId"] = json!(2400);
+                    d["maxNumPlayers"] = json!(6);
+                    d["teamOne"] = json!([{"puuid":"owner","championId":1},
+                        {"puuid":"user2","gameName":"Player2","tagLine":"ABC","championId":champion}]);
+                    d["teamTwo"] = json!([{"championId":4},{"championId":5},{"championId":6}]);
+                    let (m, mut seats) = roster::parse_live("HN1", &game, false, Some(&me));
+                    seats[1].identity = if state == "hidden" {
+                        SeatIdentity::Hidden
+                    } else {
+                        SeatIdentity::Public
+                    };
+                    st.scope = Some(scope(&s.puuid, &m));
+                    let frame = st.publish_roster(&m, seats);
+                    let key = feed_key(&st, frame, true, "InProgress", &me, &s, &game).unwrap();
+                    assert_eq!(key.cap, Some(3));
+                    let (stamp, _) = begin(&mut st, Some(key)).unwrap();
+                    let mut feed = json!({"gameData":{"gameTime":42},"activePlayer":{"riotId":"Example#TEST"},
+                        "allPlayers":[{"team":"ORDER","riotId":"Example#TEST","championName":"安妮","level":4,"isBot":false},
+                        {"team":"ORDER","riotId":"Player2#ABC","championName":"奥拉夫","level":7,"isBot":false},
+                        {"team":"ORDER","riotId":"Player3#ABC","championName":"加里奥","level":7,"isBot":false}]});
+                    if reverse {
+                        feed["allPlayers"].as_array_mut().unwrap().swap(1, 2);
+                    }
+                    let parsed =
+                        game_names::decode_feed(feed.to_string().as_bytes(), "Example#TEST", false);
+                    finish(&mut st, stamp, Instant::now(), parsed);
+                    if state == "revoked" {
+                        let client = st.privacy.current().unwrap().clone();
+                        st.privacy.hide(&client, "user2");
+                    }
+                    if state != "public" {
+                        assert_eq!(combat_snapshot(&st)[1], Err(CombatGap::Restricted));
+                    }
+                    let gaps = missing(&st);
+                    if champion == 0 {
+                        assert!(gaps.is_empty());
+                    } else {
+                        assert_eq!(gaps.len(), 1);
+                        assert_eq!(gaps[0].display_name, "Player3#ABC");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn missing_player_feed_and_recovered_combat() {
         let (mut st, me, s, mut game) = fixture();
