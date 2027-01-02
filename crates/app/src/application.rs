@@ -572,7 +572,31 @@ impl Dashboard {
     }
 }
 #[cfg(not(all(test, feature = "draft-ci")))]
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = launch() {
+        #[cfg(windows)]
+        show_startup_error(&format!("启动失败：{e}\n请重试。若仍失败，请将此错误信息反馈给开发者。"));
+        #[cfg(not(windows))]
+        eprintln!("启动失败：{e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+fn show_startup_error(message: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, title: *const u16, flags: u32) -> i32;
+    }
+    let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+    let title: Vec<_> = "HexScope".encode_utf16().chain([0]).collect();
+    const MB_ICONERROR: u32 = 0x10;
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR);
+    }
+}
+
+fn launch() -> Result<()> {
     let dir = dirs::data_local_dir()
         .ok_or("无法定位数据目录")?
         .join(local_profile::DIRECTORY);
@@ -596,6 +620,46 @@ fn main() -> Result<()> {
     )?;
     Ok(())
 }
+#[test]
+fn dashboard_loads_persisted_history() -> Result<()> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let path = std::env::temp_dir().join(format!(
+        "hexscope-dashboard-{}-{}.db", std::process::id(), stamp.as_nanos()
+    ));
+    let mut db = Storage::open(&path)?;
+    let game = MatchRecord {
+        platform_id: "HN1".into(),
+        game_id: 7,
+        participants: vec![ParticipantRecord {
+            platform_id: "HN1".into(),
+            game_id: 7,
+            puuid: "player".into(),
+            champion_id: 22,
+            kills: 9,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    db.upsert_match(&game, None)?;
+    db.save_setting("auto_open_live_tab", "0")?;
+    let detail = db.get_match_detail("HN1", 7)?.unwrap();
+    let review = storage::MatchReview {
+        note: "团战站位".into(),
+        ..Default::default()
+    };
+    db.save_review("HN1", "player", 7, &review)?;
+    drop(db);
+
+    let app = Dashboard::load(Storage::open(&path)?, path.display().to_string())?;
+    assert_eq!(app.games, vec![detail]);
+    assert!(app.db.reviews("HN1", "player")?[&7] == review);
+    assert!(!app.auto_open_live_tab);
+    assert!(app.augment_tracks.lock().unwrap().is_empty());
+    drop(app);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
 #[test]
 fn offline() -> Result<()> {
     let app = Dashboard::demo_fixture()?;

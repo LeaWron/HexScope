@@ -31,6 +31,9 @@ params![canonical_platform_key(&t.platform_id),t.game_id,t.puuid,t.champion_id,s
         &self,
         keys: &[(String, i64)],
     ) -> Result<Vec<AugmentTrack>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let keys: Vec<_> = keys
             .iter()
             .map(|(p, g)| (canonical_platform_key(p), g))

@@ -90,6 +90,7 @@ impl Storage {
                 "kit_spells",
                 "kit_previous",
                 "kit_current",
+                "augment_tracks",
             ] {
                 if !tx.table_exists(None, table)? {
                     baseline = false;
@@ -1249,3 +1250,118 @@ fn partial_dictionary_preserves_same_build_only() -> Result<()> {
 }
 
 mod augment_tracks;
+
+#[cfg(test)]
+fn migration_path(label: &str) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(std::env::temp_dir().join(format!(
+        "hexscope-{label}-{}-{}.db",
+        std::process::id(),
+        stamp.as_nanos()
+    )))
+}
+
+#[test]
+fn upgrade_v032_preserves_history() -> Result<()> {
+    let path = migration_path("v032")?;
+    let mut db = Storage::open(&path)?;
+    let game = MatchRecord {
+        platform_id: "HN1".into(),
+        game_id: 7,
+        participants: vec![ParticipantRecord {
+            platform_id: "HN1".into(),
+            game_id: 7,
+            puuid: "player".into(),
+            champion_id: 22,
+            kills: 9,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    db.upsert_match(&game, None)?;
+    db.save_setting("auto_open_live_tab", "0")?;
+    let review = MatchReview {
+        note: "团战站位".into(),
+        ..Default::default()
+    };
+    db.save_review("HN1", "player", 7, &review)?;
+    db.0.execute_batch("DROP TABLE augment_tracks; PRAGMA user_version=2;")?;
+    drop(db);
+
+    let old = Storage(Connection::open(&path)?);
+    assert_eq!(
+        old.0
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        old.0.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        10
+    );
+    assert!(!old.0.table_exists(None, "augment_tracks")?);
+    assert!(old.list_augment_tracks_for_matches(&[])?.is_empty());
+    let games = old.list_matches()?;
+    let detail = old.get_match_detail("HN1", 7)?.unwrap();
+    assert_eq!(detail.participants[0].kills, 9);
+    let reviews = old.reviews("HN1", "player")?;
+    assert_eq!(reviews[&7].note, "团战站位");
+    drop(old);
+
+    let db = Storage::open(&path)?;
+    assert!(db.0.table_exists(None, "augment_tracks")?);
+    assert_eq!(db.list_matches()?, games);
+    assert_eq!(db.get_match_detail("HN1", 7)?, Some(detail));
+    assert_eq!(db.setting("auto_open_live_tab")?.as_deref(), Some("0"));
+    assert!(db.reviews("HN1", "player")? == reviews);
+    let track = AugmentTrack {
+        platform_id: "HN1".into(),
+        game_id: 7,
+        puuid: "player".into(),
+        champion_id: 22,
+        events: vec![Default::default()],
+        ..Default::default()
+    };
+    db.upsert_augment_track(&track)?;
+    assert_eq!(
+        db.list_augment_tracks_for_matches(&[("HN1".into(), 7)])?,
+        vec![track]
+    );
+    drop(db);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn upgrade_repairs_each_missing_table_at_version_two() -> Result<()> {
+    let sql = include_str!("schema.sql");
+    let words: Vec<_> = sql
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut count = 0;
+    for w in words.windows(6) {
+        if !w[..5]
+            .iter()
+            .zip(["CREATE", "TABLE", "IF", "NOT", "EXISTS"])
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            continue;
+        }
+        let name = w[5];
+        let path = migration_path(name)?;
+        let db = Storage::open(&path)?;
+        db.0.execute_batch(&format!("DROP TABLE {name}; PRAGMA user_version=2;"))?;
+        drop(db);
+        let db = Storage::open(&path)?;
+        assert!(db.0.table_exists(None, name)?, "missing {name}");
+        drop(db);
+        std::fs::remove_file(path)?;
+        count += 1;
+    }
+    assert!(count >= 11);
+    Ok(())
+}
