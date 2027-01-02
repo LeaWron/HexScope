@@ -10,7 +10,8 @@ mod inventory;
 mod search;
 use search::Quality;
 #[path = "choice_pick.rs"]
-pub(super) mod pick;
+pub(crate) mod pick;
+include!("choice_track.rs");
 #[path = "choice_rates.rs"]
 pub(super) mod rates;
 #[path = "choice_round.rs"]
@@ -115,6 +116,7 @@ struct Progress {
     round: Option<u8>,
 }
 struct Change {
+    event_start: usize,
     before: Progress,
     detail: String,
     cause: &'static str,
@@ -140,6 +142,7 @@ const DELETE: usize = 220;
 const BACK: usize = 221;
 #[derive(Default)]
 pub(super) struct Session {
+    journal: Option<Journal>,
     hud_thread: Option<std::thread::Thread>,
     shop_open: bool,
     shop_pending: bool,
@@ -238,6 +241,7 @@ impl Session {
         self.mark = None;
         self.editor = None;
         self.history.push(Change {
+            event_start: self.journal.as_ref().map_or(0, |j| j.track.events.len()),
             markable,
             before: std::mem::replace(&mut self.current, next),
             detail,
@@ -272,6 +276,7 @@ impl Session {
             if let Some(book) = &self.book {
                 book.correct(&self.current.held, &c.before.held);
             }
+            self.rollback_track(c.event_start);
             self.current = c.before;
             self.normalize_tab();
             if changed {
@@ -376,7 +381,7 @@ impl Session {
             swap,
             manual,
         );
-
+        self.record_change(d, manual, clicked);
         true
     }
     pub(super) fn update_offer(&mut self, next: Option<(Instant, Window, Vec<i64>)>) {
@@ -746,7 +751,7 @@ impl Work {
             let start = Instant::now();
             let observed = focus(&screen);
             let window = observed.window();
-            poll.tick(&self.job, &self.title, window);
+            poll.tick(&self.job, &self.title, window, &self.dict);
             let target = {
                 let mut s = self.session.lock().unwrap();
                 s.observe_focus(observed);
@@ -1371,11 +1376,12 @@ impl Controls {
         if !self.show {
             return;
         }
+        let mut tag = None;
         if !self.history
             && let Some(c) = s.history.iter_mut().rev().find(|c| c.markable)
         {
             ui.text(format!("最近变化 {} {}", c.label(), c.detail));
-            c.mark(ui);
+            if c.mark(ui) { tag = Some((c.event_start,c.cause)); }
         }
         ui.row().gap(6).children(|ui| {
             ui.switch(&mut self.history, "变化记录");
@@ -1420,15 +1426,17 @@ impl Controls {
             for (i, c) in s.history.iter_mut().enumerate().rev() {
                 ui.text(format!("{} {} {}", i + 1, c.label(), c.detail));
                 if c.markable {
-                    c.mark(ui);
+                    if c.mark(ui) { tag = Some((c.event_start,c.cause)); }
                 }
             }
         }
+        if let Some((index,note)) = tag { s.tag_track(index,note); }
     }
 }
 
 impl Change {
-    fn mark(&mut self, ui: &mut Ui) {
+    fn mark(&mut self, ui: &mut Ui) -> bool {
+        let previous = self.cause;
         ui.row().gap(5).children(|ui| {
             ui.text("手动标记");
             for reason in ["质变", "潘朵拉", "更正", "原因未知"] {
@@ -1437,6 +1445,7 @@ impl Change {
                 }
             }
         });
+        previous != self.cause
     }
 
     fn label(&self) -> String {

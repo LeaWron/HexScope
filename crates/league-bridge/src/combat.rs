@@ -22,7 +22,18 @@ pub enum CombatGap {
     NoStats,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingLivePlayer {
+    pub team_id: i64,
+    pub champion_id: i64,
+    pub champion_name: String,
+    pub display_name: String,
+    pub combat: Option<LiveCombat>,
+}
+
 pub(super) struct Row {
+    champion_name: String,
+    display_name: String,
     team: i64,
     hero: Option<i64>,
     owner: bool,
@@ -101,6 +112,8 @@ pub(super) fn parse(v: &Value, me: &str) -> Option<Vec<Row>> {
         let team = i64::from(game_names::team_id(p, &mut labels).unwrap_or_default());
         let id = identity(p, false);
         out.push(Row {
+            champion_name: p["championName"].as_str().unwrap_or_default().into(),
+            display_name: id.map(|(n,t)| riot_id(n,t.unwrap_or_default())).unwrap_or_default(),
             team,
             hero: hero(p),
             owner: id == Some((name, Some(tag))),
@@ -123,6 +136,7 @@ pub(super) fn join(
     blocked: &[bool],
 ) -> Option<Vec<std::result::Result<LiveCombat, CombatGap>>> {
     let (_, m, seats) = st.roster_view.as_ref()?;
+    if blocked.len() != m.participants.len() || seats.len() != blocked.len() { return None; }
     let (owner, _) = st.owner.as_ref()?;
     let mine = rows.iter().find(|r| r.owner)?;
     let i = seats.iter().position(|s| s.is_self)?;
@@ -211,4 +225,22 @@ fn missing_bot_flag_and_invalid_slots_are_local() {
     assert_eq!(rows[1].stats.as_ref().unwrap().items, Some(vec![42]));
     v["allPlayers"][0]["isMasked"] = json!(true);
     assert!(parse(&v,"Null#1").is_none());
+}
+
+pub(super) fn missing(m: &MatchRecord, rows: &[Row]) -> Vec<MissingLivePlayer> {
+    if !recovery::short(m) { return Vec::new(); }
+    rows.iter().filter_map(|r| {
+        let hero = r.hero?;
+        if r.owner || !matches!(r.team, 100 | 200)
+            || matches!(r.stats, Err(CombatGap::Restricted | CombatGap::Unavailable))
+            || m.participants.iter().filter(|p| p.team_id == r.team).count() >= 5
+            || m.participants.iter().any(|p| p.team_id == r.team && p.champion_id == hero)
+            || rows.iter().filter(|q| q.team == r.team && q.hero == Some(hero)).count() != 1 {
+            return None;
+        }
+        Some(MissingLivePlayer {
+            team_id: r.team, champion_id: hero, champion_name: r.champion_name.clone(),
+            display_name: r.display_name.clone(), combat: r.stats.clone().ok(),
+        })
+    }).collect()
 }

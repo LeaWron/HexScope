@@ -9,9 +9,18 @@ use std::{
 mod numeric;
 const VISIBLE: Duration = Duration::from_secs(2);
 const LEASE: Duration = Duration::from_secs(90);
+pub(super) struct DraftAlly {
+    pub puuid: String,
+    pub champion_id: i64,
+    pub riot_name: String,
+    pub riot_tag: String,
+    pub identity: SeatIdentity,
+}
 #[derive(Default)]
 pub(super) struct Cache {
+    draft: Option<(String, String, i64, Vec<DraftAlly>)>,
     pub(super) history_enabled: bool,
+    pub(super) profile_session: Option<SessionCache>,
     pub(super) raw_slots: Vec<(i64, String, String)>,
     raw_private: std::collections::HashSet<String>,
     pub(super) candidates: Vec<(usize, i64, String)>,
@@ -52,6 +61,7 @@ impl Cache {
     }
     pub fn invalidate(&mut self) {
         *self = Self {
+            draft: self.draft.take(),
             manual_since: self.manual_since,
             last_binding: self.client.as_ref().map(|(_, t)| *t).or(self.last_binding),
             signal: self.signal.take(),
@@ -64,6 +74,7 @@ impl Cache {
         };
     }
     pub(super) fn disconnect(&mut self) {
+        self.draft = None;
         self.revoked.clear();
         self.numbers.withheld.clear();
         self.failures.clear();
@@ -117,8 +128,17 @@ impl Cache {
             .collect();
     }
 
+    pub(super) fn allies(&self, owner: &str, region: &str, game: i64) -> Option<&[DraftAlly]> {
+        let (o, r, g, rows) = self.draft.as_ref()?;
+        (o == owner && core_model::same_platform(r, region) && *g == game).then_some(rows)
+    }
+    pub(super) fn retain_game(&mut self, owner: &str, region: &str, game: i64) {
+        if self.draft.as_ref().is_some_and(|(o,r,g,_)| o != owner || !core_model::same_platform(r,region) || game > 0 && *g != game) {
+            self.draft = None;
+            self.draft_names.clear();
+        }
+    }
     pub(super) fn remember_allies(&mut self, game: &MatchRecord, seats: &[LiveSeat], owner: &str) {
-        self.draft_names.clear();
         let Some((me, _)) = game
             .participants
             .iter()
@@ -127,12 +147,20 @@ impl Cache {
         else {
             return;
         };
+        self.draft_names.clear();
+        let mut allies = Vec::new();
         for (p, s) in game.participants.iter().zip(seats) {
+            if p.team_id == me.team_id && !s.is_self && self.authorized(&p.puuid)
+                && matches!(s.identity, SeatIdentity::Public | SeatIdentity::Pending) {
+                allies.push(DraftAlly { puuid: p.puuid.clone(), champion_id: p.champion_id,
+                    riot_name: p.riot_name.clone(), riot_tag: p.riot_tag.clone(), identity: s.identity.clone() });
+            }
             if p.team_id == me.team_id && !s.is_self && s.identity == SeatIdentity::Public {
                 self.draft_names
                     .insert(p.puuid.clone(), (p.riot_name.clone(), p.riot_tag.clone()));
             }
         }
+        self.draft = Some((owner.into(), game.platform_id.clone(), game.game_id, allies));
     }
 
     fn authorized(&self, id: &str) -> bool {
@@ -687,7 +715,37 @@ fn parse(id: &str, v: &Value) -> Outcome {
         Err(_) => Outcome::Failure(Failure::ProfileInvalid),
     }
 }
-fn fetch(c: &LcuClient, id: &str, name: &mut Option<(String, String)>) -> Outcome {
+fn fetch(client: &Arc<LcuClient>, id: &str, name: &mut Option<(String, String)>,
+         session: Option<&SessionCache>, prefer: bool, current: impl Fn() -> bool) -> Outcome {
+    let platform = &client.c.platform_id;
+    let Some(session) = session.filter(|s| s.expires_at > now() && !s.sgp_token.trim().is_empty()
+        && core_model::same_platform(platform, &s.platform_id) && sgp_base_url(platform).is_some()
+        && roster::ordinary_id(id)) else { return fetch_local(client, id, name); };
+    let regional = |name: &mut Option<(String, String)>| {
+        let Ok(mut sgp) = SgpClient::new(session.clone()) else { return Outcome::Failure(Failure::ProfileUnavailable); };
+        sgp.lcu = Some(client.clone());
+        match sgp.summoners_by_puuids(platform, &[id.to_owned()]) {
+            Ok(mut rows) if rows.len() == 1 => named_row(id, platform, rows.pop().unwrap(), name),
+            Ok(_) => Outcome::Failure(Failure::ProfileUnavailable),
+            Err(e) => {
+                if let Some(history::RetryAt(t)) = e.downcast_ref() { return Outcome::Limited(*t); }
+                if let Some(code) = history::denial(e.as_ref()) { return Outcome::Denied(code); }
+                Outcome::Failure(Failure::ProfileRetrying)
+            }
+        }
+    };
+    let first = if prefer { regional(name) } else { fetch_local(client, id, name) };
+    if !prefer && first == Outcome::Failure(Failure::Unverified) && name.is_some() {
+        return first;
+    }
+    if !matches!(first, Outcome::Failure(Failure::Unverified | Failure::ProfileRetrying
+        | Failure::ProfileUnavailable | Failure::ProfileInvalid)) || !current() {
+        return first;
+    }
+    *name = None;
+    if prefer { fetch_local(client, id, name) } else { regional(name) }
+}
+fn fetch_local(c: &LcuClient, id: &str, name: &mut Option<(String, String)>) -> Outcome {
     let path = format!("/lol-summoner/v2/summoners/puuid/{id}");
     let data = match profile_bytes(c, &path) {
         Ok(data) => data,
@@ -892,23 +950,23 @@ pub(super) fn start(state: &history::Shared) {
                     {
                         return;
                     }
-                    {
+                    let current = |st: &history::State| {
+                        st.generation == generation && st.connection == connection
+                            && st.owner == owner && !st.denied.contains(&id)
+                            && st.privacy.automatic.get(&id).copied() == issued
+                            && st.privacy.current().is_some_and(|c| Arc::ptr_eq(c, &client))
+                    };
+                    let (session, prefer) = {
                         let st = state.lock().unwrap();
-                        if st.generation != generation
-                            || st.connection != connection
-                            || st.owner != owner
-                            || st.denied.contains(&id)
-                            || st.privacy.automatic.get(&id).copied() != issued
-                            || !st
-                                .privacy
-                                .current()
-                                .is_some_and(|c| Arc::ptr_eq(c, &client))
-                        {
-                            return;
-                        }
-                    }
+                        if !current(&st) { return; }
+                        let session = st.privacy.profile_session.as_ref()
+                            .or_else(|| st.pipeline.as_ref().map(|v| &v.0))
+                            .filter(|s| owner.as_ref().is_some_and(|(o,_)| s.puuid == *o)).cloned();
+                        (session, st.prefer_sgp)
+                    };
                     let mut name = None;
-                    let result = fetch(&client, &id, &mut name);
+                    let result = fetch(&client, &id, &mut name, session.as_ref(), prefer,
+                        || current(&state.lock().unwrap()));
                     let mut st = state.lock().unwrap();
                     if st.generation != generation
                         || st.privacy.automatic.get(&id).copied() != issued
@@ -957,6 +1015,45 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn sgp_live_name_fallback_and_denial() -> Result<()> {
+        use std::io::Write;
+        for status in [200, 204, 503, 403, 429] {
+            let listener=std::net::TcpListener::bind("127.0.0.1:0")?;
+            let port=listener.local_addr()?.port();
+            let c=Arc::new(LcuClient::new(config(&port.to_string(),"fixture","HN1").unwrap())?);
+            let s=SessionCache{puuid:"owner".into(),platform_id:"HN1".into(),sgp_token:"fixture".into(),expires_at:now()+60000,updated_at:now()};
+            let fallback = matches!(status,204|503);
+            let server=thread::spawn(move||{
+                for local in [false,true].into_iter().take(if fallback {2}else{1}) {
+                    let (mut socket,_) = listener.accept().unwrap();
+                    let mut buf=[0;4096];
+                    let n=socket.read(&mut buf).unwrap();
+                    let req=String::from_utf8_lossy(&buf[..n]);
+                    let mut p=json!({"puuid":"withdraw-0","gameName":if local {"Local"}else{"Regional"},"tagLine":"AB","privacy":"PUBLIC"});
+                    let body=if local {
+                        assert!(req.starts_with("GET /lol-summoner/v2/summoners/puuid/withdraw-0 "));
+                        p.to_string()
+                    } else {
+                        assert!(req.starts_with("POST /summoner-ledge/v1/regions/HN1/summoners/puuids "));
+                        if status==204 { p.as_object_mut().unwrap().remove("privacy"); }
+                        json!([p]).to_string()
+                    };
+                    let code=if local || status==204 {200}else{status};
+                    write!(socket,"HTTP/1.1 {code} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+                }
+            });
+            let mut name=None;
+            let result=fetch(&c,"withdraw-0",&mut name,Some(&s),true,||true);
+            match status {
+                429=>assert!(matches!(result,Outcome::Limited(_))),
+                403=>assert_eq!(result,Outcome::Denied(403)),
+                _=>{assert_eq!(result,Outcome::Known(false));assert_eq!(name.unwrap().0,if fallback {"Local"}else{"Regional"});}
+            }
+            server.join().unwrap();
+        }
+        Ok(())
+    }
     #[test]
     fn profile_demand_joins_only_the_same_roster_lease() {
         let mut cache = Cache::default();

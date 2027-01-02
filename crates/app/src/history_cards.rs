@@ -30,11 +30,21 @@ fn neutral_history_contrast() {
     }
 }
 
-fn neutral_result(result: core_model::ParticipantResult) -> &'static str {
+#[test]
+fn only_explicit_neutral_results_have_labels() {
+    use core_model::ParticipantResult::*;
+    assert_eq!(neutral_result(Remake), Some("重开"));
+    assert_eq!(neutral_result(Abort), Some("中止"));
+    for result in [Unknown, Win, Loss] {
+        assert_eq!(neutral_result(result), None);
+    }
+}
+
+fn neutral_result(result: core_model::ParticipantResult) -> Option<&'static str> {
     match result {
-        core_model::ParticipantResult::Remake => "重开",
-        core_model::ParticipantResult::Abort => "中止",
-        _ => "未知",
+        core_model::ParticipantResult::Remake => Some("重开"),
+        core_model::ParticipantResult::Abort => Some("中止"),
+        _ => None,
     }
 }
 
@@ -86,12 +96,13 @@ impl Dashboard {
         target: &mut Option<Hit>,
     ) -> bool {
         let t = ui.theme();
+        let transformations = self.reconciled_track(m,q);
         let (outcome, remake) = history_result(records, m, q);
         let (neutral, stripe) = neutral_colors(&t);
         let (label, color) = match outcome {
-            Some(true) => ("胜利", Color::hex(0x428bff)),
-            Some(false) => ("失败", t.danger),
-            None if remake => ("重开", neutral),
+            Some(true) => (Some("胜利"), Color::hex(0x428bff)),
+            Some(false) => (Some("失败"), t.danger),
+            None if remake => (Some("重开"), neutral),
             None => (neutral_result(records.result_of(q)), neutral),
         };
         let width = width.max(384.);
@@ -119,9 +130,13 @@ impl Dashboard {
             .children_with_response(|ui| {
                 ui.column().w(4).h(74).rounded(2).bg(if outcome.is_none() { stripe } else { color }).children(|_| {});
                 ui.column().w(96).gap(1).children(|ui| {
-                    ui.text(format!("{label} {marker}"))
-                        .text_color(color)
-                        .font_bold();
+                    let title = label.map(str::to_owned)
+                        .or_else(|| team_place(m, q.team_id).map(|n| format!("第 {n} 名")));
+                    if let Some(title) = title {
+                        ui.text(format!("{title} {marker}")).text_color(color).font_bold();
+                    } else if !marker.is_empty() {
+                        ui.text(marker.to_owned()).text_color(color).font_bold();
+                    }
                     ui.text(match_mode(m)).text_size(12);
                     ui.text(start_label(records.start(m), true))
                         .muted()
@@ -164,10 +179,15 @@ impl Dashboard {
                     if stacked {
                         history_tags::draw(ui, &tags, center);
                     }
-                    if !small && q.augments.iter().any(|&a| a > 0) {
+                    if transformations.is_some() || !small && q.augments.iter().any(|&a| a > 0) {
                         ui.row().gap(3).children(|ui| {
                             for &a in q.augments.iter().filter(|&&a| a > 0) {
-                                self.asset_icon(ui, "augment", a, 18, Some(q.champion_id));
+                                let path = transformations.as_ref().and_then(|r| r.chain_for(a))
+                                    .map(|c|format!("{}\n{}",self.transform_name(a),self.transform_path(&c.steps)));
+                                self.icon_with_path(0,ui,"augment",a,18,Some(q.champion_id),path);
+                            }
+                            if let Some(r) = &transformations {
+                                ui.text("质变").text_size(12).font_semibold().tooltip(&self.transform_summary(r));
                             }
                         });
                     }
@@ -305,6 +325,7 @@ impl Dashboard {
                         self.asset_icon(ui, "augment", a, 20, Some(p.champion_id));
                     }
                 });
+            self.transform_rows(ui,m,p);
             return ui.button("完整复盘").clicked();
         }
         ui.column()
@@ -468,6 +489,7 @@ impl Dashboard {
                         });
                     }
                 });
+                self.transform_rows(ui,m,p);
             });
         open
     }
@@ -835,7 +857,7 @@ impl Dashboard {
             });
         };
         let icon = history_icon(&self.db, &h.region, &h.id, state.saved_icon,
-            header.as_ref().and_then(|r| r.icon), !self.games.iter().any(|m|
+            header.as_ref().and_then(|r| r.icon).or_else(|| h.online.as_ref()?.profile_icon_id), !self.games.iter().any(|m|
                 !core_model::same_platform(&m.platform_id, &h.region)
                 && m.participants.iter().any(|p| p.puuid == h.id)));
         state.saved_icon = icon;
@@ -846,6 +868,12 @@ impl Dashboard {
                 }
                 ui.column().gap(2).children(|ui| {
                     if wide { ui.text(&h.label).font_bold(); }
+                    if let Some(profile) = &h.online {
+                        if let Some(level) = profile.level.filter(|&n| n > 0) {
+                            ui.text(format!("{level} 级")).text_size(12);
+                        }
+                        if profile.private == Some(true) { ui.text("战绩已隐藏").muted(); }
+                    }
                     if let Some(rank) = header.as_ref().and_then(|r| rank_fields_text(fields[0].as_ref(), r.solo.clone()))
                         .or_else(|| self.history_rank(&h.region, &h.id)) {
                         ui.text(format!("单 / 双排  {rank}")).text_size(12);
@@ -857,7 +885,7 @@ impl Dashboard {
             });
         };
         if !wide {
-            if header.is_some() || icon.is_some() { identity(ui); }
+            if header.is_some() || icon.is_some() || h.online.is_some() { identity(ui); }
             self.history_filter_controls(ui, &mut state.filters, &mut state.filters_open, &data, allowed);
             navigation(ui, &mut state, &mut offset);
         }

@@ -128,10 +128,37 @@ fn game_time(v: &Value) -> Option<f64> {
         .filter(|x| x.is_finite() && *x >= 0.)
 }
 pub fn parse(v: &Value, me: &str, heroes: &[&str]) -> Result {
+    parse_with_augments(v, me, heroes).map(|data| data.snapshot)
+}
+
+#[derive(Debug)]
+pub struct TrackedSnapshot {
+    pub snapshot: Snapshot,
+    pub augments: Option<Vec<i64>>,
+}
+
+pub fn parse_with_augments(v: &Value, me: &str, heroes: &[&str])
+    -> std::result::Result<TrackedSnapshot, &'static str> {
     let row = own_row(v, me, heroes)?;
     equipment(v, row)
 }
-fn equipment(v: &Value, row: &Value) -> Result {
+fn augments(v: &Value, row: &Value) -> Option<Vec<i64>> {
+    let mut ids = Vec::new();
+    for source in [row, &v["activePlayer"]] {
+        let arrays = ["augments", "playerAugments"].into_iter()
+            .flat_map(|k| source[k].as_array().into_iter().flatten());
+        for item in arrays.chain((1..=6).filter_map(|i| source.get(format!("playerAugment{i}")))) {
+            if let Some(id) = [item, &item["id"], &item["augmentId"], &item["augmentID"]]
+                .into_iter().filter_map(Value::as_i64).find(|&n| n > 0)
+                && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+fn equipment(v: &Value, row: &Value) -> std::result::Result<TrackedSnapshot, &'static str> {
     let seconds = game_time(v).ok_or("缺少游戏时间")?;
     let mut ids = vec![];
     let mut slots = HashSet::new();
@@ -145,13 +172,14 @@ fn equipment(v: &Value, row: &Value) -> Result {
         .as_u64()
         .filter(|n| *n > 0 && row["level"] == v["activePlayer"]["level"])
         .and_then(|n| n.try_into().ok());
-    Ok(Snapshot {
+    let snapshot = Snapshot {
         skills: Skills::from_active(&v["activePlayer"]),
         ids,
         seconds,
         level,
         dead: row["isDead"].as_bool(),
-    })
+    };
+    Ok(TrackedSnapshot { snapshot, augments: augments(v, row) })
 }
 fn read(mut response: reqwest::blocking::Response) -> std::result::Result<Value, &'static str> {
     if response.status() != StatusCode::OK || response.content_length().is_some_and(|n| n > LIMIT) {
@@ -176,6 +204,10 @@ impl Reader {
         Self { http: client() }
     }
     pub fn fetch(&self, me: &str, heroes: &[&str]) -> Result {
+        self.fetch_with_augments(me, heroes).map(|data| data.snapshot)
+    }
+    pub fn fetch_with_augments(&self, me: &str, heroes: &[&str])
+        -> std::result::Result<TrackedSnapshot, &'static str> {
         if !full(me) {
             return Err(ID);
         }
@@ -185,7 +217,7 @@ impl Reader {
             .ok_or(OFF)
             .and_then(|http| http.get(URL).send().map_err(|_| OFF))
             .and_then(read)?;
-        parse(&value, me, heroes)
+        parse_with_augments(&value, me, heroes)
     }
 }
 pub fn fetch(me: &str, heroes: &[&str]) -> Result {
@@ -199,6 +231,13 @@ fn inventory_http() {
     let me = "旅人#001";
     let rows=(0..16).map(|i|json!({"riotId":format!("旅人#{:03}",i),"isBot":false,"championName":"安妮","level":3,"items":[{"slot":0,"itemID":1000+i}]})).collect::<Vec<_>>();
     let mut v = json!({"gameData":{"gameTime":32.5},"activePlayer":{"riotId":me,"level":3},"allPlayers":rows});
+    assert_eq!(parse_with_augments(&v, me, &["安妮"]).unwrap().augments, None);
+    v["allPlayers"][1]["augments"] = json!([1,0,-3,{"id":2},{"augmentId":1}]);
+    v["activePlayer"]["playerAugments"] = json!([{"augmentID":3},null]);
+    v["activePlayer"]["playerAugment6"] = json!(4);
+    let data = parse_with_augments(&v, me, &["安妮"]).unwrap();
+    assert_eq!(data.augments.unwrap(), [1,2,3,4]);
+    assert_eq!(data.snapshot.ids, [1001]);
     v["newField"] = json!(true);
     v["activePlayer"]["future"] = json!(1);
     v["allPlayers"][1]["future"] = json!([]);

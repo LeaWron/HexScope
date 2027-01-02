@@ -512,8 +512,8 @@ impl Dashboard {
                     self.players.home.detail=false;
                 }
             self.lookup_controls(ui);
-            if self.queries[1].is_empty()
-                || self.selected.is_some() && self.players.lookup.history.is_none() {
+            if self.players.lookup.history.is_none()
+                && (self.queries[1].is_empty() || self.selected.is_some()) {
                 let note = self.older_button(ui);
                 if !note.is_empty() {
                     ui.text(&note).w(if compact { 76 } else { 158 }).truncate().tooltip(&note).muted().text_size(12);

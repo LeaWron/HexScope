@@ -65,6 +65,8 @@ impl BridgeWorker {
 pub(super) static COMMIT: Mutex<()> = Mutex::new(());
 #[derive(Default)]
 pub(super) struct State {
+    pub gsm: recovery::Gsm,
+    pub own_sync: Option<u64>,
     pub pipeline: Option<(SessionCache, AutomationConfig, Arc<std::sync::atomic::AtomicBool>)>,
     pub draft_issue: Option<String>,
     pub prefer_sgp: bool,
@@ -198,6 +200,7 @@ impl State {
         self.pick_frame.store(u64::MAX, Ordering::Release);
         self.pick_frame = Default::default();
         if self.owner.is_none() {
+            self.own_sync = None;
             self.connection += 1;
             self.search.clear_cards();
             self.sgp_until = 0;
@@ -210,6 +213,7 @@ impl State {
         self.privacy.invalidate();
         self.restricted_until.clear();
         self.enabling = false;
+        self.gsm = Default::default();
         self.generation += 1;
         self.fetches.clear();
         self.profile_pending = false;
@@ -559,7 +563,7 @@ impl Job {
         state: &Shared,
         tx: &mpsc::Sender<BridgeEvent>,
     ) -> std::result::Result<(), &'static str> {
-        self.run_streaming(db, state, |event| {
+        self.run_streaming(db, state, false, |event| {
             let _ = tx.send(event);
         })
     }
@@ -568,6 +572,7 @@ impl Job {
         &self,
         db: &mut Storage,
         state: &Shared,
+        manual: bool,
         emit: impl Fn(BridgeEvent),
     ) -> std::result::Result<(), &'static str> {
         let mut offset = 0;
@@ -602,16 +607,20 @@ impl Job {
                 (st.privacy.current().cloned(), queue)
             };
             let from_local = std::cell::Cell::new(false);
-            let page = if let Some(c) = local.filter(|_| self.live.is_some()) {
+            let page = if let Some(c) = local.filter(|_| self.live.is_some() || manual) {
                 let regional = || {
                     if !self.allowed(&state.lock().unwrap(), &cfg) { return Err("对局已变化".into()); }
                     from_local.set(false);
-                    client.fetch_tagged(&self.player, offset, count, queue)
+                    client.fetch_tagged(&self.player, offset, count, if manual { None } else { queue })
                 };
                 let local = || {
                     if !self.allowed(&state.lock().unwrap(), &cfg) { return Err("对局已变化".into()); }
                     from_local.set(true);
-                    player_search::local_page(&c, &self.player, &self.session.platform_id, offset, count)
+                    if manual {
+                        player_search::local_range(&c, &self.player, &self.session.platform_id, 0, count, false)
+                    } else {
+                        player_search::local_page(&c, &self.player, &self.session.platform_id, offset, count)
+                    }
                 };
                 let (sgp_wait, local_wait) = {
                     let st = state.lock().unwrap();
@@ -1234,7 +1243,7 @@ fn lobby_warmup_requires_new_public_lease() -> Result<()> {
     w.state.lock().unwrap().privacy.seed_public("peer");
     let fresh = eligible().unwrap();
     assert_ne!(fresh.lease, job.lease);
-    fresh.run_streaming(&mut db, &w.state, |_| panic!())?;
+    fresh.run_streaming(&mut db, &w.state, false, |_| panic!())?;
     assert_eq!(w.state.lock().unwrap().games[0].0.game_id, 6);
     assert!(db.list_matches()?.is_empty());
     Ok(())
@@ -1262,4 +1271,71 @@ fn live_queue_rejects_unknown_and_isolates_mode_snapshots() {
     assert_eq!(old.1.len(), 1);
     assert!(state.evidence.is_empty());
     assert!(!matches_queue(state.live_queue(), 0));
+}
+
+#[cfg(all(test,not(windows)))]
+#[test]
+fn manual_sync_and_cursor_fallback_preserve_archive() -> Result<()> {
+    use std::io::{Read, Write};
+    let (mut worker, pages) = older::tests::fixture();
+    let (commands, rx) = CommandSender::channel();
+    worker.commands.tx = commands.tx;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let previous = SUMMARY_PORT.replace(port);
+    let c = LcuClient::new(config(&port.to_string(), "fixture", "HN1").unwrap())?;
+    {
+        let mut st = worker.state.lock().unwrap();
+        st.privacy.bind(&c);
+        st.prefer_sgp = true;
+    }
+    let session = SessionCache { puuid:"me".into(), platform_id:"HN1".into(),
+        sgp_token:"fixture".into(), expires_at: now()+60000, updated_at:now() };
+    let mut db = Storage::open(":memory:")?;
+    AutomationConfig { archive:true, prefer_sgp:true,..Default::default() }.save(&db)?;
+    db.save_session_cache(&session)?;
+    db.upsert_match(&MatchRecord { platform_id:"HN1".into(), game_id:8, ..Default::default() },None)?;
+    let server = thread::spawn(move || {
+        for status in [404,200,404,200] {
+            let (mut stream,_) = listener.accept().unwrap();
+            let mut buf = [0;4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if status == 404 {
+                assert!(req.contains("/me/SUMMARY?startIndex=0&count=20 "),"{req}");
+                "{}".to_string()
+            } else {
+                assert!(req.contains("/me/matches?begIndex=0&endIndex=19 "),"{req}");
+                serde_json::json!({"games":{"games":[{"gameId":9,"gameCreation":1000,"gameDuration":300,
+                    "participantIdentities":[{"participantId":1,"player":{"puuid":"me"}}],
+                    "participants":[{"participantId":1,"teamId":100,"championId":11,"stats":{"win":true}}]}]}}).to_string()
+            };
+            write!(stream,"HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+        }
+    });
+    let (wake, ready) = mpsc::channel();
+    worker.on_history_ready(move || wake.send(()).unwrap());
+    assert!(worker.refresh_own_history() && worker.own_history_syncing());
+    assert!(!worker.refresh_own_history());
+    assert!(matches!(rx.try_recv(),Ok((_,Command::SyncHistory))));
+    let job = Job { active: Arc::new(true.into()), connection:0, player:"me".into(),
+        session, count:older::SIZE, live:None, lease:None, persist:true };
+    let (tx, events) = mpsc::channel();
+    job.run_streaming(&mut db,&worker.state,true,|e| tx.send(e).unwrap())?;
+    finish_sync(&worker.state,0);
+    assert!(!worker.own_history_syncing());
+    ready.try_recv()?;
+    assert!(matches!(events.try_recv(),Ok(BridgeEvent::Archived(m)) if m.game_id==9));
+    let mut cursor = worker.older_history("me","HN1","me").unwrap();
+    cursor.refresh_with_wake(2, ||{}).unwrap();
+    let older::Work::Page(req) = pages.try_recv()? else {panic!()};
+    req.run(&mut db,&worker.state);
+    assert_eq!(cursor.poll().unwrap().1.unwrap().records[0].game_id,9);
+    assert!(db.has_match_key("HN1",8)? && db.has_match_key("HN1",9)?);
+    worker.state.lock().unwrap().summary_retry = Some(std::time::Instant::now()+Duration::from_secs(30));
+    assert!(!worker.refresh_own_history());
+    assert_eq!(cursor.refresh_with_wake(3, ||{}),Err(older::Error::RateLimited));
+    server.join().unwrap();
+    SUMMARY_PORT.set(previous);
+    Ok(())
 }

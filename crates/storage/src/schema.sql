@@ -150,3 +150,13 @@ CREATE TABLE IF NOT EXISTS kit_current (
     patch_version TEXT NOT NULL,
     checksum INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS augment_tracks (
+    platform_id TEXT NOT NULL,
+    game_id INTEGER NOT NULL,
+    puuid TEXT NOT NULL,
+    champion_id INTEGER NOT NULL DEFAULT 0,
+    events_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform_id, game_id, puuid)
+);

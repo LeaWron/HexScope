@@ -698,24 +698,7 @@ impl Dashboard {
         let Some(Ok(c)) = snapshot.combat.get(index) else {
             return;
         };
-        let mut parts = Vec::new();
-        if let Some(level) = c.level {
-            parts.push(format!("{level} 级"));
-        }
-        if c.kills.is_some() || c.deaths.is_some() || c.assists.is_some() {
-            parts.push(
-                [c.kills, c.deaths, c.assists]
-                    .map(|v| v.map_or_else(|| "—".into(), |n| n.to_string()))
-                    .join(" / "),
-            );
-        }
-        if !parts.is_empty() {
-            let accent = ui.theme().accent;
-            ui.text(format!("本局   {}", parts.join("    ")))
-                .text_size(13)
-                .font_semibold()
-                .text_color(accent);
-        }
+        combat_summary(ui,c);
         if detail
             && let Some(items) = &c.items
             && items.iter().any(|i| *i > 0)
@@ -1041,7 +1024,7 @@ impl Dashboard {
                 if show_names && self.live_focus.is_none() {
                     game_names_panel(ui, &snapshot.game_players, card_width);
                 }
-                if live.participants.is_empty() {
+                if live.participants.is_empty() && snapshot.missing_players.is_empty() {
                     ui.text("暂无实时阵容");
                     return;
                 }
@@ -1168,6 +1151,10 @@ impl Dashboard {
                     .iter()
                     .map(|p| p.team_id)
                     .collect::<Vec<_>>();
+                let missing: Vec<_> = snapshot.missing_players.iter().filter(|q|
+                    !live.participants.iter().any(|p| (p.team_id,p.champion_id)==(q.team_id,q.champion_id))
+                ).collect();
+                teams.extend(missing.iter().map(|q| q.team_id));
                 teams.sort_unstable();
                 teams.dedup();
                 let own = me.and_then(known_team);
@@ -1176,11 +1163,20 @@ impl Dashboard {
                 }
 
                 let mut selected = None;
-                for &team in &teams {
-                    let count = live.participants.iter().filter(|p| p.team_id == team).count() as i32;
-                    let team_width = (card_width + 8) * count - 8;
-                    ui.column().w(team_width).gap(3).children(|ui| {
-                        let relative = live.source == "relative" && matches!(team, 1 | 2);
+                let count = |team| (live.participants.iter().filter(|p| p.team_id == team).count()
+                    + missing.iter().filter(|p| p.team_id == team).count()) as i32;
+                let multi = teams.len() > 2;
+                let max = teams.iter().copied().map(count).max().unwrap_or(1);
+                let (columns, card_width) = if multi { squad_grid(width,max) } else { (1,card_width) };
+                for row in teams.chunks(columns) {
+                  ui.row().gap(8).items_stretch().children(|ui| {
+                  for &team in row {
+                    let team_width = (card_width + 8) * if multi {max} else {count(team)} - 8;
+                    let t = ui.theme();
+                    let group = ui.column().w(team_width + if multi {12} else {0}).gap(3);
+                    let group = if multi { group.p(6).rounded(8).bg(if own == Some(team) {t.accent} else {t.muted}.alpha(0.09)) } else {group};
+                    group.children(|ui| {
+                        let relative = !multi && live.source == "relative" && matches!(team, 1 | 2);
                         let ally = if relative {
                             team == 1
                         } else {
@@ -1264,7 +1260,7 @@ impl Dashboard {
                             .unwrap_or(0);
                         let ranked = forms.iter().any(|f| f.rank.is_some());
                         ui.row().items_center().gap(9).children(|ui| {
-                            let label = if (ally || teams.len() <= 2) && roster.iter().any(|(_,p)| p.placement.is_some()) {
+                            let label = if !multi && roster.iter().any(|(_,p)| p.placement.is_some()) {
                                 team_label(&live,team)
                             } else {label};
                             ui.text(label)
@@ -1304,8 +1300,18 @@ impl Dashboard {
                                     ));
                                 }
                             }
+                            for p in missing.iter().filter(|p| p.team_id == team) {
+                                ui.card().w(card_width).p(8).gap(5).children(|ui| {
+                                    self.icon(ui,"champion",p.champion_id,42);
+                                    if !p.display_name.is_empty() { ui.text(&p.display_name).font_bold().truncate(); }
+                                    ui.text(&p.champion_name).muted();
+                                    if let Some(c) = &p.combat { combat_summary(ui,c); }
+                                });
+                            }
                         });
                     });
+                  }
+                  });
                 }
                 self.live_focus = selected;
             });
@@ -1518,6 +1524,31 @@ mod live_tests {
                 .collect(),
             ..Default::default()
         };
+        for (teams,members) in [(8,2),(4,3)] {
+            let mut arena=game.clone();
+            arena.queue_id=1700;
+            arena.participants=(0..teams*members-1).map(|i|P{
+                team_id:1+i/members,champion_id:i+1,..Default::default()
+            }).collect();
+            let mut snap=league_bridge::LiveSnapshot::default();
+            snap.missing_players.push(league_bridge::MissingLivePlayer{
+                team_id:teams,champion_id:99,champion_name:"光辉女郎".into(),
+                display_name:"补位英雄".into(),combat:Some(league_bridge::LiveCombat{
+                    level:Some(13),kills:Some(7),deaths:Some(2),assists:Some(9),items:None
+                })
+            });
+            let mut duplicate=snap.missing_players[0].clone();
+            duplicate.team_id=1;
+            duplicate.champion_id=1;
+            duplicate.display_name="重复英雄".into();
+            snap.missing_players.push(duplicate);
+            let mut preview=Preview(app,arena,snap);
+            let text=frame(&mut preview,"arena",1280,false,1.)?;
+            assert!(text.contains("补位英雄") && text.contains("7 / 2 / 9") && !text.contains("重复英雄"),"{text}");
+            assert_eq!(squad_grid(1200,members as i32).0,2);
+            assert_eq!(squad_grid(650,members as i32).0,1);
+            app=preview.0;
+        }
         app.live = Some(game.clone());
         fn fixture() -> league_bridge::LiveSnapshot {
             league_bridge::LiveSnapshot {
@@ -2221,4 +2252,33 @@ impl Dashboard {
         retained.extend(Self::summarize(&self.db, selected.into_values()));
         cache.summary = retained;
     }
+}
+
+fn squad_grid(width:i32, members:i32)->(usize,i32) {
+    match members {
+        1 if width>=376 => (2,((width-32)/2).clamp(172,340)),
+        2 if width>=736 => (2,((width-48)/4).clamp(172,270)),
+        3 if width>=1060 => (2,((width-64)/6).clamp(166,270)),
+        n => (1,((width-8*n-4)/n).clamp(180,340)),
+    }
+}
+fn combat_summary(ui:&mut Ui,c:&league_bridge::LiveCombat) {
+        let mut parts = Vec::new();
+        if let Some(level) = c.level {
+            parts.push(format!("{level} 级"));
+        }
+        if c.kills.is_some() || c.deaths.is_some() || c.assists.is_some() {
+            parts.push(
+                [c.kills, c.deaths, c.assists]
+                    .map(|v| v.map_or_else(|| "—".into(), |n| n.to_string()))
+                    .join(" / "),
+            );
+        }
+        if !parts.is_empty() {
+            let accent = ui.theme().accent;
+            ui.text(format!("本局   {}", parts.join("    ")))
+                .text_size(13)
+                .font_semibold()
+                .text_color(accent);
+        }
 }

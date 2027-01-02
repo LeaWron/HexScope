@@ -287,6 +287,14 @@ pub(super) fn parse_live(
     select: bool,
     me: Option<&Value>,
 ) -> (MatchRecord, Vec<LiveSeat>) {
+    if !select {
+        return parse_prepared(region, &recovery::prepare(v, region, None), false, me);
+    }
+    parse_prepared(region, v, true, me)
+}
+
+pub(super) fn parse_prepared(region: &str, v: &Value, select: bool, me: Option<&Value>)
+    -> (MatchRecord, Vec<LiveSeat>) {
     let mut seats = Vec::new();
     let data = if select { v } else { &v["gameData"] };
     let mut live = MatchRecord {
@@ -378,9 +386,7 @@ pub(super) fn parse_live(
     if relative {
         live.source = "relative".into();
     }
-    let dual = rows.len() == 2
-        && (matches!(live.queue_id, 400 | 420 | 430 | 440 | 450 | 490 | 700)
-            || pick::hex_display(live.queue_id));
+    let dual = rows.len() == 2 && recovery::dual(live.queue_id);
     // A lone reversed label on a numeric-only seat cannot authorize reassignment.
     let ambiguous_side = dual && !select && rows.iter().enumerate().any(|(i, side)| {
         teams[1-i].is_none() && teams[i] == Some(if i == 0 { 200 } else { 100 })

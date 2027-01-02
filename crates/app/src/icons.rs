@@ -480,6 +480,9 @@ impl Dashboard {
         size: i32,
         hero: Option<i64>,
     ) {
+        self.icon_with_path(band,ui,kind,id,size,hero,None)
+    }
+    pub(super) fn icon_with_path(&self,band:usize,ui:&mut Ui,kind:&'static str,id:i64,size:i32,hero:Option<i64>,path:Option<String>) {
         let key = format!("{kind}/{id}");
         let t = ui.theme();
         let a = self
@@ -549,7 +552,7 @@ impl Dashboard {
             } else {
                 tip
             };
-            ui.tooltip(&r, tip);
+            ui.tooltip(&r, path.map_or(tip, |v|v));
         } else {
             frame.children(draw);
         }

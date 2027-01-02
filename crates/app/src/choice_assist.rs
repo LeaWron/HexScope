@@ -1,7 +1,7 @@
 #[path = "choice_loadout.rs"]
 mod loadout;
 #[path = "choice_session.rs"]
-mod session;
+pub(crate) mod session;
 #[path = "choice_window.rs"]
 mod window;
 use super::{
@@ -126,6 +126,7 @@ impl Assist {
     }
     fn start(
         &mut self,
+        journal: Option<session::Journal>,
         network: Option<meta_data::DataNetwork>,
         me: String,
         band: usize,
@@ -157,6 +158,7 @@ impl Assist {
             .filter(|a| a.id > 0 && a.icon.starts_with("augment/") && belongs(a.id, &a.name))
             .cloned()
             .collect();
+        if let Some(journal) = journal { job.session.lock().unwrap().restore_track(journal,&names); }
         job.session.lock().unwrap().prepare_search(&names, h);
         if names.assets.is_empty() {
             self.status = "缺少可用词典或统计，请同步数据";
@@ -739,7 +741,14 @@ impl Dashboard {
             h.id,
             m.game_id,
         );
+        let journal = if m.game_id > 0 && !self.account.is_empty() && !m.platform_id.is_empty() {
+            match session::Journal::open(&self.path,m,&self.account,h.id,self.augment_tracks.clone()) {
+                Ok(j) => Some(j),
+                Err(e) => { self.status = format!("读取质变记录失败：{e}"); None }
+            }
+        } else { None };
         self.assist.start(
+            journal,
             self.network.saved.clone(),
             self.connected.as_ref().unwrap().name.clone(),
             self.band,

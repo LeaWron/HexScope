@@ -213,7 +213,7 @@ impl Cache {
     }
 }
 // League endpoints use the platform host. SUMMARY uses a regional cluster.
-fn league_host(platform: &str) -> Option<String> {
+pub(super) fn league_host(platform: &str) -> Option<String> {
     let code = platform.trim().to_ascii_uppercase();
     let shard = match riot_code(&code) {
         "NA1" => "na", "BR1" => "br", "LA1" => "lan", "LA2" => "las",
@@ -232,14 +232,21 @@ fn rank_uses_platform_route() {
     assert_eq!(league_host("TW2").as_deref(),Some("https://tw2-red.lol.sgp.pvp.net"));
     assert_eq!(league_host("unknown"),None);
 }
-fn regional_rank(s: &SessionCache, uid: &str) -> Result<Value> {
+pub(super) fn regional_rank(client: &SgpClient, uid: &str) -> Result<Value> {
+    let s = &client.session;
     if s.expires_at <= now() || s.sgp_token.is_empty()
         || !roster::ordinary_id(uid)
     { return Err("段位会话不可用".into()); }
+    #[cfg(not(test))]
     let host = league_host(&s.platform_id).ok_or("未知区服")?;
-    let client = SgpClient::new(s.clone())?;
-    let v: Value = client.http.get(format!("{host}/leagues-ledge/v2/rankedStats/puuid/{uid}"))
-        .timeout(Duration::from_secs(3)).bearer_auth(&s.sgp_token).send()?.error_for_status()?.json()?;
+    #[cfg(test)]
+    let host = client.base(&s.platform_id)?;
+    let response = client.http.get(format!("{host}/leagues-ledge/v2/rankedStats/puuid/{uid}"))
+        .timeout(Duration::from_secs(3)).bearer_auth(&s.sgp_token).send()?;
+    if response.status().as_u16() == 429 {
+        return Err(history::RetryAt(history::retry_at(&response)).into());
+    }
+    let v: Value = response.error_for_status()?.json()?;
     if !profile_source::local_region(&v, &s.platform_id) { return Err("段位区服不匹配".into()); }
     Ok(v)
 }
@@ -340,7 +347,7 @@ impl Loader {
                             && !s.sgp_token.is_empty() && sgp_base_url(&s.platform_id).is_some()) else { return local() };
                         routes::first(prefer, || {
                             if !current(&state.lock().unwrap()) { return Err("对局已变化".into()); }
-                            let row = regional_rank(s, &uid)?;
+                            let row = regional_rank(&SgpClient::new(s.clone())?, &uid)?;
                             if prefer && fields(&row, "RANKED_SOLO_5x5").is_none() { return Err("缺少段位".into()); }
                             Ok(row)
                         }, local)

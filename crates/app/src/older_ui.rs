@@ -26,6 +26,7 @@ struct Paging {
     #[cfg(test)]
     delivered: Option<(u64, std::result::Result<Batch, PageError>)>,
     pending: Option<OlderPage>,
+    refreshing: bool,
     scope: Option<(String, String, String, bool)>,
     displaced: Vec<MatchRecord>,
     temporary: std::collections::HashSet<GameKey>,
@@ -78,6 +79,7 @@ impl Paging {
         .into();
     }
     fn submission_failed(&mut self, e: PageError) {
+        self.refreshing = false;
         self.pending = None;
         if e == PageError::Busy {
             self.retry_after = Some(queue_retry());
@@ -107,6 +109,9 @@ impl Paging {
         {
             self.error(PageError::Invalid);
             return None;
+        }
+        if self.refreshing || self.cursor.as_ref().is_some_and(Cursor::last_refreshed) {
+            return Some(page);
         }
         self.stopped = page.end;
         self.note = if page.end {
@@ -326,16 +331,22 @@ impl Dashboard {
         {
             return;
         }
+        let refreshing = self.players.pages.refreshing
+            || self.players.pages.cursor.as_ref().is_some_and(Cursor::last_refreshed);
+        let stopped = self.players.pages.stopped;
         let Some(page) = self
             .players
             .pages
             .accept(&req, result, self.automation.archive)
         else {
+            self.players.pages.refreshing = false;
+            if refreshing { self.players.pages.stopped = stopped; }
             return;
         };
         let restore = self.archive_navigation();
+        self.players.pages.refreshing = false;
         let checked = page.next_offset.saturating_sub(self.players.pages.offset);
-        if checked == 0 && !page.end {
+        if !refreshing && checked == 0 && !page.end {
             self.players.pages.error(PageError::Repeated);
             return;
         }
@@ -356,6 +367,10 @@ impl Dashboard {
                 self.games.push(m);
                 added += 1;
             }
+        }
+        if refreshing {
+            if added > 0 { self.refresh_archive(restore); }
+            return;
         }
         self.details.take();
         self.live_details.take();
@@ -387,13 +402,6 @@ impl Dashboard {
     }
     fn older_button(&mut self, ui: &mut Ui) -> String {
         if self.selected.is_none() && !self.waiting_for_self() {
-            return String::new();
-        }
-        if !self.players.home.detail && !self.waiting_for_self()
-            && !self.games.iter().any(|g| {
-                self.focus(g).is_some_and(|j| history_visible(g, &g.participants[j]))
-            })
-        {
             return String::new();
         }
         let result = self.history_scope();
@@ -448,7 +456,7 @@ impl Dashboard {
             || loading
             || pages.stopped
             || !pages.available();
-        let selected_other = pages.scope.as_ref().is_some_and(|s| s.0 != s.2);
+        let selected_other = scope.as_ref().is_some_and(|s| s.0 != s.2);
         let auto = selected_other
             && (!pages.attempted
                 || (pages.waiting_session
@@ -457,9 +465,11 @@ impl Dashboard {
             && !disabled
             && self.players.lookup.history.is_none();
         let mut request = false;
+        let mut refresh = false;
+        let syncing = pages.refreshing || (!selected_other && self.worker.as_ref().is_some_and(|w| w.own_history_syncing()));
         ui.row().gap(8).items_center().children(|ui| {
             request = ui
-                .button(if loading {
+                .button(if loading && !pages.refreshing {
                     "加载中…"
                 } else {
                     "加载更早"
@@ -467,6 +477,9 @@ impl Dashboard {
                 .disabled(disabled)
                 .clicked()
                 && !disabled;
+            refresh = refresh_control(ui, syncing, reason.is_some() || secs > 0 || self.worker.is_none()
+                || selected_other && (loading || queued || !pages.available() || self.players.lookup.history.is_some()), false);
+            if syncing { ui.request_repaint_after(std::time::Duration::from_millis(250)); }
             if reason.is_some()
                 && (self.connected.is_none() || self.login.is_none())
                 && ui
@@ -480,7 +493,28 @@ impl Dashboard {
         let wait = (secs > 0 && !loading && !pages.stopped).then(|| countdown(ui, secs));
         let note = reason.as_deref().or(wait.as_deref()).unwrap_or(&pages.note);
         let note = note.to_owned();
-        if pages
+        if refresh {
+            if selected_other {
+                if let Some(req) = self.begin_older_page() {
+                    let pages = &mut self.players.pages;
+                    let wake = ui.waker();
+                    match pages.cursor.as_mut().unwrap().refresh_with_wake(req.serial, move || wake.wake()) {
+                        Ok(()) => pages.refreshing = true,
+                        Err(e) => {
+                            let stopped = pages.stopped;
+                            pages.pending = None;
+                            pages.error(e);
+                            pages.stopped = stopped;
+                        }
+                    }
+                }
+            } else if let Some(w) = &self.worker {
+                let wake = ui.waker();
+                w.on_history_ready(move || wake.wake());
+                w.refresh_own_history();
+                ui.request_repaint();
+            }
+        } else if pages
             .retry_after
             .is_some_and(|t| t <= std::time::Instant::now())
             && reason.is_none()
@@ -1636,4 +1670,43 @@ fn temporary_page_remake_is_not_a_defeat() {
     let rows = Records::new(cache.borrow()).with_pages(&pages);
     assert_eq!(history_result(&rows, &game, &p), (None, true));
     assert_eq!(rows.win(&p), None);
+}
+
+#[test]
+fn stopped_refresh_preserves_archive_navigation() -> Result<()> {
+    let mut app = manual_selection_fixture()?;
+    let old = app.games[0].clone();
+    let mut new = old.clone();
+    new.game_creation += 10000;
+    new.game_id += 10000;
+    app.players.pages.stopped = true;
+    app.players.pages.offset = 40;
+    for records in [vec![], vec![new.clone()]] {
+        let req = app.begin_older_page().unwrap();
+        app.players.pages.refreshing = true;
+        app.complete_batch(req.serial, Ok(Batch {
+            next_offset: 40 + records.len(),
+            details: Default::default(), records, end: false, archived: false,
+        }));
+        assert!(app.players.pages.stopped && !app.players.pages.refreshing);
+        assert_eq!(app.games[app.index].game_id, old.game_id);
+    }
+    assert_eq!(app.games.len(), 2);
+    assert_eq!(app.players.pages.offset, 41);
+    assert_eq!(app.games[0].game_id, new.game_id);
+    app.selected = Some(app.account.clone());
+    app.players.home.cards.expanded = Some(old.game_id);
+    let mut rows = Details::new();
+    rows.entry("previous".into()).or_default();
+    app.details.replace(Some((String::new(),0,rows)));
+    let mut own = new.clone();
+    own.game_id += 1;
+    own.game_creation += 1;
+    app.apply_events([BridgeEvent::Archived(own.clone()),BridgeEvent::Archived(own.clone())]);
+    assert_eq!(app.games.len(),3);
+    assert!(app.details.borrow().as_ref().unwrap().2.contains_key("previous"));
+    assert_eq!(app.players.home.cards.expanded,Some(old.game_id));
+    assert_eq!(app.games[0].game_id,own.game_id);
+    assert_eq!(app.games[app.index].game_id,old.game_id);
+    Ok(())
 }

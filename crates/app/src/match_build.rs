@@ -131,6 +131,7 @@ impl Dashboard {
                     }
                 }
             });
+            self.transform_rows(ui,m,p);
             if let Some(ids) = state.perks.get(&p.puuid).filter(|v| !v.is_empty()) {
                 ui.text(format!("符文  {}", self.names("rune", ids)))
                     .muted();

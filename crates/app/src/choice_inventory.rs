@@ -22,7 +22,7 @@ pub(super) enum Failure {
     Rewind,
     Invalid(&'static str),
 }
-type Reply = Result<Snapshot, Failure>;
+type Reply = Result<inventory::TrackedSnapshot, Failure>;
 // The bridge exposes transport errors only as display strings. Keep the
 // transport boundary typed here and delegate identity and equipment to parse.
 use reqwest::{Certificate, blocking::Client, redirect::Policy};
@@ -62,7 +62,7 @@ fn fetch(http: Option<&Client>, me: &str, names: &[&str]) -> Reply {
         return Err(Failure::Invalid("装备数据不完整"));
     }
     let value = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid("装备数据不完整"))?;
-    inventory::parse(&value, me, names).map_err(Failure::Invalid)
+    inventory::parse_with_augments(&value, me, names).map_err(Failure::Invalid)
 }
 
 #[derive(Default)]
@@ -150,7 +150,7 @@ impl Inventory {
             ),
         )
     }
-    pub(super) fn finish(&mut self, epoch: u64, start: Instant, result: Reply) {
+    pub(super) fn finish(&mut self, epoch: u64, start: Instant, result: Result<Snapshot, Failure>) {
         if self.epoch != epoch {
             return;
         }
@@ -203,7 +203,7 @@ pub(super) struct Poll {
     reader: Option<Client>,
 }
 impl Poll {
-    pub(super) fn tick(&mut self, job: &Weak<Job>, title: &str, w: Option<Window>) {
+    pub(super) fn tick(&mut self, job: &Weak<Job>, title: &str, w: Option<Window>, d: &MetaSnapshot) {
         let Some(active) = job.upgrade().filter(|j| j.current()) else {
             return;
         };
@@ -216,9 +216,15 @@ impl Poll {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(_) => Err(Failure::Offline),
             };
-            inv.finish(*epoch, *start, result);
+            let mut ids = None;
+            inv.finish(*epoch, *start, result.map(|v| { ids = v.augments; v.snapshot }));
+            if inv.observed.as_ref().is_some_and(|(at,_)| at == start)
+                && let Some(ids) = ids {
+                s.sync_held(d,ids);
+            }
             self.pending = None;
         }
+        let inv = &mut s.inventory;
         let Some(win) = w else { return };
         if inv.next.is_some_and(|t| Instant::now() < t) {
             return;

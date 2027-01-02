@@ -1,4 +1,5 @@
 include!("player_tabs.rs");
+include!("choice_review.rs");
 include!("match_timeline.rs");
 include!("match_build.rs");
 include!("match_events.rs");
@@ -70,7 +71,7 @@ use ParticipantRecord as P;
 fn kda(p: &P) -> f64 {
     (p.kills + p.assists) as f64 / p.deaths.max(1) as f64
 }
-// The archive event clears Dashboard.details. Keep only summary columns across frames.
+// Keep only summary columns across frames.
 include!("match_team.rs");
 type ResultsByPlayer = std::collections::HashMap<String, core_model::ParticipantResult>;
 struct Records<'a>(std::cell::Ref<'a, Details>, Option<&'a ResultsByPlayer>, Option<&'a ResultsByPlayer>);
@@ -170,11 +171,15 @@ fn team_label(m: &MatchRecord, team: i64) -> String {
     } else {
         format!("队伍 {team}")
     };
-    let mut places = m.participants.iter().filter(|p| p.team_id == team)
-        .filter_map(|p| p.placement).filter(|&n| n > 0);
-    if let Some(n) = places.next() && places.all(|v| v == n) {
+    if let Some(n) = team_place(m, team) {
         format!("{label} · 第 {n} 名")
     } else { label }
+}
+fn team_place(m: &MatchRecord, team: i64) -> Option<i64> {
+    let mut places = m.participants.iter().filter(|p| p.team_id == team)
+        .filter_map(|p| p.placement).filter(|&n| n > 0);
+    let first = places.next()?;
+    places.all(|v| v == first).then_some(first.into())
 }
 fn standard_sides(m: &MatchRecord) -> bool {
     [100, 200].iter().all(|&id| m.participants.iter().any(|p| p.team_id == id))
@@ -189,6 +194,11 @@ fn outcome_bg(t: &Theme, win: Option<bool>, mine: bool) -> Color {
 }
 impl Records<'_> {
     fn outcome(&self, m: &MatchRecord, team: i64) -> Option<bool> {
+        if !standard_sides(m) {
+            let mut members = m.participants.iter().filter(|p| p.team_id == team);
+            let won = self.win(members.next()?)?;
+            return members.all(|p| self.win(p) == Some(won)).then_some(won);
+        }
         if m.winning_team_id <= 0 || !m.participants.iter().any(|p| p.team_id == m.winning_team_id) {
             return None;
         }
@@ -740,6 +750,24 @@ impl Dashboard {
             });
         }
     }
+    pub(super) fn update_archived_details(&self, m: &MatchRecord) {
+        let mut full = self.details.borrow_mut();
+        let mut live = self.live_details.borrow_mut();
+        let in_live = core_model::same_platform(&live.platform, &m.platform_id)
+            && live.ids.binary_search(&m.game_id).is_ok();
+        if full.is_none() && !in_live { return; }
+        let summary = Self::summarize(&self.db, [m]);
+        let replace = |rows: &mut Details| {
+            rows.remove(&format!("start:{}", record_key(&m.platform_id, m.game_id, "")));
+            for p in &m.participants {
+                rows.remove(&participant_key(p));
+                rows.remove(&objective_key(m,p.team_id));
+            }
+            rows.extend(summary.clone());
+        };
+        if let Some((_,_,rows)) = full.as_mut() { replace(rows); }
+        if in_live { replace(&mut live.summary); }
+    }
     fn summarize<'a>(db: &Storage, games: impl IntoIterator<Item = &'a MatchRecord>) -> Details {
         let mut summary = Details::new();
         for g in games.into_iter().filter(|g| g.platform_id != "DEMO") {
@@ -1077,19 +1105,14 @@ impl Dashboard {
                     ui.card().w(summary_width).px(14).py(12).gap(10).children(|ui| {
                         ui.row().items_center().gap(12).children(|ui| {
                             if is_me {chip(ui,"我",t.accent);}
-                            ui.text(match history_result(&records, m, p).0 {
-                                Some(true) => "胜利",
-                                Some(false) => "失败",
-                                None => neutral_result(records.result_of(p)),
-                            })
-                            .font_bold()
-                            .text_size(23)
-                            .line_height(34)
-                            .text_color(match history_result(&records, m, p).0 {
-                                Some(true) => t.success,
-                                Some(false) => t.danger,
-                                None => t.border,
-                            });
+                            let (label, color) = match history_result(&records, m, p).0 {
+                                Some(true) => (Some("胜利"), t.success),
+                                Some(false) => (Some("失败"), t.danger),
+                                None => (neutral_result(records.result_of(p)), t.border),
+                            };
+                            if let Some(label) = label {
+                                ui.text(label).font_bold().text_size(23).line_height(34).text_color(color);
+                            }
                             ui.column().gap(3).children(|ui| {
                                 ui.text(match_identity(m)).muted();
                                 let date = start_label(records.start(m), false);
@@ -1103,6 +1126,7 @@ impl Dashboard {
                                 self.asset_icon(ui, "augment", *id, 24, Some(p.champion_id));
                             }
                         });
+                        self.transform_rows(ui,m,p);
                         ui.row().w_fill().children(|ui| {
                             metric(ui, "K/D/A", records.score(p));
                             metric(ui, "KDA 比率", records.stats(&[p]).1);
@@ -1328,7 +1352,10 @@ impl Dashboard {
         let mut teams: Vec<_> = m.participants.iter().map(|p| p.team_id).collect();
         teams.sort_unstable();
         teams.dedup();
-        teams.sort_by_key(|&id| Some(id) != viewed.map(|p| p.team_id));
+        teams.sort_by_key(|&id| {
+            let place = team_place(m,id);
+            (Some(id) != viewed.map(|p| p.team_id), place.is_none(), place, id)
+        });
         teams
     }
     fn deep_table(
@@ -1371,7 +1398,7 @@ impl Dashboard {
                             ui.row().gap(5).items_center().children(|ui| {
                                 ui.text(team_label(m, p.team_id))
                                     .text_color(team_color(&t, p.team_id));
-                                if let Some(w) = win { result(ui, w); } else { ui.text(neutral_result(records.result_of(p))); }
+                                if let Some(w) = win { result(ui, w); } else if let Some(label) = neutral_result(records.result_of(p)) { ui.text(label); }
                             });
                         }
                         if !badges.0.is_empty() {
@@ -1644,8 +1671,10 @@ impl Dashboard {
                 .bg(side.alpha(0.10)).text_size(13).children(|ui| {
                     if let Some(w) = win {
                         result(ui, w);
-                    } else {
-                        ui.text(m.participants.iter().find(|p| p.team_id == team).map_or("未知", |p| neutral_result(records.result_of(p)))).muted();
+                    } else if let Some(p) = m.participants.iter().find(|p| p.team_id == team)
+                        && let Some(label) = neutral_result(records.result_of(p))
+                    {
+                        ui.text(label).muted();
                     }
                     ui.text(team_label(m, team)).font_bold().text_color(side);
                     let sum = |key: &str, f: fn(&P) -> i64| {
@@ -1882,6 +1911,7 @@ impl Dashboard {
                             }
                         }
                     });
+                if tab == 0 { self.transform_rows(ui,m,p); }
             }
         });
     }
@@ -3898,6 +3928,11 @@ fn match_review_scroll() -> Result<()> {
     assert_eq!(records.outcome(&m, 100), None);
     m.winning_team_id = 100;
     m.participants[0].team_id = 300;
+    assert_eq!(records.outcome(&m, 100), Some(false));
+    assert_eq!(records.outcome(&m, 400), None);
+    let mut conflict = m.participants.iter().find(|p| p.team_id == 100).unwrap().clone();
+    conflict.win = true;
+    m.participants.push(conflict);
     assert_eq!(records.outcome(&m, 100), None);
     Ok(())
 }

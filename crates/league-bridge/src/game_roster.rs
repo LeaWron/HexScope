@@ -87,6 +87,16 @@ pub(super) fn snapshot(st: &history::State) -> Vec<InGamePlayer> {
         .unwrap_or_default()
 }
 
+pub(super) fn missing(st: &history::State) -> Vec<MissingLivePlayer> {
+    let Some(v) = st.panel.view.as_ref().filter(|v| current(st, v)
+        && v.result.as_ref().is_some_and(|(t,_)| t.elapsed() < LEASE)) else { return Vec::new() };
+    let Some((_,m,_)) = &st.roster_view else { return Vec::new() };
+    if !recovery::short(m) || combat::join(st, &v.combat, v.started, &v.key.blocked).is_none() {
+        return Vec::new();
+    }
+    combat::missing(m, &v.combat)
+}
+
 pub(super) fn combat_snapshot(
     st: &history::State,
 ) -> Vec<std::result::Result<LiveCombat, CombatGap>> {
@@ -156,6 +166,13 @@ pub(super) fn feed_key(
 ) -> Option<Key> {
     let (f, m, seats) = st.roster_view.as_ref()?;
     let (name, tag) = public_name(me, true);
+    let prepared;
+    let game = if ["teamOne", "teamTwo"].iter().map(|k|
+        game["gameData"][*k].as_array().map_or(0, Vec::len)
+    ).sum::<usize>() < m.participants.len() {
+        prepared = recovery::prepare(game, &s.platform_id, Some((st, &s.puuid)));
+        prepared.as_ref()
+    } else { game };
     let data = &game["gameData"];
     if phase != "InProgress"
         || *f != frame
@@ -214,7 +231,7 @@ pub(super) fn feed_key(
     {
         return None;
     }
-    let raw = roster::parse_live(&s.platform_id, game, false, Some(me));
+    let raw = roster::parse_prepared(&s.platform_id, game, false, Some(me));
     Some(Key {
         candidates: roster::candidates(game, &raw.0, &raw.1, me),
         raw,
@@ -513,6 +530,43 @@ mod tests {
         me["riotId"] = Value::Null;
         me["tagLine"] = Value::Null;
         assert!(feed_key(&st, f, true, "InProgress", &me, &s, &game).is_none());
+    }
+    #[test]
+    fn missing_player_feed_and_recovered_combat() {
+        let (mut st, me, s, mut game) = fixture();
+        let d = &mut game["gameData"];
+        d["queueId"] = json!(2400);
+        d["teamOne"].as_array_mut().unwrap().pop();
+        for (i,key) in ["teamOne","teamTwo"].iter().enumerate() {
+            for (j,p) in d[*key].as_array_mut().unwrap().iter_mut().enumerate() {
+                let n = i*5+j+1;
+                if n != 1 { *p = json!({"puuid":format!("user{n}"),"gameName":format!("Player{n}"),"championId":n}); }
+            }
+        }
+        let feed = json!({"gameData":{"gameTime":42},"activePlayer":{"riotId":"Example#TEST"},
+            "allPlayers":[{"team":"ORDER","riotId":"Example#TEST","championName":"安妮","level":4,"isBot":false},
+            {"team":"ORDER","riotId":"Player5#ABC","championName":"赵信","level":7,"isBot":false}]});
+        for size in [9,10] {
+            if size == 10 {
+                game["gameData"]["playerChampionSelections"] = json!([{"puuid":"user5","championId":5}]);
+            }
+            let (m,seats) = roster::parse_live("HN1",&game,false,Some(&me));
+            assert_eq!(m.participants.len(),size);
+            st.scope = Some(scope(&s.puuid,&m));
+            let frame = st.publish_roster(&m,seats);
+            let key = feed_key(&st,frame,true,"InProgress",&me,&s,&game).unwrap();
+            assert_eq!(key.blocked,vec![false;size]);
+            if size == 9 { assert!(!key.names); }
+            st.panel.next = None;
+            let (stamp,_) = begin(&mut st,Some(key)).unwrap();
+            let parsed = game_names::decode_feed(feed.to_string().as_bytes(),"Example#TEST",false);
+            finish(&mut st,stamp,Instant::now(),parsed);
+            if size == 9 { assert_eq!(missing(&st)[0].champion_id,5); }
+            else {
+                assert!(missing(&st).is_empty());
+                assert_eq!(combat_snapshot(&st)[4].as_ref().unwrap().level,Some(7));
+            }
+        }
     }
     #[test]
     fn panel_gate() {

@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::HashSet;
 type Outcome<T> = std::result::Result<T, Error>;
-const SIZE: usize = 20;
+pub(super) const SIZE: usize = 20;
 pub const RECENT_SIZE: usize = 50;
 #[derive(Clone)]
 pub(super) struct Recent {
@@ -73,6 +73,7 @@ pub(super) enum Work {
     Preview(player_search::Preview),
     Session(mpsc::Sender<std::result::Result<Option<SessionCache>, ReadSource>>),
     Auto(history::Job),
+    Sync(history::Job),
     Lookup(player_search::Summary),
     Page(Request),
     Timeline(timeline::Request),
@@ -177,6 +178,11 @@ impl Target {
     }
 }
 pub struct Cursor {
+    // Keep successful pages separate from the committed cursor until overlap.
+    staged: Option<Page>,
+    refresh_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    refreshing: bool,
+    last_refreshed: bool,
     target: Target,
     state: history::Shared,
     queue: std::sync::Weak<mpsc::SyncSender<Work>>,
@@ -294,6 +300,10 @@ impl BridgeWorker {
         }
         target.check(&state)?;
         Ok(Cursor {
+            staged: None,
+            refresh_wake: None,
+            refreshing: false,
+            last_refreshed: false,
             target,
             state: self.state.clone(),
             queue: Arc::downgrade(self.commands.pages.as_ref().ok_or(Error::Unavailable)?),
@@ -368,14 +378,14 @@ impl Cursor {
         self.queue.strong_count() > 0 && self.target.check(&self.state.lock().unwrap()).is_ok()
     }
     pub fn request(&mut self, id: u64) -> Outcome<()> {
-        self.enqueue(id, RECENT_SIZE, None)
+        self.enqueue(false, id, RECENT_SIZE, None)
     }
     pub fn request_with_wake(
         &mut self,
         id: u64,
         wake: impl FnOnce() + Send + 'static,
     ) -> Outcome<()> {
-        self.enqueue(id, RECENT_SIZE, Some(Box::new(wake)))
+        self.enqueue(false, id, RECENT_SIZE, Some(Box::new(wake)))
     }
     pub fn request_recent(
         &mut self,
@@ -385,10 +395,19 @@ impl Cursor {
         if missing == 0 || !self.target.visible || self.target.manual {
             return Err(Error::Invalid);
         }
-        self.enqueue(0, missing.min(RECENT_SIZE), Some(Box::new(wake)))
+        self.enqueue(false, 0, missing.min(RECENT_SIZE), Some(Box::new(wake)))
+    }
+    pub fn last_refreshed(&self) -> bool { self.last_refreshed }
+    pub fn refresh_with_wake(&mut self, serial: u64, wake: impl Fn() + Send + Sync + 'static) -> Outcome<()> {
+        let wake = Arc::new(wake);
+        let callback = wake.clone();
+        self.enqueue(true, serial, SIZE, Some(Box::new(move || callback())))?;
+        self.refresh_wake = Some(wake);
+        Ok(())
     }
     fn enqueue(
         &mut self,
+        refresh: bool,
         id: u64,
         count: usize,
         wake: Option<Box<dyn FnOnce() + Send>>,
@@ -407,18 +426,23 @@ impl Cursor {
         {
             return Err(Error::Busy);
         }
-        if self.repeated {
+        let refresh = refresh || self.staged.is_some();
+        if refresh && self.target.connection != state.connection {
+            return Err(Error::Stale);
+        }
+        if !refresh && self.repeated {
             return Err(Error::Repeated);
         }
-        if self.end {
+        if !refresh && self.end {
             return Err(Error::End);
         }
         let (tx, rx) = mpsc::channel();
         let pages = self.queue.upgrade().ok_or(Error::Unavailable)?;
         let request = Request {
+            refresh,
             count: if auto { count } else { SIZE },
             target: self.target.clone(),
-            offset: self.offset,
+            offset: if refresh { self.staged.as_ref().map_or(0, |p| p.next_offset) } else { self.offset },
             parallel,
             wake,
             tx,
@@ -426,7 +450,7 @@ impl Cursor {
         let t = &self.target;
         if t.visible
             && t.manual
-            && self.offset == 0
+            && !refresh && self.offset == 0
             && let Some(flight) = state.flights.get(&t.player)
             && flight.matches(t, &state)
         {
@@ -449,6 +473,7 @@ impl Cursor {
             state.paging += 1;
         }
         self.revision = state.session_revision;
+        self.refreshing = refresh;
         self.pending = Some((id, rx));
         Ok(())
     }
@@ -461,21 +486,65 @@ impl Cursor {
             _ => Err(Error::Unavailable),
         };
         self.pending = None;
-        let check = self.target.check(&self.state.lock().unwrap());
-        Some((
-            id,
-            check.and(result).and_then(|mut page| {
-                let ids: Vec<_> = page.records.iter().map(|m| m.game_id).collect();
-                page.records.retain(|m| self.seen.insert(m.game_id));
-                if !ids.is_empty() && !self.batches.insert(ids) {
-                    self.repeated = true;
-                    return Err(Error::Repeated);
+        self.last_refreshed = self.refreshing;
+        let check = {
+            let state = self.state.lock().unwrap();
+            if self.refreshing && self.target.connection != state.connection {
+                Err(Error::Stale)
+            } else {
+                self.target.check(&state)
+            }
+        };
+        let mut page = match check.and(result) {
+            Ok(page) => page,
+            Err(e) => return Some((id, Err(e))),
+        };
+        let ids: Vec<_> = page.records.iter().map(|m| m.game_id).collect();
+        if self.refreshing {
+            let had_prior = !self.seen.is_empty();
+            let start = self.staged.as_ref().map_or(0, |p| p.next_offset);
+            let overlap = ids.iter().any(|id| self.seen.contains(id));
+            if let Some(mut prior) = self.staged.take() {
+                if prior.archived != page.archived {
+                    return Some((id, Err(Error::Stale)));
                 }
+                if !ids.is_empty() && ids.iter().all(|id| prior.details.contains_key(id)) {
+                    self.staged = Some(prior);
+                    return Some((id, Err(Error::Repeated)));
+                }
+                prior.records.append(&mut page.records);
+                prior.details.append(&mut page.details);
+                prior.next_offset = page.next_offset;
+                prior.end = page.end;
+                page = prior;
+            }
+            if had_prior && !overlap && !page.end && page.next_offset > start {
+                self.staged = Some(page);
+                let wake = self.refresh_wake.clone();
+                return self.enqueue(true, id, SIZE, Some(Box::new(move || {
+                    if let Some(wake) = wake { wake(); }
+                }))).err().map(|e| (id, Err(e)));
+            }
+            self.refresh_wake = None;
+            page.records.retain(|m| self.seen.insert(m.game_id));
+            if !had_prior || !overlap && page.end {
                 self.offset = page.next_offset;
                 self.end = page.end;
-                Ok(page)
-            }),
-        ))
+            } else {
+                self.offset += page.records.len();
+            }
+            page.next_offset = self.offset;
+            page.end = self.end;
+            return Some((id, Ok(page)));
+        }
+        if !ids.is_empty() && !self.batches.insert(ids) {
+            self.repeated = true;
+            return Some((id, Err(Error::Repeated)));
+        }
+        page.records.retain(|m| self.seen.insert(m.game_id));
+        self.offset = page.next_offset;
+        self.end = page.end;
+        Some((id, Ok(page)))
     }
 }
 pub(super) fn checked_match(region: &str, player: &str, raw: &[u8]) -> Outcome<MatchRecord> {
@@ -566,6 +635,7 @@ impl Flight {
     }
 }
 pub(super) struct Request {
+    refresh: bool,
     count: usize,
     parallel: bool,
     wake: Option<Box<dyn FnOnce() + Send>>,
@@ -582,6 +652,10 @@ impl Request {
         let s = db
             .load_valid_session_cache(now())
             .map_err(|_| Error::Storage)?
+            .or_else(|| (self.refresh && state.lock().unwrap().privacy.current().is_some()).then(|| SessionCache {
+                puuid: self.target.owner.clone(), platform_id: self.target.region.clone(),
+                expires_at: i64::MAX, ..Default::default()
+            }))
             .ok_or(Error::SessionMissing)?;
         if s.puuid != self.target.owner
             || !player_search::same_platform(&s.platform_id, &self.target.region)
@@ -673,7 +747,35 @@ impl Request {
             }
             self.target.dispatched.store(true, Ordering::Release);
         }
-        let mut response = client.fetch_range(&self.target.player, self.offset, self.count);
+        let local_count = std::cell::Cell::new(None);
+        let fetch = |client: &SgpClient| {
+            let regional = || {
+                local_count.set(None);
+                if client.session.sgp_token.is_empty() { return Err("missing session".into()); }
+                client.fetch_range(&self.target.player, self.offset, self.count)
+            };
+            let (local, prefer) = {
+                let st = state.lock().unwrap();
+                (st.privacy.current().cloned(), st.prefer_sgp)
+            };
+            if self.refresh && let Some(c) = local {
+                return routes::first(prefer, regional, || {
+                    let st = state.lock().unwrap();
+                    if self.target.check(&st).is_err() || st.cooling_down()
+                        || st.search.retry.is_some_and(|t| t > std::time::Instant::now()) {
+                        return Err("战绩暂不可用".into());
+                    }
+                    drop(st);
+                    let (games, end, count) = player_search::local_range_with_count(
+                        &c, &self.target.player, &self.target.region, self.offset, SIZE, false,
+                    )?;
+                    local_count.set(Some(count));
+                    Ok((games, end))
+                });
+            }
+            regional()
+        };
+        let mut response = fetch(&client);
         if self.target.visible && response.is_ok()
             && let Ok((fresh, _)) = self.session(db, state)
             && fresh.sgp_token != client.session.sgp_token
@@ -685,7 +787,7 @@ impl Request {
                     if state.lock().unwrap().cooling_down() {
                         Err(history::RetryAt(std::time::Instant::now()).into())
                     } else {
-                        client.fetch_range(&self.target.player, self.offset, self.count)
+                        fetch(&client)
                     }
                 }
                 Err(e) => Err(e),
@@ -736,7 +838,11 @@ impl Request {
             }
         }
         let (games, end) = response?;
-        let (page, accepted) = self.decode_with_raw(&games, archive, end)?;
+        let (mut page, accepted) = self.decode_with_raw(&games, archive, end)?;
+        if let Some(count) = local_count.get() {
+            page.next_offset = self.offset.checked_add(count).ok_or(Error::Invalid)?;
+            for game in &mut page.records { game.source = "lcu".into(); }
+        }
         let (current, archive_now) = self.session(db, state)?;
         if now() >= expires { return Err(Error::LoginExpired); }
         if archive_now != archive || current.sgp_token != client.session.sgp_token {
@@ -1264,6 +1370,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn refresh_bridges_all_new_pages() {
+        for ended in [false, true] {
+            for added in [0usize, 1, 20, 21, 41] {
+                let (w, rx) = fixture();
+                let mut c = w.older_history("me", "HN1", "p").unwrap();
+                c.seen.extend(21..=60);
+                c.offset = 40;
+                c.end = ended;
+                c.refresh_with_wake(13, || {}).unwrap();
+                for start in (0..=added).step_by(20) {
+                    let high = (60 + added - start) as i64;
+                    reply(&w, &rx, start, high-19..high+1, None);
+                    if start + 20 <= added {
+                        assert!(c.poll().is_none());
+                    }
+                }
+                let page = c.poll().unwrap().1.unwrap();
+                assert_eq!((page.records.len(), page.next_offset, page.end), (added, 40+added, ended));
+                assert!((21..=60+added as i64).all(|id| c.seen.contains(&id)));
+                if !ended {
+                    c.request(14).unwrap();
+                    reply(&w, &rx, 40+added, 1..21, Some(60+added));
+                    assert_eq!(c.poll().unwrap().1.unwrap().records.len(), 20);
+                }
+            }
+        }
+    }
+    #[test]
+    fn gap_retry_and_scope_loss() {
+        for case in 0..3 {
+            let (w, rx) = fixture();
+            let mut c = w.older_history("me", "HN1", "p").unwrap();
+            c.seen.extend(1..=40);
+            c.offset = 40;
+            c.end = true;
+            c.refresh_with_wake(13, || {}).unwrap();
+            reply(&w, &rx, 0, 42..62, None);
+            assert!(c.poll().is_none());
+            if case == 0 {
+                let Work::Page(req) = rx.try_recv().unwrap() else { panic!() };
+                w.state.lock().unwrap().summary_retry = Some(std::time::Instant::now()+std::time::Duration::from_secs(60));
+                req.finish(Err(Error::RateLimited), &w.state);
+                assert_eq!(c.poll().unwrap().1.unwrap_err(), Error::RateLimited);
+                assert_eq!(c.refresh_with_wake(14, || {}), Err(Error::RateLimited));
+                assert_eq!((c.offset, c.seen.len()), (40, 40));
+                w.state.lock().unwrap().summary_retry = None;
+                c.refresh_with_wake(15, || {}).unwrap();
+                reply(&w, &rx, 20, 22..42, None);
+                assert_eq!(c.poll().unwrap().1.unwrap().records.len(), 21);
+                assert_eq!((c.offset, c.seen.len()), (61, 61));
+            } else {
+                w.state.lock().unwrap().owner = (case == 1).then(|| ("other".into(), "HN1".into()));
+                reply(&w, &rx, 20, 22..42, None);
+                assert!(c.poll().unwrap().1.is_err());
+                assert_eq!((c.offset, c.seen.len()), (40, 40));
+            }
+        }
+    }
+    #[test]
     fn offsets_and_overlap() {
         let (w, rx) = fixture();
         let mut c = w.older_history("me", "HN1", "p").unwrap();
@@ -1289,6 +1454,14 @@ pub(crate) mod tests {
             (2, 23, true)
         );
         assert_eq!(c.request(12), Err(Error::End));
+        for added in [2, 0] {
+            c.refresh_with_wake(13, || {}).unwrap();
+            reply(&w, &rx, 0, 5..25, None);
+            let page = c.poll().unwrap().1.unwrap();
+            assert!(c.last_refreshed() && page.end);
+            assert_eq!((page.records.len(), page.next_offset, c.seen.len()), (added, 25, 24));
+            assert_eq!(c.batches.len(), 2);
+        }
     }
     #[test]
     fn selected_alias_requires_matching_session_and_owner() -> Result<()> {

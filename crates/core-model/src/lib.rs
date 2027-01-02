@@ -574,3 +574,6 @@ fn public_name_formats() {
     assert_eq!(riot_id(" ", "00123"), "");
 }
 pub mod timeline;
+
+mod augment_track;
+pub use augment_track::*;

@@ -180,7 +180,22 @@ fn lookup_error(e: lookup::Error) -> &'static str {
         Unavailable => "客户端服务不可用，请稍后重试",
     }
 }
+fn refresh_control(ui:&mut Ui, syncing:bool, blocked:bool, ended:bool) -> bool {
+    let clicked = ui.button(if syncing { "刷新中…" } else { "刷新" })
+        .disabled(syncing || blocked).clicked();
+    if ended { ui.text("已到末页").muted(); }
+    clicked
+}
 impl Lookup {
+    fn merge_refresh(&mut self, mut games: Vec<MatchRecord>) {
+        let mut seen: std::collections::HashSet<_> = self.records.iter().map(|g| g.game_id).collect();
+        games.retain(|g| seen.insert(g.game_id));
+        if games.is_empty() { return; }
+        let expanded = self.expanded.and_then(|i| self.records.get(i)).map(|g| g.game_id);
+        self.records.extend(games);
+        self.records.sort_by_key(|g| std::cmp::Reverse((g.game_creation,g.game_id)));
+        self.expanded = expanded.and_then(|id| self.records.iter().position(|g| g.game_id == id));
+    }
     fn append_page(&mut self, mut games: Vec<MatchRecord>) {
         let key = |m: &MatchRecord| (m.game_creation, m.game_id);
         if games.is_empty() { return; }
@@ -273,11 +288,18 @@ impl Lookup {
                         ""
                     };
                     // The visible offset belongs to the filtered list, never the raw batch.
-                    self.append_page(games);
+                    if self.history.as_ref().is_some_and(|h| h.last_refreshed()) {
+                        self.merge_refresh(games);
+                    } else { self.append_page(games); }
                 }
             }
         }
         if let Some(job) = &mut self.history {
+            if job.last_refreshed() && let Some(hit) = &mut self.chosen {
+                let mut profile = job.profile().clone();
+                profile.level = job.header_level().and_then(|v| v.try_into().ok()).or(profile.level);
+                hit.online = Some(profile);
+            }
             while let Some((id, reply)) = job.poll_game_detail(&mut self.records) {
                 match reply {
                     Ok(()) => (),
@@ -769,9 +791,14 @@ impl Dashboard {
                 if queued {
                     ui.request_repaint_after(std::time::Duration::from_millis(100));
                 }
-                if l.history.as_ref().is_some_and(|job| job.ended()) {
-                    ui.text("已到末页").muted();
-                } else if !pending && !back && (l.history.is_some() || l.retryable) {
+                let refreshing = l.history.as_ref().is_some_and(|j| j.refreshing());
+                let ended = l.history.as_ref().is_some_and(|job| job.ended());
+                let refresh = refresh_control(ui, refreshing,
+                    pending || queued || secs > 0 || back || (l.history.is_none() && !l.retryable), ended);
+                if refresh && let Some(job) = &mut l.history {
+                    if let Err(e) = job.refresh() { l.history_error(e); }
+                    ui.request_repaint();
+                } else if !ended && !pending && !back && (l.history.is_some() || l.retryable) {
                     let clicked = ui
                         .button(if l.message.is_empty() {
                             "加载更早"
@@ -782,7 +809,7 @@ impl Dashboard {
                         .clicked();
                     if secs == 0
                         && (l.records.is_empty() && l.message.is_empty() && !queued && l.history.is_some()
-                            || clicked && !queued
+                            || (clicked || refresh) && !queued
                             || l.reconnect && self.sidebar_verified && self.worker.as_ref()
                                 .is_some_and(|w| w.player_connection_ready(&self.account, &h.region))
                             || l.retry_after
@@ -1342,6 +1369,20 @@ fn edge_duplicate_lookup_keeps_pending_request() -> Result<()> {
 }
 
 #[test]
+fn refresh_preserves_loaded_pages() {
+    let row = |game_id| MatchRecord { game_id, game_creation: game_id * 1000, ..Default::default() };
+    let mut l=Lookup{records:(1..=60).rev().map(row).collect(),expanded:Some(42),offset:40,..Default::default()};
+    l.records[42].queue_id=1700;
+    l.detail_errors.insert(18,"重试");
+    l.merge_refresh(vec![]);
+    assert_eq!((l.records.len(),l.expanded,l.offset),(60,Some(42),40));
+    l.merge_refresh([61,62,61,18].map(row).into());
+    assert!(l.records.iter().map(|m|m.game_id).eq((1..=62).rev()));
+    assert_eq!((l.expanded,l.offset,l.records[44].queue_id),(Some(44),40,1700));
+    assert_eq!(l.detail_errors[&18],"重试");
+}
+
+#[test]
 fn live_page_fills_gap_before_expanded_match() {
     let mut lookup = Lookup { live_origin: Some(("owner".into(), 51)), ..Default::default() };
     let row = |game_id| MatchRecord { game_id, game_creation: game_id * 1000, ..Default::default() };
@@ -1477,5 +1518,38 @@ fn search_grid_and_previews() -> Result<()> {
     assert!(hidden.last_game_date.is_none() && hidden.top_champions.is_empty());
     app.apply_events([BridgeEvent::Account("other".into())]);
     assert!(app.players.previews.cards.is_empty() && app.players.previews.requested.is_empty());
+    Ok(())
+}
+
+#[test]
+fn refresh_control_at_end_and_own_sync() -> Result<()> {
+    struct Panel { syncing: bool, ended: bool }
+    impl App for Panel {
+        fn ui(&mut self, ui: &mut Ui) {
+            if refresh_control(ui, self.syncing, false, self.ended) {
+                self.syncing = true;
+            }
+        }
+    }
+    for ended in [true, false] {
+        let mut panel = Panel { syncing: false, ended };
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut buf = cpui::Offscreen::new(500., 250., 1.)?;
+        for _ in 0..3 { ctx.frame(&mut buf, &mut panel); }
+        let r = ctx.accessibility().nodes.iter().find_map(|(_, n)|
+            n.label().or(n.value()).filter(|&v| v == "刷新").and_then(|_| n.bounds())).unwrap();
+        ctx.input.pointer = Some((((r.x0+r.x1)/2.) as f32, ((r.y0+r.y1)/2.) as f32));
+        ctx.frame(&mut buf, &mut panel);
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(&mut buf, &mut panel);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        for _ in 0..3 { ctx.frame(&mut buf, &mut panel); }
+        let tree = ctx.accessibility();
+        let has = |text| tree.nodes.iter().any(|(_,n)| n.label().or(n.value()) == Some(text));
+        assert!(panel.syncing && has("刷新中…"));
+        assert_eq!(has("已到末页"), ended);
+    }
     Ok(())
 }

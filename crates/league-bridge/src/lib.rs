@@ -735,10 +735,15 @@ impl SgpClient {
         }
     }
 
+    fn sub_id(platform: &str) -> String {
+        core_model::cn_region(platform)
+            .unwrap_or_else(|| riot_code(&platform.trim().to_ascii_uppercase()).to_owned())
+            .trim_start_matches("TENCENT_").to_owned()
+    }
+
     pub(crate) fn summoners_by_puuids(&self, target_platform: &str, puuids: &[String]) -> Result<Vec<Value>> {
         let base = self.base(target_platform)?;
-        let region = core_model::cn_region(target_platform).ok_or("unsupported region")?;
-        let sub = region.trim_start_matches("TENCENT_");
+        let sub = Self::sub_id(target_platform);
         let url = format!("{base}/summoner-ledge/v1/regions/{sub}/summoners/puuids");
         let response = self.http.post(url).bearer_auth(&self.session.sgp_token).json(puuids).send()?;
         if response.status().as_u16() == 429 {
@@ -764,8 +769,7 @@ impl SgpClient {
 
     fn game_summary(&self, platform: &str, game: i64) -> Result<Box<serde_json::value::RawValue>> {
         let base = self.base(platform)?;
-        let region = core_model::cn_region(platform).ok_or("unsupported region")?;
-        let sub = region.trim_start_matches("TENCENT_");
+        let sub = Self::sub_id(platform);
         let url = format!("{base}/match-history-query/v1/products/lol/{sub}_{game}/SUMMARY");
         Ok(self.summary_request(self.http.get(url))?.error_for_status()?.json()?)
     }
@@ -838,12 +842,15 @@ mod profile_source;
 mod ranks;
 pub use game_names::InGamePlayer;
 mod roster;
+mod recovery;
 pub use ranks::{RankFields, SoloRank};
+pub use combat::MissingLivePlayer;
 pub use roster::{
     LiveSeat, SeatIdentity, SideCount, public_identity, roster_counts, roster_team_counts,
 };
 #[derive(Default, Clone)]
 pub struct LiveSnapshot {
+    pub missing_players: Vec<MissingLivePlayer>,
     /// Current combat stats in participant order. Never used for history.
     pub combat: Vec<std::result::Result<LiveCombat, CombatGap>>,
     /// Independent game-client list. No positional relationship to seats.
@@ -931,6 +938,33 @@ impl PageMeta {
                 .is_some_and(|n| start.saturating_add(count) >= n)
     }
 }
+fn finish_sync(shared: &history::Shared, connection: u64) {
+    let wake = {
+        let mut st = shared.lock().unwrap();
+        if st.own_sync != Some(connection) { return; }
+        st.own_sync = None;
+        st.search.wake.clone()
+    };
+    if let Some(wake) = wake { wake(); }
+    notify_live(shared);
+}
+
+impl BridgeWorker {
+    pub fn refresh_own_history(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some((owner, _)) = &st.owner else { return false };
+        if st.own_sync.is_some() || st.cooling_down() || st.denied.contains(owner)
+            || self.commands.send(Command::SyncHistory).is_err() {
+            return false;
+        }
+        st.own_sync = Some(st.connection);
+        true
+    }
+    pub fn own_history_syncing(&self) -> bool {
+        self.state.lock().unwrap().own_sync.is_some()
+    }
+}
+
 fn notify_live(state: &history::Shared) {
     let wake = state.lock().unwrap().live_ready.take();
     if let Some(wake) = wake {
@@ -1054,6 +1088,9 @@ pub enum DraftResult {
 
 pub use player_search::{SearchCardPreview, SearchEvent};
 pub enum Command {
+    SyncHistory,
+    #[doc(hidden)]
+    GsmReady,
     SearchCardPreview { platform: String, puuid: String },
     DraftAction(i64, i64, DraftAction, mpsc::Sender<DraftResult>),
     Replay(replay::Request, mpsc::Sender<replay::State>),
@@ -1582,7 +1619,11 @@ fn live_tick(
     let select = phase == "ChampSelect";
     let (id, region) = (&s.puuid, &s.platform_id);
     let mut reset = false;
-    let (mut live, mut seats) = roster::parse_live(region, game, select, Some(me));
+    let prepared = if phase == "InProgress" && me["puuid"] == *id {
+        recovery::prepare(game, region, Some((&shared.lock().unwrap(), id)))
+    } else { std::borrow::Cow::Borrowed(game) };
+    let game = prepared.as_ref();
+    let (mut live, mut seats) = roster::parse_prepared(region, game, select, Some(me));
     let sources = if history_enabled && me["puuid"] == s.puuid && select && live.game_id > 0 {
         let direct = live
             .participants
@@ -1637,6 +1678,9 @@ fn live_tick(
         state.privacy.history_enabled = history_enabled;
         state.privacy.raw_slots = slots;
         state.privacy.set_sources(candidates, numbers);
+        state.privacy.profile_session = (history_enabled && me["puuid"] == *id
+            && s.expires_at > now() && !s.sgp_token.is_empty()).then(|| s.clone());
+        state.privacy.retain_game(id, region, live.game_id);
         state.privacy.observe_badges(game, select, &live);
         state.privacy.complete(&mut live, &mut seats, false);
         if history_enabled {
@@ -1647,6 +1691,9 @@ fn live_tick(
         privacy.roster(&live);
         if history_enabled {
             privacy.sustain(&live, denied, false);
+        }
+        if select && live.game_id > 0 && me["puuid"] == *id {
+            state.privacy.remember_allies(&live, &seats, id);
         }
         state.scope = Some(scope(id, &live));
         state.prune_games();
@@ -2226,6 +2273,7 @@ impl BridgeWorker {
             }
         }
         Some(LiveSnapshot {
+            missing_players: game_roster::missing(&state),
             combat: game_roster::combat_snapshot(&state),
             game_players: game_roster::snapshot(&state),
             seats,
@@ -2327,6 +2375,7 @@ impl BridgeWorker {
                     // Keep the dispatcher free while a different user's page,
                     // timeline or SUMMARY is waiting on the network.
                     let db = Storage::open(path);
+                    let manual = matches!(work, older::Work::Sync(_));
                     let job = match work {
                         older::Work::Preview(request) => {
                             request.run(db.ok(), &cache);
@@ -2353,12 +2402,12 @@ impl BridgeWorker {
                             }
                             return;
                         }
-                        older::Work::Auto(job) => job,
+                        older::Work::Auto(job) | older::Work::Sync(job) => job,
                     };
                     #[cfg(all(test, not(windows)))]
                     assert!(!simulated, "archive disabled in unit tests");
                     let result = db.map_err(|_| "无法打开战绩库").and_then(|mut db| {
-                        job.run_streaming(&mut db, &cache, |event| {
+                        job.run_streaming(&mut db, &cache, manual, |event| {
                             let _ = updates.send((job.active.clone(), event));
                         })
                     });
@@ -2383,7 +2432,7 @@ impl BridgeWorker {
                             }
                         }
                     }
-                    notify_live(&cache);
+                    if manual { finish_sync(&cache, job.connection); } else { notify_live(&cache); }
                 });
             }
         });
@@ -2441,7 +2490,9 @@ impl BridgeWorker {
             let mut account = String::new();
             let mut refresh = 0;
             let mut sync = 0;
+            let mut manual_sync = None;
             let mut notified_frame = None;
+            let mut gsm_sample = None;
             let mut bench = vec![];
             let mut swap = None;
             let mut context = CommandContext::default();
@@ -3102,6 +3153,17 @@ impl BridgeWorker {
                                     }
                                 }
                             }
+                            if phase == "InProgress" && current_game(game) {
+                                let sender = event_tx.clone();
+                                recovery::request(&shared, &s, &live, move || {
+                                    if let Some(tx) = sender.upgrade() {
+                                        let _ = tx.send((generation, Command::GsmReady));
+                                    }
+                                });
+                                if shared.lock().unwrap().gsm.awaiting_frame() {
+                                    gsm_sample = Some((s.clone(), game.clone(), me.clone(), pick_at));
+                                }
+                            }
                             if notified_frame != Some(frame) {
                                 notified_frame = Some(frame);
                                 notify_live(&shared);
@@ -3186,8 +3248,17 @@ impl BridgeWorker {
                             && !s.sgp_token.trim().is_empty()
                     })
                     .map_or(0, |s| s.expires_at);
-                if let Some(s) = cached {
+                let manual = manual_sync.take();
+                let connection = shared.lock().unwrap().connection;
+                let mut submitted = false;
+                if let Some(s) = &cached {
                     emit(BridgeEvent::Cached(s.platform_id.clone(), s.expires_at));
+                }
+                let manual_request = manual == Some(connection);
+                let session = cached.or_else(|| (manual_request && online).then(|| SessionCache {
+                    puuid: account.clone(), platform_id: platform.clone(), ..Default::default()
+                }));
+                if let Some(s) = session {
                     if cfg.archive
                         && online
                         && account == s.puuid
@@ -3196,23 +3267,25 @@ impl BridgeWorker {
                         && !shared.lock().unwrap().cooling_down()
                         && !shared.lock().unwrap().denied.contains(&s.puuid)
                         && jobs
-                            .try_send(older::Work::Auto(history::Job {
+                            .try_send(if manual_request { older::Work::Sync } else { older::Work::Auto }(history::Job {
                                 active: active.clone(),
                                 session: s.clone(),
                                 player: s.puuid.clone(),
-                                count: older::RECENT_SIZE,
-                                connection: shared.lock().unwrap().connection,
+                                count: if manual_request { older::SIZE } else { older::RECENT_SIZE },
+                                connection,
                                 lease: None,
                                 live: None,
                                 persist: true,
                             }))
                             .is_ok()
                     {
+                        submitted = true;
                         sync = now() + 60000;
                     }
                 } else if !online {
                     emit(BridgeEvent::Offline);
                 }
+                if let Some(id) = manual && !submitted { finish_sync(&shared, id); }
                 if !online {
                     emit(BridgeEvent::Mode(AppMode::Offline));
                 }
@@ -3245,6 +3318,30 @@ impl BridgeWorker {
                     match rx.recv_timeout(left.min(Duration::from_millis(150))) {
                         // Recheck leases against this poll's roster without advancing
                         // gameflow, automation or the original poll deadline.
+                        Ok((generation, Command::GsmReady)) => {
+                            if last == "InProgress" && active.load(Ordering::Acquire)
+                                && let Some(c) = &client
+                                && let Some((s, game, me, at)) = gsm_sample.take()
+                                && shared.lock().unwrap().generation == generation
+                                && s.puuid == account && core_model::same_platform(&platform, &s.platform_id)
+                            {
+                                let binding = local_pick(&last, &game, &me, &platform);
+                                let (live, g, _, frame, _) = live_tick(&shared, c, &s, &game, &me,
+                                    &last, cfg.history, &picks, &active, at, binding);
+                                let st = shared.lock().unwrap();
+                                if g == generation && st.roster_view.as_ref().is_some_and(|v| v.0 == frame) {
+                                    emit(BridgeEvent::Live((live, frame)));
+                                    if cfg.history {
+                                        let _ = profile_sender.send((g, Command::ProfileReady));
+                                    }
+                                    drop(st);
+                                    notified_frame = Some(frame);
+                                    notify_live(&shared);
+                                }
+                            }
+                            if std::time::Instant::now() < deadline { continue; }
+                            break Err(mpsc::RecvTimeoutError::Timeout);
+                        }
                         Ok((_, Command::RefreshLcu)) => {
                             if let Some(feed) = &events {
                                 let update = feed.take();
@@ -3268,6 +3365,17 @@ impl BridgeWorker {
                     }
                 };
                 match received {
+                    Ok((_, Command::SyncHistory)) => {
+                        let st = shared.lock().unwrap();
+                        if st.cooling_down() {
+                            let connection = st.connection;
+                            drop(st);
+                            finish_sync(&shared, connection);
+                        } else {
+                            manual_sync = st.own_sync;
+                            sync = 0;
+                        }
+                    }
                     Ok((stamp, cmd)) => match current_command(stamp, epoch, cmd) {
                         Some(cmd @ Command::Replay(..)) => replay_job = Some((stamp, cmd)),
                         Some(Command::ResumeAutomation(epoch)) => {

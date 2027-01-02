@@ -1247,3 +1247,5 @@ fn partial_dictionary_preserves_same_build_only() -> Result<()> {
     );
     Ok(())
 }
+
+mod augment_tracks;

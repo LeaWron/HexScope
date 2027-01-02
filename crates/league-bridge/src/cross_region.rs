@@ -173,6 +173,7 @@ impl Session {
         let lcu = || {
             thread::scope(|scope| {
                 let mut found = Vec::new();
+                let mut failure = None;
                 for chunk in ids.chunks(4) {
                     let jobs: Vec<_> = chunk
                         .iter()
@@ -194,32 +195,21 @@ impl Session {
                             Err(e @ (Unauthorized | Forbidden | RateLimited | Stale)) => {
                                 return Err(e);
                             }
-                            _ => (),
+                            Err(NotFound) if scan && !t.is_empty() => (),
+                            Err(e) => failure = Some(e),
                         }
                     }
                 }
+                if found.is_empty() && let Some(e) = failure { return Err(e); }
                 Ok(found)
             })
         };
-        if !remote && !known_local && (!t.is_empty() || cn_region(local).is_none()) {
-            players = lcu()?;
-            if !scan {
-                return Ok(merge_players(players));
-            }
-        }
-        let sgp = match self.cached_sgp() {
-            Ok(client) => client,
-            Err(Stale) => return Err(Stale),
-            Err(e) if remote => return Err(e),
-            Err(Timeout) if !known_local && players.is_empty() => return Err(Timeout),
-            Err(_) if t.is_empty() && !known_local => return lcu(),
-            Err(_) => return Ok(players),
-        };
+        let cached = std::sync::OnceLock::new();
         let batch = |r: &str| -> Outcome<Vec<Player>> {
-            if !self.valid() {
-                return Err(Stale);
-            }
-            let profiles = self.regional_profiles(&sgp,r,&ids)?;
+            if !self.valid() { return Err(Stale); }
+            let sgp = cached.get_or_init(|| self.cached_sgp()).as_ref().map_err(|e| *e)?;
+            if !self.valid() { return Err(Stale); }
+            let profiles = self.regional_profiles(sgp,r,&ids)?;
             Ok(profiles
                 .into_iter()
                 .filter_map(|profile| {
@@ -234,14 +224,32 @@ impl Session {
         if remote {
             return batch(region).map(merge_players);
         }
-        if t.is_empty() && !known_local {
-            players = match batch(local) {
+        if !known_local {
+            let prefer = {
+                let st = self.state.lock().unwrap();
+                if st.search.profile_retry.is_some_and(|t| t > Instant::now()) { return Err(RateLimited); }
+                st.prefer_sgp
+            };
+            let lookup = || match lcu() {
+                Err(NotFound) if prefer => Ok(Vec::new()),
+                other => other,
+            };
+            let result = if sgp_base_url(local).is_some() && self.queue.upgrade().is_some() {
+                preferred(prefer, || batch(local), lookup)
+            } else { lookup() };
+            players = match result {
                 Ok(found) => found,
-                Err(Stale) => return Err(Stale),
-                Err(_) => lcu()?,
+                Err(NotFound) => Vec::new(),
+                Err(Unavailable | Timeout) if scan => Vec::new(),
+                Err(e) => return Err(e),
             };
         }
         if scan {
+            match cached.get_or_init(|| self.cached_sgp()) {
+                Err(Stale) => return Err(Stale),
+                Err(_) => return Ok(merge_players(players)),
+                Ok(_) => (),
+            }
             thread::scope(|scope| {
                 let jobs: Vec<_> = CN_SEARCH_REGIONS
                     .iter()

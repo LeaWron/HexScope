@@ -258,7 +258,17 @@ impl AugmentPager {
     }
 }
 mod automation;
+type TrackCache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(String,i64,String),core_model::AugmentTrack>>>;
+fn load_tracks(db:&Storage, games:&[MatchRecord])->Result<TrackCache> {
+    let keys: Vec<_> = games.iter().map(|m|(m.platform_id.clone(),m.game_id)).collect();
+    let cache = TrackCache::default();
+    for t in db.list_augment_tracks_for_matches(&keys)? {
+        cache.lock().unwrap().insert((t.platform_id.clone(),t.game_id,t.puuid.clone()),t);
+    }
+    Ok(cache)
+}
 struct Dashboard {
+    augment_tracks: TrackCache,
     joint: joint::Cache,
     tips: selection_tips::Tips,
     settings_nav: settings::Navigation,
@@ -446,6 +456,7 @@ impl Dashboard {
             sync_rx: None,
             sync_status: String::new(),
             icons: Default::default(),
+            augment_tracks: load_tracks(&db,&games)?,
             games,
             path,
             meta,
@@ -509,7 +520,11 @@ impl Dashboard {
             self.filter.clear();
         }
         self.games
-            .sort_by_key(|g| std::cmp::Reverse(g.game_creation));
+            .sort_by_key(|g| std::cmp::Reverse((g.game_creation,g.game_id)));
+        match load_tracks(&self.db,&self.games) {
+            Ok(cache) => self.augment_tracks.lock().unwrap().extend(cache.lock().unwrap().drain()),
+            Err(e) => self.status = format!("读取质变记录失败：{e}"),
+        }
         restore(self);
         self.resolve_landing();
         self.bytes = self.db.db_stats().map_or(self.bytes, |s| s.1);
@@ -768,8 +783,7 @@ impl Dashboard {
                 BridgeEvent::Archived(m) => {
                     self.permanent(&m);
                     restore.get_or_insert_with(|| self.archive_navigation());
-                    self.details.take();
-                    self.live_details.take();
+                    self.update_archived_details(&m);
                     self.games
                         .retain(|g| !core_model::same_platform(&g.platform_id, &m.platform_id) || g.game_id != m.game_id);
                     self.games.push(m);

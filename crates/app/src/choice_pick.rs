@@ -62,7 +62,7 @@ pub(in super::super) enum Evidence {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Transform {
+pub(crate) enum Transform {
     One(&'static str),
     All,
     Random,
@@ -171,7 +171,7 @@ fn fallback(id: i64) -> Option<Transform> {
         _ => None,
     }
 }
-pub(super) fn kind(d: &MetaSnapshot, id: i64) -> Option<Transform> {
+pub(crate) fn kind(d: &MetaSnapshot, id: i64) -> Option<Transform> {
     d.assets
         .iter()
         .find(|a| a.id == id && a.icon.starts_with("augment/"))
@@ -257,6 +257,7 @@ impl Session {
                 if self.current.mage != c.before.mage {
                     self.inventory.revoke();
                 }
+                self.rollback_track(c.event_start);
                 self.current = c.before;
                 self.auto = m.rounds;
                 self.provisional = m.previous;
@@ -400,6 +401,7 @@ impl Session {
             if self.current.mage != change.before.mage {
                 self.inventory.revoke();
             }
+            self.rollback_track(change.event_start);
             self.current = change.before;
             self.provisional = saved.previous;
             self.auto = saved.rounds;
