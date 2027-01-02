@@ -705,8 +705,11 @@ enum Outcome {
     Limited(Instant),
 }
 fn parse(id: &str, v: &Value) -> Outcome {
+    profile_outcome(profile_source::disclosure(v, id))
+}
+fn profile_outcome(check: std::result::Result<(), profile_source::Error>) -> Outcome {
     use profile_source::Error::*;
-    match profile_source::disclosure(v, id) {
+    match check {
         Ok(()) => Outcome::Known(false),
         Err(Private) => Outcome::Known(true),
         Err(Hidden) => Outcome::Hidden,
@@ -716,7 +719,7 @@ fn parse(id: &str, v: &Value) -> Outcome {
     }
 }
 fn fetch(client: &Arc<LcuClient>, id: &str, name: &mut Option<(String, String)>,
-         session: Option<&SessionCache>, prefer: bool, current: impl Fn() -> bool) -> Outcome {
+         session: Option<&SessionCache>, prefer: bool, need_name: bool, current: impl Fn() -> bool) -> Outcome {
     let platform = &client.c.platform_id;
     let Some(session) = session.filter(|s| s.expires_at > now() && !s.sgp_token.trim().is_empty()
         && core_model::same_platform(platform, &s.platform_id) && sgp_base_url(platform).is_some()
@@ -725,7 +728,7 @@ fn fetch(client: &Arc<LcuClient>, id: &str, name: &mut Option<(String, String)>,
         let Ok(mut sgp) = SgpClient::new(session.clone()) else { return Outcome::Failure(Failure::ProfileUnavailable); };
         sgp.lcu = Some(client.clone());
         match sgp.summoners_by_puuids(platform, &[id.to_owned()]) {
-            Ok(mut rows) if rows.len() == 1 => named_row(id, platform, rows.pop().unwrap(), name),
+            Ok(mut rows) if rows.len() == 1 => named_sgp_row(id, platform, rows.pop().unwrap(), name),
             Ok(_) => Outcome::Failure(Failure::ProfileUnavailable),
             Err(e) => {
                 if let Some(history::RetryAt(t)) = e.downcast_ref() { return Outcome::Limited(*t); }
@@ -735,6 +738,25 @@ fn fetch(client: &Arc<LcuClient>, id: &str, name: &mut Option<(String, String)>,
         }
     };
     let first = if prefer { regional(name) } else { fetch_local(client, id, name) };
+    if prefer && let Outcome::Known(private) = first {
+        if !need_name || name.is_some() || !current() {
+            return first;
+        }
+        return match fetch_local(client, id, name) {
+            stop @ (Outcome::Hidden | Outcome::Failure(Failure::CrossRegion | Failure::ProfileMismatch)) => {
+                *name = None;
+                stop
+            }
+            Outcome::Known(local) => Outcome::Known(private || local),
+            retry @ (Outcome::Failure(Failure::ProfileRetrying) | Outcome::Limited(_))
+                if name.is_none() => retry,
+            denied @ Outcome::Denied(_) => {
+                *name = None;
+                if private { first } else { denied }
+            }
+            _ => first,
+        };
+    }
     if !prefer && first == Outcome::Failure(Failure::Unverified) && name.is_some() {
         return first;
     }
@@ -805,18 +827,29 @@ fn decode_named(
     }
 }
 
-fn named_row(
+fn named_sgp_row(id: &str, platform: &str, v: Value, name: &mut Option<(String, String)>) -> Outcome {
+    read_named_row(id, platform, v, name, |id, row| {
+        profile_outcome(profile_source::sgp_summoner_disclosure(row, id))
+    })
+}
+
+fn named_row(id: &str, platform: &str, v: Value, name: &mut Option<(String, String)>) -> Outcome {
+    read_named_row(id, platform, v, name, parse)
+}
+
+fn read_named_row(
     id: &str,
     platform: &str,
     mut v: Value,
     name: &mut Option<(String, String)>,
+    validate: impl FnOnce(&str, &Value) -> Outcome,
 ) -> Outcome {
     if !profile_source::local_region(&v, platform) {
         return Outcome::Failure(Failure::CrossRegion);
     }
     // Normalize numeric labels before validating the profile, as in gameflow.
     roster::normalize_numbers(&mut v);
-    let result = parse(id, &v);
+    let result = validate(id, &v);
     if matches!(
         result,
         Outcome::Known(_) | Outcome::Failure(Failure::Unverified)
@@ -956,16 +989,18 @@ pub(super) fn start(state: &history::Shared) {
                             && st.privacy.automatic.get(&id).copied() == issued
                             && st.privacy.current().is_some_and(|c| Arc::ptr_eq(c, &client))
                     };
-                    let (session, prefer) = {
+                    let (session, prefer, need_name) = {
                         let st = state.lock().unwrap();
                         if !current(&st) { return; }
                         let session = st.privacy.profile_session.as_ref()
                             .or_else(|| st.pipeline.as_ref().map(|v| &v.0))
                             .filter(|s| owner.as_ref().is_some_and(|(o,_)| s.puuid == *o)).cloned();
-                        (session, st.prefer_sgp)
+                        let need_name = st.privacy.candidates.iter().any(|(_, _, uid)| uid == &id)
+                            && !st.privacy.names.contains_key(&id);
+                        (session, st.prefer_sgp, need_name)
                     };
                     let mut name = None;
-                    let result = fetch(&client, &id, &mut name, session.as_ref(), prefer,
+                    let result = fetch(&client, &id, &mut name, session.as_ref(), prefer, need_name,
                         || current(&state.lock().unwrap()));
                     let mut st = state.lock().unwrap();
                     if st.generation != generation
@@ -1015,6 +1050,63 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn ledge_fetch(extra: Value, need_name: bool, local: Option<Value>) -> Result<(Outcome, Option<(String, String)>)> {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let client = Arc::new(LcuClient::new(config(&port.to_string(), "fixture", "HN1").unwrap())?);
+        let session = SessionCache { puuid: "owner".into(), platform_id: "HN1".into(),
+            sgp_token: "fixture".into(), expires_at: now()+60000, updated_at: now() };
+        let mut row = json!({"id":123,"puuid":"withdraw-0","accountId":123,"name":"","internalName":"",
+            "profileIconId":5432,"level":512,"lastGameDate":1735800000000i64,
+            "nameChangeFlag":false,"unnamed":true,"privacy":"PUBLIC"});
+        row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let server = thread::spawn(move || {
+            for (i, body) in std::iter::once(json!([row])).chain(local).enumerate() {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0;4096];
+                let n = socket.read(&mut buf).unwrap();
+                let path = if i == 0 { "POST /summoner-ledge/" } else { "GET /lol-summoner/v2/summoners/puuid/withdraw-0 " };
+                assert!(String::from_utf8_lossy(&buf[..n]).starts_with(path));
+                let body = body.to_string();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+            }
+            listener
+        });
+        let mut name = None;
+        let result = fetch(&client, "withdraw-0", &mut name, Some(&session), true, need_name, || true);
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true)?;
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        Ok((result, name))
+    }
+
+    #[test]
+    fn beta4_ledge_badges_and_names() -> Result<()> {
+        for private in [false, true] {
+            let flags = json!({"privacy":if private {"PRIVATE"} else {"PUBLIC"}});
+            assert_eq!(ledge_fetch(flags.clone(), false, None)?, (Outcome::Known(private), None));
+            for local in ["PUBLIC", "PRIVATE", ""] {
+                let mut row = json!({"puuid":"withdraw-0","gameName":"New User","tagLine":"00X"});
+                if !local.is_empty() { row["privacy"] = local.into(); }
+                assert_eq!(ledge_fetch(flags.clone(), true, Some(row))?,
+                    (Outcome::Known(private || local == "PRIVATE"), Some(("New User".into(), "00X".into()))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn beta4_ledge_identity_stops() -> Result<()> {
+        for flags in [json!({"name":"***"}), json!({"isAnonymous":true}), json!({"visibility":"HIDDEN"}),
+            json!({"unnamed":"true"}), json!({"unnamed":1}), json!({"tagLine":"XX"}), json!({"riotId":"Partial"})] {
+            assert_eq!(ledge_fetch(flags, true, None)?, (Outcome::Hidden, None));
+        }
+        let hidden = json!({"puuid":"withdraw-0","isHidden":true,"privacy":"PUBLIC"});
+        assert_eq!(ledge_fetch(json!({}), true, Some(hidden))?, (Outcome::Hidden, None));
+        Ok(())
+    }
+
     #[test]
     fn sgp_live_name_fallback_and_denial() -> Result<()> {
         use std::io::Write;
@@ -1044,7 +1136,7 @@ mod tests {
                 }
             });
             let mut name=None;
-            let result=fetch(&c,"withdraw-0",&mut name,Some(&s),true,||true);
+            let result=fetch(&c,"withdraw-0",&mut name,Some(&s),true,true,||true);
             match status {
                 429=>assert!(matches!(result,Outcome::Limited(_))),
                 403=>assert_eq!(result,Outcome::Denied(403)),

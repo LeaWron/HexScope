@@ -143,6 +143,26 @@ pub(super) fn header_disclosure(v: &Value, id: &str) -> Check {
     check_disclosure(v, id)
 }
 
+// Summoner-ledge reports the legacy name flag even after migration to Riot ID.
+fn sgp_profile(v: &Value) -> std::borrow::Cow<'_, Value> {
+    let mut row = std::borrow::Cow::Borrowed(v);
+    if v["unnamed"] == true
+        && ["gameName", "tagLine", "riotIdGameName", "riotIdTagline", "riotIdTagLine", "riotId"]
+            .iter().all(|k| v[*k].is_null() || v[*k] == "")
+    {
+        row.to_mut()["unnamed"] = false.into();
+    }
+    row
+}
+
+pub(super) fn sgp_summoner_disclosure(v: &Value, id: &str) -> Check {
+    check_disclosure(&sgp_profile(v), id)
+}
+
+pub(super) fn sgp_summoner_disclosed(v: &Value) -> bool {
+    player_search::disclosed(&sgp_profile(v))
+}
+
 fn check_disclosure(v: &Value, id: &str) -> Check {
     if !identity(id) {
         return Err(Ambiguous);

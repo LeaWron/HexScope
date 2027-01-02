@@ -81,38 +81,42 @@ impl Session {
             let prefer = ctx.state.lock().unwrap().prefer_sgp;
             let cached = std::cell::OnceCell::new();
             let sgp = || cached.get_or_init(|| ctx.cached_sgp()).as_ref().map_err(|e| *e);
-            let profile = if !remote && id == ctx.owner {
-                me
+            let (profile, from_sgp) = if !remote && id == ctx.owner {
+                (me, false)
             } else {
                 let regional = || {
                     let client = sgp()?;
                     ctx.header_allowed(&id)?;
                     ctx.regional_profiles(client, &target, std::slice::from_ref(&id))?
-                        .into_iter().find(|r| r["puuid"] == id).ok_or(NotFound)
+                        .into_iter().find(|r| r["puuid"] == id).map(|row| (row, true)).ok_or(NotFound)
                 };
                 let local = || {
                     ctx.header_allowed(&id)?;
                     ctx.read(&format!("/lol-summoner/v2/summoners/puuid/{id}"), None)
                         .inspect_err(|e| report_read(ReadSource::LocalProfile, *e))
+                        .map(|row| (row, false))
                 };
                 if !remote && ctx.state.lock().unwrap().search.profile_retry.is_some_and(|t| t > Instant::now()) {
                     return Err(RateLimited);
                 }
-                let row = if remote { regional()? }
+                let (row, from_sgp) = if remote { regional()? }
                     else if sgp_base_url(&target).is_some() && ctx.queue.upgrade().is_some() {
                         preferred(prefer, regional, local)?
                     } else { local()? };
                 if !profile_source::local_region(&row, &target)
                     || !matches!(
-                        profile_source::header_disclosure(&row, &id),
+                        if from_sgp { profile_source::sgp_summoner_disclosure(&row, &id) }
+                        else { profile_source::header_disclosure(&row, &id) },
                         Ok(()) | Err(profile_source::Error::MissingPrivacy)
                     )
                 {
                     return Err(Hidden);
                 }
-                row
+                (row, from_sgp)
             };
-            if !disclosed(&profile) { return Err(Hidden); }
+            let visible = if from_sgp { profile_source::sgp_summoner_disclosed(&profile) }
+                else { disclosed(&profile) };
+            if !visible { return Err(Hidden); }
             let mut fields = [None,None];
             let mut header = Header {
                 icon: pick::number(&profile["profileIconId"]).filter(|&n| n > 0),

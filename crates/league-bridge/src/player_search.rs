@@ -3079,6 +3079,48 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn beta4_ledge_header() -> Result<()> {
+        for (privacy, anonymous) in [("PUBLIC",false), ("PRIVATE",false), ("PUBLIC",true)] {
+            let (mut worker, queue) = older::tests::fixture();
+            let profile = json!({"puuid":"other","id":123,"accountId":123,"name":"","internalName":"",
+                "profileIconId":5432,"level":512,"lastGameDate":1735800000000i64,
+                "unnamed":true,"privacy":privacy,"isAnonymous":anonymous});
+            let mut script = vec![me(), (GAMES,200,json!({"games":{"games":[]}})), me(), me(),
+                ("/summoner-ledge/v1/regions/NA1/summoners/puuids",200,json!([profile]))];
+            let public = privacy == "PUBLIC" && !anonymous;
+            if public {
+                script.push(("/leagues-ledge/v2/rankedStats/puuid/other",200,json!({"puuid":"other",
+                    "queues":[{"queueType":"RANKED_SOLO_5x5","tier":"GOLD","division":"II","leaguePoints":17}]})));
+            }
+            worker.state = regional_server("NA1",script);
+            let mut h = worker.participant_history("owner","NA1","other","New User").unwrap();
+            wait(|| h.poll()).unwrap();
+            worker.state.lock().unwrap().prefer_sgp = true;
+            thread::spawn(move || {
+                for work in queue {
+                    let older::Work::Session(tx) = work else { panic!() };
+                    let _ = tx.send(Ok(Some(SessionCache {puuid:"owner".into(),platform_id:"NA1".into(),
+                        sgp_token:"fixture".into(),expires_at:now()+60000, updated_at:now()})));
+                }
+            });
+            let result = wait(|| {
+                let header = h.header().filter(|v| v.solo != SoloRank::NotLoaded).cloned();
+                header.map(Ok).or_else(|| h.header_error().map(Err))
+            });
+            if public {
+                let header = result.unwrap();
+                assert_eq!(header.icon, Some(5432));
+                assert_eq!(h.header_level(), Some(512));
+                assert_ne!(h.profile().private, Some(true));
+                assert!(matches!(header.solo,SoloRank::Ranked{lp:17,..}));
+            } else {
+                assert!(matches!(result, Err(Hidden)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn same_region_sgp_alias_header_rank_and_detail() -> Result<()> {
         const BATCH: &str = "/summoner-ledge/v1/regions/NA1/summoners/puuids";
         const RANK: &str = "/leagues-ledge/v2/rankedStats/puuid/other";

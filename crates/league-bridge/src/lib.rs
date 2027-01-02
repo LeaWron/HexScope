@@ -718,10 +718,25 @@ impl SgpClient {
         self.fetch_tagged_for(&self.session.platform_id, puuid, start, count, queue)
     }
 
-    fn base(&self, platform: &str) -> Result<String> {
+    fn league_base(&self, platform: &str) -> Result<String> {
+        #[cfg(test)]
+        return self.base(platform);
+        #[cfg(not(test))]
+        {
+            self.check_platform(platform)?;
+            ranks::league_host(platform).ok_or_else(|| "unsupported platform".into())
+        }
+    }
+
+    fn check_platform(&self, platform: &str) -> Result<()> {
         if now() >= self.session.expires_at || !player_search::reachable(&self.session.platform_id, platform) {
             return Err("invalid session or platform".into());
         }
+        Ok(())
+    }
+
+    fn base(&self, platform: &str) -> Result<String> {
+        self.check_platform(platform)?;
         #[cfg(not(test))]
         return sgp_base_url(platform).ok_or_else(|| "unsupported platform".into());
         #[cfg(test)]
@@ -742,7 +757,7 @@ impl SgpClient {
     }
 
     pub(crate) fn summoners_by_puuids(&self, target_platform: &str, puuids: &[String]) -> Result<Vec<Value>> {
-        let base = self.base(target_platform)?;
+        let base = self.league_base(target_platform)?;
         let sub = Self::sub_id(target_platform);
         let url = format!("{base}/summoner-ledge/v1/regions/{sub}/summoners/puuids");
         let response = self.http.post(url).bearer_auth(&self.session.sgp_token).json(puuids).send()?;

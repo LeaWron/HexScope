@@ -98,6 +98,39 @@ fn allowed(row: &Value, region: &str) -> bool {
         && profile_source::local_region(row, region)
         && roster::consistent_ids(row, uid(row))
 }
+fn unpopulated_slot(row: &Value, region: &str) -> bool {
+    roster::missing_puuid(&row["puuid"]) && allowed(row, region)
+}
+
+fn withheld_champion(group: &[Value], player: &Value, region: &str) -> bool {
+    pick::number(&player["championId"]).is_some_and(|champ| champ > 0
+        && group.iter().any(|q| pick::number(&q["championId"]) == Some(champ) && !allowed(q, region)))
+}
+
+fn fill_slot(group: &mut [Value], player: &Value, region: &str, fallback: bool) -> bool {
+    let champ = pick::number(&player["championId"]).filter(|n| *n > 0);
+    let mut hits = group.iter().enumerate().filter(|(_, q)| {
+        champ.is_some() && pick::number(&q["championId"]) == champ && unpopulated_slot(q, region)
+    }).map(|(i, _)| i);
+    let index = match hits.next() {
+        Some(i) if hits.next().is_none() => i,
+        _ if fallback => {
+            let Some(i) = group.iter().position(|q| {
+                unpopulated_slot(q, region) && plain_number(q).is_none()
+            }) else { return false };
+            i
+        }
+        _ => return false,
+    };
+    let slot = &mut group[index];
+    let mut replacement = player.clone();
+    if champ.is_none() && slot.get("championId").is_some() {
+        replacement["championId"] = slot["championId"].clone();
+    }
+    *slot = replacement;
+    true
+}
+
 fn claims(row: &Value, id: &str) -> bool {
     ["puuid", "playerPuuid", "summonerPuuid", "obfuscatedPuuid"]
         .iter()
@@ -118,7 +151,7 @@ fn rows(d: &Value) -> impl Iterator<Item = &Value> {
 fn valid_candidate(p: &Value, region: &str) -> bool {
     allowed(p, region)
         && (ordinary_id(uid(p))
-            || (p["puuid"].is_null() || p["puuid"] == "") && plain_number(p).is_some())
+            || roster::missing_puuid(&p["puuid"]) && plain_number(p).is_some())
 }
 fn count(d: &Value, i: usize) -> usize {
     d[SIDES[i]].as_array().map_or(0, Vec::len)
@@ -156,11 +189,16 @@ fn selections(d: &mut Value, region: &str, teams: [i64; 2], sides: usize, cap: O
                     if same(p, q)
                         && allowed(q, region)
                         && pick::consistent_team(p, teams[i])
-                        && (uid(p).is_empty() || uid(q).is_empty() || uid(p) == uid(q))
-                        && pick::number(&q["championId"]).unwrap_or_default() == 0
-                        && pick::number(&p["championId"]).is_some_and(|v| v > 0)
+                        && (roster::missing_puuid(&p["puuid"]) || roster::missing_puuid(&q["puuid"]) || uid(p) == uid(q))
                     {
-                        q["championId"] = p["championId"].clone();
+                        if roster::missing_puuid(&q["puuid"]) && ordinary_id(uid(p)) {
+                            q["puuid"] = p["puuid"].clone();
+                        }
+                        if pick::number(&q["championId"]).unwrap_or_default() == 0
+                            && pick::number(&p["championId"]).is_some_and(|v| v > 0)
+                        {
+                            q["championId"] = p["championId"].clone();
+                        }
                     }
                 }
             }
@@ -237,7 +275,8 @@ fn merge_gsm(
                 && rows(&gsm).filter(|q| same(p, q)).count() == 1
         })
         && rows(d).all(|p| {
-            ordinary_id(uid(p)) && allowed(p, region) && rows(d).filter(|q| same(p, q)).count() == 1
+            unpopulated_slot(p, region)
+                || ordinary_id(uid(p)) && allowed(p, region) && rows(d).filter(|q| same(p, q)).count() == 1
         })
     {
         let previous: Vec<_> = rows(d).cloned().collect();
@@ -255,9 +294,10 @@ fn merge_gsm(
                     .map(|p| {
                         let mut row = previous
                             .iter()
-                            .find(|q| uid(q) == uid(p))
+                            .find(|q| same(p, q) && (uid(q) == uid(p) || unpopulated_slot(q, region)))
                             .unwrap_or(p)
                             .clone();
+                        row["puuid"] = p["puuid"].clone();
                         row["teamId"] = teams[i].into();
                         row
                     })
@@ -280,6 +320,9 @@ fn merge_gsm(
             }
             if rows(d).any(|q| same(p, q)) {
                 for q in d[SIDES[dest]].as_array_mut().into_iter().flatten() {
+                    if same(p, q) && unpopulated_slot(q, region) {
+                        q["puuid"] = p["puuid"].clone();
+                    }
                     if uid(q) != uid(p) || !allowed(q, region) {
                         continue;
                     }
@@ -296,8 +339,16 @@ fn merge_gsm(
                         q["tagLine"] = tag.into();
                     }
                 }
-            } else if cap.is_none_or(|c| count(d, dest) < c) {
-                push(d, dest, p.clone());
+            } else {
+                let full = cap.is_some_and(|c| count(d, dest) >= c);
+                if let Some(group) = d[SIDES[dest]].as_array_mut()
+                    && (withheld_champion(group, p, region) || fill_slot(group, p, region, full))
+                {
+                    continue;
+                }
+                if !full {
+                    push(d, dest, p.clone());
+                }
             }
         }
     }
@@ -357,7 +408,10 @@ fn merge_multi(data: &mut Value, gsm: &Value, region: &str, privacy: &privacy::C
                 if data[side].is_null() {
                     data[side] = Value::Array(Vec::new());
                 }
-                if let Some(group) = data[side].as_array_mut() {
+                if let Some(group) = data[side].as_array_mut()
+                    && !withheld_champion(group, player, region)
+                    && !fill_slot(group, player, region, false)
+                {
                     group.push(player.clone());
                 }
             }
@@ -375,6 +429,9 @@ fn merge_multi(data: &mut Value, gsm: &Value, region: &str, privacy: &privacy::C
                 .collect::<Vec<_>>()
             {
                 for row in data[&key].as_array_mut().into_iter().flatten() {
+                    if same(player, row) && unpopulated_slot(row, region) {
+                        row["puuid"] = player["puuid"].clone();
+                    }
                     if uid(row) != uid(player) || !allowed(row, region) {
                         continue;
                     }
@@ -604,7 +661,7 @@ impl Gsm {
 impl SgpClient {
     fn gsm(&self, game: i64) -> Result<Value> {
         let s = &self.session;
-        let base = self.base(&s.platform_id)?;
+        let base = self.league_base(&s.platform_id)?;
         let sub = Self::sub_id(&s.platform_id);
         let url = format!("{base}/gsm/v1/ledge/region/{sub}/puuid/{}", s.puuid);
         let response = self.http.get(url).bearer_auth(&s.sgp_token).send()?;
@@ -731,6 +788,74 @@ mod tests {
             row(1),
         )
     }
+    const ZERO: &str = "00000000-0000-0000-0000-000000000000";
+
+    #[test]
+    fn beta4_loading_roster() {
+        let (v, me) = fixture();
+        let gsm = &v["gameData"];
+        for flags in [json!({}), json!({"isHidden":true}), json!({"nameVisibilityType":"HIDDEN"})] {
+            let mut game = v.clone();
+            game["gameId"] = 0.into();
+            let d = &mut game["gameData"];
+            for side in SIDES {
+                for row in d[side].as_array_mut().unwrap() {
+                    *row = json!({"puuid":ZERO,"championId":row["championId"]});
+                }
+            }
+            let restricted = flags != json!({});
+            d["teamOne"][1].as_object_mut().unwrap().extend(flags.as_object().unwrap().clone());
+            merge_gsm(d, gsm, "HN1", [100,200], Some(5), 2, &Default::default());
+            let (live, seats) = roster::parse_prepared("HN1", &game, false, Some(&me));
+            assert_eq!(seats.len(), 10);
+            assert!(seats[0].is_self);
+            for (i, p) in live.participants.iter().enumerate() {
+                if restricted && i == 1 {
+                    assert_eq!(game["gameData"]["teamOne"][1]["puuid"], ZERO);
+                    assert!(p.puuid.is_empty());
+                    assert_eq!(seats[i].identity, roster::SeatIdentity::Hidden);
+                } else {
+                    assert!(ordinary_id(&p.puuid));
+                    assert_eq!(p.puuid, format!("user{}", i+1));
+                    assert_eq!(p.team_id, if i < 5 {100} else {200});
+                    assert_eq!(seats[i].identity, roster::SeatIdentity::Public);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn beta4_loading_numbers_and_selections() {
+        let (mut game, mut me) = fixture();
+        assert!(!roster::missing_puuid(&json!("000-00")));
+        me["summonerId"] = 1.into();
+        for i in 0..2 {
+            game["gameData"]["teamOne"][i] = json!({"puuid":ZERO,"summonerId":i+1,"championId":i+1});
+        }
+        for placeholder in [json!(0), json!(""), json!("-1")] {
+            game["gameId"] = placeholder;
+            let (live, seats) = roster::parse_prepared("HN1", &game, false, Some(&me));
+            assert!(seats[0].is_self);
+            assert_eq!(roster::sources(&game, &live, &seats, &me).1.slots, vec![(1,100,2)]);
+        }
+        let d = &mut game["gameData"];
+        d["playerChampionSelections"] = json!([{"puuid":"user2","summonerId":2,"championId":2}]);
+        selections(d, "HN1", [100,200], 2, Some(5));
+        assert_eq!(d["teamOne"][1]["puuid"], "user2");
+    }
+
+    #[test]
+    fn beta4_multi_slots() {
+        let mut data = json!({"teamOne":[{"puuid":ZERO,"summonerId":1},{"puuid":ZERO,"championId":2}]});
+        let gsm = json!({"teamOne":[{"puuid":"user1","summonerId":1},{"puuid":"user2","championId":2}]});
+        merge_multi(&mut data, &gsm, "HN1", &Default::default());
+        assert_eq!(data["teamOne"], gsm["teamOne"]);
+        data["teamOne"][1] = json!({"puuid":ZERO,"championId":2,"isHidden":true});
+        let before = data.clone();
+        merge_multi(&mut data, &gsm, "HN1", &Default::default());
+        assert_eq!(data, before);
+    }
+
     #[test]
     fn invalid_capacity_falls_back() {
         for n in [0, 33, i64::MAX] {

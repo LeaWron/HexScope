@@ -12,6 +12,10 @@ pub fn public_identity(id: &str, name: &str) -> bool {
     valid_id(id) && known_name(name)
 }
 
+pub(super) fn missing_puuid(v: &Value) -> bool {
+    v.is_null() || v == "" || v == "00000000-0000-0000-0000-000000000000"
+}
+
 pub(super) fn ordinary_id(id: &str) -> bool {
     id.len() <= 128 && valid_id(id) && !placeholder(id)
 }
@@ -332,7 +336,7 @@ pub(super) fn parse_prepared(region: &str, v: &Value, select: bool, me: Option<&
         && allowed(data, region)
         && (select
             || v.get("gameId")
-                .is_none_or(|g| g.is_null() || pick::number(g) == Some(live.game_id)))
+                .is_none_or(|g| pick::placeholder(g) || pick::number(g) == Some(live.game_id)))
         && v.get("phase")
             .is_none_or(|x| x == if select { "ChampSelect" } else { "InProgress" });
     let valid = valid && me.is_none_or(|m| player_search::same_region(m, region));
@@ -412,7 +416,7 @@ pub(super) fn parse_prepared(region: &str, v: &Value, select: bool, me: Option<&
             let p = normalized.as_ref();
             let by_number = own_number.is_some()
                 && own_number == plain_number(p)
-                && (p["puuid"].is_null() || p["puuid"] == "")
+                && missing_puuid(&p["puuid"])
                 && !game_roster::restricted(p);
             let id = if by_number {
                 owner.unwrap().to_owned()
@@ -430,7 +434,8 @@ pub(super) fn parse_prepared(region: &str, v: &Value, select: bool, me: Option<&
                 identity: SeatIdentity::Hidden,
                 is_self: false,
             };
-            let missing = !by_number && p.get("puuid").is_none_or(|x| x.is_null() || x == "");
+            let missing = !by_number && (p.get("puuid").is_none_or(|x| x.is_null() || x == "")
+                || !select && missing_puuid(&p["puuid"]) && plain_number(p).is_some());
             let unique = by_number
                 || ordinary_id(&id)
                     && rows
@@ -933,7 +938,7 @@ pub(super) fn sources(
     if live.game_id <= 0
         || game
             .get("gameId")
-            .is_some_and(|v| pick::number(v) != Some(live.game_id))
+            .is_some_and(|v| !pick::placeholder(v) && pick::number(v) != Some(live.game_id))
         || !consistent_ids(me, me["puuid"].as_str().unwrap_or_default())
         || ![game, d, me].iter().all(|v| {
             profile_source::local_region(v, region)
@@ -994,7 +999,7 @@ pub(super) fn sources(
             && game["queue"]
                 .get("id")
                 .is_none_or(|q| pick::number(q) == Some(live.queue_id))
-            && (p["puuid"].is_null() || p["puuid"] == "")
+            && missing_puuid(&p["puuid"])
             && consistent_ids(p, "")
             && let Some(number) = plain_number(p)
             && Some(number) != pick::number(&me["summonerId"])
